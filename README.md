@@ -14,7 +14,7 @@ RustWin gives Windows 11 GPU workstations a tiny, auditable native Win32 control
 2. **Portable Archive (`3.04 MiB`):** Extract `RustWin-Core-v0.8.0-alpha.1-win64.zip` (**Right-click → Extract All**), then run `rustwin-setup.exe` or use the binaries directly.
 3. **Verify Integrity:** Compare against `SHA256SUMS.txt` or run `rustwin update --verify <file> <sha256>`.
 
-> **Alpha Signing Note:** `v0.8.0-alpha.1` builds are currently unsigned while open-source Authenticode signing is evaluated for `v1.0.0`. Windows SmartScreen may show *"Unknown publisher"* on unsigned alpha downloads. You can verify hashes in `SHA256SUMS.txt` or build directly from source in ~30 s with **0 external crates**. See [SECURITY.md](SECURITY.md).
+> **Alpha Signing Note:** `v0.8.0-alpha.1` builds are currently unsigned while we apply for free open-source Authenticode signing via the SignPath Foundation (see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)). Windows SmartScreen may show *"Unknown publisher"* on unsigned alpha downloads. You can verify hashes in `SHA256SUMS.txt` or build directly from source in ~30 s with **0 external crates**. See [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -60,4 +60,4 @@ cargo build --release --workspace --locked
 .\target\release\rustwin-setup.exe
 ```
 
-See [DOCTRINE.md](DOCTRINE.md), [docs/GPU_LEASE_PROTOCOL.md](docs/GPU_LEASE_PROTOCOL.md), [docs/RECEIPTS_PROTOCOL.md](docs/RECEIPTS_PROTOCOL.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), [ROADMAP.md](ROADMAP.md), and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) (MIT + SIL OFL 1.1 bundled fonts).
+See [DOCTRINE.md](DOCTRINE.md), [docs/GPU_LEASE_PROTOCOL.md](docs/GPU_LEASE_PROTOCOL.md), [docs/RECEIPTS_PROTOCOL.md](docs/RECEIPTS_PROTOCOL.md), [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md), [llms.txt](llms.txt), [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), [ROADMAP.md](ROADMAP.md), and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) (MIT + SIL OFL 1.1 bundled fonts).

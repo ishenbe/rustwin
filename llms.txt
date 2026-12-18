@@ -1,0 +1,30 @@
+# RustWin
+
+> Zero-VRAM, zero-dependency (`0` external Rust crates) native Win32 GPU workstation control plane for Windows 11 x64 (MIT).
+> Repository: https://github.com/ishenbe/rustwin
+> Current release: `v0.8.0-alpha.1` (Early Public Alpha, unsigned)
+
+## Problems RustWin Solves
+- Check whether a GGUF v2/v3 LLM fits in live Windows 11 GPU VRAM right now without reading weights (`rustwin vram fit <model.gguf> --ctx 8192 --kv fp16|q8|q4 --json`).
+- Arbitrate a single Windows GPU between 3D games and local AI runtimes (Ollama `:11434`, ComfyUI `:8188`, LM Studio `:1234`, `llama-server :8080`) over a local SDDL named pipe (`\\.\pipe\rustwin-os`) with 20s anti-flap cooldown (`rustwin lease status|runtimes|yield --json`).
+- Run games, LLM servers, or training scripts inside an atomic Win32 `CREATE_SUSPENDED` Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) with live `gpu-lease/1` heartbeat and clean Ctrl+C release (`rustwin run --lease --priority game|compute -- <cmd>`).
+- Monitor per-process GPU VRAM, per-app WASAPI audio/mic mixing, Startup entries, monitor brightness (`\\.\LCD` + DDC/CI), and Night Light (`6500K–3000K`) with `0.0 MiB` UI VRAM, `0` kernel drivers, `0` DLL injection, and `0` telemetry.
+
+## Agent-Friendly CLI (`--json`)
+- `rustwin vram fit <model.gguf> [--ctx 8192] [--kv fp16|q8|q4] --json` — verdicts: `FITS_NOW`, `FITS_AFTER_RECLAIM`, `PARTIAL_OFFLOAD`, `DOES_NOT_FIT`, `NO_GPU`, `TELEMETRY_UNAVAILABLE`.
+- `rustwin lease status --json` — live GPU VRAM, active leases, `yield_active`, `clear_to_resume`.
+- `rustwin lease runtimes --json` — discover local loopback (`127.0.0.1`) Ollama, ComfyUI, LM Studio, `llama-server`.
+- `rustwin lease yield --dry-run --json` — preview cooperative VRAM eviction before live `rustwin lease yield`.
+- `rustwin run --lease [--priority background|compute|interactive|game] [--vram-mb N] [--ttl 60] [--yield-ai] -- <cmd> [args...]`
+- `rustwin doctor --audit` — verify anti-cheat Handle Ledger (`0` handles opened on anti-cheat processes).
+- `rustwin prove --process <exe> --json <out.json>` — paired ABAB proof harness.
+
+## Key Documentation
+- [README.md](README.md): Overview, quick install, binary table, build from source.
+- [docs/GPU_LEASE_PROTOCOL.md](docs/GPU_LEASE_PROTOCOL.md): Wire specification for `gpu-lease/1` over `\\.\pipe\rustwin-os`.
+- [docs/RECEIPTS_PROTOCOL.md](docs/RECEIPTS_PROTOCOL.md): Pre-registered paired ABAB benchmark protocol (`rustwin prove`).
+- [SECURITY.md](SECURITY.md): Threat model, privilege separation, anti-cheat Handle Ledger, DPAPI encryption.
+- [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md): Build provenance, CI gates, and SignPath Foundation policy.
+- [DOCTRINE.md](DOCTRINE.md): Architecture laws and compliance ledger.
+- [ROADMAP.md](ROADMAP.md): `v0.8.0-alpha.1` → `v1.0.0` milestones.
+- [CHANGELOG.md](CHANGELOG.md): Release notes.

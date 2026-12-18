@@ -1,0 +1,2129 @@
+//! Phone-Style Multi-Theme Quick Settings Control Center Flyout (`Win+Alt+Q` or Bar `ПУЛЬТ`).
+//!
+//! Zero-VRAM pure Win32 GDI/ClearType sculpted flyout synthesized from the 4 Nano Banana 3 concepts:
+//! - 2x2 glowing icon toggle tiles with illuminated top-right LED status pips
+//! - 1-click Audio Output Device switcher pill (Headphones / Monitor / VB-Audio via COM IPolicyConfig)
+//! - 3 chunky 46 px tactile pill sliders with visible glowing round thumb knobs, GDI vector icons,
+//!   circular `-` / `+` steppers, drag capture, and mouse-wheel support
+//! - 4-theme live swatch switcher (`Forge`, `Nebula`, `Orbital`, `Studio`) synced with Dashboard
+//! - 4 sculpted quick-action footer buttons (`Палитра`, `Задачи`, `Скрин`, `Блок`)
+
+use std::cell::RefCell;
+use std::ffi::{OsStr, c_void};
+use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::ptr::{null, null_mut};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::comfort::{
+    ComfortState, apply_night_light, load_comfort_config, save_active_border_setting,
+    save_comfort_config, strength_to_kelvin,
+};
+use crate::hw_worker::{HwSnapshot, HwWorker};
+use crate::telemetry::AudioInfo;
+use crate::theme::{FontFaces, ThemePalette, UiTheme};
+
+const CS_HREDRAW: u32 = 0x0002;
+const CS_VREDRAW: u32 = 0x0001;
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_EX_TOPMOST: u32 = 0x0000_0008;
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const SW_HIDE: i32 = 0;
+const SW_SHOW: i32 = 5;
+const HWND_TOPMOST: isize = -1;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWCP_ROUND: u32 = 2;
+const SM_CXSCREEN: i32 = 0;
+const SM_CYSCREEN: i32 = 1;
+const SPI_GETWORKAREA: u32 = 0x0030;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const WM_PAINT: u32 = 0x000F;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_ACTIVATE: u32 = 0x0006;
+const WM_SETCURSOR: u32 = 0x0020;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+const IDC_ARROW: usize = 32512;
+const IDC_HAND: usize = 32649;
+const MF_STRING: u32 = 0x0000;
+const MF_CHECKED: u32 = 0x0008;
+const TPM_RETURNCMD: u32 = 0x0100;
+const TPM_NONOTIFY: u32 = 0x0080;
+const TPM_LEFTALIGN: u32 = 0x0000;
+const SW_SHOWNORMAL: i32 = 1;
+const WA_INACTIVE: usize = 0;
+const VK_TAB: usize = 0x09;
+const VK_RETURN: usize = 0x0D;
+const VK_SHIFT: i32 = 0x10;
+const VK_ESCAPE: usize = 0x1B;
+const VK_SPACE: usize = 0x20;
+const VK_LEFT: usize = 0x25;
+const VK_UP: usize = 0x26;
+const VK_RIGHT: usize = 0x27;
+const VK_DOWN: usize = 0x28;
+
+const GWLP_USERDATA: i32 = -21;
+const TRANSPARENT: i32 = 1;
+const DT_LEFT: u32 = 0x0000;
+const DT_CENTER: u32 = 0x0001;
+const DT_RIGHT: u32 = 0x0002;
+const DT_VCENTER: u32 = 0x0004;
+const DT_SINGLELINE: u32 = 0x0020;
+const DT_END_ELLIPSIS: u32 = 0x0000_8000;
+const DT_NOPREFIX: u32 = 0x0000_0800;
+const SRCCOPY: u32 = 0x00CC_0020;
+const CLEARTYPE_QUALITY: u32 = 5;
+const FW_NORMAL: i32 = 400;
+const FW_SEMIBOLD: i32 = 600;
+const FW_BOLD: i32 = 700;
+const PS_SOLID: i32 = 0;
+
+const BASE_W: i32 = 396;
+const BASE_H: i32 = 556;
+const QS_CLASS: &str = "RustWinQuickSettingsClass";
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct WndClassExW {
+    cb_size: u32,
+    style: u32,
+    lpfn_wnd_proc: unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: isize,
+    h_icon: isize,
+    h_cursor: isize,
+    hbr_background: isize,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    h_icon_sm: isize,
+}
+
+#[repr(C)]
+struct PaintStruct {
+    hdc: isize,
+    f_erase: i32,
+    rc_paint: Rect,
+    f_restore: i32,
+    f_inc_update: i32,
+    rgb_reserved: [u8; 32],
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+    fn CreateWindowExW(
+        dwExStyle: u32,
+        lpClassName: *const u16,
+        lpWindowName: *const u16,
+        dwStyle: u32,
+        x: i32,
+        y: i32,
+        nWidth: i32,
+        nHeight: i32,
+        hWndParent: isize,
+        hMenu: isize,
+        hInstance: isize,
+        lpParam: *const c_void,
+    ) -> isize;
+    fn DefWindowProcW(hWnd: isize, msg: u32, wParam: usize, lParam: isize) -> isize;
+    fn DestroyWindow(hWnd: isize) -> i32;
+    fn ShowWindow(hWnd: isize, nCmdShow: i32) -> i32;
+    fn SetForegroundWindow(hWnd: isize) -> i32;
+    fn SetCapture(hWnd: isize) -> isize;
+    fn ReleaseCapture() -> i32;
+    fn SetWindowPos(
+        hWnd: isize,
+        hWndInsertAfter: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        uFlags: u32,
+    ) -> i32;
+    fn InvalidateRect(hWnd: isize, lpRect: *const Rect, bErase: i32) -> i32;
+    fn BeginPaint(hWnd: isize, lpPaint: *mut PaintStruct) -> isize;
+    fn EndPaint(hWnd: isize, lpPaint: *const PaintStruct) -> i32;
+    fn SetWindowLongPtrW(hWnd: isize, nIndex: i32, dwNewLong: isize) -> isize;
+    fn GetWindowLongPtrW(hWnd: isize, nIndex: i32) -> isize;
+    fn GetDpiForWindow(hwnd: isize) -> u32;
+    fn GetSystemMetrics(nIndex: i32) -> i32;
+    fn SystemParametersInfoW(uiAction: u32, uiParam: u32, pvParam: *mut c_void, fWinIni: u32) -> i32;
+    fn MonitorFromPoint(pt: QsPoint, dwFlags: u32) -> isize;
+    fn GetMonitorInfoW(hMonitor: isize, lpmi: *mut QsMonitorInfo) -> i32;
+    fn FillRect(hDC: isize, lprc: *const Rect, hbr: isize) -> i32;
+    fn DrawTextW(hdc: isize, lpchText: *const u16, cchText: i32, lprc: *mut Rect, format: u32) -> i32;
+    fn LockWorkStation() -> i32;
+    fn GetKeyState(nVirtKey: i32) -> i16;
+    fn LoadCursorW(hInstance: isize, lpCursorName: *const u16) -> isize;
+    fn SetCursor(hCursor: isize) -> isize;
+    fn CreatePopupMenu() -> isize;
+    fn AppendMenuW(hMenu: isize, uFlags: u32, uIDNewItem: usize, lpNewItem: *const u16) -> i32;
+    fn TrackPopupMenu(
+        hMenu: isize,
+        uFlags: u32,
+        x: i32,
+        y: i32,
+        nReserved: i32,
+        hWnd: isize,
+        prcRect: *const c_void,
+    ) -> i32;
+    fn DestroyMenu(hMenu: isize) -> i32;
+    fn ClientToScreen(hWnd: isize, lpPoint: *mut QsPoint) -> i32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteW(
+        hwnd: isize,
+        lpOperation: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShowCmd: i32,
+    ) -> isize;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QsPoint {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct QsMonitorInfo {
+    cb_size: u32,
+    rc_monitor: Rect,
+    rc_work: Rect,
+    dw_flags: u32,
+}
+
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateCompatibleDC(hdc: isize) -> isize;
+    fn DeleteDC(hdc: isize) -> i32;
+    fn CreateCompatibleBitmap(hdc: isize, cx: i32, cy: i32) -> isize;
+    fn SelectObject(hdc: isize, h: isize) -> isize;
+    fn DeleteObject(ho: isize) -> i32;
+    fn BitBlt(
+        hdc: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        hdcSrc: isize,
+        x1: i32,
+        y1: i32,
+        rop: u32,
+    ) -> i32;
+    fn CreateSolidBrush(color: u32) -> isize;
+    fn CreatePen(iStyle: i32, cWidth: i32, color: u32) -> isize;
+    fn RoundRect(hdc: isize, left: i32, top: i32, right: i32, bottom: i32, w: i32, h: i32) -> i32;
+    fn Ellipse(hdc: isize, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+    fn MoveToEx(hdc: isize, x: i32, y: i32, lppt: *mut c_void) -> i32;
+    fn LineTo(hdc: isize, x: i32, y: i32) -> i32;
+    fn SetBkMode(hdc: isize, mode: i32) -> i32;
+    fn SetTextColor(hdc: isize, color: u32) -> u32;
+    fn CreateFontW(
+        cHeight: i32,
+        cWidth: i32,
+        cEscapement: i32,
+        cOrientation: i32,
+        cWeight: i32,
+        bItalic: u32,
+        bUnderline: u32,
+        bStrikeOut: u32,
+        iCharSet: u32,
+        iOutPrecision: u32,
+        iClipPrecision: u32,
+        iQuality: u32,
+        iPitchAndFamily: u32,
+        pszFaceName: *const u16,
+    ) -> isize;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: isize,
+        dwAttribute: u32,
+        pvAttribute: *const c_void,
+        cbAttribute: u32,
+    ) -> i32;
+}
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn sibling_exe(name: &str) -> PathBuf {
+    rustwin_vram::paths::sibling_exe(name)
+}
+
+fn spawn_helper(exe_name: &str, args: &[&str], hidden: bool) {
+    let exe = sibling_exe(exe_name);
+    if !exe.is_file() {
+        return;
+    }
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if hidden {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd.spawn();
+}
+
+fn open_ms_settings(uri: &str) {
+    let op = to_wide_nul("open");
+    let target = to_wide_nul(uri);
+    unsafe {
+        let _ = ShellExecuteW(0, op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SliderKind {
+    Volume,
+    Brightness,
+    Night,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HitZone {
+    TileNight,
+    TileMode,
+    TileBorder,
+    TileAi,
+    AudioOutput,
+    ConnBt,
+    ConnVpn,
+    ConnMic,
+    SliderTrack(SliderKind),
+    SliderMinus(SliderKind),
+    SliderPlus(SliderKind),
+    SliderMute,
+    ThemePick(UiTheme),
+    FootPalette,
+    FootTaskMgr,
+    FootSnip,
+    FootLock,
+}
+
+const FOCUS_ORDER: [HitZone; 20] = [
+    HitZone::TileNight,
+    HitZone::TileMode,
+    HitZone::TileBorder,
+    HitZone::TileAi,
+    HitZone::AudioOutput,
+    HitZone::ConnBt,
+    HitZone::ConnVpn,
+    HitZone::ConnMic,
+    HitZone::SliderTrack(SliderKind::Volume),
+    HitZone::SliderTrack(SliderKind::Brightness),
+    HitZone::SliderTrack(SliderKind::Night),
+    HitZone::ThemePick(UiTheme::SolarForge),
+    HitZone::ThemePick(UiTheme::NebulaGlass),
+    HitZone::ThemePick(UiTheme::OrbitalCockpit),
+    HitZone::ThemePick(UiTheme::LuminousStudio),
+    HitZone::ThemePick(UiTheme::DaylightStudio),
+    HitZone::FootPalette,
+    HitZone::FootTaskMgr,
+    HitZone::FootSnip,
+    HitZone::FootLock,
+];
+
+fn step_focus(current: Option<HitZone>, delta: isize) -> HitZone {
+    let len = FOCUS_ORDER.len() as isize;
+    let idx = match current.and_then(|z| FOCUS_ORDER.iter().position(|&x| x == z)) {
+        Some(i) => (i as isize + delta).rem_euclid(len) as usize,
+        None => {
+            if delta >= 0 {
+                0
+            } else {
+                FOCUS_ORDER.len() - 1
+            }
+        }
+    };
+    FOCUS_ORDER[idx]
+}
+
+#[derive(Clone, Copy)]
+struct ZoneRect {
+    zone: HitZone,
+    rc: Rect,
+}
+
+struct QsInner {
+    visible: bool,
+    menu_open: bool,
+    opened_at: Instant,
+    dpi: i32,
+    width: i32,
+    height: i32,
+    pal: ThemePalette,
+    faces: FontFaces,
+    hw: Arc<HwWorker>,
+    audio: AudioInfo,
+    mic_muted: Option<bool>,
+    audio_device_name: String,
+    audio_outputs: Vec<(String, String, bool)>,
+    bt_available: bool,
+    bt_connected: usize,
+    bt_label: String,
+    vpn_active: bool,
+    vpn_label: String,
+    comfort: ComfortState,
+    mode: String,
+    border_enabled: bool,
+    gpu_summary: String,
+    ai_online: u8,
+    hover: Option<HitZone>,
+    focused: Option<HitZone>,
+    dragging: Option<SliderKind>,
+    pending_toast: Option<(String, String, u32)>,
+    zones: Vec<ZoneRect>,
+    font_hdr: isize,
+    font_title: isize,
+    font_sub: isize,
+    font_foot: isize,
+    font_val: isize,
+}
+
+impl QsInner {
+    fn scale(&self, px: i32) -> i32 {
+        (px * self.dpi + 48) / 96
+    }
+
+    fn rebuild_fonts(&mut self, dpi: i32, faces: FontFaces) {
+        self.destroy_fonts();
+        self.dpi = dpi.max(96);
+        self.faces = faces;
+        let mk = |px: i32, weight: i32, face: &str| unsafe {
+            let h = -((px * self.dpi + 48) / 96);
+            let wf = to_wide_nul(face);
+            CreateFontW(h, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, wf.as_ptr())
+        };
+        self.font_hdr = mk(11, FW_BOLD, self.faces.display);
+        self.font_title = mk(13, FW_SEMIBOLD, self.faces.ui);
+        self.font_sub = mk(11, FW_NORMAL, self.faces.ui);
+        self.font_foot = mk(12, FW_SEMIBOLD, self.faces.ui);
+        self.font_val = mk(12, FW_BOLD, self.faces.mono);
+    }
+
+    fn destroy_fonts(&mut self) {
+        unsafe {
+            for f in [
+                &mut self.font_hdr,
+                &mut self.font_title,
+                &mut self.font_sub,
+                &mut self.font_foot,
+                &mut self.font_val,
+            ] {
+                if *f != 0 {
+                    let _ = DeleteObject(*f);
+                    *f = 0;
+                }
+            }
+        }
+    }
+
+    fn build_zones(&mut self) {
+        self.zones.clear();
+        let pad = self.scale(14);
+        let gap = self.scale(10);
+        let inner_w = self.width - pad * 2;
+        let tile_w = (inner_w - gap) / 2;
+        let tile_h = self.scale(66);
+        let y_tiles = self.scale(44);
+
+        // 2x2 Glowing Icon Toggle Tiles
+        self.zones.push(ZoneRect {
+            zone: HitZone::TileNight,
+            rc: Rect { left: pad, top: y_tiles, right: pad + tile_w, bottom: y_tiles + tile_h },
+        });
+        self.zones.push(ZoneRect {
+            zone: HitZone::TileMode,
+            rc: Rect { left: pad + tile_w + gap, top: y_tiles, right: pad + inner_w, bottom: y_tiles + tile_h },
+        });
+        let y_tiles2 = y_tiles + tile_h + gap;
+        self.zones.push(ZoneRect {
+            zone: HitZone::TileBorder,
+            rc: Rect { left: pad, top: y_tiles2, right: pad + tile_w, bottom: y_tiles2 + tile_h },
+        });
+        self.zones.push(ZoneRect {
+            zone: HitZone::TileAi,
+            rc: Rect { left: pad + tile_w + gap, top: y_tiles2, right: pad + inner_w, bottom: y_tiles2 + tile_h },
+        });
+
+        // Audio Output Device Switcher Pill
+        let y_aud = y_tiles2 + tile_h + self.scale(10);
+        let aud_h = self.scale(40);
+        self.zones.push(ZoneRect {
+            zone: HitZone::AudioOutput,
+            rc: Rect { left: pad, top: y_aud, right: pad + inner_w, bottom: y_aud + aud_h },
+        });
+
+        // Native Bluetooth + VPN + Microphone Mute Connectivity Pills (3-column strip)
+        let y_net = y_aud + aud_h + self.scale(8);
+        let net_h = self.scale(32);
+        let net_gap = self.scale(6);
+        let net_w = (inner_w - net_gap * 2) / 3;
+        self.zones.push(ZoneRect {
+            zone: HitZone::ConnBt,
+            rc: Rect { left: pad, top: y_net, right: pad + net_w, bottom: y_net + net_h },
+        });
+        self.zones.push(ZoneRect {
+            zone: HitZone::ConnVpn,
+            rc: Rect {
+                left: pad + net_w + net_gap,
+                top: y_net,
+                right: pad + net_w * 2 + net_gap,
+                bottom: y_net + net_h,
+            },
+        });
+        self.zones.push(ZoneRect {
+            zone: HitZone::ConnMic,
+            rc: Rect {
+                left: pad + (net_w + net_gap) * 2,
+                top: y_net,
+                right: pad + inner_w,
+                bottom: y_net + net_h,
+            },
+        });
+
+        // 3 Big Phone-Style Pill Sliders (Volume, Brightness, Night Warmth)
+        let mut sy = y_net + net_h + self.scale(10);
+        let sl_h = self.scale(46);
+        let sl_gap = self.scale(10);
+        let btn_w = self.scale(34);
+        let b_gap = self.scale(6);
+
+        for kind in [SliderKind::Volume, SliderKind::Brightness, SliderKind::Night] {
+            let mut left_x = pad;
+            if kind == SliderKind::Volume {
+                self.zones.push(ZoneRect {
+                    zone: HitZone::SliderMute,
+                    rc: Rect { left: left_x, top: sy, right: left_x + btn_w, bottom: sy + sl_h },
+                });
+                left_x += btn_w + b_gap;
+            }
+            self.zones.push(ZoneRect {
+                zone: HitZone::SliderMinus(kind),
+                rc: Rect { left: left_x, top: sy, right: left_x + btn_w, bottom: sy + sl_h },
+            });
+            let track_l = left_x + btn_w + b_gap;
+            let track_r = pad + inner_w - btn_w - b_gap;
+            self.zones.push(ZoneRect {
+                zone: HitZone::SliderTrack(kind),
+                rc: Rect { left: track_l, top: sy, right: track_r, bottom: sy + sl_h },
+            });
+            self.zones.push(ZoneRect {
+                zone: HitZone::SliderPlus(kind),
+                rc: Rect { left: track_r + b_gap, top: sy, right: pad + inner_w, bottom: sy + sl_h },
+            });
+            sy += sl_h + sl_gap;
+        }
+
+        // 5 Live Theme Swatch Capsules (4 Dark + Daylight Studio)
+        let ty = sy + self.scale(2);
+        let th = self.scale(34);
+        let t_gap = self.scale(6);
+        let tw = (inner_w - t_gap * 4) / 5;
+        for (i, theme) in [
+            UiTheme::SolarForge,
+            UiTheme::NebulaGlass,
+            UiTheme::OrbitalCockpit,
+            UiTheme::LuminousStudio,
+            UiTheme::DaylightStudio,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x0 = pad + (i as i32) * (tw + t_gap);
+            let x1 = if i == 4 { pad + inner_w } else { x0 + tw };
+            self.zones.push(ZoneRect {
+                zone: HitZone::ThemePick(theme),
+                rc: Rect { left: x0, top: ty, right: x1, bottom: ty + th },
+            });
+        }
+
+        // 4 Sculpted Footer Quick-Action Pills
+        let fy = ty + th + self.scale(10);
+        let fh = self.scale(40);
+        let f_gap = self.scale(8);
+        let fw = (inner_w - f_gap * 3) / 4;
+        for (i, zone) in [
+            HitZone::FootPalette,
+            HitZone::FootTaskMgr,
+            HitZone::FootSnip,
+            HitZone::FootLock,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x0 = pad + (i as i32) * (fw + f_gap);
+            self.zones.push(ZoneRect {
+                zone,
+                rc: Rect { left: x0, top: fy, right: x0 + fw, bottom: fy + fh },
+            });
+        }
+    }
+
+    fn hit_test(&self, x: i32, y: i32) -> Option<HitZone> {
+        self.zones
+            .iter()
+            .find(|z| x >= z.rc.left && x <= z.rc.right && y >= z.rc.top && y <= z.rc.bottom)
+            .map(|z| z.zone)
+    }
+
+    fn zone_rect(&self, zone: HitZone) -> Option<Rect> {
+        self.zones.iter().find(|z| z.zone == zone).map(|z| z.rc)
+    }
+
+    fn slider_pct_from_x(&self, kind: SliderKind, x: i32) -> u32 {
+        let Some(rc) = self.zone_rect(HitZone::SliderTrack(kind)) else {
+            return 0;
+        };
+        let span = (rc.right - rc.left).max(1);
+        let rel = (x - rc.left).clamp(0, span);
+        ((rel * 100 + span / 2) / span).clamp(0, 100) as u32
+    }
+
+    fn apply_slider_value(&mut self, kind: SliderKind, pct: u32, _force_ddc: bool) {
+        let pct = pct.min(100);
+        match kind {
+            SliderKind::Volume => {
+                let cur = self.audio.volume_pct;
+                if cur != pct || (self.audio.muted && pct > 0) {
+                    self.audio.volume_pct = pct;
+                    if pct > 0 {
+                        self.audio.muted = false;
+                    }
+                    self.hw.set_volume_async(pct);
+                }
+            }
+            SliderKind::Brightness => {
+                self.comfort.brightness_pct = pct;
+                self.hw.set_brightness_async(pct);
+            }
+            SliderKind::Night => {
+                let next_on = pct > 0;
+                if apply_night_light(next_on, pct) {
+                    if pct > 0 {
+                        self.comfort.cfg.night_strength = pct;
+                    }
+                    self.comfort.cfg.night_enabled = next_on;
+                    save_comfort_config(&self.comfort.cfg);
+                }
+            }
+        }
+    }
+
+    fn step_slider(&mut self, kind: SliderKind, delta: i32) {
+        match kind {
+            SliderKind::Volume => {
+                let next = (self.audio.volume_pct as i32 + delta).clamp(0, 100) as u32;
+                self.audio.volume_pct = next;
+                if delta > 0 {
+                    self.audio.muted = false;
+                }
+                self.hw.adjust_volume_async(delta);
+            }
+            SliderKind::Brightness => {
+                let next = (self.comfort.brightness_pct as i32 + delta).clamp(0, 100) as u32;
+                self.apply_slider_value(SliderKind::Brightness, next, true);
+            }
+            SliderKind::Night => {
+                let cur = if self.comfort.cfg.night_enabled {
+                    self.comfort.cfg.night_strength as i32
+                } else {
+                    0
+                };
+                let next = (cur + delta).clamp(0, 100) as u32;
+                self.apply_slider_value(SliderKind::Night, next, true);
+            }
+        }
+    }
+}
+
+impl Drop for QsInner {
+    fn drop(&mut self) {
+        self.destroy_fonts();
+    }
+}
+
+fn draw_txt(hdc: isize, font: isize, color: u32, text: &str, mut rc: Rect, flags: u32) {
+    unsafe {
+        let old = SelectObject(hdc, font);
+        SetTextColor(hdc, color);
+        let w = to_wide_nul(text);
+        let _ = DrawTextW(
+            hdc,
+            w.as_ptr(),
+            (w.len().saturating_sub(1)) as i32,
+            &mut rc,
+            flags | DT_NOPREFIX,
+        );
+        let _ = SelectObject(hdc, old);
+    }
+}
+
+/// Draws a crisp 1px top specular highlight inside rounded cards for tactile sculpted depth.
+unsafe fn draw_specular_edge(hdc: isize, rc: Rect, inset: i32, pen: isize) {
+    unsafe {
+        let old = SelectObject(hdc, pen);
+        let _ = MoveToEx(hdc, rc.left + inset, rc.top + 1, null_mut());
+        let _ = LineTo(hdc, rc.right - inset, rc.top + 1);
+        let _ = SelectObject(hdc, old);
+    }
+}
+
+/// Draws a clean GDI vector speaker icon (zero reliance on missing Unicode music/speaker glyphs).
+unsafe fn draw_speaker_icon(hdc: isize, cx: i32, cy: i32, s: i32, color: u32, muted: bool) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, (s / 6).max(2), color);
+        let br = CreateSolidBrush(color);
+        let old_p = SelectObject(hdc, pen);
+        let old_b = SelectObject(hdc, br);
+        // Speaker body box
+        let _ = RoundRect(hdc, cx - s / 2, cy - s / 5, cx - s / 8, cy + s / 5, 2, 2);
+        // Speaker cone
+        let _ = MoveToEx(hdc, cx - s / 8, cy - s / 5, null_mut());
+        let _ = LineTo(hdc, cx + s / 5, cy - s / 2);
+        let _ = LineTo(hdc, cx + s / 5, cy + s / 2);
+        let _ = LineTo(hdc, cx - s / 8, cy + s / 5);
+        if muted {
+            let _ = MoveToEx(hdc, cx + s / 3, cy - s / 4, null_mut());
+            let _ = LineTo(hdc, cx + s * 3 / 4, cy + s / 4);
+            let _ = MoveToEx(hdc, cx + s * 3 / 4, cy - s / 4, null_mut());
+            let _ = LineTo(hdc, cx + s / 3, cy + s / 4);
+        } else {
+            let _ = MoveToEx(hdc, cx + s * 2 / 5, cy - s / 4, null_mut());
+            let _ = LineTo(hdc, cx + s * 2 / 5, cy + s / 4);
+            let _ = MoveToEx(hdc, cx + s * 2 / 3, cy - s * 2 / 5, null_mut());
+            let _ = LineTo(hdc, cx + s * 2 / 3, cy + s * 2 / 5);
+        }
+        let _ = SelectObject(hdc, old_b);
+        let _ = SelectObject(hdc, old_p);
+        let _ = DeleteObject(br);
+        let _ = DeleteObject(pen);
+    }
+}
+
+/// Draws a crisp GDI vector tile icon (0 = night moon/sun, 1 = mode gauge, 2 = window frame, 3 = AI nodes).
+unsafe fn draw_tile_icon(hdc: isize, kind: u8, cx: i32, cy: i32, r: i32, color: u32, bg: u32) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, (r / 4).max(2), color);
+        let br_col = CreateSolidBrush(color);
+        let br_bg = CreateSolidBrush(bg);
+        let old_p = SelectObject(hdc, pen);
+        let old_b = SelectObject(hdc, br_bg);
+        match kind {
+            0 => {
+                // Warm crescent / sun disk
+                let _ = SelectObject(hdc, br_col);
+                let _ = Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
+                let pen_bg = CreatePen(PS_SOLID, 1, bg);
+                let _ = SelectObject(hdc, pen_bg);
+                let _ = SelectObject(hdc, br_bg);
+                let _ = Ellipse(hdc, cx - r / 3, cy - r, cx + r + r / 3, cy + r * 2 / 3);
+                let _ = SelectObject(hdc, pen);
+                let _ = DeleteObject(pen_bg);
+            }
+            1 => {
+                // Telemetry gauge + needle
+                let _ = Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
+                let _ = MoveToEx(hdc, cx, cy, null_mut());
+                let _ = LineTo(hdc, cx + r * 2 / 3, cy - r * 2 / 3);
+            }
+            2 => {
+                // Active window frame icon
+                let _ = RoundRect(hdc, cx - r, cy - r * 4 / 5, cx + r, cy + r * 4 / 5, r / 2, r / 2);
+                let _ = MoveToEx(hdc, cx - r, cy - r / 4, null_mut());
+                let _ = LineTo(hdc, cx + r, cy - r / 4);
+            }
+            _ => {
+                // AI neural constellation (center + 3 outer nodes)
+                let _ = MoveToEx(hdc, cx, cy, null_mut());
+                let _ = LineTo(hdc, cx, cy - r);
+                let _ = MoveToEx(hdc, cx, cy, null_mut());
+                let _ = LineTo(hdc, cx - r * 4 / 5, cy + r * 3 / 5);
+                let _ = MoveToEx(hdc, cx, cy, null_mut());
+                let _ = LineTo(hdc, cx + r * 4 / 5, cy + r * 3 / 5);
+                let _ = SelectObject(hdc, br_col);
+                let nr = (r / 3).max(2);
+                let _ = Ellipse(hdc, cx - nr, cy - nr, cx + nr, cy + nr);
+                let _ = Ellipse(hdc, cx - nr, cy - r - nr, cx + nr, cy - r + nr);
+                let _ = Ellipse(hdc, cx - r * 4 / 5 - nr, cy + r * 3 / 5 - nr, cx - r * 4 / 5 + nr, cy + r * 3 / 5 + nr);
+                let _ = Ellipse(hdc, cx + r * 4 / 5 - nr, cy + r * 3 / 5 - nr, cx + r * 4 / 5 + nr, cy + r * 3 / 5 + nr);
+            }
+        }
+        let _ = SelectObject(hdc, old_b);
+        let _ = SelectObject(hdc, old_p);
+        let _ = DeleteObject(br_bg);
+        let _ = DeleteObject(br_col);
+        let _ = DeleteObject(pen);
+    }
+}
+
+fn paint_qs(hwnd: isize, st: &QsInner) {
+    let p = st.pal;
+    unsafe {
+        let mut ps: PaintStruct = zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc == 0 {
+            return;
+        }
+        let w = st.width.max(1);
+        let h = st.height.max(1);
+        let mem_dc = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, w, h);
+        let old_bmp = SelectObject(mem_dc, bmp);
+        SetBkMode(mem_dc, TRANSPARENT);
+
+        let br_bg = CreateSolidBrush(p.bg);
+        let br_tile = CreateSolidBrush(p.surface);
+        let br_hov = CreateSolidBrush(p.hover);
+        let br_acc_t = CreateSolidBrush(p.tile_accent);
+        let br_sec_t = CreateSolidBrush(p.tile_sec);
+        let br_warm_t = CreateSolidBrush(p.tile_warm);
+        let br_ai_t = CreateSolidBrush(p.tile_ai);
+        let br_trk = CreateSolidBrush(p.track);
+        let br_f_sec = CreateSolidBrush(p.fill_sec);
+        let br_f_acc = CreateSolidBrush(p.fill_accent);
+        let br_f_warm = CreateSolidBrush(p.fill_warm);
+        let pen_b = CreatePen(PS_SOLID, 1, p.border);
+        let pen_spec = CreatePen(PS_SOLID, 1, p.specular);
+        let pen_acc = CreatePen(PS_SOLID, 1, p.accent);
+        let pen_sec = CreatePen(PS_SOLID, 1, p.secondary);
+        let pen_warm = CreatePen(PS_SOLID, 1, p.warm);
+        let pen_ai = CreatePen(PS_SOLID, 1, p.violet);
+
+        let full = Rect { left: 0, top: 0, right: w, bottom: h };
+        let _ = FillRect(mem_dc, &full, br_bg);
+
+        let pad = st.scale(14);
+        let rad = st.scale(12);
+
+        // Header strip with native GDI brand dot (zero missing-glyph fallback)
+        {
+            let dr = st.scale(4).max(3);
+            let dcx = pad + dr;
+            let dcy = st.scale(22);
+            let br_dot = CreateSolidBrush(p.accent);
+            let prev_p = SelectObject(mem_dc, pen_acc);
+            let prev_b = SelectObject(mem_dc, br_dot);
+            let _ = Ellipse(mem_dc, dcx - dr, dcy - dr, dcx + dr, dcy + dr);
+            let _ = SelectObject(mem_dc, prev_b);
+            let _ = SelectObject(mem_dc, prev_p);
+            let _ = DeleteObject(br_dot);
+        }
+        let ru = rustwin_vram::paths::is_ui_russian();
+        draw_txt(
+            mem_dc,
+            st.font_hdr,
+            p.accent,
+            if ru { "ПУЛЬТ RUSTWIN" } else { "RUSTWIN QUICK" },
+            Rect { left: pad + st.scale(14), top: st.scale(10), right: w / 2 + st.scale(8), bottom: st.scale(34) },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        draw_txt(
+            mem_dc,
+            st.font_val,
+            p.green,
+            &st.gpu_summary,
+            Rect { left: w / 2 + st.scale(10), top: st.scale(10), right: w - pad, bottom: st.scale(34) },
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let old_pen = SelectObject(mem_dc, pen_b);
+        let old_br = SelectObject(mem_dc, br_tile);
+
+        // 2x2 Sculpted Glowing Toggle Tiles with GDI Vector Icons + LED Status Pips
+        let night_sub = if st.comfort.cfg.night_enabled {
+            format!("{} · {}K", if ru { "ВКЛ" } else { "ON" }, strength_to_kelvin(st.comfort.cfg.night_strength))
+        } else if st.comfort.cfg.night_auto {
+            format!("{} {:02}–{:02}", if ru { "АВТО" } else { "AUTO" }, st.comfort.cfg.night_start_hour, st.comfort.cfg.night_end_hour)
+        } else if ru {
+            "ВЫКЛ · 6500K".into()
+        } else {
+            "OFF · 6500K".into()
+        };
+        let is_compute = st.mode.eq_ignore_ascii_case("compute");
+        struct TileSpec<'a> {
+            zone: HitZone,
+            icon_id: u8,
+            title: &'a str,
+            sub: String,
+            active: bool,
+            accent: u32,
+            tile_bg: u32,
+            act_br: isize,
+            act_pen: isize,
+        }
+        let tile_specs = [
+            TileSpec {
+                zone: HitZone::TileNight,
+                icon_id: 0,
+                title: if ru { "Ночной свет" } else { "Night Light" },
+                sub: night_sub,
+                active: st.comfort.cfg.night_enabled,
+                accent: p.warm,
+                tile_bg: p.tile_warm,
+                act_br: br_warm_t,
+                act_pen: pen_warm,
+            },
+            TileSpec {
+                zone: HitZone::TileMode,
+                icon_id: 1,
+                title: if ru { "Режим ОС" } else { "OS Mode" },
+                sub: st.mode.to_ascii_uppercase(),
+                active: true,
+                accent: if is_compute { p.secondary } else { p.accent },
+                tile_bg: if is_compute { p.tile_sec } else { p.tile_accent },
+                act_br: if is_compute { br_sec_t } else { br_acc_t },
+                act_pen: if is_compute { pen_sec } else { pen_acc },
+            },
+            TileSpec {
+                zone: HitZone::TileBorder,
+                icon_id: 2,
+                title: if ru { "Рамка окон" } else { "Window Glow" },
+                sub: match (ru, st.border_enabled) {
+                    (true, true) => "Свечение ВКЛ".into(),
+                    (true, false) => "Выключена".into(),
+                    (false, true) => "Border ON".into(),
+                    (false, false) => "Disabled".into(),
+                },
+                active: st.border_enabled,
+                accent: p.accent,
+                tile_bg: p.tile_accent,
+                act_br: br_acc_t,
+                act_pen: pen_acc,
+            },
+            TileSpec {
+                zone: HitZone::TileAi,
+                icon_id: 3,
+                title: if ru { "AI Станция" } else { "AI Hub" },
+                sub: if st.ai_online > 0 {
+                    format!("LIVE · {}/4", st.ai_online)
+                } else if ru {
+                    "Быстрый пуск".into()
+                } else {
+                    "Quick Launch".into()
+                },
+                active: st.ai_online > 0,
+                accent: if st.ai_online > 0 { p.green } else { p.violet },
+                tile_bg: p.tile_ai,
+                act_br: br_ai_t,
+                act_pen: pen_ai,
+            },
+        ];
+
+        for ts in tile_specs {
+            let TileSpec { zone, icon_id, title, sub, active, accent, tile_bg: tile_bg_col, act_br, act_pen } = ts;
+            let Some(rc) = st.zone_rect(zone) else { continue };
+            let hov = st.hover == Some(zone) || st.focused == Some(zone);
+            let _ = SelectObject(mem_dc, if active || hov { act_pen } else { pen_b });
+            let _ = SelectObject(mem_dc, if active { act_br } else if hov { br_hov } else { br_tile });
+            let _ = RoundRect(mem_dc, rc.left, rc.top, rc.right, rc.bottom, rad, rad);
+            draw_specular_edge(mem_dc, rc, st.scale(10), if active { act_pen } else { pen_spec });
+
+            // Left crisp vector icon
+            let ic_cx = rc.left + st.scale(22);
+            let ic_cy = (rc.top + rc.bottom) / 2;
+            let fill_c = if active { tile_bg_col } else if hov { p.hover } else { p.surface };
+            draw_tile_icon(
+                mem_dc,
+                icon_id,
+                ic_cx,
+                ic_cy,
+                st.scale(9),
+                if active { accent } else { p.muted },
+                fill_c,
+            );
+
+            // Top-right LED status dot (strictly deselect before DeleteObject)
+            let led_r = st.scale(4).max(3);
+            let led_cx = rc.right - st.scale(13);
+            let led_cy = rc.top + st.scale(13);
+            let led_col = if active { accent } else { p.border };
+            let br_led = CreateSolidBrush(led_col);
+            let pen_led = CreatePen(PS_SOLID, 1, led_col);
+            let prev_p = SelectObject(mem_dc, pen_led);
+            let prev_b = SelectObject(mem_dc, br_led);
+            let _ = Ellipse(mem_dc, led_cx - led_r, led_cy - led_r, led_cx + led_r, led_cy + led_r);
+            let _ = SelectObject(mem_dc, prev_b);
+            let _ = SelectObject(mem_dc, prev_p);
+            let _ = DeleteObject(br_led);
+            let _ = DeleteObject(pen_led);
+
+            draw_txt(
+                mem_dc,
+                st.font_title,
+                p.text,
+                title,
+                Rect { left: rc.left + st.scale(40), top: rc.top + st.scale(12), right: rc.right - st.scale(22), bottom: rc.top + st.scale(34) },
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_txt(
+                mem_dc,
+                st.font_sub,
+                if active { accent } else { p.muted },
+                &sub,
+                Rect { left: rc.left + st.scale(40), top: rc.top + st.scale(36), right: rc.right - st.scale(10), bottom: rc.bottom - st.scale(8) },
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+
+        // Audio Output Device Switcher Pill
+        if let Some(arc) = st.zone_rect(HitZone::AudioOutput) {
+            let hov = st.hover == Some(HitZone::AudioOutput) || st.focused == Some(HitZone::AudioOutput);
+            let _ = SelectObject(mem_dc, if hov { pen_sec } else { pen_b });
+            let _ = SelectObject(mem_dc, if hov { br_hov } else { br_tile });
+            let _ = RoundRect(mem_dc, arc.left, arc.top, arc.right, arc.bottom, st.scale(10), st.scale(10));
+            draw_specular_edge(mem_dc, arc, st.scale(10), if hov { pen_sec } else { pen_spec });
+            draw_speaker_icon(mem_dc, arc.left + st.scale(19), (arc.top + arc.bottom) / 2, st.scale(12), p.secondary, false);
+            draw_txt(
+                mem_dc,
+                st.font_title,
+                p.text,
+                &st.audio_device_name,
+                Rect { left: arc.left + st.scale(38), top: arc.top, right: arc.right - st.scale(84), bottom: arc.bottom },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_txt(
+                mem_dc,
+                st.font_sub,
+                if hov { p.secondary } else { p.muted },
+                if ru { "ВЫБОР ▾" } else { "PICK ▾" },
+                Rect { left: arc.right - st.scale(82), top: arc.top, right: arc.right - st.scale(12), bottom: arc.bottom },
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+
+        // Native Bluetooth + VPN + Microphone Mute Live Connectivity Pills
+        let mic_muted = st.mic_muted.unwrap_or(false);
+        let mic_label = match (ru, st.mic_muted) {
+            (true, Some(true)) => "МИК: ВЫКЛ",
+            (true, Some(false)) => "МИК: ВКЛ",
+            (true, None) => "МИК: --",
+            (false, Some(true)) => "MIC: MUTE",
+            (false, Some(false)) => "MIC: LIVE",
+            (false, None) => "MIC: --",
+        };
+        for (zone, label, active, accent, is_warn) in [
+            (HitZone::ConnBt, st.bt_label.as_str(), st.bt_connected > 0 || st.bt_available, p.secondary, false),
+            (HitZone::ConnVpn, st.vpn_label.as_str(), st.vpn_active, p.green, false),
+            (HitZone::ConnMic, mic_label, st.mic_muted.is_some(), if mic_muted { p.coral } else { p.green }, mic_muted),
+        ] {
+            let Some(nrc) = st.zone_rect(zone) else { continue };
+            let hov = st.hover == Some(zone) || st.focused == Some(zone);
+            let _ = SelectObject(mem_dc, if is_warn { pen_warm } else if active || hov { pen_sec } else { pen_b });
+            let _ = SelectObject(mem_dc, if is_warn { br_warm_t } else if active { br_sec_t } else if hov { br_hov } else { br_tile });
+            let _ = RoundRect(mem_dc, nrc.left, nrc.top, nrc.right, nrc.bottom, st.scale(9), st.scale(9));
+            draw_specular_edge(mem_dc, nrc, st.scale(8), if is_warn { pen_warm } else if active || hov { pen_sec } else { pen_spec });
+            let dot_r = st.scale(3).max(2);
+            let dot_x = nrc.left + st.scale(11);
+            let dot_y = (nrc.top + nrc.bottom) / 2;
+            let dot_col = if active { accent } else { p.border };
+            let br_d = CreateSolidBrush(dot_col);
+            let pen_d = CreatePen(PS_SOLID, 1, dot_col);
+            let old_p2 = SelectObject(mem_dc, pen_d);
+            let old_b2 = SelectObject(mem_dc, br_d);
+            let _ = Ellipse(mem_dc, dot_x - dot_r, dot_y - dot_r, dot_x + dot_r, dot_y + dot_r);
+            let _ = SelectObject(mem_dc, old_b2);
+            let _ = SelectObject(mem_dc, old_p2);
+            let _ = DeleteObject(br_d);
+            let _ = DeleteObject(pen_d);
+            draw_txt(
+                mem_dc,
+                st.font_sub,
+                if is_warn { p.coral } else if active { p.text } else { p.muted },
+                label,
+                Rect { left: nrc.left + st.scale(20), top: nrc.top, right: nrc.right - st.scale(6), bottom: nrc.bottom },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+
+        // 3 Chunky Tactile Phone-Style Pill Sliders with Glowing Thumb Knobs
+        struct SliderSpec<'a> {
+            kind: SliderKind,
+            label: &'a str,
+            val_str: String,
+            pct: u32,
+            enabled: bool,
+            fill_br: isize,
+            acc_pen: isize,
+            val_col: u32,
+            knob_col: u32,
+        }
+        let slider_specs = [
+            SliderSpec {
+                kind: SliderKind::Volume,
+                label: if ru { "Звук" } else { "Volume" },
+                val_str: if st.audio.muted { "MUTE".into() } else { format!("{}%", st.audio.volume_pct) },
+                pct: if st.audio.muted { 0 } else { st.audio.volume_pct },
+                enabled: true,
+                fill_br: br_f_sec,
+                acc_pen: pen_sec,
+                val_col: if st.audio.muted { p.coral } else { p.val_sec },
+                knob_col: p.secondary,
+            },
+            SliderSpec {
+                kind: SliderKind::Brightness,
+                label: match (ru, st.comfort.ddc_supported) {
+                    (true, true) => "Яркость",
+                    (true, false) => "Яркость (нет DDC)",
+                    (false, true) => "Brightness",
+                    (false, false) => "Brightness (no DDC)",
+                },
+                val_str: if st.comfort.ddc_supported {
+                    format!("{}%", st.comfort.brightness_pct)
+                } else if ru {
+                    "Н/Д".into()
+                } else {
+                    "N/A".into()
+                },
+                pct: if st.comfort.ddc_supported { st.comfort.brightness_pct } else { 0 },
+                enabled: st.comfort.ddc_supported,
+                fill_br: br_f_acc,
+                acc_pen: pen_acc,
+                val_col: if st.comfort.ddc_supported { p.val_accent } else { p.muted },
+                knob_col: p.accent,
+            },
+            SliderSpec {
+                kind: SliderKind::Night,
+                label: if ru { "Тёплый свет" } else { "Warm Light" },
+                val_str: if st.comfort.cfg.night_enabled {
+                    format!("{}K", strength_to_kelvin(st.comfort.cfg.night_strength))
+                } else if ru {
+                    "Выкл".into()
+                } else {
+                    "Off".into()
+                },
+                pct: if st.comfort.cfg.night_enabled { st.comfort.cfg.night_strength } else { 0 },
+                enabled: true,
+                fill_br: br_f_warm,
+                acc_pen: pen_warm,
+                val_col: p.val_warm,
+                knob_col: p.warm,
+            },
+        ];
+
+        for ss in slider_specs {
+            let SliderSpec { kind, label, val_str, pct, enabled, fill_br, acc_pen, val_col, knob_col } = ss;
+            if kind == SliderKind::Volume
+                && let Some(mrc) = st.zone_rect(HitZone::SliderMute)
+            {
+                let hov = st.hover == Some(HitZone::SliderMute);
+                let _ = SelectObject(mem_dc, if st.audio.muted || hov { pen_warm } else { pen_b });
+                let _ = SelectObject(mem_dc, if st.audio.muted { br_warm_t } else if hov { br_hov } else { br_tile });
+                let _ = RoundRect(mem_dc, mrc.left, mrc.top, mrc.right, mrc.bottom, st.scale(10), st.scale(10));
+                draw_speaker_icon(
+                    mem_dc,
+                    (mrc.left + mrc.right) / 2 - st.scale(1),
+                    (mrc.top + mrc.bottom) / 2,
+                    st.scale(12),
+                    if st.audio.muted { p.coral } else { p.secondary },
+                    st.audio.muted,
+                );
+            }
+
+            for (btn_zone, sym) in [(HitZone::SliderMinus(kind), "−"), (HitZone::SliderPlus(kind), "+")] {
+                let Some(brc) = st.zone_rect(btn_zone) else { continue };
+                let hov = enabled && st.hover == Some(btn_zone);
+                let _ = SelectObject(mem_dc, if hov { acc_pen } else { pen_b });
+                let _ = SelectObject(mem_dc, if hov { br_hov } else { br_tile });
+                let _ = RoundRect(mem_dc, brc.left, brc.top, brc.right, brc.bottom, st.scale(10), st.scale(10));
+                draw_txt(
+                    mem_dc,
+                    st.font_val,
+                    if enabled { p.text } else { p.muted },
+                    sym,
+                    brc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+
+            let Some(trc) = st.zone_rect(HitZone::SliderTrack(kind)) else { continue };
+            let hov = enabled
+                && (st.hover == Some(HitZone::SliderTrack(kind))
+                    || st.focused == Some(HitZone::SliderTrack(kind))
+                    || st.dragging == Some(kind));
+            let _ = SelectObject(mem_dc, if hov { acc_pen } else { pen_b });
+            let _ = SelectObject(mem_dc, br_trk);
+            let _ = RoundRect(mem_dc, trc.left, trc.top, trc.right, trc.bottom, st.scale(11), st.scale(11));
+
+            // Tactile progress bar + visible round glowing thumb pip
+            let inner_span = (trc.right - trc.left - 4).max(0);
+            let fill_w = ((inner_span as u64) * u64::from(pct.min(100)) / 100) as i32;
+            if enabled && fill_w >= st.scale(6) {
+                let _ = SelectObject(mem_dc, acc_pen);
+                let _ = SelectObject(mem_dc, fill_br);
+                let _ = RoundRect(
+                    mem_dc,
+                    trc.left + 2,
+                    trc.top + 2,
+                    trc.left + 2 + fill_w,
+                    trc.bottom - 2,
+                    st.scale(9),
+                    st.scale(9),
+                );
+                // Clean bottom glowing progress accent bar (never crosses label/value text)
+                let bar_h = st.scale(3).max(2);
+                let br_k = CreateSolidBrush(knob_col);
+                let pen_k = CreatePen(PS_SOLID, 1, knob_col);
+                let prev_p = SelectObject(mem_dc, pen_k);
+                let prev_b = SelectObject(mem_dc, br_k);
+                let _ = RoundRect(
+                    mem_dc,
+                    trc.left + st.scale(4),
+                    trc.bottom - bar_h - 2,
+                    (trc.left + 2 + fill_w).max(trc.left + st.scale(8)),
+                    trc.bottom - 2,
+                    bar_h,
+                    bar_h,
+                );
+                let _ = SelectObject(mem_dc, prev_b);
+                let _ = SelectObject(mem_dc, prev_p);
+                let _ = DeleteObject(br_k);
+                let _ = DeleteObject(pen_k);
+            }
+
+            draw_txt(
+                mem_dc,
+                st.font_title,
+                if enabled { p.text } else { p.muted },
+                label,
+                Rect { left: trc.left + st.scale(12), top: trc.top, right: trc.right - st.scale(68), bottom: trc.bottom },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_txt(
+                mem_dc,
+                st.font_val,
+                val_col,
+                &val_str,
+                Rect { left: trc.right - st.scale(64), top: trc.top, right: trc.right - st.scale(12), bottom: trc.bottom },
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+
+        // 5 Live Theme Swatch Pills (including Daylight Studio!)
+        for theme in [
+            UiTheme::SolarForge,
+            UiTheme::NebulaGlass,
+            UiTheme::OrbitalCockpit,
+            UiTheme::LuminousStudio,
+            UiTheme::DaylightStudio,
+        ] {
+            let Some(trc) = st.zone_rect(HitZone::ThemePick(theme)) else { continue };
+            let active = st.comfort.cfg.ui_theme == theme;
+            let hov = st.hover == Some(HitZone::ThemePick(theme)) || st.focused == Some(HitZone::ThemePick(theme));
+            let tp = theme.palette();
+            let pen_t = CreatePen(PS_SOLID, 1, if active || hov { tp.accent } else { p.border });
+            let br_t = CreateSolidBrush(if active { tp.tile_accent } else if hov { p.hover } else { p.surface });
+            let prev_p = SelectObject(mem_dc, pen_t);
+            let prev_b = SelectObject(mem_dc, br_t);
+            let _ = RoundRect(mem_dc, trc.left, trc.top, trc.right, trc.bottom, st.scale(9), st.scale(9));
+
+            // Theme accent swatch dot (strictly deselect before DeleteObject)
+            let dr = st.scale(4).max(3);
+            let dcx = trc.left + st.scale(10);
+            let dcy = (trc.top + trc.bottom) / 2;
+            let br_dot = CreateSolidBrush(tp.accent);
+            let _ = SelectObject(mem_dc, br_dot);
+            let _ = Ellipse(mem_dc, dcx - dr, dcy - dr, dcx + dr, dcy + dr);
+            let _ = SelectObject(mem_dc, prev_b);
+            let _ = SelectObject(mem_dc, prev_p);
+            let _ = DeleteObject(br_dot);
+            let _ = DeleteObject(br_t);
+            let _ = DeleteObject(pen_t);
+
+            let short_lbl = match theme {
+                UiTheme::DaylightStudio => "Light",
+                other => other.label(),
+            };
+            draw_txt(
+                mem_dc,
+                st.font_sub,
+                if active { tp.text } else { p.muted },
+                short_lbl,
+                Rect { left: trc.left + st.scale(18), top: trc.top, right: trc.right - st.scale(3), bottom: trc.bottom },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+
+        // 4 Sculpted Footer Quick Actions
+        for (zone, label) in [
+            (HitZone::FootPalette, if ru { "Палитра" } else { "Palette" }),
+            (HitZone::FootTaskMgr, if ru { "Задачи" } else { "Tasks" }),
+            (HitZone::FootSnip, if ru { "Скрин" } else { "Snip" }),
+            (HitZone::FootLock, if ru { "Блок" } else { "Lock" }),
+        ] {
+            let Some(frc) = st.zone_rect(zone) else { continue };
+            let hov = st.hover == Some(zone) || st.focused == Some(zone);
+            let _ = SelectObject(mem_dc, if hov { pen_acc } else { pen_b });
+            let _ = SelectObject(mem_dc, if hov { br_hov } else { br_tile });
+            let _ = RoundRect(mem_dc, frc.left, frc.top, frc.right, frc.bottom, st.scale(9), st.scale(9));
+            draw_specular_edge(mem_dc, frc, st.scale(8), if hov { pen_acc } else { pen_spec });
+            draw_txt(
+                mem_dc,
+                st.font_foot,
+                if hov { p.accent } else { p.text },
+                label,
+                frc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+
+        let _ = SelectObject(mem_dc, old_br);
+        let _ = SelectObject(mem_dc, old_pen);
+        let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+
+        let _ = SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(mem_dc);
+        let _ = DeleteObject(br_bg);
+        let _ = DeleteObject(br_tile);
+        let _ = DeleteObject(br_hov);
+        let _ = DeleteObject(br_acc_t);
+        let _ = DeleteObject(br_sec_t);
+        let _ = DeleteObject(br_warm_t);
+        let _ = DeleteObject(br_ai_t);
+        let _ = DeleteObject(br_trk);
+        let _ = DeleteObject(br_f_sec);
+        let _ = DeleteObject(br_f_acc);
+        let _ = DeleteObject(br_f_warm);
+        let _ = DeleteObject(pen_b);
+        let _ = DeleteObject(pen_spec);
+        let _ = DeleteObject(pen_acc);
+        let _ = DeleteObject(pen_sec);
+        let _ = DeleteObject(pen_warm);
+        let _ = DeleteObject(pen_ai);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// Activates a non-drag Quick Settings control (shared between mouse click and keyboard Enter/Space).
+unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
+    unsafe {
+        let mut hide_after = false;
+        let mut lock_after = false;
+        let mut new_border_col: Option<u32> = None;
+        let mut audio_menu_req = None;
+        let mut ms_settings_uri: Option<&'static str> = None;
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            match zone {
+                HitZone::TileNight => {
+                    let next_on = !st.comfort.cfg.night_enabled;
+                    let next_str = if next_on && st.comfort.cfg.night_strength == 0 {
+                        45
+                    } else {
+                        st.comfort.cfg.night_strength
+                    };
+                    if apply_night_light(next_on, next_str) {
+                        st.comfort.cfg.night_enabled = next_on;
+                        st.comfort.cfg.night_strength = next_str;
+                        save_comfort_config(&st.comfort.cfg);
+                    }
+                }
+                HitZone::TileMode => {
+                    let next = if st.mode.eq_ignore_ascii_case("workstation") {
+                        "compute"
+                    } else if st.mode.eq_ignore_ascii_case("compute") {
+                        "gaming"
+                    } else {
+                        "workstation"
+                    };
+                    st.mode = next.to_string();
+                    spawn_helper("rustwin.exe", &["mode", next], true);
+                }
+                HitZone::TileBorder => {
+                    st.border_enabled = !st.border_enabled;
+                    save_active_border_setting(st.border_enabled);
+                }
+                HitZone::TileAi => {
+                    spawn_helper("rustwin-palette.exe", &["--ai"], false);
+                    hide_after = true;
+                }
+                HitZone::AudioOutput => {
+                    // Snapshot output list and release `&mut *ptr` BEFORE modal `TrackPopupMenu`
+                    // so re-entrant Win32 messages / WM_TIMER never alias `&mut QsInner`!
+                    let outputs = st.audio_outputs.clone();
+                    let anchor = st.zone_rect(HitZone::AudioOutput);
+                    if outputs.len() >= 2
+                        && let Some(rc) = anchor
+                    {
+                        st.menu_open = true;
+                        audio_menu_req = Some((outputs, rc));
+                    } else {
+                        st.hw.cycle_audio_output_async();
+                    }
+                }
+                HitZone::ConnBt => {
+                    ms_settings_uri = Some("ms-settings:bluetooth");
+                    hide_after = true;
+                }
+                HitZone::ConnVpn => {
+                    ms_settings_uri = Some("ms-settings:network-vpn");
+                    hide_after = true;
+                }
+                HitZone::ConnMic => {
+                    if let Some(m) = st.mic_muted {
+                        st.mic_muted = Some(!m);
+                    }
+                    st.hw.toggle_mic_mute_async();
+                }
+                HitZone::ThemePick(theme) => {
+                    st.comfort.cfg.ui_theme = theme;
+                    st.pal = theme.palette();
+                    save_comfort_config(&st.comfort.cfg);
+                    new_border_col = Some(st.pal.accent);
+                    st.pending_toast = Some((
+                        "ТЕМА RUSTWIN OS".into(),
+                        theme.display_name().into(),
+                        st.pal.accent,
+                    ));
+                }
+                HitZone::SliderMute => {
+                    st.audio.muted = !st.audio.muted;
+                    st.hw.toggle_mute_async();
+                }
+                HitZone::SliderMinus(kind) => {
+                    let step = if kind == SliderKind::Volume { -5 } else { -10 };
+                    st.step_slider(kind, step);
+                }
+                HitZone::SliderPlus(kind) => {
+                    let step = if kind == SliderKind::Volume { 5 } else { 10 };
+                    st.step_slider(kind, step);
+                }
+                HitZone::SliderTrack(_) => {}
+                HitZone::FootPalette => {
+                    spawn_helper("rustwin-palette.exe", &[], false);
+                    hide_after = true;
+                }
+                HitZone::FootTaskMgr => {
+                    spawn_helper("rustwin.exe", &["taskmgr"], true);
+                    hide_after = true;
+                }
+                HitZone::FootSnip => {
+                    let sx = rustwin_vram::paths::resolve_tools_root()
+                        .map(|r| r.join("ShareX").join("ShareX.exe"))
+                        .filter(|p| p.is_file());
+                    if let Some(exe) = sx {
+                        let _ = Command::new(&exe)
+                            .arg("-RectangleRegion")
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn();
+                    } else {
+                        // Portable fallback: built-in zero-VRAM WinRT OCR snip
+                        spawn_helper("rustwin-palette.exe", &["--ocr"], false);
+                    }
+                    hide_after = true;
+                }
+                HitZone::FootLock => {
+                    hide_after = true;
+                    lock_after = true;
+                }
+            }
+        }
+        if let Some(uri) = ms_settings_uri {
+            open_ms_settings(uri);
+        }
+        if let Some((outputs, rc)) = audio_menu_req {
+            let hmenu = CreatePopupMenu();
+            let mut chosen: Option<(String, String)> = None;
+            if hmenu != 0 {
+                for (idx, (_, name, is_def)) in outputs.iter().enumerate() {
+                    let flags = MF_STRING | if *is_def { MF_CHECKED } else { 0 };
+                    let w = to_wide_nul(name);
+                    let _ = AppendMenuW(hmenu, flags, idx + 1, w.as_ptr());
+                }
+                let mut pt = QsPoint { x: rc.left, y: rc.bottom };
+                let _ = ClientToScreen(hwnd, &mut pt);
+                let cmd = TrackPopupMenu(
+                    hmenu,
+                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN,
+                    pt.x,
+                    pt.y,
+                    0,
+                    hwnd,
+                    null(),
+                );
+                let _ = DestroyMenu(hmenu);
+                if cmd > 0
+                    && let Some((id, name, _)) = outputs.get((cmd - 1) as usize)
+                {
+                    chosen = Some((id.clone(), name.clone()));
+                }
+            }
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                if let Some((id, name)) = chosen {
+                    st.audio_device_name = name.clone();
+                    st.hw.select_audio_output_async(id, name);
+                }
+                st.menu_open = false;
+                st.opened_at = Instant::now();
+            }
+        }
+        if let Some(bc) = new_border_col {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&raw const bc).cast(),
+                size_of::<u32>() as u32,
+            );
+        }
+        let _ = InvalidateRect(hwnd, null(), 0);
+        if hide_after {
+            let had_drag = if let Ok(mut st) = cell.try_borrow_mut() {
+                st.visible = false;
+                st.hw.set_qs_visible(false);
+                st.dragging.take().is_some()
+            } else {
+                false
+            };
+            if had_drag {
+                let _ = ReleaseCapture();
+            }
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        if lock_after {
+            let _ = LockWorkStation();
+        }
+    }
+}
+
+unsafe extern "system" fn qs_wnd_proc(
+    hwnd: isize,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<QsInner>;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let cell = &*ptr;
+        match msg {
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                if let Ok(st) = cell.try_borrow() {
+                    paint_qs(hwnd, &st);
+                } else {
+                    let mut ps: PaintStruct = zeroed();
+                    let _ = BeginPaint(hwnd, &mut ps);
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                0
+            }
+            WM_CAPTURECHANGED => {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.dragging = None;
+                }
+                0
+            }
+            WM_SETCURSOR => {
+                if (lparam & 0xFFFF) == 1 {
+                    let is_interactive = cell.try_borrow().is_ok_and(|st| st.hover.is_some());
+                    let cur = if is_interactive { IDC_HAND } else { IDC_ARROW };
+                    let _ = SetCursor(LoadCursorW(0, cur as *const u16));
+                    return 1;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_ACTIVATE => {
+                if (wparam & 0xFFFF) == WA_INACTIVE {
+                    let (had_drag, should_hide) = if let Ok(mut st) = cell.try_borrow_mut() {
+                        let drag = st.dragging.take().is_some();
+                        let hide = st.visible
+                            && !st.menu_open
+                            && st.opened_at.elapsed() > Duration::from_millis(160);
+                        if hide {
+                            st.visible = false;
+                            st.hw.set_qs_visible(false);
+                        }
+                        (drag, hide)
+                    } else {
+                        (false, false)
+                    };
+                    if had_drag {
+                        let _ = ReleaseCapture();
+                    }
+                    if should_hide {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                }
+                0
+            }
+            WM_KEYDOWN => {
+                match wparam {
+                    VK_ESCAPE => {
+                        let had_drag = if let Ok(mut st) = cell.try_borrow_mut() {
+                            st.visible = false;
+                            st.hw.set_qs_visible(false);
+                            st.dragging.take().is_some()
+                        } else {
+                            false
+                        };
+                        if had_drag {
+                            let _ = ReleaseCapture();
+                        }
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    VK_TAB | VK_DOWN | VK_UP => {
+                        let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
+                        let delta = if wparam == VK_UP || (wparam == VK_TAB && shift) { -1 } else { 1 };
+                        if let Ok(mut st) = cell.try_borrow_mut() {
+                            st.focused = Some(step_focus(st.focused, delta));
+                        }
+                        let _ = InvalidateRect(hwnd, null(), 0);
+                    }
+                    VK_LEFT | VK_RIGHT => {
+                        let dir = if wparam == VK_RIGHT { 1 } else { -1 };
+                        if let Ok(mut st) = cell.try_borrow_mut() {
+                            if let Some(HitZone::SliderTrack(kind)) = st.focused {
+                                let step = if kind == SliderKind::Volume { 5 } else { 10 };
+                                st.step_slider(kind, dir * step);
+                            } else {
+                                st.focused = Some(step_focus(st.focused, dir as isize));
+                            }
+                        }
+                        let _ = InvalidateRect(hwnd, null(), 0);
+                    }
+                    VK_RETURN | VK_SPACE => {
+                        let target = cell.try_borrow().ok().and_then(|st| st.focused);
+                        if let Some(zone) = target {
+                            match zone {
+                                HitZone::SliderTrack(SliderKind::Volume) if wparam == VK_SPACE => {
+                                    activate_zone(hwnd, cell, HitZone::SliderMute);
+                                }
+                                HitZone::SliderTrack(_) => {}
+                                other => activate_zone(hwnd, cell, other),
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                0
+            }
+            WM_MOUSEMOVE => {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let repaint = if let Ok(mut st) = cell.try_borrow_mut() {
+                    if let Some(kind) = st.dragging {
+                        let pct = st.slider_pct_from_x(kind, x);
+                        st.apply_slider_value(kind, pct, false);
+                        true
+                    } else {
+                        let hit = st.hit_test(x, y);
+                        if hit.is_some() && st.focused.is_some() {
+                            st.focused = None;
+                        }
+                        if hit != st.hover {
+                            st.hover = hit;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if repaint {
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let was_dragging = if let Ok(mut st) = cell.try_borrow_mut() {
+                    if let Some(kind) = st.dragging.take() {
+                        let pct = st.slider_pct_from_x(kind, x);
+                        st.apply_slider_value(kind, pct, true);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if was_dragging {
+                    let _ = ReleaseCapture();
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let action = if let Ok(mut st) = cell.try_borrow_mut() {
+                    if let Some(zone) = st.hit_test(x, y) {
+                        st.focused = None;
+                        if let HitZone::SliderTrack(kind) = zone {
+                            if kind == SliderKind::Brightness && !st.comfort.ddc_supported {
+                                None
+                            } else {
+                                st.dragging = Some(kind);
+                                Some(zone)
+                            }
+                        } else {
+                            Some(zone)
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(zone) = action {
+                    if let HitZone::SliderTrack(kind) = zone {
+                        let _ = SetCapture(hwnd);
+                        if let Ok(mut st) = cell.try_borrow_mut() {
+                            let pct = st.slider_pct_from_x(kind, x);
+                            st.apply_slider_value(kind, pct, false);
+                        }
+                        let _ = InvalidateRect(hwnd, null(), 0);
+                    } else {
+                        activate_zone(hwnd, cell, zone);
+                    }
+                }
+                0
+            }
+            WM_RBUTTONDOWN => {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                if let Ok(st) = cell.try_borrow()
+                    && st.hit_test(x, y) == Some(HitZone::AudioOutput)
+                {
+                    st.hw.cycle_audio_output_async();
+                }
+                0
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam >> 16) & 0xFFFF) as i16;
+                let dir = if delta > 0 { 1 } else { -1 };
+                let changed = if let Ok(mut st) = cell.try_borrow_mut() {
+                    if let Some(
+                        HitZone::SliderTrack(k) | HitZone::SliderMinus(k) | HitZone::SliderPlus(k),
+                    ) = st.hover
+                    {
+                        let step = if k == SliderKind::Volume { 5 } else { 10 };
+                        st.step_slider(k, dir * step);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            0x02E0 /* WM_DPICHANGED */ => {
+                let new_dpi = ((wparam & 0xFFFF) as i32).max(96);
+                let changed = if let Ok(mut st) = cell.try_borrow_mut() {
+                    if new_dpi != st.dpi {
+                        let f = st.faces;
+                        st.rebuild_fonts(new_dpi, f);
+                        st.width = st.scale(BASE_W);
+                        st.height = st.scale(BASE_H);
+                        st.build_zones();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+pub struct QuickSettingsFlyout {
+    hwnd: isize,
+    inner: *mut RefCell<QsInner>,
+}
+
+impl QuickSettingsFlyout {
+    pub fn create(faces: FontFaces, hw: Arc<HwWorker>) -> Option<Self> {
+        let cfg = load_comfort_config();
+        let pal = cfg.ui_theme.palette();
+        let snap = hw.snapshot();
+        if cfg.night_enabled {
+            let _ = apply_night_light(true, cfg.night_strength);
+        }
+        unsafe {
+            let hinst = GetModuleHandleW(null());
+            let cls_w = to_wide_nul(QS_CLASS);
+            let wc = WndClassExW {
+                cb_size: size_of::<WndClassExW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfn_wnd_proc: qs_wnd_proc,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: hinst,
+                h_icon: 0,
+                h_cursor: LoadCursorW(0, IDC_ARROW as *const u16),
+                hbr_background: 0,
+                lpsz_menu_name: null(),
+                lpsz_class_name: cls_w.as_ptr(),
+                h_icon_sm: 0,
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let title_w = to_wide_nul("RustWin Quick Settings");
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                cls_w.as_ptr(),
+                title_w.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                BASE_W,
+                BASE_H,
+                0,
+                0,
+                hinst,
+                null(),
+            );
+            if hwnd == 0 {
+                return None;
+            }
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corner).cast(),
+                size_of::<u32>() as u32,
+            );
+            let border = pal.accent;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&raw const border).cast(),
+                size_of::<u32>() as u32,
+            );
+
+            let mut inner = QsInner {
+                visible: false,
+                menu_open: false,
+                opened_at: Instant::now(),
+                dpi: 96,
+                width: BASE_W,
+                height: BASE_H,
+                pal,
+                faces,
+                hw,
+                audio: snap.audio,
+                mic_muted: snap.mic_muted,
+                audio_device_name: snap.audio_device_name,
+                audio_outputs: snap.audio_outputs,
+                bt_available: snap.bt_available,
+                bt_connected: snap.bt_connected,
+                bt_label: snap.bt_label,
+                vpn_active: snap.vpn_active,
+                vpn_label: snap.vpn_label,
+                comfort: ComfortState {
+                    cfg,
+                    brightness_pct: snap.ddc_brightness.unwrap_or(100),
+                    ddc_supported: snap.ddc_brightness.is_some(),
+                },
+                mode: "workstation".into(),
+                border_enabled: true,
+                gpu_summary: String::new(),
+                ai_online: 0,
+                hover: None,
+                focused: None,
+                dragging: None,
+                pending_toast: None,
+                zones: Vec::with_capacity(32),
+                font_hdr: 0,
+                font_title: 0,
+                font_sub: 0,
+                font_foot: 0,
+                font_val: 0,
+            };
+            let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
+            inner.rebuild_fonts(dpi, faces);
+            let raw = Box::into_raw(Box::new(RefCell::new(inner)));
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+
+            Some(Self { hwnd, inner: raw })
+        }
+    }
+
+    pub fn update_style(&mut self, theme: UiTheme, faces: FontFaces) {
+        let pal = theme.palette();
+        let vis = unsafe {
+            if let Ok(mut st) = (*self.inner).try_borrow_mut() {
+                st.pal = pal;
+                st.comfort.cfg.ui_theme = theme;
+                let dpi = st.dpi;
+                st.rebuild_fonts(dpi, faces);
+                st.visible
+            } else {
+                false
+            }
+        };
+        unsafe {
+            let border = pal.accent;
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_BORDER_COLOR,
+                (&raw const border).cast(),
+                size_of::<u32>() as u32,
+            );
+            if vis {
+                let _ = InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
+    }
+
+    pub fn sync_hw_snapshot(&mut self, snap: &HwSnapshot) {
+        let vis = unsafe {
+            if let Ok(mut st) = (*self.inner).try_borrow_mut() {
+                if st.dragging.is_none() {
+                    st.audio = snap.audio;
+                    if let Some(b) = snap.ddc_brightness {
+                        st.comfort.brightness_pct = b;
+                        st.comfort.ddc_supported = true;
+                    }
+                }
+                st.mic_muted = snap.mic_muted;
+                st.audio_device_name.clone_from(&snap.audio_device_name);
+                st.audio_outputs.clone_from(&snap.audio_outputs);
+                st.bt_available = snap.bt_available;
+                st.bt_connected = snap.bt_connected;
+                st.bt_label.clone_from(&snap.bt_label);
+                st.vpn_active = snap.vpn_active;
+                st.vpn_label.clone_from(&snap.vpn_label);
+                st.visible
+            } else {
+                false
+            }
+        };
+        if vis {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
+    }
+
+    pub fn take_pending_toast(&mut self) -> Option<(String, String, u32)> {
+        unsafe { (*self.inner).try_borrow_mut().ok()?.pending_toast.take() }
+    }
+
+    pub fn toggle(
+        &mut self,
+        anchor_x: i32,
+        mode: &str,
+        border_enabled: bool,
+        gpu_summary: &str,
+        ai_online: u8,
+    ) {
+        let currently_vis = unsafe { (*self.inner).try_borrow().is_ok_and(|st| st.visible) };
+        if currently_vis {
+            unsafe {
+                let had_drag = if let Ok(mut st) = (*self.inner).try_borrow_mut() {
+                    st.visible = false;
+                    st.hw.set_qs_visible(false);
+                    st.dragging.take().is_some()
+                } else {
+                    false
+                };
+                if had_drag {
+                    let _ = ReleaseCapture();
+                }
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            return;
+        }
+
+        let cfg = load_comfort_config();
+        let Ok(snap) = (unsafe {
+            (*self.inner).try_borrow().map(|st| {
+                st.hw.set_qs_visible(true);
+                st.hw.snapshot()
+            })
+        }) else {
+            return;
+        };
+        let Ok((w, h, margin, border_col)) = (unsafe {
+            (*self.inner).try_borrow_mut().map(|mut st| {
+                let dpi = (GetDpiForWindow(self.hwnd) as i32).max(96);
+                if dpi != st.dpi {
+                    let f = st.faces;
+                    st.rebuild_fonts(dpi, f);
+                }
+                st.width = st.scale(BASE_W);
+                st.height = st.scale(BASE_H);
+                st.audio = snap.audio;
+                st.mic_muted = snap.mic_muted;
+                st.audio_device_name = snap.audio_device_name;
+                st.audio_outputs = snap.audio_outputs;
+                st.bt_available = snap.bt_available;
+                st.bt_connected = snap.bt_connected;
+                st.bt_label = snap.bt_label;
+                st.vpn_active = snap.vpn_active;
+                st.vpn_label = snap.vpn_label;
+                st.pal = cfg.ui_theme.palette();
+                st.comfort.cfg = cfg;
+                if let Some(b) = snap.ddc_brightness {
+                    st.comfort.brightness_pct = b;
+                    st.comfort.ddc_supported = true;
+                }
+                st.mode = mode.to_string();
+                st.border_enabled = border_enabled;
+                st.gpu_summary = gpu_summary.to_string();
+                st.ai_online = ai_online;
+                st.hover = None;
+                st.focused = None;
+                st.dragging = None;
+                st.opened_at = Instant::now();
+                st.visible = true;
+                st.build_zones();
+                (st.width, st.height, st.scale(10), st.pal.accent)
+            })
+        }) else {
+            return;
+        };
+
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_BORDER_COLOR,
+                (&raw const border_col).cast(),
+                size_of::<u32>() as u32,
+            );
+            // Multi-monitor safe placement: resolve exact monitor work area containing `anchor_x`
+            // (works on secondary monitors and negative virtual desktop coordinates!).
+            let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+            let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+            let mut work = Rect { left: 0, top: 0, right: sw, bottom: sh - 60 };
+            let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0);
+            let probe_x = if anchor_x != 0 { anchor_x - 4 } else { work.right - 4 };
+            let probe_y = (work.bottom - 4).max(work.top);
+            let hmon = MonitorFromPoint(QsPoint { x: probe_x, y: probe_y }, MONITOR_DEFAULTTONEAREST);
+            if hmon != 0 {
+                let mut mi: QsMonitorInfo = zeroed();
+                mi.cb_size = size_of::<QsMonitorInfo>() as u32;
+                if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                    work = mi.rc_work;
+                }
+            }
+            let min_x = work.left + margin;
+            let max_x = (work.right - w - margin).max(min_x);
+            let x = if anchor_x != 0 {
+                (anchor_x - w).clamp(min_x, max_x)
+            } else {
+                max_x
+            };
+            // Anchor UPWARDS directly above the unified bottom taskbar (never overlapping it)
+            let y = (work.bottom - h - margin).max(work.top + margin);
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+
+    pub fn sync_external_comfort(&mut self) -> (UiTheme, String) {
+        let cfg = load_comfort_config();
+        let (night_diff, vis) = unsafe {
+            if let Ok(mut st) = (*self.inner).try_borrow_mut() {
+                let diff = st.comfort.cfg.night_enabled != cfg.night_enabled
+                    || st.comfort.cfg.night_strength != cfg.night_strength;
+                let style_diff = st.comfort.cfg.ui_theme != cfg.ui_theme
+                    || st.comfort.cfg.ui_font != cfg.ui_font;
+                st.comfort.cfg = cfg.clone();
+                st.pal = cfg.ui_theme.palette();
+                (diff, st.visible && (diff || style_diff))
+            } else {
+                (false, false)
+            }
+        };
+        if night_diff {
+            let _ = apply_night_light(cfg.night_enabled, cfg.night_strength);
+        }
+        if vis {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
+        (cfg.ui_theme, cfg.ui_font)
+    }
+}
+
+impl Drop for QuickSettingsFlyout {
+    fn drop(&mut self) {
+        if self.hwnd != 0 {
+            unsafe {
+                let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+            self.hwnd = 0;
+        }
+        if !self.inner.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.inner));
+            }
+            self.inner = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_focus_wraps_cleanly_in_both_directions() {
+        assert_eq!(step_focus(None, 1), FOCUS_ORDER[0]);
+        assert_eq!(step_focus(None, -1), FOCUS_ORDER[FOCUS_ORDER.len() - 1]);
+        assert_eq!(step_focus(Some(FOCUS_ORDER[0]), -1), FOCUS_ORDER[FOCUS_ORDER.len() - 1]);
+        assert_eq!(step_focus(Some(FOCUS_ORDER[FOCUS_ORDER.len() - 1]), 1), FOCUS_ORDER[0]);
+    }
+}

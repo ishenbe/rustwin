@@ -1,0 +1,1849 @@
+//! Native Windows NT Kernel Basis Engine (`ntdll.dll` + `advapi32.dll` + `kernel32.dll`).
+//!
+//! Operates directly on real Windows NT kernel interfaces (zero external crates, zero subprocesses):
+//! 1. **NT Kernel Timer Resolution (`NtQueryTimerResolution` / `NtSetTimerResolution`):**
+//!    Queries live kernel tick bounds (`15.625 ms .. 0.500 ms`) and holds deterministic `0.500 ms`
+//!    timer resolution while active (RAII release on Drop or `stock` mode).
+//! 2. **NT Physical Memory & Standby List Engine (`GlobalMemoryStatusEx` + `NtQuerySystemInformation`
+//!    / `NtSetSystemInformation(SystemMemoryListInformation = 80)`):**
+//!    Reads live Zeroed/Free/Standby/Modified RAM pages and purges stale NT Standby List under
+//!    memory pressure (requires `SeProfileSingleProcessPrivilege` when elevated).
+//! 3. **NT Process Page Priority (`NtSetInformationProcess(ProcessPagePriority = 39)`):**
+//!    Marks background desktop hogs `MEMORY_PRIORITY_VERY_LOW (1)` so Windows NT reclaims their
+//!    pages first under pressure, and restores `MEMORY_PRIORITY_NORMAL (5)` on focus return.
+//! 4. **Zero-Subprocess NT Basis Audit (`audit_nt_basis`):**
+//!    Inspects all 9 HKLM/HKCU Windows NT basis invariants (IFEO kernel loader redirects for
+//!    `taskmgr.exe` and `notepad.exe`, `GlobalTimerResolutionRequests`, `DisablePagingExecutive`,
+//!    `NtfsMemoryUsage`, `MMCSS`, `TCP/IP`, elevated AtLogOn core supervisor task, Stage B Shell).
+
+use std::collections::HashMap;
+use std::ffi::{OsStr, c_void};
+use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use crate::json_escape;
+
+const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 80;
+const PROCESS_PAGE_PRIORITY_CLASS: u32 = 39;
+const PROCESS_SET_INFORMATION: u32 = 0x0200;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_DUPLICATE: u32 = 0x0002;
+const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+const TOKEN_LINKED_TOKEN_CLASS: u32 = 19;
+const TOKEN_ELEVATION_CLASS: u32 = 20;
+const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25;
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+const SECURITY_IMPERSONATION: u32 = 2;
+const TOKEN_PRIMARY: u32 = 1;
+const LUA_TOKEN: u32 = 0x0000_0004;
+const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
+const LOGON_WITH_PROFILE: u32 = 0x0000_0001;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
+const HKEY_LOCAL_MACHINE: isize = -2147483646; // 0x80000002
+const KEY_READ: u32 = 0x0002_0019;
+const KEY_WOW64_64KEY: u32 = 0x0100;
+const REG_SZ: u32 = 1;
+const REG_EXPAND_SZ: u32 = 2;
+const REG_DWORD: u32 = 4;
+
+const MEMORY_PURGE_STANDBY_LIST: u32 = 4;
+const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: u32 = 5;
+
+const GWL_STYLE: i32 = -16;
+const GWL_EXSTYLE: i32 = -20;
+const WS_CAPTION: u32 = 0x00C0_0000;
+const WS_THICKFRAME: u32 = 0x0004_0000;
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
+const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+const DWMWA_CLOAKED: u32 = 14;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_DISPLAYCHANGE: u32 = 0x007E;
+const WM_SYSCOMMAND: u32 = 0x0112;
+const SPI_SETWORKAREA: usize = 0x002F;
+const SC_RESTORE: usize = 0xF120;
+const SC_MAXIMIZE: usize = 0xF030;
+const SMTO_ABORTIFHUNG: u32 = 0x0002;
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PagePriority {
+    VeryLow = 1,
+    Low = 2,
+    Medium = 3,
+    BelowNormal = 4,
+    Normal = 5,
+}
+
+#[repr(C)]
+struct MemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+#[repr(C)]
+struct SystemInfo {
+    w_processor_architecture: u16,
+    w_reserved: u16,
+    dw_page_size: u32,
+    lp_min_app_addr: *mut c_void,
+    lp_max_app_addr: *mut c_void,
+    dw_active_processor_mask: usize,
+    dw_number_of_processors: u32,
+    dw_processor_type: u32,
+    dw_allocation_granularity: u32,
+    w_processor_level: u16,
+    w_processor_revision: u16,
+}
+
+/// Exact Win10/11 x64 `SYSTEM_MEMORY_LIST_INFORMATION` (176 bytes).
+#[repr(C)]
+struct SystemMemoryListInformation {
+    zero_page_count: usize,
+    free_page_count: usize,
+    modified_page_count: usize,
+    modified_no_write_page_count: usize,
+    bad_page_count: usize,
+    page_count_by_priority: [usize; 8],
+    repurposed_pages_by_priority: [usize; 8],
+    modified_page_count_page_file: usize,
+}
+
+#[repr(C)]
+struct MemoryPriorityInformation {
+    memory_priority: u32,
+}
+
+#[repr(C)]
+struct TokenElevation {
+    token_is_elevated: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WinRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[repr(C)]
+struct MonitorInfoWin {
+    cb_size: u32,
+    rc_monitor: WinRect,
+    rc_work: WinRect,
+    dw_flags: u32,
+}
+
+#[repr(C)]
+struct SidAndAttributes {
+    sid: *mut c_void,
+    attributes: u32,
+}
+
+#[repr(C)]
+struct TokenMandatoryLabel {
+    label: SidAndAttributes,
+}
+
+#[repr(C)]
+struct StartupInfoW {
+    cb: u32,
+    lp_reserved: *mut u16,
+    lp_desktop: *mut u16,
+    lp_title: *mut u16,
+    dw_x: u32,
+    dw_y: u32,
+    dw_x_size: u32,
+    dw_y_size: u32,
+    dw_x_count_chars: u32,
+    dw_y_count_chars: u32,
+    dw_fill_attribute: u32,
+    dw_flags: u32,
+    w_show_window: u16,
+    cb_reserved2: u16,
+    lp_reserved2: *mut u8,
+    h_std_input: isize,
+    h_std_output: isize,
+    h_std_error: isize,
+}
+
+#[repr(C)]
+struct ProcessInformation {
+    h_process: isize,
+    h_thread: isize,
+    dw_process_id: u32,
+    dw_thread_id: u32,
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryTimerResolution(
+        minimum_resolution: *mut u32,
+        maximum_resolution: *mut u32,
+        current_resolution: *mut u32,
+    ) -> i32;
+    fn NtSetTimerResolution(
+        desired_resolution: u32,
+        set_resolution: u8,
+        current_resolution: *mut u32,
+    ) -> i32;
+    fn NtQuerySystemInformation(
+        system_information_class: u32,
+        system_information: *mut c_void,
+        system_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+    fn NtSetSystemInformation(
+        system_information_class: u32,
+        system_information: *const c_void,
+        system_information_length: u32,
+    ) -> i32;
+    fn NtSetInformationProcess(
+        process_handle: isize,
+        process_information_class: u32,
+        process_information: *const c_void,
+        process_information_length: u32,
+    ) -> i32;
+}
+
+const INFINITE: u32 = 0xFFFF_FFFF;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> isize;
+    fn GetCurrentProcessId() -> u32;
+    fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
+    fn QueryFullProcessImageNameW(
+        h_process: isize,
+        dw_flags: u32,
+        lp_exe_name: *mut u16,
+        lpdw_size: *mut u32,
+    ) -> i32;
+    fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+    fn CloseHandle(h_object: isize) -> i32;
+    fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    fn GetSystemInfo(lp_system_info: *mut SystemInfo);
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn OpenProcessToken(
+        process_handle: isize,
+        desired_access: u32,
+        token_handle: *mut isize,
+    ) -> i32;
+    fn GetTokenInformation(
+        token_handle: isize,
+        token_information_class: u32,
+        token_information: *mut c_void,
+        token_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+    fn SetTokenInformation(
+        token_handle: isize,
+        token_information_class: u32,
+        token_information: *const c_void,
+        token_information_length: u32,
+    ) -> i32;
+    fn DuplicateTokenEx(
+        h_existing_token: isize,
+        dw_desired_access: u32,
+        lp_token_attributes: *const c_void,
+        impersonation_level: u32,
+        token_type: u32,
+        ph_new_token: *mut isize,
+    ) -> i32;
+    fn CreateRestrictedToken(
+        existing_token_handle: isize,
+        flags: u32,
+        disable_sid_count: u32,
+        sids_to_disable: *const c_void,
+        delete_privilege_count: u32,
+        privileges_to_delete: *const c_void,
+        restricted_sid_count: u32,
+        sids_to_restrict: *const c_void,
+        new_token_handle: *mut isize,
+    ) -> i32;
+    fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> i32;
+    fn GetLengthSid(p_sid: *mut c_void) -> u32;
+    fn CreateProcessWithTokenW(
+        h_token: isize,
+        dw_logon_flags: u32,
+        lp_application_name: *const u16,
+        lp_command_line: *mut u16,
+        dw_creation_flags: u32,
+        lp_environment: *const c_void,
+        lp_current_directory: *const u16,
+        lp_startup_info: *const StartupInfoW,
+        lp_process_information: *mut ProcessInformation,
+    ) -> i32;
+    fn RegOpenKeyExW(
+        h_key: isize,
+        lp_sub_key: *const u16,
+        ul_options: u32,
+        sam_desired: u32,
+        phk_result: *mut isize,
+    ) -> u32;
+    fn RegQueryValueExW(
+        h_key: isize,
+        lp_value_name: *const u16,
+        lp_reserved: *mut u32,
+        lp_type: *mut u32,
+        lp_data: *mut u8,
+        lpcb_data: *mut u32,
+    ) -> u32;
+    fn RegCloseKey(h_key: isize) -> u32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetShellWindow() -> isize;
+    fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+    fn EnumWindows(
+        lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
+        l_param: isize,
+    ) -> i32;
+    fn IsWindow(hwnd: isize) -> i32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
+    fn IsZoomed(hwnd: isize) -> i32;
+    fn IsIconic(hwnd: isize) -> i32;
+    fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
+    fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+    fn GetWindowRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
+    fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
+    fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfoWin) -> i32;
+    fn SendMessageTimeoutW(
+        hwnd: isize,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+        fu_flags: u32,
+        u_timeout: u32,
+        lpdw_result: *mut usize,
+    ) -> isize;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmGetWindowAttribute(
+        hwnd: isize,
+        dw_attribute: u32,
+        pv_attribute: *mut c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+/// Live NT kernel timer resolution in 100-nanosecond units (`5000 = 0.500 ms`, `156250 = 15.625 ms`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TimerResolution {
+    pub min_100ns: u32,
+    pub max_100ns: u32,
+    pub current_100ns: u32,
+}
+
+impl TimerResolution {
+    pub fn min_ms(self) -> f64 {
+        self.min_100ns as f64 / 10_000.0
+    }
+    pub fn max_ms(self) -> f64 {
+        self.max_100ns as f64 / 10_000.0
+    }
+    pub fn current_ms(self) -> f64 {
+        self.current_100ns as f64 / 10_000.0
+    }
+}
+
+pub fn query_timer_resolution() -> Option<TimerResolution> {
+    let mut min_r = 0u32;
+    let mut max_r = 0u32;
+    let mut cur_r = 0u32;
+    // SAFETY: valid out-pointers to stack u32 values.
+    let st = unsafe { NtQueryTimerResolution(&mut min_r, &mut max_r, &mut cur_r) };
+    if st >= 0 {
+        Some(TimerResolution {
+            min_100ns: min_r,
+            max_100ns: max_r,
+            current_100ns: cur_r,
+        })
+    } else {
+        None
+    }
+}
+
+/// Requests or releases a specific NT kernel timer resolution (in 100ns units; `5000 = 0.500 ms`).
+pub fn set_timer_resolution(desired_100ns: u32, enable: bool) -> Option<u32> {
+    let mut cur = 0u32;
+    // SAFETY: valid pointer to stack u32; `ntdll` validates bounds internally.
+    let st = unsafe { NtSetTimerResolution(desired_100ns, u8::from(enable), &mut cur) };
+    if st >= 0 { Some(cur) } else { None }
+}
+
+/// RAII guard holding high-resolution NT kernel timer (`0.500 ms`) with guaranteed cleanup on Drop.
+#[derive(Debug, Default)]
+pub struct HighResTimerGuard {
+    active: bool,
+    requested_100ns: u32,
+}
+
+impl HighResTimerGuard {
+    pub fn sync(&mut self, enable_high_res: bool) -> Option<u32> {
+        if enable_high_res && !self.active {
+            let target = query_timer_resolution()
+                .map(|t| t.max_100ns.clamp(5000, 10000))
+                .unwrap_or(5000);
+            if let Some(cur) = set_timer_resolution(target, true) {
+                self.active = true;
+                self.requested_100ns = target;
+                return Some(cur);
+            }
+            None
+        } else if !enable_high_res && self.active {
+            let res = set_timer_resolution(self.requested_100ns, false);
+            self.active = false;
+            self.requested_100ns = 0;
+            res
+        } else {
+            query_timer_resolution().map(|t| t.current_100ns)
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = set_timer_resolution(self.requested_100ns, false);
+            self.active = false;
+        }
+    }
+}
+
+/// Queries the current process token elevation state:
+/// - `Some(true)`  -> elevated (Administrator / High IL)
+/// - `Some(false)` -> confirmed standard user (Medium IL)
+/// - `None`        -> token query failed (callers MUST fail closed in both directions!)
+pub fn process_token_elevation() -> Option<bool> {
+    static ELEVATED: OnceLock<Option<bool>> = OnceLock::new();
+    *ELEVATED.get_or_init(|| unsafe {
+        let mut tok: isize = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 || tok == 0 {
+            return None;
+        }
+        let mut elev = TokenElevation { token_is_elevated: 0 };
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            tok,
+            TOKEN_ELEVATION_CLASS,
+            (&raw mut elev).cast(),
+            size_of::<TokenElevation>() as u32,
+            &mut ret_len,
+        ) != 0;
+        let _ = CloseHandle(tok);
+        ok.then_some(elev.token_is_elevated != 0)
+    })
+}
+
+/// Returns `true` ONLY when the process token is confirmed elevated (fail-closed for admin ops).
+pub fn is_process_elevated() -> bool {
+    process_token_elevation() == Some(true)
+}
+
+/// Returns `true` ONLY when the process token is confirmed non-elevated (fail-closed before
+/// reading user-controlled environment variables or config overrides).
+pub fn is_confirmed_unprivileged() -> bool {
+    process_token_elevation() == Some(false)
+}
+
+fn enable_privilege(name: &str) -> bool {
+    crate::os_native::enable_process_privilege(name).is_ok()
+}
+
+/// Live physical RAM + NT kernel memory lists snapshot (in MiB).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MemoryListSnapshot {
+    pub total_phys_mib: u64,
+    pub avail_phys_mib: u64,
+    pub memory_load_pct: u32,
+    pub lists_available: bool,
+    pub zero_mib: u64,
+    pub free_mib: u64,
+    pub standby_mib: u64,
+    pub modified_mib: u64,
+}
+
+impl MemoryListSnapshot {
+    pub fn free_plus_zero_mib(self) -> u64 {
+        self.free_mib.saturating_add(self.zero_mib)
+    }
+}
+
+fn system_page_size() -> u64 {
+    unsafe {
+        let mut si: SystemInfo = zeroed();
+        GetSystemInfo(&mut si);
+        if si.dw_page_size >= 4096 {
+            u64::from(si.dw_page_size)
+        } else {
+            4096
+        }
+    }
+}
+
+pub fn query_memory_lists() -> MemoryListSnapshot {
+    let mut out = MemoryListSnapshot::default();
+    unsafe {
+        let mut ms: MemoryStatusEx = zeroed();
+        ms.dw_length = size_of::<MemoryStatusEx>() as u32;
+        if GlobalMemoryStatusEx(&mut ms) != 0 {
+            out.total_phys_mib = ms.ull_total_phys / (1024 * 1024);
+            out.avail_phys_mib = ms.ull_avail_phys / (1024 * 1024);
+            out.memory_load_pct = ms.dw_memory_load;
+        }
+
+        // SystemMemoryListInformation requires SeProfileSingleProcessPrivilege when elevated;
+        // if unprivileged, NtQuerySystemInformation returns STATUS_ACCESS_DENIED cleanly.
+        let _ = enable_privilege("SeProfileSingleProcessPrivilege");
+        let mut info: SystemMemoryListInformation = zeroed();
+        let mut ret_len = 0u32;
+        let st = NtQuerySystemInformation(
+            SYSTEM_MEMORY_LIST_INFORMATION,
+            (&raw mut info).cast(),
+            size_of::<SystemMemoryListInformation>() as u32,
+            &mut ret_len,
+        );
+        if st >= 0 {
+            let ps = system_page_size();
+            let to_mib = |pages: usize| ((pages as u64).saturating_mul(ps)) / (1024 * 1024);
+            let standby_pages: usize = info
+                .page_count_by_priority
+                .iter()
+                .copied()
+                .fold(0usize, |acc, v| acc.saturating_add(v));
+            out.lists_available = true;
+            out.zero_mib = to_mib(info.zero_page_count);
+            out.free_mib = to_mib(info.free_page_count);
+            out.standby_mib = to_mib(standby_pages);
+            out.modified_mib = to_mib(
+                info.modified_page_count
+                    .saturating_add(info.modified_no_write_page_count),
+            );
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StandbyPurgeResult {
+    pub before_standby_mib: u64,
+    pub after_standby_mib: u64,
+    pub freed_mib: u64,
+    pub before_free_mib: u64,
+    pub after_free_mib: u64,
+}
+
+/// Purges Windows NT Standby List via `NtSetSystemInformation(SystemMemoryListInformation)`.
+/// Requires Administrator token with `SeProfileSingleProcessPrivilege`.
+pub fn purge_standby_list(low_priority_only: bool) -> Result<StandbyPurgeResult, String> {
+    if !is_process_elevated() {
+        return Err("Requires Administrator / Elevated rustwind (run apply-os-basis.ps1)".into());
+    }
+    if !enable_privilege("SeProfileSingleProcessPrivilege") {
+        return Err("Failed to acquire SeProfileSingleProcessPrivilege".into());
+    }
+    let before = query_memory_lists();
+    let cmd: u32 = if low_priority_only {
+        MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST
+    } else {
+        MEMORY_PURGE_STANDBY_LIST
+    };
+    let st = unsafe {
+        NtSetSystemInformation(
+            SYSTEM_MEMORY_LIST_INFORMATION,
+            (&raw const cmd).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if st < 0 {
+        return Err(format!("NtSetSystemInformation failed: NTSTATUS 0x{:08X}", st as u32));
+    }
+    let after = query_memory_lists();
+    let freed = before.standby_mib.saturating_sub(after.standby_mib);
+    Ok(StandbyPurgeResult {
+        before_standby_mib: before.standby_mib,
+        after_standby_mib: after.standby_mib,
+        freed_mib: freed,
+        before_free_mib: before.free_plus_zero_mib(),
+        after_free_mib: after.free_plus_zero_mib(),
+    })
+}
+
+/// Sets native Windows NT Process Page Priority (`MEMORY_PRIORITY_*` 1..=5) via `NtSetInformationProcess`.
+/// Refuses System/Idle PIDs (`<= 4`).
+pub fn set_process_page_priority(pid: u32, prio: PagePriority) -> bool {
+    let h = crate::gpu_prio::audited_open_process(
+        PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+        pid,
+        None,
+    );
+    if h == 0 {
+        return false;
+    }
+    unsafe {
+        let info = MemoryPriorityInformation {
+            memory_priority: prio as u32,
+        };
+        let st = NtSetInformationProcess(
+            h,
+            PROCESS_PAGE_PRIORITY_CLASS,
+            (&raw const info).cast(),
+            size_of::<MemoryPriorityInformation>() as u32,
+        );
+        let _ = CloseHandle(h);
+        st >= 0
+    }
+}
+
+// ---------------- Zero-Subprocess Native HKLM/HKCU Registry Readers ----------------
+
+const ERROR_ACCESS_DENIED: u32 = 5;
+
+fn reg_key_open_rc(root: isize, subkey: &str) -> u32 {
+    let wsub = to_wide_nul(subkey);
+    let mut hkey: isize = 0;
+    let rc = unsafe { RegOpenKeyExW(root, wsub.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut hkey) };
+    if rc == 0 && hkey != 0 {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    rc
+}
+
+/// Detects a Windows Scheduled Task cleanly under both Admin and Medium-IL callers (0 subprocesses).
+/// Under non-elevated tokens, `TaskCache\Tree\<name>` returns `ERROR_ACCESS_DENIED (5)` when the
+/// key exists and `ERROR_FILE_NOT_FOUND (2)` when absent; cross-checking `%SystemRoot%\System32\Tasks\<name>`
+/// prevents false positives if a machine locks down the parent `TaskCache\Tree` ACL.
+fn scheduled_task_exists(task_name: &str) -> bool {
+    let subkey = format!(
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\{task_name}"
+    );
+    let rc = reg_key_open_rc(HKEY_LOCAL_MACHINE, &subkey);
+    if rc == 0 {
+        return true;
+    }
+    if rc == ERROR_ACCESS_DENIED {
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let task_file = std::path::Path::new(&sysroot)
+            .join(r"System32\Tasks")
+            .join(task_name);
+        return task_file.is_file();
+    }
+    false
+}
+
+fn reg_read_dword(root: isize, subkey: &str, name: &str) -> Option<u32> {
+    let wsub = to_wide_nul(subkey);
+    let wval = to_wide_nul(name);
+    let mut hkey: isize = 0;
+    let rc = unsafe { RegOpenKeyExW(root, wsub.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut hkey) };
+    if rc != 0 || hkey == 0 {
+        return None;
+    }
+    let mut ty = 0u32;
+    let mut val = 0u32;
+    let mut cb = size_of::<u32>() as u32;
+    let q = unsafe {
+        RegQueryValueExW(
+            hkey,
+            wval.as_ptr(),
+            null_mut(),
+            &mut ty,
+            (&raw mut val).cast(),
+            &mut cb,
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if q == 0 && ty == REG_DWORD && cb == 4 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn reg_read_string(root: isize, subkey: &str, name: &str) -> Option<String> {
+    let wsub = to_wide_nul(subkey);
+    let wval = to_wide_nul(name);
+    let mut hkey: isize = 0;
+    let rc = unsafe { RegOpenKeyExW(root, wsub.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut hkey) };
+    if rc != 0 || hkey == 0 {
+        return None;
+    }
+    let mut ty = 0u32;
+    let mut cb = 0u32;
+    let q0 = unsafe {
+        RegQueryValueExW(hkey, wval.as_ptr(), null_mut(), &mut ty, null_mut(), &mut cb)
+    };
+    if q0 != 0 || (ty != REG_SZ && ty != REG_EXPAND_SZ) || cb == 0 || cb > 65536 {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        return None;
+    }
+    let mut buf = vec![0u16; (cb as usize).div_ceil(2)];
+    let mut cb2 = (buf.len() * 2) as u32;
+    let q1 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            wval.as_ptr(),
+            null_mut(),
+            &mut ty,
+            buf.as_mut_ptr().cast(),
+            &mut cb2,
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if q1 != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+#[derive(Debug, Clone)]
+pub struct BasisCheck {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub layer: &'static str,
+    pub applied: bool,
+    pub current: String,
+    pub target: &'static str,
+    pub impact: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub struct NtBasisAudit {
+    pub checks: Vec<BasisCheck>,
+    pub applied_count: usize,
+    pub total_count: usize,
+    pub timer: TimerResolution,
+    pub memory: MemoryListSnapshot,
+    pub elevated: bool,
+}
+
+/// Returns `true` when Stage B (`rustyfiles-shellguard` / `rustyfiles`) is configured in `HKCU\Winlogon\Shell`.
+pub fn is_stage_b_shell_configured() -> bool {
+    reg_read_string(
+        HKEY_CURRENT_USER,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+        "Shell",
+    )
+    .as_deref()
+    .is_some_and(|s| {
+        let low = s.to_ascii_lowercase();
+        low.contains("rustyfiles-shellguard") || low.contains("rustyfiles.exe")
+    })
+}
+
+/// Returns `true` when `WpnService` and `WpnUserService` are NOT disabled (`Start != 4`).
+pub fn wpn_services_enabled() -> bool {
+    let wpn = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\WpnService",
+        "Start",
+    );
+    let wpn_user = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\WpnUserService",
+        "Start",
+    );
+    wpn != Some(4) && wpn_user != Some(4)
+}
+
+fn extract_cmdline_exe(cmd: &str) -> Option<&str> {
+    let t = cmd.trim_start();
+    if let Some(rest) = t.strip_prefix('"') {
+        rest.split('"').next().filter(|s| !s.is_empty())
+    } else {
+        t.split_whitespace().next().filter(|s| !s.is_empty())
+    }
+}
+
+/// Audits all 9 Windows NT OS-Basis invariants purely via Win32/NT APIs (0 subprocesses).
+/// Every check reflects verified safety & real kernel/binary state (zero registry theater).
+pub fn audit_nt_basis() -> NtBasisAudit {
+    let timer = query_timer_resolution().unwrap_or_default();
+    let memory = query_memory_lists();
+    let elevated = is_process_elevated();
+
+    // 1. Safe Emergency Task Manager: `HKLM\...\IFEO\taskmgr.exe\Debugger` MUST NOT hijack native TaskMgr
+    // so Ctrl+Alt+Del / Ctrl+Shift+Esc / Safe Mode always have a guaranteed recovery path.
+    let tm_dbg = reg_read_string(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe",
+        "Debugger",
+    )
+    .filter(|s| !s.trim().is_empty());
+    let tm_safe_ok = tm_dbg.is_none();
+
+    // 2. Fast Notepad replacement (`rustwin-pad.exe` present + verified IFEO or HKCU .txt handler)
+    let pad_exe = crate::paths::sibling_exe("rustwin-pad.exe");
+    let np_dbg = reg_read_string(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe",
+        "Debugger",
+    );
+    let np_filter = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe",
+        "UseFilter",
+    )
+    .unwrap_or(0);
+    let np_ifeo_ok = np_filter == 0
+        && np_dbg.as_deref().is_some_and(|s| {
+            let low = s.to_ascii_lowercase();
+            let exe_exists = extract_cmdline_exe(s).is_some_and(|exe| Path::new(exe).is_file());
+            exe_exists && (low.contains("rustwind.exe") || low.contains("rustwin.exe")) && low.contains("--ifeo")
+        });
+    let txt_hkcu = reg_read_string(
+        HKEY_CURRENT_USER,
+        r"Software\Classes\RustWinPad.txt\shell\open\command",
+        "",
+    )
+    .is_some_and(|s| s.to_ascii_lowercase().contains("rustwin-pad.exe"));
+    let np_ok = pad_exe.is_file() && (np_ifeo_ok || txt_hkcu);
+
+    // 3. GlobalTimerResolutionRequests = 1 (Windows 11 24H2 system-wide 0.5ms timer)
+    let gtr = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\kernel",
+        "GlobalTimerResolutionRequests",
+    );
+    let gtr_ok = gtr == Some(1);
+
+    // 4. MMCSS Scheduler (MS-documented min 10% background reserve; 0 is clamped by mmcss.sys)
+    let mm_resp = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile",
+        "SystemResponsiveness",
+    );
+    let games_prio = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games",
+        "Priority",
+    );
+    let mm_ok = mm_resp.is_some_and(|v| v <= 10) && games_prio.unwrap_or(0) >= 6;
+
+    // 5. Safe NT Kernel TCP/IP Parameters (TcpTimedWaitDelay <= 30 & no legacy MaxUserPort=65534
+    //    shifting dynamic ports down into :8777)
+    let twd = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters",
+        "TcpTimedWaitDelay",
+    );
+    let mup = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters",
+        "MaxUserPort",
+    );
+    let tcp_ok = twd.is_some_and(|v| v <= 30) && mup.is_none();
+
+    // 6. Windows Push Notification Services Alive (WpnService & WpnUserService != Disabled)
+    let wpn_svc = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\WpnService",
+        "Start",
+    );
+    let wpn_usr = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\WpnUserService",
+        "Start",
+    );
+    let wpn_ok = wpn_svc != Some(4) && wpn_usr != Some(4);
+
+    // 7. NVMe HMB / Timeout Guard (honest registry state; monitor System Event 129!)
+    let hmb_stor = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\StorPort",
+        "HmbAllocationPolicy",
+    );
+    let io_to = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\stornvme\Parameters",
+        "IoTimeoutValue",
+    );
+    let nvme_ok = matches!(hmb_stor, Some(0 | 2)) && io_to.unwrap_or(10) >= 30;
+
+    // 8. Elevated AtLogOn Core Supervisor Scheduled Task + binary present on disk
+    let rustwind_exe = crate::paths::sibling_exe("rustwind.exe");
+    let task_ok =
+        scheduled_task_exists("RustWin OS Core Supervisor") && rustwind_exe.is_file();
+
+    // 9. Stage B Primary Winlogon Shell (0 explorer.exe at boot) + guard binary verified on disk
+    //    Checks the actual executable path referenced by HKCU\...\Winlogon\Shell (supports decoupled
+    //    hardened installs where RustWin lives in Program Files and RustyFiles lives in its own folder).
+    let shell_val = reg_read_string(
+        HKEY_CURRENT_USER,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+        "Shell",
+    );
+    let shell_ok = shell_val.as_deref().is_some_and(|s| {
+        s.to_ascii_lowercase().contains("rustyfiles-shellguard")
+            && extract_cmdline_exe(s).is_some_and(|exe| Path::new(exe).is_file())
+    });
+
+    let checks = vec![
+        BasisCheck {
+            id: "safe_emergency_taskmgr",
+            title: "Аварийный TaskMgr (без IFEO-блокировки)",
+            layer: "Recovery / IFEO",
+            applied: tm_safe_ok,
+            current: tm_dbg
+                .map(|d| format!("ОПАСНО: IFEO перехват ({d})"))
+                .unwrap_or_else(|| "Нативный TaskMgr свободен (RustWin на Ctrl+Alt+End)".into()),
+            target: "Нативный Ctrl+Alt+Del + RustWin Ctrl+Alt+End",
+            impact: "Сохраняет независимый аварийный TaskMgr с «Run new task» в Safe Mode и при сбое shell",
+        },
+        BasisCheck {
+            id: "notepad_fast_handler",
+            title: "Быстрый блокнот RustWin Pad (0 VRAM)",
+            layer: "Loader / Assoc",
+            applied: np_ok,
+            current: if !pad_exe.is_file() {
+                "rustwin-pad.exe отсутствует".into()
+            } else if np_ifeo_ok {
+                np_dbg.unwrap_or_else(|| "IFEO rustwind --ifeo notepad".into())
+            } else if txt_hkcu {
+                "HKCU .txt/.log → rustwin-pad.exe (безопасный режим)".into()
+            } else if np_filter == 1 {
+                "Windows Store UWP Alias (UseFilter=1)".into()
+            } else {
+                "Stock Windows notepad.exe".into()
+            },
+            target: "rustwin-pad.exe (~50 мс, 0 VRAM)",
+            impact: "Мгновенное открытие текстовых файлов без тяжёлого UWP Notepad",
+        },
+        BasisCheck {
+            id: "global_timer_res",
+            title: "Глобальный таймер ядра NT 0.5 мс",
+            layer: "NT Kernel",
+            applied: gtr_ok,
+            current: format!(
+                "GlobalTimerResolutionRequests={} | live {:.3} мс",
+                gtr.map_or_else(|| "unset".into(), |v| v.to_string()),
+                timer.current_ms()
+            ),
+            target: "1 (Global 0.500 ms tick)",
+            impact: "Снимает лимит Win11 24H2 на точность таймера (полный эффект после ребута)",
+        },
+        BasisCheck {
+            id: "mmcss_responsiveness",
+            title: "Планировщик MMCSS (мин. резерв 10%)",
+            layer: "NT Scheduler",
+            applied: mm_ok,
+            current: format!(
+                "SystemResponsiveness={} · Games.Prio={}",
+                mm_resp.map_or_else(|| "20%".into(), |v| format!("{v}%")),
+                games_prio.map_or_else(|| "2".into(), |v| v.to_string())
+            ),
+            target: "<=10% reserve · Games.Prio=6",
+            impact: "Снижает фоновый резерв MMCSS с 20% до документированного минимума 10%",
+        },
+        BasisCheck {
+            id: "tcp_stack_basis",
+            title: "Сетевой стек TCP/IP (TimedWait=30s, чистый диапазон портов)",
+            layer: "NT tcpip.sys",
+            applied: tcp_ok,
+            current: format!(
+                "TimedWait={}s · MaxUserPort={}",
+                twd.map_or_else(|| "120".into(), |v| v.to_string()),
+                mup.map_or_else(|| "RFC6056 stock".into(), |v| format!("{v} (legacy override!)"))
+            ),
+            target: "TimedWait=30s · RFC6056 dynamic ports (49152+)",
+            impact: "Ускоряет освобождение TIME_WAIT сокетов без сдвига динамических портов на :8777",
+        },
+        BasisCheck {
+            id: "wpn_notifications_alive",
+            title: "Службы уведомлений Windows (WpnService)",
+            layer: "Notifications",
+            applied: wpn_ok,
+            current: format!(
+                "WpnService={} · WpnUserService={}",
+                wpn_svc.map_or_else(|| "?".into(), |v| v.to_string()),
+                wpn_usr.map_or_else(|| "?".into(), |v| v.to_string())
+            ),
+            target: "Start != 4 (активны после ребута)",
+            impact: "Гарантирует доставку toast-уведомлений Telegram/Discord/Brave после перезагрузки",
+        },
+        BasisCheck {
+            id: "nvme_timeout_guard",
+            title: "NVMe HMB & IoTimeout (мониторинг Event 129)",
+            layer: "NVMe / I/O",
+            applied: nvme_ok,
+            current: format!(
+                "HmbPolicy={} · IoTimeout={}s",
+                hmb_stor.map_or_else(|| "stock".into(), |v| v.to_string()),
+                io_to.unwrap_or(10)
+            ),
+            target: "HmbPolicy=0|2 · IoTimeout>=30s",
+            impact: "Увеличивает таймаут stornvme для QLC GC-пауз (проверять Event 129 в журнале System)",
+        },
+        BasisCheck {
+            id: "elevated_boot_supervisor",
+            title: "Elevated Core Supervisor при входе",
+            layer: "Boot / Init",
+            applied: task_ok,
+            current: if task_ok {
+                "Task Scheduler (AtLogOn · Highest · exe verified)".into()
+            } else {
+                "Задача отсутствует или rustwind.exe не найден".into()
+            },
+            target: "RustWin OS Core Supervisor (Admin AtLogOn)",
+            impact: "Запуск rustwind с правами для 0.5 мс таймера, FG-планировщика и защищённой IPC-шины",
+        },
+        BasisCheck {
+            id: "primary_shell_stage_b",
+            title: "Первичная оболочка Stage B (0 Explorer)",
+            layer: "Winlogon",
+            applied: shell_ok,
+            current: if shell_ok {
+                "rustyfiles-shellguard.exe (Stage B · exe verified)".into()
+            } else {
+                "explorer.exe (stock) или guard отсутствует".into()
+            },
+            target: "rustyfiles-shellguard.exe",
+            impact: "Вход напрямую в RustWin OS без запуска explorer.exe",
+        },
+    ];
+
+    let applied_count = checks.iter().filter(|c| c.applied).count();
+    let total_count = checks.len();
+    NtBasisAudit {
+        checks,
+        applied_count,
+        total_count,
+        timer,
+        memory,
+        elevated,
+    }
+}
+
+impl NtBasisAudit {
+    pub fn to_json(&self) -> String {
+        let mut items = Vec::with_capacity(self.checks.len());
+        for c in &self.checks {
+            items.push(format!(
+                "{{\"id\":\"{}\",\"title\":\"{}\",\"layer\":\"{}\",\"applied\":{},\"current\":\"{}\",\"target\":\"{}\",\"impact\":\"{}\"}}",
+                json_escape(c.id),
+                json_escape(c.title),
+                json_escape(c.layer),
+                c.applied,
+                json_escape(&c.current),
+                json_escape(c.target),
+                json_escape(c.impact),
+            ));
+        }
+        format!(
+            "{{\"applied\":{},\"total\":{},\"elevated\":{},\"timer\":{{\"min_ms\":{:.3},\"max_ms\":{:.3},\"current_ms\":{:.3}}},\"memory\":{{\"total_phys_mib\":{},\"avail_phys_mib\":{},\"load_pct\":{},\"lists_available\":{},\"zero_mib\":{},\"free_mib\":{},\"standby_mib\":{},\"modified_mib\":{}}},\"checks\":[{}]}}",
+            self.applied_count,
+            self.total_count,
+            self.elevated,
+            self.timer.min_ms(),
+            self.timer.max_ms(),
+            self.timer.current_ms(),
+            self.memory.total_phys_mib,
+            self.memory.avail_phys_mib,
+            self.memory.memory_load_pct,
+            self.memory.lists_available,
+            self.memory.zero_mib,
+            self.memory.free_mib,
+            self.memory.standby_mib,
+            self.memory.modified_mib,
+            items.join(","),
+        )
+    }
+}
+
+/// Escapes a single argument according to Windows `CommandLineToArgvW` quoting rules.
+pub fn quote_win32_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Strips the leading target executable path prepended by Windows NT IFEO (`Debugger`).
+pub fn strip_ifeo_target_exe(target: &str, args: &[String]) -> Vec<String> {
+    let expected_exe = format!("{}.exe", target.trim().to_ascii_lowercase());
+    let mut iter = args.iter();
+    if let Some(first) = iter.next() {
+        let base = first
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(first)
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        if base == expected_exe || base == target.trim().to_ascii_lowercase() {
+            return iter.cloned().collect();
+        }
+        let mut out = Vec::with_capacity(args.len());
+        out.push(first.clone());
+        out.extend(iter.cloned());
+        out
+    } else {
+        Vec::new()
+    }
+}
+
+/// Returns `true` if Windows Notepad command-line arguments request printing (`/p` or `/pt`).
+pub fn notepad_args_request_print(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        let low = a.trim().to_ascii_lowercase();
+        matches!(low.as_str(), "/p" | "/pt" | "-p" | "-pt")
+    })
+}
+
+/// Filters Windows Notepad command-line flags (`/A`, `/W`, `/P`, `/PT`) while preserving file paths,
+/// including legacy unquoted paths with spaces (`HKCR\txtfile\shell\open\command = NOTEPAD.EXE %1`).
+pub fn extract_notepad_file_arg(args: &[String]) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for arg in args {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "/a" | "/w" | "/p" | "/pt" | "-a" | "-w" | "-p" | "-pt"
+        ) {
+            continue;
+        }
+        parts.push(trimmed);
+    }
+    if parts.is_empty() {
+        None
+    } else if parts.len() == 1 {
+        Some(parts[0].to_string())
+    } else {
+        // Rejoin unquoted space-split path tokens (`D:\My`, `Docs\notes.txt` -> `D:\My Docs\notes.txt`)
+        let joined = parts.join(" ");
+        if Path::new(&joined).exists() || !Path::new(parts[0]).exists() {
+            Some(joined)
+        } else {
+            Some(parts[0].to_string())
+        }
+    }
+}
+
+/// Returns `true` if the target PID is running with an elevated (Administrator) token.
+pub fn is_pid_elevated(pid: u32) -> bool {
+    let hproc = crate::gpu_prio::audited_open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid, None);
+    if hproc == 0 {
+        return false;
+    }
+    unsafe {
+        let mut tok: isize = 0;
+        let ok = OpenProcessToken(hproc, TOKEN_QUERY, &mut tok) != 0;
+        let _ = CloseHandle(hproc);
+        if !ok || tok == 0 {
+            return false;
+        }
+        let elev = token_is_elevated(tok);
+        let _ = CloseHandle(tok);
+        elev
+    }
+}
+
+unsafe fn token_is_elevated(tok: isize) -> bool {
+    unsafe {
+        let mut elev = TokenElevation { token_is_elevated: 0 };
+        let mut ret = 0u32;
+        GetTokenInformation(
+            tok,
+            TOKEN_ELEVATION_CLASS,
+            (&raw mut elev).cast(),
+            size_of::<TokenElevation>() as u32,
+            &mut ret,
+        ) != 0
+            && elev.token_is_elevated != 0
+    }
+}
+
+fn current_session_id() -> Option<u32> {
+    let mut sid = 0u32;
+    let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) };
+    (ok != 0).then_some(sid)
+}
+
+fn query_pid_full_path(pid: u32) -> Option<String> {
+    let h = crate::gpu_prio::audited_open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid, None);
+    if h == 0 {
+        return None;
+    }
+    unsafe {
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        let _ = CloseHandle(h);
+        if ok != 0 && len > 0 {
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn duplicate_medium_primary_from_pid(pid: u32, expected_session: Option<u32>) -> Option<isize> {
+    if pid <= 4 {
+        return None;
+    }
+    if let Some(want_sess) = expected_session {
+        let mut proc_sess = 0u32;
+        if unsafe { ProcessIdToSessionId(pid, &mut proc_sess) } == 0 || proc_sess != want_sess {
+            return None;
+        }
+    }
+    let hproc = crate::gpu_prio::audited_open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid, None);
+    unsafe {
+        if hproc == 0 {
+            return None;
+        }
+        let mut tok: isize = 0;
+        let opened = OpenProcessToken(hproc, TOKEN_DUPLICATE | TOKEN_QUERY, &mut tok) != 0;
+        let _ = CloseHandle(hproc);
+        if !opened || tok == 0 {
+            return None;
+        }
+        let elev = token_is_elevated(tok);
+        if elev {
+            let _ = CloseHandle(tok);
+            return None;
+        }
+        let mut primary: isize = 0;
+        let dup = DuplicateTokenEx(
+            tok,
+            MAXIMUM_ALLOWED,
+            null(),
+            SECURITY_IMPERSONATION,
+            TOKEN_PRIMARY,
+            &mut primary,
+        );
+        let _ = CloseHandle(tok);
+        if dup != 0 && primary != 0 {
+            Some(primary)
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn try_spawn_with_primary_token(
+    primary: isize,
+    exe: &Path,
+    args: &[&str],
+    hide_window: bool,
+    inherit_cwd: bool,
+    wait_exit: bool,
+) -> bool {
+    let mut cmdline = quote_win32_arg(&exe.to_string_lossy());
+    for a in args {
+        cmdline.push(' ');
+        cmdline.push_str(&quote_win32_arg(a));
+    }
+    let mut cmd_w = to_wide_nul(&cmdline);
+    let dir_w = if inherit_cwd {
+        None
+    } else {
+        exe.parent().map(|d| to_wide_nul(&d.to_string_lossy()))
+    };
+    let dir_ptr = dir_w.as_ref().map_or(null(), |v| v.as_ptr());
+    let mut si: StartupInfoW = unsafe { zeroed() };
+    si.cb = size_of::<StartupInfoW>() as u32;
+    let mut pi: ProcessInformation = unsafe { zeroed() };
+    let flags = if hide_window { CREATE_NO_WINDOW } else { 0 };
+    let ok = unsafe {
+        CreateProcessWithTokenW(
+            primary,
+            LOGON_WITH_PROFILE,
+            null(),
+            cmd_w.as_mut_ptr(),
+            flags,
+            null(),
+            dir_ptr,
+            &si,
+            &mut pi,
+        ) != 0
+    };
+    if ok && wait_exit && pi.h_process != 0 {
+        unsafe {
+            let _ = WaitForSingleObject(pi.h_process, INFINITE);
+        }
+    }
+    unsafe {
+        if pi.h_process != 0 {
+            let _ = CloseHandle(pi.h_process);
+        }
+        if pi.h_thread != 0 {
+            let _ = CloseHandle(pi.h_thread);
+        }
+    }
+    ok
+}
+
+/// Spawns a child GUI/HUD/browser process guaranteed NOT to escalate to Administrator when the
+/// caller (`rustwind` or `--ifeo`) is elevated. Fail-closed on elevated callers (never falls back
+/// to `Command::spawn` with inherited High-IL token!).
+pub fn spawn_medium_integrity(exe: &Path, args: &[&str], hide_window: bool) -> bool {
+    spawn_medium_integrity_opts(exe, args, hide_window, false, false)
+}
+
+/// Full-featured Medium-IL launcher supporting caller CWD preservation and synchronous wait
+/// (required for `--ifeo notepad` relative paths and `git commit` / `Start-Process -Wait`).
+pub fn spawn_medium_integrity_opts(
+    exe: &Path,
+    args: &[&str],
+    hide_window: bool,
+    inherit_cwd: bool,
+    wait_exit: bool,
+) -> bool {
+    if !exe.is_file() {
+        return false;
+    }
+    if is_process_elevated() {
+        unsafe {
+            let mut self_tok: isize = 0;
+            if OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+                &mut self_tok,
+            ) == 0
+                || self_tok == 0
+            {
+                return false;
+            }
+
+            // Tier 1: UAC split-token `TokenLinkedToken`. Note: if `CreateProcessWithTokenW` fails
+            // (e.g. `ERROR_BAD_IMPERSONATION_LEVEL 1346` on non-SYSTEM callers), we cleanly continue
+            // to Tier 2 & Tier 3 instead of short-circuiting!
+            let mut linked: isize = 0;
+            let mut ret = 0u32;
+            if GetTokenInformation(
+                self_tok,
+                TOKEN_LINKED_TOKEN_CLASS,
+                (&raw mut linked).cast(),
+                size_of::<isize>() as u32,
+                &mut ret,
+            ) != 0
+                && linked != 0
+            {
+                let mut primary: isize = 0;
+                let dup = DuplicateTokenEx(
+                    linked,
+                    MAXIMUM_ALLOWED,
+                    null(),
+                    SECURITY_IMPERSONATION,
+                    TOKEN_PRIMARY,
+                    &mut primary,
+                );
+                let _ = CloseHandle(linked);
+                if dup != 0 && primary != 0 {
+                    let spawned = !token_is_elevated(primary)
+                        && try_spawn_with_primary_token(
+                            primary,
+                            exe,
+                            args,
+                            hide_window,
+                            inherit_cwd,
+                            wait_exit,
+                        );
+                    let _ = CloseHandle(primary);
+                    if spawned {
+                        let _ = CloseHandle(self_tok);
+                        return true;
+                    }
+                }
+            }
+
+            // Tier 2: Verified same-session desktop shell window or trusted install-dir `rustyfiles.exe`
+            let my_sess = current_session_id();
+            let shell_hwnd = GetShellWindow();
+            if shell_hwnd != 0 {
+                let mut shell_pid = 0u32;
+                let _ = GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+                if let Some(p) = duplicate_medium_primary_from_pid(shell_pid, my_sess) {
+                    let spawned = try_spawn_with_primary_token(
+                        p,
+                        exe,
+                        args,
+                        hide_window,
+                        inherit_cwd,
+                        wait_exit,
+                    );
+                    let _ = CloseHandle(p);
+                    if spawned {
+                        let _ = CloseHandle(self_tok);
+                        return true;
+                    }
+                }
+            }
+            let trusted_rf = crate::paths::sibling_exe("rustyfiles.exe")
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            for (pid, _, name) in crate::telemetry::list_processes_with_parent() {
+                if crate::exe_basename_lower(&name) == "rustyfiles.exe"
+                    && query_pid_full_path(pid)
+                        .is_some_and(|p| p.to_ascii_lowercase() == trusted_rf)
+                    && let Some(p) = duplicate_medium_primary_from_pid(pid, my_sess)
+                {
+                    let spawned = try_spawn_with_primary_token(
+                        p,
+                        exe,
+                        args,
+                        hide_window,
+                        inherit_cwd,
+                        wait_exit,
+                    );
+                    let _ = CloseHandle(p);
+                    if spawned {
+                        let _ = CloseHandle(self_tok);
+                        return true;
+                    }
+                }
+            }
+
+            // Tier 3: Universal kernel self-downgrade (`CreateRestrictedToken(LUA_TOKEN)` + Medium IL `S-1-16-8192`)
+            let mut restricted: isize = 0;
+            if CreateRestrictedToken(
+                self_tok,
+                LUA_TOKEN,
+                0,
+                null(),
+                0,
+                null(),
+                0,
+                null(),
+                &mut restricted,
+            ) != 0
+                && restricted != 0
+            {
+                let mut primary: isize = 0;
+                let dup = DuplicateTokenEx(
+                    restricted,
+                    MAXIMUM_ALLOWED,
+                    null(),
+                    SECURITY_IMPERSONATION,
+                    TOKEN_PRIMARY,
+                    &mut primary,
+                );
+                let _ = CloseHandle(restricted);
+                if dup != 0 && primary != 0 {
+                    let med_w = to_wide_nul("S-1-16-8192");
+                    let mut med_sid: *mut c_void = null_mut();
+                    let mut lowered_ok = false;
+                    if ConvertStringSidToSidW(med_w.as_ptr(), &mut med_sid) != 0 && !med_sid.is_null() {
+                        let sid_len = GetLengthSid(med_sid) as usize;
+                        if (8..=256).contains(&sid_len) {
+                            let hdr_len = size_of::<TokenMandatoryLabel>();
+                            let total = hdr_len + sid_len;
+                            let mut buf = vec![0u64; total.div_ceil(8)];
+                            let base_ptr = buf.as_mut_ptr().cast::<u8>();
+                            let sid_dst = base_ptr.add(hdr_len);
+                            std::ptr::copy_nonoverlapping(med_sid.cast::<u8>(), sid_dst, sid_len);
+                            let tml = TokenMandatoryLabel {
+                                label: SidAndAttributes {
+                                    sid: sid_dst.cast::<c_void>(),
+                                    attributes: SE_GROUP_INTEGRITY,
+                                },
+                            };
+                            std::ptr::write(base_ptr.cast::<TokenMandatoryLabel>(), tml);
+                            lowered_ok = SetTokenInformation(
+                                primary,
+                                TOKEN_INTEGRITY_LEVEL_CLASS,
+                                base_ptr.cast::<c_void>(),
+                                total as u32,
+                            ) != 0;
+                        }
+                        let _ = LocalFree(med_sid);
+                    }
+                    let spawned = lowered_ok
+                        && try_spawn_with_primary_token(
+                            primary,
+                            exe,
+                            args,
+                            hide_window,
+                            inherit_cwd,
+                            wait_exit,
+                        );
+                    let _ = CloseHandle(primary);
+                    let _ = CloseHandle(self_tok);
+                    return spawned;
+                }
+            }
+            let _ = CloseHandle(self_tok);
+        }
+        // FAIL-CLOSED (P0-2): never fall back to `Command::spawn` while elevated!
+        return false;
+    }
+
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if !inherit_cwd && let Some(parent) = exe.parent() {
+        cmd.current_dir(parent);
+    }
+    if hide_window {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match cmd.spawn() {
+        Ok(mut child) => {
+            if wait_exit {
+                let _ = child.wait();
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Pure geometry predicate determining whether a maximized (`IsZoomed`) framed window is stuck
+/// outside the current WorkArea (e.g. Qt5/AyuGram caching a legacy `top=56` bar and overflowing
+/// behind the bottom taskbar) while NEVER interrupting true edge-to-edge fullscreen apps/videos
+/// or character-cell-snapped terminal windows.
+pub fn maximized_window_needs_workarea_refit(ext: WinRect, mon: WinRect, work: WinRect) -> bool {
+    // True edge-to-edge fullscreen (e.g. Brave F11 video or game covering exact monitor bounds):
+    // NEVER touch it!
+    let covers_exact_monitor = (ext.left - mon.left).abs() <= 2
+        && (ext.top - mon.top).abs() <= 2
+        && (ext.right - mon.right).abs() <= 2
+        && (ext.bottom - mon.bottom).abs() <= 2;
+    if covers_exact_monitor {
+        return false;
+    }
+    ext.top > work.top + 4 || ext.bottom > work.bottom + 6
+}
+
+fn window_class_name(hwnd: isize) -> String {
+    unsafe {
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+        if n > 0 {
+            String::from_utf16_lossy(&cls[..n as usize])
+        } else {
+            String::new()
+        }
+    }
+}
+
+fn is_shell_or_overlay_class_name(cname: &str) -> bool {
+    matches!(
+        cname,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Zed::Window"
+    ) || cname.starts_with("RustWin")
+        || cname.starts_with("rustyfiles.")
+}
+
+/// Notifies visible top-level non-shell apps of current `SPI_SETWORKAREA` (hang-safe `120 ms`)
+/// so Qt5/Telegram/Electron windows flush stale cached `QScreen::availableGeometry` even when unmaximized.
+pub fn notify_top_level_workarea_refresh() {
+    unsafe extern "system" fn cb(hwnd: isize, _lp: isize) -> i32 {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let cname = window_class_name(hwnd);
+            if is_shell_or_overlay_class_name(&cname) {
+                return 1;
+            }
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW) != 0 {
+                return 1;
+            }
+            let mut res = 0usize;
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                WM_SETTINGCHANGE,
+                SPI_SETWORKAREA,
+                0,
+                SMTO_ABORTIFHUNG,
+                120,
+                &mut res,
+            );
+        }
+        1
+    }
+    unsafe {
+        let _ = EnumWindows(cb, 0);
+    }
+}
+
+/// Per-HWND attempt tracker: `(work_rect, attempts_for_this_work_rect, last_attempt)`.
+pub type RefitAttemptMap = HashMap<isize, (WinRect, u8, Instant)>;
+
+/// Continuously repairs maximized framed windows whose DWM extended bounds violate `rcWork`
+/// (e.g. legacy top gap `y=56` or bottom overflow behind the taskbar), capped at max 2 attempts
+/// per `(hwnd, work_rect)` so no window can ever flicker, with zero swapchain resets on GPU apps.
+pub fn enforce_maximized_workarea_bounds(attempts: &mut RefitAttemptMap) -> usize {
+    struct Ctx<'a> {
+        attempts: &'a mut RefitAttemptMap,
+        now: Instant,
+        fixed: usize,
+    }
+    unsafe extern "system" fn cb(hwnd: isize, lp: isize) -> i32 {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 || IsZoomed(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return 1;
+            }
+            let mut cloaked: u32 = 0;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            ) == 0
+                && cloaked != 0
+            {
+                return 1;
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            if (ex_style & WS_EX_TOOLWINDOW) != 0 || (style & (WS_CAPTION | WS_THICKFRAME)) == 0 {
+                return 1;
+            }
+            let cname = window_class_name(hwnd);
+            if is_shell_or_overlay_class_name(&cname) {
+                return 1;
+            }
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if hmon == 0 {
+                return 1;
+            }
+            let mut mi: MonitorInfoWin = zeroed();
+            mi.cb_size = size_of::<MonitorInfoWin>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) == 0 {
+                return 1;
+            }
+            let mut ext: WinRect = zeroed();
+            let got = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut ext).cast(),
+                size_of::<WinRect>() as u32,
+            ) == 0
+                || GetWindowRect(hwnd, &mut ext) != 0;
+            if !got || !maximized_window_needs_workarea_refit(ext, mi.rc_monitor, mi.rc_work) {
+                return 1;
+            }
+            let ctx = &mut *(lp as *mut Ctx<'_>);
+            let prev_count = match ctx.attempts.get(&hwnd).copied() {
+                Some((prev_work, count, last_t)) if prev_work == mi.rc_work => {
+                    if count >= 2 || ctx.now.duration_since(last_t) < Duration::from_secs(15) {
+                        return 1;
+                    }
+                    count
+                }
+                _ => 0,
+            };
+            ctx.attempts.insert(hwnd, (mi.rc_work, prev_count + 1, ctx.now));
+
+            let mut res = 0usize;
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                WM_SETTINGCHANGE,
+                SPI_SETWORKAREA,
+                0,
+                SMTO_ABORTIFHUNG,
+                150,
+                &mut res,
+            );
+            // Qt5 custom-titlebar apps (e.g. Telegram/AyuGram) only flush cached QScreen::availableGeometry
+            // on WM_DISPLAYCHANGE when stuck with a stale top inset; NEVER send to GPU/DXGI/Chromium apps.
+            if cname.starts_with("Qt5") && ext.top > mi.rc_work.top + 4 {
+                let mon_w = (mi.rc_monitor.right - mi.rc_monitor.left).max(1) as u32;
+                let mon_h = (mi.rc_monitor.bottom - mi.rc_monitor.top).max(1) as u32;
+                let disp_lp = (((mon_h & 0xFFFF) << 16) | (mon_w & 0xFFFF)) as isize;
+                let _ = SendMessageTimeoutW(
+                    hwnd,
+                    WM_DISPLAYCHANGE,
+                    32,
+                    disp_lp,
+                    SMTO_ABORTIFHUNG,
+                    150,
+                    &mut res,
+                );
+            }
+            let restored = SendMessageTimeoutW(
+                hwnd,
+                WM_SYSCOMMAND,
+                SC_RESTORE,
+                0,
+                SMTO_ABORTIFHUNG,
+                250,
+                &mut res,
+            );
+            if restored != 0 {
+                let _ = SendMessageTimeoutW(
+                    hwnd,
+                    WM_SYSCOMMAND,
+                    SC_MAXIMIZE,
+                    0,
+                    SMTO_ABORTIFHUNG,
+                    250,
+                    &mut res,
+                );
+                ctx.fixed += 1;
+            }
+        }
+        1
+    }
+
+    let now = Instant::now();
+    // Prune ONLY closed/destroyed HWNDs so live windows keep their permanent 2-attempt cap
+    // instead of getting re-resized every 5 minutes.
+    if attempts.len() > 64 {
+        attempts.retain(|&h, _| unsafe { IsWindow(h) != 0 });
+    }
+    let mut ctx = Ctx {
+        attempts,
+        now,
+        fixed: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(cb, (&raw mut ctx) as isize);
+    }
+    ctx.fixed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win64_nt_basis_structs_match_exact_sdk_abi() {
+        assert_eq!(size_of::<MemoryStatusEx>(), 64);
+        assert_eq!(size_of::<SystemMemoryListInformation>(), 176);
+        assert_eq!(size_of::<MemoryPriorityInformation>(), 4);
+        assert_eq!(size_of::<TokenElevation>(), 4);
+        assert_eq!(size_of::<MonitorInfoWin>(), 40);
+        assert_eq!(size_of::<TokenMandatoryLabel>(), 16);
+        assert_eq!(size_of::<StartupInfoW>(), 104);
+        assert_eq!(size_of::<ProcessInformation>(), 24);
+    }
+
+    #[test]
+    fn quote_win32_arg_handles_spaces_quotes_and_trailing_backslashes() {
+        assert_eq!(quote_win32_arg("plain.txt"), "plain.txt");
+        assert_eq!(quote_win32_arg(r"D:\my docs\a b.txt"), r#""D:\my docs\a b.txt""#);
+        assert_eq!(quote_win32_arg(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quote_win32_arg(r"C:\Program Files\"), r#""C:\Program Files\\""#);
+    }
+
+    #[test]
+    fn workarea_refit_predicate_fixes_ayugram_bug_and_preserves_fullscreen_and_terminals() {
+        let mon = WinRect { left: 0, top: 0, right: 3840, bottom: 2160 };
+        let work = WinRect { left: 0, top: 0, right: 3840, bottom: 2077 };
+        // Clean maximized Brave/Antigravity -> untouched
+        assert!(!maximized_window_needs_workarea_refit(work, mon, work));
+        // True fullscreen Brave F11 video -> NEVER touched!
+        assert!(!maximized_window_needs_workarea_refit(mon, mon, work));
+        // Character-cell-snapped terminal slightly shorter than work.bottom -> NEVER flickered!
+        let term = WinRect { left: 0, top: 0, right: 3840, bottom: 2050 };
+        assert!(!maximized_window_needs_workarea_refit(term, mon, work));
+        // AyuGram broken maximized (56px top gap + 143px below taskbar) -> MUST refit!
+        let ayu_broken = WinRect { left: 0, top: 56, right: 3844, bottom: 2220 };
+        assert!(maximized_window_needs_workarea_refit(ayu_broken, mon, work));
+        // Maximized window overflowing bottom behind taskbar without fullscreen -> MUST refit!
+        let overflow = WinRect { left: 0, top: 0, right: 3840, bottom: 2130 };
+        assert!(maximized_window_needs_workarea_refit(overflow, mon, work));
+    }
+
+    #[test]
+    fn live_nt_timer_memory_page_priority_and_audit_work() {
+        let tr = query_timer_resolution().expect("NtQueryTimerResolution must succeed on Windows");
+        assert!(tr.max_100ns > 0 && tr.max_100ns <= tr.min_100ns);
+        assert!(tr.current_100ns >= tr.max_100ns && tr.current_100ns <= tr.min_100ns);
+
+        let mem = query_memory_lists();
+        assert!(mem.total_phys_mib >= 1024);
+
+        assert!(!set_process_page_priority(0, PagePriority::VeryLow));
+        assert!(!set_process_page_priority(4, PagePriority::VeryLow));
+        assert!(set_process_page_priority(std::process::id(), PagePriority::Normal));
+
+        let audit = audit_nt_basis();
+        assert_eq!(audit.total_count, 9);
+        assert!(audit.to_json().contains("\"safe_emergency_taskmgr\""));
+        assert!(audit.to_json().contains("\"wpn_notifications_alive\""));
+        assert!(!scheduled_task_exists("__RustWin_NonExistent_Task_Test_XYZ__"));
+        assert_eq!(
+            extract_notepad_file_arg(&["D:\\My".into(), "Docs\\a.txt".into()]).as_deref(),
+            Some("D:\\My Docs\\a.txt")
+        );
+        assert!(notepad_args_request_print(&["/p".into(), "doc.txt".into()]));
+        assert!(!notepad_args_request_print(&["doc.txt".into()]));
+        assert_eq!(
+            extract_cmdline_exe(r#""C:\Program Files\RustWin\rustwind.exe" --ifeo notepad"#),
+            Some(r"C:\Program Files\RustWin\rustwind.exe")
+        );
+        assert_eq!(
+            extract_cmdline_exe(r"C:\Tools\shell\shellguard.exe --state-dir x"),
+            Some(r"C:\Tools\shell\shellguard.exe")
+        );
+    }
+}

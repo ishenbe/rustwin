@@ -1,0 +1,25 @@
+# RustWin Signature Theme: Carbon + Neon
+# Deep matte forged carbon surfaces paired with electric cyan neon accents.
+
+[dark]
+window_bg        = "#0a0c10"
+titlebar_bg      = "#080a0e"
+sidebar_bg       = "#0d1016"
+content_bg       = "#0b0e14"
+card_bg          = "#121620"
+bar_bg           = "#0e121a"
+tile_bg          = "#141925"
+tile_hover       = "#1b2233"
+border           = "#222b3d"
+divider          = "#1a2130"
+text             = "#eef4ff"
+text_secondary   = "#9aa8bf"
+text_tertiary    = "#61708a"
+accent           = "#00f0ff"
+accent_text      = "#05070a"
+hover            = "#172030"
+pressed          = "#1e2a40"
+selection        = "#00f0ff24"
+selection_border = "#00f0ffbb"
+tab_active       = "#141b29"
+danger           = "#ff3366"

@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a bug, crash, hotkey conflict, or GPU/VRAM issue in RustWin
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Concise description of the issue and expected behavior.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Hardware & Windows 11 Build
+      placeholder: "Win11 24H2 (26100), RTX 4070 / RX 7800 XT / Laptop Optimus, 150% DPI"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `rustwin doctor` & `rustwin doctor --audit`
+      description: Paste output from a terminal (contains zero secrets or personal tokens).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Install RustWin-Setup-v0.8.0-alpha.1-win64.exe (user scope)
+        2. Run ...
+        3. Observe ...

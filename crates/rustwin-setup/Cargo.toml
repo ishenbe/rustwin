@@ -1,0 +1,10 @@
+[package]
+name = "rustwin-setup"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Zero-VRAM Win32 GUI Installer & 0-Diff Uninstaller for RustWin OS (Stage A Core)"
+
+[dependencies]
+rustwin-vram = { path = "../rustwin-vram" }

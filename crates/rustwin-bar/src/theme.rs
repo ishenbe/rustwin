@@ -1,0 +1,332 @@
+//! Multi-Theme Visual Palette & Private Win32 Font Loader for `rustwin-bar`.
+//!
+//! Synchronizes all 4 Nano Banana 3-derived RustWin OS themes (`solar-forge`, `nebula-glass`,
+//! `orbital-cockpit`, `luminous-studio`) and 4 OFL Cyrillic+Latin font packs (`unbounded`,
+//! `exo2`, `manrope`, `geologica`) directly with `dashboard.html` via `display-comfort.toml`.
+
+use std::ffi::{OsStr, c_void};
+use std::os::windows::ffi::OsStrExt;
+use std::ptr::null_mut;
+
+const FR_PRIVATE: u32 = 0x10;
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn AddFontResourceExW(name: *const u16, fl: u32, res: *mut c_void) -> i32;
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiTheme {
+    SolarForge,
+    NebulaGlass,
+    OrbitalCockpit,
+    LuminousStudio,
+    DaylightStudio,
+}
+
+impl UiTheme {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "nebula-glass" => Self::NebulaGlass,
+            "orbital-cockpit" => Self::OrbitalCockpit,
+            "luminous-studio" => Self::LuminousStudio,
+            "daylight-studio" | "daylight" | "light" => Self::DaylightStudio,
+            _ => Self::SolarForge,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SolarForge => "solar-forge",
+            Self::NebulaGlass => "nebula-glass",
+            Self::OrbitalCockpit => "orbital-cockpit",
+            Self::LuminousStudio => "luminous-studio",
+            Self::DaylightStudio => "daylight-studio",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SolarForge => "Forge",
+            Self::NebulaGlass => "Nebula",
+            Self::OrbitalCockpit => "Orbital",
+            Self::LuminousStudio => "Studio",
+            Self::DaylightStudio => "Daylight",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::SolarForge => "SOLAR FORGE",
+            Self::NebulaGlass => "NEBULA GLASS",
+            Self::OrbitalCockpit => "ORBITAL COCKPIT",
+            Self::LuminousStudio => "LUMINOUS STUDIO",
+            Self::DaylightStudio => "DAYLIGHT STUDIO",
+        }
+    }
+
+    pub fn palette(self) -> ThemePalette {
+        match self {
+            Self::SolarForge => ThemePalette {
+                bg: rgb(10, 13, 18),           // #0A0D12 Deep Obsidian Slate
+                surface: rgb(19, 24, 32),      // #131820 Sculpted Card
+                hover: rgb(28, 35, 47),        // #1C232F Elevated Hover
+                track: rgb(14, 18, 25),        // #0E1219 Recessed Well
+                border: rgb(40, 50, 66),       // #283242 Crisp Hairline
+                specular: rgb(62, 77, 102),    // #3E4D66 Top-Edge Rim
+                text: rgb(244, 247, 250),      // #F4F7FA Crisp White
+                muted: rgb(155, 168, 188),     // #9BA8BC Secondary Slate
+                accent: rgb(245, 166, 35),     // #F5A623 Molten Solar Amber
+                accent_ink: rgb(11, 14, 20),   // Dark high-contrast ink on CTA
+                secondary: rgb(44, 230, 245),  // #2CE6F5 Electric Cyan
+                warm: rgb(255, 140, 66),       // #FF8C42 Warm Night Orange
+                green: rgb(56, 224, 140),      // #38E08C Healthy Emerald
+                coral: rgb(244, 93, 76),       // #F45D4C Alert Coral
+                violet: rgb(167, 139, 250),    // #A78BFA AI Violet
+                tile_accent: rgb(56, 39, 14),
+                tile_sec: rgb(14, 48, 58),
+                tile_warm: rgb(62, 34, 16),
+                tile_ai: rgb(39, 28, 66),
+                fill_sec: rgb(20, 78, 92),     // AAA >9:1 with val_sec
+                fill_accent: rgb(88, 60, 16),  // AAA >9:1 with val_accent
+                fill_warm: rgb(94, 46, 18),    // AAA >9:1 with val_warm
+                val_sec: rgb(216, 252, 255),
+                val_accent: rgb(255, 245, 222),
+                val_warm: rgb(255, 230, 198),
+            },
+            Self::NebulaGlass => ThemePalette {
+                bg: rgb(9, 11, 26),            // #090B1A Midnight Indigo
+                surface: rgb(19, 23, 43),      // #13172B Frosted Glass Panel
+                hover: rgb(29, 35, 66),        // #1D2342 Hover Prism
+                track: rgb(13, 16, 34),        // #0D1022 Deep Well
+                border: rgb(46, 55, 96),       // #2E3760 Prismatic Hairline
+                specular: rgb(84, 98, 158),    // #54629E Glass Top Rim
+                text: rgb(243, 245, 255),      // #F3F5FF Starlight White
+                muted: rgb(158, 168, 202),     // #9EA8CA Indigo Muted
+                accent: rgb(167, 123, 255),    // #A77BFF Aurora Violet
+                accent_ink: rgb(12, 9, 26),    // Dark ink on Violet CTA
+                secondary: rgb(56, 232, 255),  // #38E8FF Prism Cyan
+                warm: rgb(255, 155, 106),      // #FF9B6A Sunset Warm
+                green: rgb(59, 227, 138),      // #3BE38A Aurora Green
+                coral: rgb(255, 107, 122),     // #FF6B7A Nebula Rose
+                violet: rgb(192, 132, 252),    // #C084FC Violet Glow
+                tile_accent: rgb(46, 30, 82),
+                tile_sec: rgb(16, 48, 72),
+                tile_warm: rgb(66, 34, 34),
+                tile_ai: rgb(48, 30, 86),
+                fill_sec: rgb(20, 76, 104),
+                fill_accent: rgb(62, 42, 108),
+                fill_warm: rgb(94, 46, 42),
+                val_sec: rgb(222, 252, 255),
+                val_accent: rgb(242, 234, 255),
+                val_warm: rgb(255, 232, 220),
+            },
+            Self::OrbitalCockpit => ThemePalette {
+                bg: rgb(11, 16, 24),           // #0B1018 Aerospace Slate
+                surface: rgb(18, 26, 38),      // #121A26 Cockpit Module
+                hover: rgb(26, 38, 56),        // #1A2638 Hover Panel
+                track: rgb(13, 20, 30),        // #0D141E Gauge Well
+                border: rgb(39, 57, 82),       // #273952 Precision Hairline
+                specular: rgb(64, 94, 132),    // #405E84 Instrument Edge
+                text: rgb(239, 246, 255),      // #EFF6FF Crisp White
+                muted: rgb(148, 168, 194),     // #94A8C2 Instrument Muted
+                accent: rgb(56, 189, 248),     // #38BDF8 Aerospace Cyan
+                accent_ink: rgb(7, 19, 30),    // Dark ink on Cyan CTA
+                secondary: rgb(245, 183, 49),  // #F5B731 Telemetry Gold
+                warm: rgb(251, 146, 60),       // #FB923C Amber Night
+                green: rgb(45, 212, 143),      // #2DD48F Nominal Green
+                coral: rgb(248, 113, 113),     // #F87171 Warning Red
+                violet: rgb(168, 130, 255),    // #A882FF AI Link
+                tile_accent: rgb(16, 48, 72),
+                tile_sec: rgb(58, 44, 14),
+                tile_warm: rgb(64, 36, 16),
+                tile_ai: rgb(38, 28, 70),
+                fill_sec: rgb(86, 64, 18),
+                fill_accent: rgb(20, 74, 102),
+                fill_warm: rgb(92, 48, 18),
+                val_sec: rgb(255, 244, 218),
+                val_accent: rgb(220, 248, 255),
+                val_warm: rgb(255, 232, 202),
+            },
+            Self::LuminousStudio => ThemePalette {
+                bg: rgb(6, 7, 10),             // #06070A OLED Pitch Velvet
+                surface: rgb(18, 20, 27),      // #12141B Velvet Elevated Card
+                hover: rgb(27, 31, 42),        // #1B1F2A Soft Lift Hover
+                track: rgb(12, 14, 19),        // #0C0E13 Capsule Well
+                border: rgb(41, 47, 63),       // #292F3F Subtle Velvet Rim
+                specular: rgb(68, 76, 98),     // #444C62 Soft Specular Top
+                text: rgb(248, 250, 252),      // #F8FAFC Studio White
+                muted: rgb(156, 163, 184),     // #9CA3B8 Neutral Cool Grey
+                accent: rgb(255, 138, 76),     // #FF8A4C Solar Coral-Amber
+                accent_ink: rgb(18, 10, 6),    // Dark ink on Coral CTA
+                secondary: rgb(54, 229, 220),  // #36E5DC Biolum Teal
+                warm: rgb(245, 166, 35),       // #F5A623 Warm Studio Gold
+                green: rgb(74, 222, 128),      // #4ADE80 Mint Status
+                coral: rgb(251, 90, 101),      // #FB5A65 Danger Crimson
+                violet: rgb(176, 136, 255),    // #B088FF Neural Violet
+                tile_accent: rgb(64, 34, 18),
+                tile_sec: rgb(14, 52, 52),
+                tile_warm: rgb(58, 40, 14),
+                tile_ai: rgb(40, 28, 64),
+                fill_sec: rgb(18, 78, 78),
+                fill_accent: rgb(92, 52, 20),
+                fill_warm: rgb(88, 58, 18),
+                val_sec: rgb(220, 255, 252),
+                val_accent: rgb(255, 236, 224),
+                val_warm: rgb(255, 244, 218),
+            },
+            Self::DaylightStudio => ThemePalette {
+                bg: rgb(243, 245, 249),
+                surface: rgb(255, 255, 255),
+                hover: rgb(235, 240, 247),
+                track: rgb(226, 232, 240),
+                border: rgb(203, 213, 225),
+                specular: rgb(255, 255, 255),
+                text: rgb(17, 24, 39),
+                muted: rgb(71, 85, 105),
+                accent: rgb(180, 83, 9),       // #B45309 WCAG 5.02:1 on white
+                accent_ink: rgb(255, 255, 255),
+                secondary: rgb(3, 105, 161),   // #0369A1 WCAG 5.9:1
+                warm: rgb(194, 65, 12),        // #C2410C WCAG 5.2:1
+                green: rgb(21, 128, 61),       // #15803D WCAG 5.1:1
+                coral: rgb(185, 28, 28),       // #B91C1C WCAG 6.4:1
+                violet: rgb(109, 40, 217),     // #6D28D9 WCAG 6.7:1
+                tile_accent: rgb(254, 243, 199),
+                tile_sec: rgb(224, 242, 254),
+                tile_warm: rgb(255, 237, 213),
+                tile_ai: rgb(237, 233, 254),
+                fill_sec: rgb(186, 230, 253),
+                fill_accent: rgb(253, 230, 138),
+                fill_warm: rgb(254, 215, 170),
+                val_sec: rgb(7, 89, 133),
+                val_accent: rgb(120, 53, 15),
+                val_warm: rgb(154, 52, 18),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    pub bg: u32,
+    pub surface: u32,
+    pub hover: u32,
+    pub track: u32,
+    pub border: u32,
+    pub specular: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub accent_ink: u32,
+    pub secondary: u32,
+    pub warm: u32,
+    pub green: u32,
+    pub coral: u32,
+    pub violet: u32,
+    pub tile_accent: u32,
+    pub tile_sec: u32,
+    pub tile_warm: u32,
+    pub tile_ai: u32,
+    pub fill_sec: u32,
+    pub fill_accent: u32,
+    pub fill_warm: u32,
+    pub val_sec: u32,
+    pub val_accent: u32,
+    pub val_warm: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoadedFonts {
+    pub onest: bool,
+    pub unbounded: bool,
+    pub exo2: bool,
+    pub jetbrains_mono: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FontFaces {
+    pub display: &'static str,
+    pub ui: &'static str,
+    pub mono: &'static str,
+}
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn try_load_ttf(filename: &str) -> bool {
+    for dir in rustwin_vram::paths::theme_font_dirs() {
+        let p = dir.join(filename);
+        if p.is_file() {
+            let w = to_wide_nul(&p.to_string_lossy());
+            let added = unsafe { AddFontResourceExW(w.as_ptr(), FR_PRIVATE, null_mut()) };
+            if added > 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Registers bundled OFL Cyrillic+Latin `.ttf` fonts privately for this process (0 registry pollution).
+pub fn register_private_fonts() -> LoadedFonts {
+    LoadedFonts {
+        onest: try_load_ttf("Onest-SemiBold.ttf"),
+        unbounded: try_load_ttf("Unbounded-Bold.ttf"),
+        exo2: try_load_ttf("Exo2-SemiBold.ttf"),
+        jetbrains_mono: try_load_ttf("JetBrainsMono-Medium.ttf"),
+    }
+}
+
+pub fn resolve_fonts(pack: &str, loaded: LoadedFonts) -> FontFaces {
+    let fallback_ui = "Segoe UI Variable Text";
+    let fallback_mono = "Cascadia Mono";
+    match pack.trim().to_ascii_lowercase().as_str() {
+        "exo2" => FontFaces {
+            display: if loaded.exo2 { "Exo 2" } else { fallback_ui },
+            ui: if loaded.onest { "Onest" } else { fallback_ui },
+            mono: if loaded.jetbrains_mono { "JetBrains Mono" } else { fallback_mono },
+        },
+        "manrope" => FontFaces {
+            display: if loaded.onest { "Onest" } else { fallback_ui },
+            ui: if loaded.onest { "Onest" } else { fallback_ui },
+            mono: if loaded.jetbrains_mono { "JetBrains Mono" } else { fallback_mono },
+        },
+        "geologica" => FontFaces {
+            display: fallback_ui,
+            ui: fallback_ui,
+            mono: fallback_mono,
+        },
+        _ => FontFaces {
+            display: if loaded.unbounded { "Unbounded" } else { fallback_ui },
+            ui: if loaded.onest { "Onest" } else { fallback_ui },
+            mono: if loaded.jetbrains_mono { "JetBrains Mono" } else { fallback_mono },
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_enum_roundtrips_and_distinct_palettes() {
+        for t in [
+            UiTheme::SolarForge,
+            UiTheme::NebulaGlass,
+            UiTheme::OrbitalCockpit,
+            UiTheme::LuminousStudio,
+            UiTheme::DaylightStudio,
+        ] {
+            assert_eq!(UiTheme::parse(t.as_str()), t);
+            let p = t.palette();
+            assert_ne!(p.bg, p.surface);
+            assert_ne!(p.accent, p.bg);
+        }
+        assert_eq!(UiTheme::parse("unknown"), UiTheme::SolarForge);
+    }
+}

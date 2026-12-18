@@ -1,0 +1,6 @@
+[target.x86_64-pc-windows-msvc]
+# Reproducible PE builds (Gate G2): deterministic linker timestamps/GUIDs and no local PDB paths.
+rustflags = [
+    "-C", "link-arg=/Brepro",
+    "-C", "link-arg=/PDBALTPATH:%_PDB%",
+]

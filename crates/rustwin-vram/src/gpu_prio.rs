@@ -1,0 +1,421 @@
+//! WDDM GPU Scheduling Priority (`D3DKMTSetProcessSchedulingPriorityClass`),
+//! Win32 CPU EcoQoS (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`), and RAM Working-Set Trim
+//! (`K32EmptyWorkingSet`) with strict RAII handle guards.
+//!
+//! Empirically verified on Windows 11 24H2 (build 26100) without admin elevation:
+//! `D3DKMTSetProcessSchedulingPriorityClass` returns `STATUS_SUCCESS (0x0)` for IDLE(0),
+//! BELOW_NORMAL(1), NORMAL(2), ABOVE_NORMAL(3), and HIGH(4) both self and cross-process.
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static OPEN_SET_INFO_TOTAL: AtomicU64 = AtomicU64::new(0);
+static OPEN_QUERY_ONLY_TOTAL: AtomicU64 = AtomicU64::new(0);
+static OPEN_TERMINATE_TOTAL: AtomicU64 = AtomicU64::new(0);
+static GPU_PRIO_WRITES: AtomicU64 = AtomicU64::new(0);
+static ECO_QOS_WRITES: AtomicU64 = AtomicU64::new(0);
+static WORKING_SET_TRIMS: AtomicU64 = AtomicU64::new(0);
+static BLOCKED_SYSTEM_PIDS: AtomicU64 = AtomicU64::new(0);
+static ANTICHEAT_PAUSES: AtomicU64 = AtomicU64::new(0);
+static ANTICHEAT_HANDLES_OPENED: AtomicU64 = AtomicU64::new(0);
+static ANTICHEAT_HANDLES_BLOCKED: AtomicU64 = AtomicU64::new(0);
+
+/// Canonical user-mode anti-cheat process list shared across `rustwind` and the Handle Ledger.
+/// Note: kernel drivers (e.g. `bedaisy.sys`, `vgk.sys`) never appear as user-mode processes;
+/// their user-mode services (`beservice.exe`, `beservice_x64.exe`, `vgc.exe`, etc.) are listed here.
+pub fn is_anticheat_exe_name(base_lower: &str) -> bool {
+    matches!(
+        base_lower,
+        "vgc.exe"
+            | "vgtray.exe"
+            | "easyanticheat.exe"
+            | "easyanticheat_eos.exe"
+            | "beservice.exe"
+            | "beservice_x64.exe"
+            | "faceitservice.exe"
+            | "riotclientservices.exe"
+            | "eaanticheat.gameservice.exe"
+            | "eaanticheat.gameservicelauncher.exe"
+            | "gamemon.des"
+            | "sguard64.exe"
+            | "xxd-0.xem"
+    )
+}
+
+/// Verifiable session audit snapshot of EVERY `OpenProcess` & priority write issued by `rustwind`
+/// and `rustwin-vram`. Exposed over local IPC (`audit.handles`) and `rustwin doctor --audit`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HandleLedgerSnapshot {
+    pub open_set_info: u64,
+    pub open_query_only: u64,
+    pub open_terminate: u64,
+    pub gpu_prio_writes: u64,
+    pub eco_qos_writes: u64,
+    pub working_set_trims: u64,
+    pub blocked_system_pids: u64,
+    pub anticheat_pauses: u64,
+    pub anticheat_handles_opened: u64,
+    pub anticheat_handles_blocked: u64,
+}
+
+pub fn handle_ledger_snapshot() -> HandleLedgerSnapshot {
+    HandleLedgerSnapshot {
+        open_set_info: OPEN_SET_INFO_TOTAL.load(Ordering::Relaxed),
+        open_query_only: OPEN_QUERY_ONLY_TOTAL.load(Ordering::Relaxed),
+        open_terminate: OPEN_TERMINATE_TOTAL.load(Ordering::Relaxed),
+        gpu_prio_writes: GPU_PRIO_WRITES.load(Ordering::Relaxed),
+        eco_qos_writes: ECO_QOS_WRITES.load(Ordering::Relaxed),
+        working_set_trims: WORKING_SET_TRIMS.load(Ordering::Relaxed),
+        blocked_system_pids: BLOCKED_SYSTEM_PIDS.load(Ordering::Relaxed),
+        anticheat_pauses: ANTICHEAT_PAUSES.load(Ordering::Relaxed),
+        anticheat_handles_opened: ANTICHEAT_HANDLES_OPENED.load(Ordering::Relaxed),
+        anticheat_handles_blocked: ANTICHEAT_HANDLES_BLOCKED.load(Ordering::Relaxed),
+    }
+}
+
+pub fn record_anticheat_pause() {
+    ANTICHEAT_PAUSES.fetch_add(1, Ordering::Relaxed);
+}
+
+const INVALID_HANDLE_VALUE: isize = -1;
+const PROCESS_TERMINATE: u32 = 0x0001;
+const PROCESS_SET_INFORMATION: u32 = 0x0200;
+const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+const PROCESS_SET_QUOTA: u32 = 0x0100;
+
+const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+const PROCESS_POWER_THROTTLING_INFO_CLASS: u32 = 4;
+const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+/// WDDM `D3DKMT_SCHEDULINGPRIORITYCLASS` values (Linux DRM scheduler priority equivalent).
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuSchedulingPriority {
+    Idle = 0,
+    BelowNormal = 1,
+    Normal = 2,
+    AboveNormal = 3,
+    High = 4,
+    Realtime = 5,
+}
+
+impl GpuSchedulingPriority {
+    pub fn from_raw(v: i32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Idle),
+            1 => Some(Self::BelowNormal),
+            2 => Some(Self::Normal),
+            3 => Some(Self::AboveNormal),
+            4 => Some(Self::High),
+            5 => Some(Self::Realtime),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "IDLE",
+            Self::BelowNormal => "BELOW_NORMAL",
+            Self::Normal => "NORMAL",
+            Self::AboveNormal => "ABOVE_NORMAL",
+            Self::High => "HIGH",
+            Self::Realtime => "REALTIME",
+        }
+    }
+}
+
+#[repr(C)]
+struct ProcessPowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
+    fn CloseHandle(hObject: isize) -> i32;
+    fn SetPriorityClass(hProcess: isize, dwPriorityClass: u32) -> i32;
+    fn SetProcessInformation(
+        hProcess: isize,
+        processInformationClass: u32,
+        processInformation: *const c_void,
+        processInformationSize: u32,
+    ) -> i32;
+    fn K32EmptyWorkingSet(hProcess: isize) -> i32;
+    fn GetProcessTimes(
+        hProcess: isize,
+        lpCreationTime: *mut FileTime,
+        lpExitTime: *mut FileTime,
+        lpKernelTime: *mut FileTime,
+        lpUserTime: *mut FileTime,
+    ) -> i32;
+    fn QueryFullProcessImageNameW(
+        hProcess: isize,
+        dwFlags: u32,
+        lpExeName: *mut u16,
+        lpdwSize: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn D3DKMTGetProcessSchedulingPriorityClass(hProcess: isize, priority: *mut i32) -> i32;
+    fn D3DKMTSetProcessSchedulingPriorityClass(hProcess: isize, priority: i32) -> i32;
+}
+
+/// Single audited `OpenProcess` gateway shared by `rustwind` and `rustwin-vram`.
+///
+/// Guarantees:
+/// 1. Refuses System/Idle PIDs (`<= 4`) and records `blocked_system_pids`.
+/// 2. Refuses any mutating handle (`SET_INFORMATION` / `SET_QUOTA` / `TERMINATE`) to known
+///    anti-cheat executables BEFORE calling `OpenProcess` (and closes immediately on PID reuse).
+/// 3. Records EVERY `OpenProcess` call into the live Handle Ledger (`open_set_info`,
+///    `open_query_only`, `open_terminate`, and real `anticheat_handles_opened`).
+pub fn audited_open_process(access: u32, pid: u32, known_exe_lower: Option<&str>) -> isize {
+    if pid <= 4 {
+        BLOCKED_SYSTEM_PIDS.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    let is_mut = (access & (PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE)) != 0;
+    if let Some(exe) = known_exe_lower
+        && is_anticheat_exe_name(exe)
+    {
+        if is_mut {
+            ANTICHEAT_HANDLES_BLOCKED.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
+        ANTICHEAT_HANDLES_OPENED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    if (access & PROCESS_TERMINATE) != 0 {
+        OPEN_TERMINATE_TOTAL.fetch_add(1, Ordering::Relaxed);
+    } else if (access & (PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA)) != 0 {
+        OPEN_SET_INFO_TOTAL.fetch_add(1, Ordering::Relaxed);
+    } else {
+        OPEN_QUERY_ONLY_TOTAL.fetch_add(1, Ordering::Relaxed);
+    }
+
+    // Security (Fable P1-2): for any mutating open where the caller did not pre-classify the exe,
+    // OR in `PROCESS_QUERY_LIMITED_INFORMATION` so we ALWAYS verify the image name on the live
+    // handle itself (closing PID-reuse races on `set_gpu_priority` / `set_process_eco_qos` / `opt_out_eco_qos`)
+    // and fail closed if the name query fails!
+    let need_runtime_verify = known_exe_lower.is_none()
+        && (is_mut || (access & (PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION)) != 0);
+    let open_access = if is_mut && known_exe_lower.is_none() {
+        access | PROCESS_QUERY_LIMITED_INFORMATION
+    } else {
+        access
+    };
+
+    // SAFETY: Standard Win32 OpenProcess; caller closes handle unconditionally (or via RAII wrapper).
+    let h = unsafe { OpenProcess(open_access, 0, pid) };
+    if h == 0 || h == INVALID_HANDLE_VALUE {
+        return 0;
+    }
+
+    if need_runtime_verify {
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        // SAFETY: `h` is a valid process handle with query access and `buf` is valid stack storage.
+        let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) } != 0 && len > 0;
+        if !ok {
+            if is_mut {
+                // Fail-closed: never return an unverified mutating handle!
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                return 0;
+            }
+            return h;
+        }
+        let full = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+        let base = full
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if is_anticheat_exe_name(&base) {
+            ANTICHEAT_HANDLES_OPENED.fetch_add(1, Ordering::Relaxed);
+            if is_mut {
+                ANTICHEAT_HANDLES_BLOCKED.fetch_add(1, Ordering::Relaxed);
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                return 0;
+            }
+        }
+    }
+    h
+}
+
+struct ProcessHandle(isize);
+impl ProcessHandle {
+    fn open(access: u32, pid: u32) -> Option<Self> {
+        let h = audited_open_process(access, pid, None);
+        if h == 0 { None } else { Some(Self(h)) }
+    }
+}
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: Valid process handle returned by OpenProcess.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Queries the WDDM GPU scheduling priority class for a PID.
+pub fn get_gpu_priority(pid: u32) -> Option<GpuSchedulingPriority> {
+    // Empirically verified on Windows 11 24H2: dxgkrnl's D3DKMTGetProcessSchedulingPriorityClass
+    // requires BOTH PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION (0x0600); 0x0400 returns 0xC0000022.
+    let h = ProcessHandle::open(PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION, pid)?;
+    let mut raw = -1i32;
+    // SAFETY: `h.0` is a valid process handle and `raw` is a valid stack output pointer.
+    let st = unsafe { D3DKMTGetProcessSchedulingPriorityClass(h.0, &mut raw) };
+    if st == 0 {
+        GpuSchedulingPriority::from_raw(raw)
+    } else {
+        None
+    }
+}
+
+/// Sets the WDDM GPU scheduling priority class for a PID (`gdi32.dll`).
+pub fn set_gpu_priority(pid: u32, prio: GpuSchedulingPriority) -> bool {
+    let Some(h) = ProcessHandle::open(PROCESS_SET_INFORMATION, pid) else {
+        return false;
+    };
+    // SAFETY: `h.0` is a valid process handle opened with PROCESS_SET_INFORMATION.
+    let ok = unsafe { D3DKMTSetProcessSchedulingPriorityClass(h.0, prio as i32) == 0 };
+    if ok {
+        GPU_PRIO_WRITES.fetch_add(1, Ordering::Relaxed);
+    }
+    ok
+}
+
+/// Returns a stable `(pid, creation_time_100ns)` identity key for a **live** process
+/// to defeat PID reuse races (returns `None` if the process has already exited even if
+/// stale handles remain open).
+pub fn process_creation_time(pid: u32) -> Option<u64> {
+    let h = ProcessHandle::open(PROCESS_QUERY_LIMITED_INFORMATION, pid)?;
+    let mut create = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    // SAFETY: `h.0` is a valid process handle and all 4 stack output pointers are valid.
+    let ok = unsafe { GetProcessTimes(h.0, &mut create, &mut exit, &mut kernel, &mut user) };
+    (ok != 0 && exit.low == 0 && exit.high == 0)
+        .then_some((u64::from(create.high) << 32) | u64::from(create.low))
+}
+
+/// Applies Windows 11 Efficiency Mode (EcoQoS) + below-normal CPU priority (`enable_eco=true`),
+/// or clears the power-throttling override back to OS default (`control_mask=0, state_mask=0`) + NORMAL priority.
+pub fn set_process_eco_qos(pid: u32, enable_eco: bool) -> bool {
+    let Some(h) = ProcessHandle::open(PROCESS_SET_INFORMATION, pid) else {
+        return false;
+    };
+    let prio = if enable_eco {
+        BELOW_NORMAL_PRIORITY_CLASS
+    } else {
+        NORMAL_PRIORITY_CLASS
+    };
+    let state = ProcessPowerThrottlingState {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: if enable_eco {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+        state_mask: if enable_eco {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+    };
+    // SAFETY: Valid handle + valid stack struct with matching `size_of`.
+    let ok = unsafe {
+        let p_ok = SetPriorityClass(h.0, prio) != 0;
+        let t_ok = SetProcessInformation(
+            h.0,
+            PROCESS_POWER_THROTTLING_INFO_CLASS,
+            (&raw const state).cast::<c_void>(),
+            size_of::<ProcessPowerThrottlingState>() as u32,
+        ) != 0;
+        p_ok || t_ok
+    };
+    if ok {
+        ECO_QOS_WRITES.fetch_add(1, Ordering::Relaxed);
+    }
+    ok
+}
+
+/// Gently trims idle CPU working set pages of a background process (`K32EmptyWorkingSet`),
+/// preserving system RAM headroom for WDDM VidMm VRAM->GTT paging without data loss.
+pub fn trim_process_working_set(pid: u32) -> bool {
+    let Some(h) = ProcessHandle::open(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, pid) else {
+        return false;
+    };
+    // SAFETY: Valid process handle with PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA.
+    let ok = unsafe { K32EmptyWorkingSet(h.0) != 0 };
+    if ok {
+        WORKING_SET_TRIMS.fetch_add(1, Ordering::Relaxed);
+    }
+    ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_gpu_priority_roundtrip_succeeds() {
+        let me = std::process::id();
+        let orig = get_gpu_priority(me).unwrap_or(GpuSchedulingPriority::Normal);
+        assert!(set_gpu_priority(me, GpuSchedulingPriority::BelowNormal));
+        assert_eq!(get_gpu_priority(me), Some(GpuSchedulingPriority::BelowNormal));
+        assert!(set_gpu_priority(me, orig));
+        assert_eq!(get_gpu_priority(me), Some(orig));
+    }
+
+    #[test]
+    fn refuses_system_pids() {
+        let before = handle_ledger_snapshot();
+        assert!(!set_gpu_priority(0, GpuSchedulingPriority::Idle));
+        assert!(!set_gpu_priority(4, GpuSchedulingPriority::Idle));
+        assert!(!set_process_eco_qos(4, true));
+        assert!(!trim_process_working_set(4));
+        let after = handle_ledger_snapshot();
+        assert!(after.blocked_system_pids >= before.blocked_system_pids + 4);
+    }
+
+    #[test]
+    fn audited_open_refuses_mutating_anticheat_and_counts_handles() {
+        assert!(is_anticheat_exe_name("vgc.exe"));
+        assert!(is_anticheat_exe_name("beservice_x64.exe"));
+        assert!(!is_anticheat_exe_name("bedaisy.exe"));
+        let before = handle_ledger_snapshot();
+        // Mutating handle to a known anti-cheat process MUST be refused before OpenProcess.
+        let h = audited_open_process(PROCESS_SET_INFORMATION, std::process::id(), Some("vgc.exe"));
+        assert_eq!(h, 0);
+        let after = handle_ledger_snapshot();
+        assert_eq!(
+            after.anticheat_handles_blocked,
+            before.anticheat_handles_blocked + 1
+        );
+        assert_eq!(after.open_set_info, before.open_set_info);
+    }
+}

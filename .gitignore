@@ -1,0 +1,22 @@
+/target
+/dist
+*.log
+*.tmp
+*.dmp
+_bench/
+
+# Local workstation notes, agent rules & personal deploy scripts (never commit)
+AGENTS.md
+HANDOFF.md
+scripts/local-*.ps1
+themes/cosmic-carbon/fonts/*.woff2
+themes/cosmic-carbon/icons/*.svg
+docs/*_AUDIT*.md
+docs/*_REPORT*.md
+docs/*_FORENSICS*.md
+docs/*_STRATEGY*.md
+docs/V1_CRITIQUE.md
+docs/VRAM_GOVERNOR.md
+docs/SECURITY_ZERO_TELEMETRY.md
+docs/OS_RESEARCH_AND_MERGE_MAP.md
+docs/benchmark-latest.json

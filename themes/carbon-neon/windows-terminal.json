@@ -1,0 +1,23 @@
+{
+  "name": "RustWin Carbon + Neon",
+  "background": "#0A0C10",
+  "foreground": "#EEF4FF",
+  "cursorColor": "#00F0FF",
+  "selectionBackground": "#163547",
+  "black": "#0D1016",
+  "red": "#FF3366",
+  "green": "#00FF9F",
+  "yellow": "#FFB800",
+  "blue": "#3B82F6",
+  "purple": "#C084FC",
+  "cyan": "#00F0FF",
+  "white": "#D6E2F5",
+  "brightBlack": "#4A5873",
+  "brightRed": "#FF5C8A",
+  "brightGreen": "#4DFFBD",
+  "brightYellow": "#FFD14D",
+  "brightBlue": "#60A5FA",
+  "brightPurple": "#D8B4FE",
+  "brightCyan": "#67F7FF",
+  "brightWhite": "#FFFFFF"
+}

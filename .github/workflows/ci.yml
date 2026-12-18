@@ -1,0 +1,241 @@
+name: RustWin CI, Security Invariants & 0-Diff Gate
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  release:
+    types: [ published ]
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-verify:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Verify Release Tag Matches Cargo.toml Version
+        if: github.event_name == 'release'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path 'Cargo.toml' -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $expectedTag = "v$version"
+          if ($env:GITHUB_REF_NAME -ne $expectedTag) {
+            throw "Release tag '$($env:GITHUB_REF_NAME)' does not match Cargo.toml version '$expectedTag'"
+          }
+
+      - name: Gate G1 — Zero External Crates, Single OpenProcess Gateway & Denylist
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # 1. Zero external crates in Cargo.lock
+          $ext = Select-String -Path 'Cargo.lock' -Pattern '^\s*source\s*='
+          if ($ext) { throw "SECURITY/LICENSE GATE FAILED: external crate found in Cargo.lock!" }
+
+          # 2. Structural invariant: exactly 1 `fn OpenProcess(` in rustwind + rustwin-vram (`gpu_prio.rs`)
+          $op = Select-String -Path 'crates/rustwind/src/*.rs','crates/rustwin-vram/src/*.rs' -Pattern 'fn OpenProcess\('
+          if ($op.Count -ne 1 -or $op[0].Filename -ne 'gpu_prio.rs') {
+            throw "HANDLE LEDGER GATE FAILED: expected 1 fn OpenProcess( in gpu_prio.rs, found $($op.Count)"
+          }
+
+          # 3. Personal paths / Defender tampering / drive-scan denylist across Core files & public docs
+          $coreFiles = Get-ChildItem -Recurse -File -Path 'crates','scripts','packaging/winget','docs' -Include *.rs,*.ps1,*.yaml,*.toml,*.md |
+            Where-Object { $_.Name -notin @('ai_bridge.rs','browser.rs','mei_bridge.rs','micro_ai.rs','semantic.rs','voice.rs') }
+          $rootDocs = Get-ChildItem -File -Path '.' -Include README.md,CONTRIBUTING.md,SECURITY.md,CHANGELOG.md,ROADMAP.md,DOCTRINE.md
+          $scanFiles = @($coreFiles) + @($rootDocs)
+          $deny = @('find_on_local_drives','Set-MpPreference','E:\\Tools\\','D:\\ishenbe-browser','D:\\RustWin','F:\\Backups','C:\\Users\\Administrator','7656119')
+          foreach ($pat in $deny) {
+            $hits = $scanFiles | Select-String -Pattern $pat -ErrorAction SilentlyContinue
+            if ($hits) {
+              $hits | ForEach-Object { Write-Error "DENYLIST HIT ($pat): $($_.Path):$($_.LineNumber)" }
+              throw "DENYLIST GATE FAILED on pattern: $pat"
+            }
+          }
+          Write-Host "Gate G1 PASSED: 0 external crates, 1 audited OpenProcess gateway, 0 denylist hits."
+
+      - name: Strict Clippy (-D warnings, clean Core + all-features)
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Workspace Unit & ABI Tests (clean Core + all-features)
+        run: |
+          cargo test --workspace --locked
+          cargo test --workspace --all-features --locked
+
+      - name: Reproducible Release Build (0 External Crates + /Brepro + Gate G2 & G6)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sysroot = (rustc --print sysroot).Trim()
+          $env:RUSTFLAGS = "-C link-arg=/Brepro -C link-arg=/PDBALTPATH:%_PDB% --remap-path-prefix=$PWD=/rustwin --remap-path-prefix=$sysroot=/rustc --remap-path-prefix=$($env:USERPROFILE)=/user"
+          cargo build --release --workspace --locked
+
+          # Gate G2: Empirical bit-for-bit reproducibility check on rustwind.exe
+          $h1 = (Get-FileHash (Join-Path $PWD 'target\release\rustwind.exe') -Algorithm SHA256).Hash
+          cargo clean --release -p rustwind
+          cargo build --release -p rustwind --locked
+          $h2 = (Get-FileHash (Join-Path $PWD 'target\release\rustwind.exe') -Algorithm SHA256).Hash
+          if ($h1 -ne $h2) { throw "GATE G2 REPRODUCIBILITY FAILED: $h1 != $h2" }
+          Write-Host "Gate G2 PASSED: rustwind.exe bit-for-bit reproducible ($h1)."
+
+          # Gate G6: Verify 0 bytes of real --features ai-ecosystem strings, builder username, or local paths across ALL 7 clean Core EXEs
+          $allCoreBins = @('rustwin.exe','rustwind.exe','rustwin-bar.exe','rustwin-hub.exe','rustwin-palette.exe','rustwin-pad.exe','rustwin-setup.exe')
+          foreach ($bin in $allCoreBins) {
+            $bytes = [System.IO.File]::ReadAllBytes((Join-Path $PWD "target\release\$bin"))
+            $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+            foreach ($forbidden in @('Win+Shift+Alt+M','rustwind-ipc-mei-lite','ai_universe_online','D:\RustWin','C:\Users\','Mei.exe')) {
+              if ($ascii.Contains($forbidden)) {
+                throw "GATE G6 FAILED: clean Core binary $bin leaked forbidden string '$forbidden'"
+              }
+            }
+          }
+          Write-Host "Gate G6 PASSED: 0 ecosystem strings & 0 local paths across all 7 clean Core release EXEs."
+
+      - name: Stage 1-File Offline Installer, Lean Stage-A ZIP & SHA256SUMS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path 'Cargo.toml' -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $zipName = "RustWin-Core-v$version-win64.zip"
+          $exeName = "RustWin-Setup-v$version-win64.exe"
+          $stage = Join-Path $PWD 'dist\stage'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'themes\cosmic-carbon\fonts') | Out-Null
+          foreach ($b in @('rustwin.exe','rustwind.exe','rustwin-bar.exe','rustwin-hub.exe','rustwin-palette.exe','rustwin-pad.exe','rustwin-setup.exe')) {
+            Copy-Item (Join-Path $PWD "target\release\$b") $stage
+          }
+          # Copy only native Win32 assets (TTF fonts + OFL notice + OS .ico) — skip web .woff2
+          Copy-Item (Join-Path $PWD 'themes\cosmic-carbon\fonts\*.ttf') (Join-Path $stage 'themes\cosmic-carbon\fonts')
+          Copy-Item (Join-Path $PWD 'themes\cosmic-carbon\fonts\OFL_NOTICE.txt') (Join-Path $stage 'themes\cosmic-carbon\fonts')
+          Copy-Item (Join-Path $PWD 'themes\cosmic-carbon\rustwin-os.ico') (Join-Path $stage 'themes\cosmic-carbon')
+          Copy-Item (Join-Path $PWD 'LICENSE') $stage
+          Copy-Item (Join-Path $PWD 'THIRD_PARTY_LICENSES.md') $stage
+
+          # 1. Pack 1-file self-extracting LZMS + SHA-256 Authenticode-safe installer
+          $setupBundle = Join-Path $PWD "dist\$exeName"
+          $pPack = Start-Process -FilePath (Join-Path $PWD 'target\release\rustwin-setup.exe') -ArgumentList '--pack-bundle',(Join-Path $PWD 'target\release'),$setupBundle -Wait -PassThru
+          if ($pPack.ExitCode -ne 0) { throw "Failed to pack 1-file installer (exit $($pPack.ExitCode))" }
+          $vi = (Get-Item $setupBundle).VersionInfo
+          if ($vi.ProductName -ne 'RustWin OS') { throw "Missing embedded PE VS_VERSION_INFO (got '$($vi.ProductName)')" }
+          $exeHash = (Get-FileHash $setupBundle -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          # 2. Pack lean portable ZIP
+          $zip = Join-Path $PWD "dist\$zipName"
+          if (Test-Path $zip) { Remove-Item -Force $zip }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          @("$exeHash  $exeName", "$hash  $zipName") | Out-File -Encoding ascii (Join-Path $PWD 'dist\SHA256SUMS.txt')
+          & (Join-Path $PWD 'target\release\rustwin.exe') update --verify $setupBundle $exeHash
+          if ($LASTEXITCODE -ne 0) { throw "rustwin update --verify failed for $exeName" }
+          & (Join-Path $PWD 'target\release\rustwin.exe') update --verify $zip $hash
+          if ($LASTEXITCODE -ne 0) { throw "rustwin update --verify failed for $zipName" }
+          Write-Host "Packaged $exeName ($([Math]::Round((Get-Item $setupBundle).Length/1MB,2)) MiB) & $zipName ($([Math]::Round((Get-Item $zip).Length/1MB,2)) MiB)"
+
+      - name: Automated 1-File Standalone 0-Diff Install -> Verify -> Uninstall E2E Gate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:RUSTYFILES_CONFIG_DIR -ErrorAction SilentlyContinue
+          $version = (Select-String -Path 'Cargo.toml' -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $setupBundle = Join-Path $PWD "dist\RustWin-Setup-v$version-win64.exe"
+
+          # GitHub windows-latest runs elevated (Administrator); match scope strictly to process elevation (LPE invariant).
+          $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $isAdmin = ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          if ($isAdmin) {
+            $scope = 'machine'
+            $targetDir = Join-Path $env:ProgramFiles 'RustWin'
+            $arp = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustWinOS'
+            $lnk = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\RustWin OS Hub.lnk'
+            $pathReg = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+          } else {
+            $scope = 'user'
+            $targetDir = Join-Path $env:LOCALAPPDATA 'RustWin'
+            $arp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustWinOS'
+            $lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\RustWin OS Hub.lnk'
+            $pathReg = 'HKCU:\Environment'
+          }
+          Write-Host "Running 1-file standalone E2E gate with scope=$scope (isAdmin=$isAdmin) -> $targetDir"
+
+          # Copy ONLY the 1-file installer into an EMPTY directory (0 sibling files, no --source!)
+          $soloDir = Join-Path $env:TEMP "rustwin-ci-solo-$PID"
+          New-Item -ItemType Directory -Force -Path $soloDir | Out-Null
+          $soloExe = Join-Path $soloDir "RustWin-Setup.exe"
+          Copy-Item $setupBundle $soloExe -Force
+
+          try {
+            # 1. Clean silent 1-file install (no ZIP extraction, no --source)
+            $pInst = Start-Process -FilePath $soloExe -ArgumentList '--install','--scope',$scope,'--quiet' -Wait -PassThru
+            if ($pInst.ExitCode -ne 0) { throw "1-file install failed with exit $($pInst.ExitCode)" }
+            if (-not (Test-Path (Join-Path $targetDir 'rustwin-hub.exe'))) { throw "Missing installed rustwin-hub.exe" }
+            if (-not (Test-Path (Join-Path $targetDir 'LICENSE'))) { throw "Missing installed LICENSE" }
+            if (-not (Test-Path (Join-Path $targetDir 'themes\cosmic-carbon\rustwin-os.ico'))) { throw "Missing installed OS icon" }
+            if (-not (Test-Path $lnk)) { throw "Missing Start Menu shortcut ($lnk)" }
+            if (-not (Test-Path $arp)) { throw "Missing ARP Uninstall registry entry" }
+            $regPath = (Get-ItemProperty $pathReg -Name Path -ErrorAction SilentlyContinue).Path
+            if (-not ($regPath -and $regPath.Contains($targetDir))) { throw "Install dir missing from $pathReg PATH" }
+
+            # Verify elevated user-scope refusal (LPE guard negative test!)
+            if ($isAdmin) {
+              $pDeny = Start-Process -FilePath $soloExe -ArgumentList '--install','--scope','user','--quiet' -Wait -PassThru
+              if ($pDeny.ExitCode -eq 0) { throw "SECURITY REGRESSION: elevated --scope user MUST fail closed!" }
+            }
+
+            # 2. Verify CLI integrity & benchmark card from installed location
+            & (Join-Path $targetDir 'rustwin.exe') update --check
+            if ($LASTEXITCODE -ne 0) { throw "rustwin update --check failed" }
+            & (Join-Path $targetDir 'rustwin.exe') bench --card (Join-Path $env:TEMP 'ci-bench.md')
+            if ($LASTEXITCODE -ne 0) { throw "rustwin bench --card failed" }
+
+            # 3. Clean silent 0-diff uninstall
+            $pUninst = Start-Process -FilePath $soloExe -ArgumentList '--uninstall','--scope',$scope,'--quiet' -Wait -PassThru
+            if ($pUninst.ExitCode -ne 0) { throw "Uninstall failed with exit $($pUninst.ExitCode)" }
+            if (Test-Path $arp) { throw "ARP key leaked after uninstall!" }
+            if (Test-Path $lnk) { throw "Start Menu shortcut leaked after uninstall!" }
+            if (Test-Path $targetDir) { throw "Install dir leaked after uninstall!" }
+            $regPathAfter = (Get-ItemProperty $pathReg -Name Path -ErrorAction SilentlyContinue).Path
+            if ($regPathAfter -and $regPathAfter.Contains($targetDir)) { throw "$pathReg PATH entry leaked after uninstall!" }
+            Write-Host "1-FILE STANDALONE 0-DIFF INSTALL/UNINSTALL GATE PASSED!"
+          } finally {
+            Remove-Item -Recurse -Force $soloDir -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustWin-Core-win64
+          path: |
+            dist/RustWin-Setup-v*-win64.exe
+            dist/RustWin-Core-v*-win64.zip
+            dist/SHA256SUMS.txt
+
+  publish-release:
+    needs: build-test-verify
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Release Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: RustWin-Core-win64
+          path: dist
+
+      - name: Attach 1-File Installer, ZIP & SHA256SUMS to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/RustWin-Setup-v*-win64.exe
+            dist/RustWin-Core-v*-win64.zip
+            dist/SHA256SUMS.txt

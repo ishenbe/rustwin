@@ -1,0 +1,814 @@
+//! Native zero-subprocess WDDM / PDH / DXGI VRAM Telemetry & Workstation GPU Lease Reader.
+//!
+//! - Uses `pdh.dll` (`\GPU Process Memory(*)\Local Usage`, `\GPU Process Memory(*)\Shared Usage`,
+//!   `\GPU Adapter Memory(*)\Dedicated Usage`) so per-PID physical resident VRAM is measured in <5ms
+//!   without spawning `nvidia-smi.exe` and without the Win11 24H2 `dwm.exe` `Dedicated Usage` bug.
+//! - Uses `dxgi.dll` (`CreateDXGIFactory1` -> `IDXGIAdapter1::GetDesc1` + `IDXGIAdapter3::QueryVideoMemoryInfo`)
+//!   to read exact adapter name, total dedicated VRAM, WDDM budget, and WARP adapter presence.
+//! - Reads optional shared GPU lease files (`<data_dir>\gpu-leases\*.json` / `RUSTWIN_GPU_LEASES_DIR`) and `.owner` locks.
+
+use std::collections::HashMap;
+use std::ffi::{OsStr, c_void};
+use std::fs;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+
+use crate::{ProcCategory, classify_process, json_escape};
+
+const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+const INVALID_HANDLE_VALUE: isize = -1;
+const PDH_FMT_LARGE: u32 = 0x0000_0400;
+const PDH_MORE_DATA: u32 = 0x8000_07D2;
+const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0;
+
+#[repr(C)]
+#[derive(Default)]
+struct SystemTimeWin {
+    w_year: u16,
+    w_month: u16,
+    w_day_of_week: u16,
+    w_day: u16,
+    w_hour: u16,
+    w_minute: u16,
+    w_second: u16,
+    w_milliseconds: u16,
+}
+
+#[repr(C)]
+struct ProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
+}
+
+#[repr(C)]
+struct PdhFmtCountervalue {
+    c_status: u32,
+    _pad: u32,
+    large_value: i64,
+}
+
+#[repr(C)]
+struct PdhFmtCountervalueItemW {
+    sz_name: *mut u16,
+    fmt_value: PdhFmtCountervalue,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const IID_IDXGIFACTORY1: Guid = Guid {
+    data1: 0x770a_ae78,
+    data2: 0xf26f,
+    data3: 0x4dba,
+    data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+};
+
+const IID_IDXGIADAPTER3: Guid = Guid {
+    data1: 0x6459_67a4,
+    data2: 0x1392,
+    data3: 0x4310,
+    data4: [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd],
+};
+
+#[repr(C)]
+struct DxgiAdapterDesc1 {
+    description: [u16; 128],
+    vendor_id: u32,
+    device_id: u32,
+    sub_sys_id: u32,
+    revision: u32,
+    dedicated_video_memory: usize,
+    dedicated_system_memory: usize,
+    shared_system_memory: usize,
+    adapter_luid_low: u32,
+    adapter_luid_high: i32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DxgiQueryVideoMemoryInfo {
+    budget: u64,
+    current_usage: u64,
+    available_for_reservation: u64,
+    current_reservation: u64,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> isize;
+    fn Process32FirstW(hSnapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(hSnapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+    fn CloseHandle(hObject: isize) -> i32;
+    fn GetLocalTime(lpSystemTime: *mut SystemTimeWin);
+}
+
+#[link(name = "pdh")]
+unsafe extern "system" {
+    fn PdhOpenQueryW(szDataSource: *const u16, dwUserData: usize, phQuery: *mut isize) -> u32;
+    fn PdhAddEnglishCounterW(
+        hQuery: isize,
+        szFullCounterPath: *const u16,
+        dwUserData: usize,
+        phCounter: *mut isize,
+    ) -> u32;
+    fn PdhCollectQueryData(hQuery: isize) -> u32;
+    fn PdhGetFormattedCounterArrayW(
+        hCounter: isize,
+        dwFormat: u32,
+        lpdwBufferSize: *mut u32,
+        lpdwItemCount: *mut u32,
+        itemBuffer: *mut c_void,
+    ) -> u32;
+    fn PdhCloseQuery(hQuery: isize) -> u32;
+}
+
+#[link(name = "dxgi")]
+unsafe extern "system" {
+    fn CreateDXGIFactory1(riid: *const Guid, ppFactory: *mut *mut c_void) -> i32;
+}
+
+struct PdhQueryGuard(isize);
+impl Drop for PdhQueryGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: Valid PDH query handle opened by PdhOpenQueryW.
+            unsafe {
+                let _ = PdhCloseQuery(self.0);
+            }
+        }
+    }
+}
+
+struct ComPtr(*mut c_void);
+impl ComPtr {
+    fn vtable(&self) -> *const *const c_void {
+        // SAFETY: Valid non-null COM object starts with a pointer to its vtable.
+        unsafe { *(self.0.cast::<*const *const c_void>()) }
+    }
+}
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Slot 2 of every IUnknown COM vtable is `Release(this) -> u32`.
+            unsafe {
+                let vt = self.vtable();
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*vt.add(2));
+                release(self.0);
+            }
+        }
+    }
+}
+
+struct SnapHandleGuard(isize);
+impl Drop for SnapHandleGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: Valid snapshot handle returned by CreateToolhelp32Snapshot.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+/// Bounds- and alignment-checked UTF-16 string reader strictly within `[buf_start, buf_end)`.
+fn utf16_ptr_in_buf(ptr: *const u16, buf_start: usize, buf_end: usize) -> String {
+    if ptr.is_null() || !ptr.is_aligned() {
+        return String::new();
+    }
+    let addr = ptr as usize;
+    if addr < buf_start || addr >= buf_end {
+        return String::new();
+    }
+    let max_units = ((buf_end - addr) / size_of::<u16>()).min(512);
+    // SAFETY: `ptr` is non-null, 2-byte aligned, and `[addr, addr + max_units * 2)` lies strictly
+    // inside the live `backing` buffer.
+    unsafe {
+        let slice = std::slice::from_raw_parts(ptr, max_units);
+        let len = slice.iter().position(|&c| c == 0).unwrap_or(max_units);
+        String::from_utf16_lossy(&slice[..len])
+    }
+}
+
+/// Hardware DXGI adapter summary (discrete GPU + WARP detection).
+#[derive(Debug, Clone)]
+pub struct AdapterSummary {
+    pub name: String,
+    pub luid_high: i32,
+    pub luid_low: u32,
+    pub dedicated_total_mib: u64,
+    pub wddm_budget_mib: u64,
+    pub available_for_reservation_mib: u64,
+    pub has_warp_adapter: bool,
+    pub hardware_adapter_count: u32,
+}
+
+impl AdapterSummary {
+    /// Returns the PDH instance LUID substring `luid_0xHHHHHHHH_0xLLLLLLLL`.
+    pub fn pdh_luid_tag(&self) -> String {
+        format!("luid_0x{:08x}_0x{:08x}", self.luid_high as u32, self.luid_low)
+    }
+}
+
+/// Queries DXGI adapters and WDDM local video memory budget (zero subprocesses).
+pub fn query_dxgi_adapter() -> Option<AdapterSummary> {
+    let mut factory_raw: *mut c_void = std::ptr::null_mut();
+    // SAFETY: Standard DXGI COM factory creation; wrapped immediately in ComPtr Drop guard.
+    let hr = unsafe { CreateDXGIFactory1(&IID_IDXGIFACTORY1, &mut factory_raw) };
+    if hr < 0 || factory_raw.is_null() {
+        return None;
+    }
+    let factory = ComPtr(factory_raw);
+    let mut primary: Option<AdapterSummary> = None;
+    let mut has_warp = false;
+    let mut hw_count = 0u32;
+
+    for idx in 0u32..16 {
+        let mut adp_raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: IDXGIFactory1::EnumAdapters1 is vtable slot 12.
+        let hr_enum = unsafe {
+            let vt = factory.vtable();
+            let enum_adapters1: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*vt.add(12));
+            enum_adapters1(factory.0, idx, &mut adp_raw)
+        };
+        if hr_enum < 0 || adp_raw.is_null() {
+            break;
+        }
+        let adp = ComPtr(adp_raw);
+        let mut desc = DxgiAdapterDesc1 {
+            description: [0u16; 128],
+            vendor_id: 0,
+            device_id: 0,
+            sub_sys_id: 0,
+            revision: 0,
+            dedicated_video_memory: 0,
+            dedicated_system_memory: 0,
+            shared_system_memory: 0,
+            adapter_luid_low: 0,
+            adapter_luid_high: 0,
+            flags: 0,
+        };
+        // SAFETY: IDXGIAdapter1::GetDesc1 is vtable slot 10.
+        let hr_desc = unsafe {
+            let vt = adp.vtable();
+            let get_desc1: unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32 =
+                std::mem::transmute(*vt.add(10));
+            get_desc1(adp.0, &mut desc)
+        };
+        if hr_desc < 0 {
+            continue;
+        }
+        let is_sw = (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+        if is_sw {
+            has_warp = true;
+            continue;
+        }
+        hw_count += 1;
+
+        let ded_mib = (desc.dedicated_video_memory as u64) / (1024 * 1024);
+        let mut vmi = DxgiQueryVideoMemoryInfo::default();
+        let mut adp3_raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: IUnknown::QueryInterface is slot 0; IDXGIAdapter3::QueryVideoMemoryInfo is slot 14.
+        unsafe {
+            let vt = adp.vtable();
+            let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*vt.add(0));
+            if qi(adp.0, &IID_IDXGIADAPTER3, &mut adp3_raw) >= 0 && !adp3_raw.is_null() {
+                let adp3 = ComPtr(adp3_raw);
+                let vt3 = adp3.vtable();
+                let qvmi: unsafe extern "system" fn(
+                    *mut c_void,
+                    u32,
+                    u32,
+                    *mut DxgiQueryVideoMemoryInfo,
+                ) -> i32 = std::mem::transmute(*vt3.add(14));
+                let _ = qvmi(adp3.0, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut vmi);
+            }
+        }
+
+        let len = desc
+            .description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.description.len());
+        let name = String::from_utf16_lossy(&desc.description[..len]);
+
+        let cand = AdapterSummary {
+            name,
+            luid_high: desc.adapter_luid_high,
+            luid_low: desc.adapter_luid_low,
+            dedicated_total_mib: ded_mib,
+            wddm_budget_mib: vmi.budget / (1024 * 1024),
+            available_for_reservation_mib: vmi.available_for_reservation / (1024 * 1024),
+            has_warp_adapter: false,
+            hardware_adapter_count: 0,
+        };
+        if primary
+            .as_ref()
+            .is_none_or(|p| cand.dedicated_total_mib > p.dedicated_total_mib)
+        {
+            primary = Some(cand);
+        }
+    }
+
+    if let Some(ref mut p) = primary {
+        p.has_warp_adapter = has_warp;
+        p.hardware_adapter_count = hw_count;
+    }
+    primary
+}
+
+/// Lists all running processes `(pid, parent_pid, exe_name)` via Toolhelp32.
+pub fn list_processes_with_parent() -> Vec<(u32, u32, String)> {
+    let mut out = Vec::new();
+    // SAFETY: Standard Toolhelp32 snapshot wrapped immediately in SnapHandleGuard.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap == 0 {
+        return out;
+    }
+    let _guard = SnapHandleGuard(snap);
+    let mut entry = ProcessEntry32W {
+        dw_size: size_of::<ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0u16; 260],
+    };
+    // SAFETY: `snap` is valid and owned by `_guard`; `entry.dw_size` is initialized.
+    unsafe {
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+                out.push((entry.th32_process_id, entry.th32_parent_process_id, name));
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parses `pid_<N>_luid_...` PDH GPU Process Memory instance names.
+pub fn parse_pdh_pid(instance_name: &str) -> Option<u32> {
+    let rest = instance_name.strip_prefix("pid_")?;
+    let digits = rest.split('_').next()?;
+    digits.parse::<u32>().ok()
+}
+
+fn read_pdh_large_array(counter: isize) -> Vec<(String, u64)> {
+    for attempt in 0..2 {
+        let mut buf_bytes = 0u32;
+        let mut item_count = 0u32;
+        // SAFETY: First call with null buffer queries exact required byte length.
+        let st = unsafe {
+            PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_LARGE,
+                &mut buf_bytes,
+                &mut item_count,
+                std::ptr::null_mut(),
+            )
+        };
+        if st != PDH_MORE_DATA || buf_bytes == 0 || buf_bytes > 16 * 1024 * 1024 {
+            return Vec::new();
+        }
+        // Add +4096 B headroom in case a GPU process appears between the two calls.
+        let padded_bytes = (buf_bytes as usize).saturating_add(4096).min(16 * 1024 * 1024);
+        let u64_len = padded_bytes.div_ceil(size_of::<u64>());
+        let mut backing = vec![0u64; u64_len];
+        let mut actual_bytes = (u64_len * size_of::<u64>()) as u32;
+        let mut actual_count = 0u32;
+        // SAFETY: `backing` is properly 8-byte aligned and sized >= `buf_bytes`.
+        let st2 = unsafe {
+            PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_LARGE,
+                &mut actual_bytes,
+                &mut actual_count,
+                backing.as_mut_ptr().cast::<c_void>(),
+            )
+        };
+        if st2 == PDH_MORE_DATA && attempt == 0 {
+            continue;
+        }
+        if st2 != 0 || actual_count == 0 {
+            return Vec::new();
+        }
+        let alloc_bytes = backing.len() * size_of::<u64>();
+        let valid_bytes = (actual_bytes as usize).min(alloc_bytes);
+        let max_items = valid_bytes / size_of::<PdhFmtCountervalueItemW>();
+        let count = (actual_count as usize).min(max_items);
+        let mut results = Vec::with_capacity(count);
+        let buf_start = backing.as_ptr() as usize;
+        let buf_end = buf_start.saturating_add(valid_bytes);
+        let items_ptr = backing.as_ptr().cast::<PdhFmtCountervalueItemW>();
+        for i in 0..count {
+            // SAFETY: `i < count <= max_items`, aligned to 8 bytes, within `backing[..valid_bytes]`.
+            let item = unsafe { &*items_ptr.add(i) };
+            if item.fmt_value.c_status == 0 && item.fmt_value.large_value >= 0 {
+                let name = utf16_ptr_in_buf(item.sz_name, buf_start, buf_end);
+                results.push((name, item.fmt_value.large_value as u64));
+            }
+        }
+        return results;
+    }
+    Vec::new()
+}
+
+/// Per-process physical resident (`local_bytes`) and evicted/shared (`shared_bytes`) VRAM.
+#[derive(Debug, Clone)]
+pub struct ProcVramEntry {
+    pub pid: u32,
+    pub name: String,
+    pub category: ProcCategory,
+    pub local_bytes: u64,
+    pub shared_bytes: u64,
+}
+
+impl ProcVramEntry {
+    pub fn local_mib(&self) -> f64 {
+        self.local_bytes as f64 / (1024.0 * 1024.0)
+    }
+    pub fn shared_mib(&self) -> f64 {
+        self.shared_bytes as f64 / (1024.0 * 1024.0)
+    }
+}
+
+/// Full point-in-time VRAM snapshot combining DXGI, PDH, and workstation GPU leases.
+#[derive(Debug, Clone)]
+pub struct VramSnapshot {
+    pub adapter: Option<AdapterSummary>,
+    pub adapter_dedicated_bytes: u64,
+    pub desktop_local_bytes: u64,
+    pub compositor_local_bytes: u64,
+    pub shell_local_bytes: u64,
+    pub compute_local_bytes: u64,
+    pub other_local_bytes: u64,
+    pub processes: Vec<ProcVramEntry>,
+    pub active_leases: Vec<String>,
+    pub gpu_owners: Vec<String>,
+}
+
+impl VramSnapshot {
+    /// Returns `true` for integrated UMA GPUs (e.g. Intel UHD/Iris/Arc iGPU or AMD Radeon 780M
+    /// with a small 128-512 MiB dedicated carve-out and primary memory in shared system RAM).
+    pub fn is_integrated_uma(&self) -> bool {
+        self.adapter.as_ref().is_some_and(|a| {
+            a.dedicated_total_mib <= 1024 && a.wddm_budget_mib > a.dedicated_total_mib.saturating_mul(2)
+        })
+    }
+    pub fn total_mib(&self) -> u64 {
+        self.adapter.as_ref().map_or(0, |a| {
+            if self.is_integrated_uma() {
+                a.wddm_budget_mib.max(a.dedicated_total_mib)
+            } else {
+                a.dedicated_total_mib
+            }
+        })
+    }
+    pub fn used_mib(&self) -> u64 {
+        if self.adapter_dedicated_bytes > 0 {
+            self.adapter_dedicated_bytes / (1024 * 1024)
+        } else {
+            let sum: u64 = self.processes.iter().map(|p| p.local_bytes).sum();
+            sum / (1024 * 1024)
+        }
+    }
+    pub fn vram_pct(&self) -> u32 {
+        let total = self.total_mib();
+        if total == 0 {
+            return 0;
+        }
+        (self.used_mib().saturating_mul(100).checked_div(total).unwrap_or(0) as u32).min(100)
+    }
+    pub fn desktop_total_mib(&self) -> f64 {
+        (self.desktop_local_bytes + self.compositor_local_bytes + self.shell_local_bytes) as f64
+            / (1024.0 * 1024.0)
+    }
+    pub fn compute_total_mib(&self) -> f64 {
+        self.compute_local_bytes as f64 / (1024.0 * 1024.0)
+    }
+    pub fn has_active_compute_or_lease(&self) -> bool {
+        !self.active_leases.is_empty()
+            || !self.gpu_owners.is_empty()
+            || self.compute_local_bytes >= 256 * 1024 * 1024
+    }
+
+    /// Formats the top `limit` VRAM consumers as a JSON array string.
+    pub fn top_procs_json(&self, limit: usize) -> String {
+        let items: Vec<String> = self
+            .processes
+            .iter()
+            .take(limit)
+            .map(|p| {
+                format!(
+                    "{{\"pid\":{},\"name\":\"{}\",\"cat\":\"{}\",\"local_mib\":{:.1},\"shared_mib\":{:.1}}}",
+                    p.pid,
+                    json_escape(&p.name),
+                    p.category.as_str(),
+                    p.local_mib(),
+                    p.shared_mib()
+                )
+            })
+            .collect();
+        format!("[{}]", items.join(","))
+    }
+}
+
+fn current_local_iso_tuple() -> (u16, u16, u16, u16, u16, u16) {
+    let mut st = SystemTimeWin::default();
+    // SAFETY: Standard Win32 GetLocalTime writing to stack-local SYSTEMTIME.
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    (st.w_year, st.w_month, st.w_day, st.w_hour, st.w_minute, st.w_second)
+}
+
+/// Parses local ISO timestamp `YYYY-MM-DDTHH:MM:SS` (as written by `gpu_mode.ps1`) into a comparable tuple.
+pub fn parse_local_iso_timestamp(s: &str) -> Option<(u16, u16, u16, u16, u16, u16)> {
+    let trimmed = s.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 19 || !bytes[..19].is_ascii() {
+        return None;
+    }
+    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b' ') || bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let y = trimmed[0..4].parse::<u16>().ok()?;
+    let mo = trimmed[5..7].parse::<u16>().ok()?;
+    let d = trimmed[8..10].parse::<u16>().ok()?;
+    let h = trimmed[11..13].parse::<u16>().ok()?;
+    let mi = trimmed[14..16].parse::<u16>().ok()?;
+    let se = trimmed[17..19].parse::<u16>().ok()?;
+    Some((y, mo, d, h, mi, se))
+}
+
+/// Reads non-expired workstation GPU leases (`gpu-quiet\leases\*.json`) and active `.owner` locks (read-only).
+pub fn read_workstation_gpu_leases() -> (Vec<String>, Vec<String>) {
+    let mut leases = Vec::new();
+    let lease_dir = crate::paths::resolve_asset_path(
+        "gpu_leases_dir",
+        "RUSTWIN_GPU_LEASES_DIR",
+        &["data\\gpu-leases"],
+        &[],
+        true,
+    );
+    if let Some(ld) = lease_dir
+        && let Ok(rd) = fs::read_dir(&ld)
+    {
+        let now_local = current_local_iso_tuple();
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                && let Ok(text) = fs::read_to_string(&p)
+            {
+                let stem = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let level = extract_json_str(&text, "level").unwrap_or_else(|| "quiet".into());
+                let expired = extract_json_str(&text, "expires")
+                    .and_then(|exp| parse_local_iso_timestamp(&exp))
+                    .is_some_and(|exp_t| exp_t < now_local);
+                if !expired && !stem.is_empty() {
+                    leases.push(format!("{stem}:{level}"));
+                }
+            }
+        }
+    }
+
+    let mut owners = Vec::new();
+    let owner_dir = crate::paths::resolve_asset_path(
+        "gpu_owners_dir",
+        "RUSTWIN_GPU_OWNERS_DIR",
+        &["data\\gpu-owners"],
+        &[],
+        true,
+    );
+    if let Some(od) = owner_dir
+        && let Ok(rd) = fs::read_dir(&od)
+    {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("owner")) {
+                let name = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if !name.is_empty() {
+                    owners.push(name);
+                }
+            }
+        }
+    }
+    (leases, owners)
+}
+
+fn extract_json_str(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = text.find(&needle)?;
+    let after = text[pos + needle.len()..].trim_start();
+    let after = after.strip_prefix(':')?.trim_start();
+    let after = after.strip_prefix('"')?;
+    let end = after.find('"')?;
+    Some(after[..end].to_string())
+}
+
+/// Collects a full zero-subprocess DXGI + PDH VRAM snapshot (typical latency 3–8 ms).
+pub fn collect_vram_snapshot() -> VramSnapshot {
+    let adapter = query_dxgi_adapter();
+    let procs_raw = list_processes_with_parent();
+    let pid_names: HashMap<u32, String> = procs_raw
+        .into_iter()
+        .map(|(pid, _, name)| (pid, name))
+        .collect();
+
+    let mut adapter_dedicated_bytes = 0u64;
+    let mut by_pid: HashMap<u32, (u64, u64)> = HashMap::new();
+
+    let mut query_handle: isize = 0;
+    // SAFETY: Standard PDH query lifecycle wrapped in PdhQueryGuard for guaranteed cleanup.
+    let open_st = unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query_handle) };
+    if open_st == 0 && query_handle != 0 {
+        let _guard = PdhQueryGuard(query_handle);
+        let mut h_adp: isize = 0;
+        let mut h_loc: isize = 0;
+        let mut h_shr: isize = 0;
+
+        let p_adp = to_wide(r"\GPU Adapter Memory(*)\Dedicated Usage");
+        let p_loc = to_wide(r"\GPU Process Memory(*)\Local Usage");
+        let p_shr = to_wide(r"\GPU Process Memory(*)\Shared Usage");
+
+        // SAFETY: Valid PDH query handle (`_guard`) and null-terminated UTF-16 counter paths.
+        let ok_adp = unsafe { PdhAddEnglishCounterW(query_handle, p_adp.as_ptr(), 0, &mut h_adp) == 0 };
+        let ok_loc = unsafe { PdhAddEnglishCounterW(query_handle, p_loc.as_ptr(), 0, &mut h_loc) == 0 };
+        let ok_shr = unsafe { PdhAddEnglishCounterW(query_handle, p_shr.as_ptr(), 0, &mut h_shr) == 0 };
+
+        // SAFETY: Collects data on valid PDH query owned by `_guard`.
+        if (ok_adp || ok_loc || ok_shr) && unsafe { PdhCollectQueryData(query_handle) } == 0 {
+            let luid_filter = adapter.as_ref().map(|a| a.pdh_luid_tag());
+            let matches_luid = |inst: &str| -> bool {
+                match luid_filter.as_deref() {
+                    Some(tag) => inst.to_ascii_lowercase().contains(tag),
+                    None => true,
+                }
+            };
+            if ok_adp {
+                for (inst, bytes) in read_pdh_large_array(h_adp) {
+                    if matches_luid(&inst) {
+                        adapter_dedicated_bytes = adapter_dedicated_bytes.saturating_add(bytes);
+                    }
+                }
+            }
+            if ok_loc {
+                for (inst, bytes) in read_pdh_large_array(h_loc) {
+                    if matches_luid(&inst)
+                        && let Some(pid) = parse_pdh_pid(&inst)
+                    {
+                        let entry = by_pid.entry(pid).or_insert((0, 0));
+                        entry.0 = entry.0.saturating_add(bytes);
+                    }
+                }
+            }
+            if ok_shr {
+                for (inst, bytes) in read_pdh_large_array(h_shr) {
+                    if matches_luid(&inst)
+                        && let Some(pid) = parse_pdh_pid(&inst)
+                    {
+                        let entry = by_pid.entry(pid).or_insert((0, 0));
+                        entry.1 = entry.1.saturating_add(bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut desktop_local_bytes = 0u64;
+    let mut compositor_local_bytes = 0u64;
+    let mut shell_local_bytes = 0u64;
+    let mut compute_local_bytes = 0u64;
+    let mut other_local_bytes = 0u64;
+
+    let mut processes: Vec<ProcVramEntry> = by_pid
+        .into_iter()
+        .filter(|(_, (loc, shr))| *loc >= 512 * 1024 || *shr >= 5 * 1024 * 1024)
+        .map(|(pid, (local_bytes, shared_bytes))| {
+            let name = pid_names
+                .get(&pid)
+                .cloned()
+                .unwrap_or_else(|| format!("pid_{pid}"));
+            let category = classify_process(&name);
+            match category {
+                ProcCategory::DesktopHog => desktop_local_bytes = desktop_local_bytes.saturating_add(local_bytes),
+                ProcCategory::Compositor => compositor_local_bytes = compositor_local_bytes.saturating_add(local_bytes),
+                ProcCategory::ShellHost => shell_local_bytes = shell_local_bytes.saturating_add(local_bytes),
+                ProcCategory::Compute => compute_local_bytes = compute_local_bytes.saturating_add(local_bytes),
+                ProcCategory::Protected | ProcCategory::Other => other_local_bytes = other_local_bytes.saturating_add(local_bytes),
+            }
+            ProcVramEntry {
+                pid,
+                name,
+                category,
+                local_bytes,
+                shared_bytes,
+            }
+        })
+        .collect();
+
+    processes.sort_by(|a, b| b.local_bytes.cmp(&a.local_bytes).then_with(|| a.pid.cmp(&b.pid)));
+
+    let (active_leases, gpu_owners) = read_workstation_gpu_leases();
+
+    VramSnapshot {
+        adapter,
+        adapter_dedicated_bytes,
+        desktop_local_bytes,
+        compositor_local_bytes,
+        shell_local_bytes,
+        compute_local_bytes,
+        other_local_bytes,
+        processes,
+        active_leases,
+        gpu_owners,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdh_struct_layout_matches_win64_abi() {
+        use std::mem::align_of;
+        assert_eq!(size_of::<PdhFmtCountervalue>(), 16);
+        assert_eq!(align_of::<PdhFmtCountervalue>(), 8);
+        assert_eq!(size_of::<PdhFmtCountervalueItemW>(), 24);
+        assert_eq!(align_of::<PdhFmtCountervalueItemW>(), 8);
+    }
+
+    #[test]
+    fn parses_pdh_pid_instances() {
+        assert_eq!(
+            parse_pdh_pid("pid_7496_luid_0x00000000_0x0000e117_phys_0"),
+            Some(7496)
+        );
+        assert_eq!(parse_pdh_pid("pid_4_luid_0x0_0x1_phys_0"), Some(4));
+        assert_eq!(parse_pdh_pid("luid_0x00000000_0x0000e117_phys_0"), None);
+    }
+
+    #[test]
+    fn iso_timestamp_parser_rejects_multibyte_utf8_without_panic() {
+        assert_eq!(
+            parse_local_iso_timestamp("2026-12-14T18:30:45"),
+            Some((2026, 12, 14, 18, 30, 45))
+        );
+        assert_eq!(parse_local_iso_timestamp("2026-12-14T18:30:😀"), None);
+        assert_eq!(parse_local_iso_timestamp("кириллица-строка-тест"), None);
+    }
+
+    #[test]
+    fn live_dxgi_and_pdh_snapshot_returns_valid_gpu_data() {
+        let snap = collect_vram_snapshot();
+        // Headless CI runners (e.g., GitHub Actions windows-latest) only expose WARP/software adapters
+        if let Some(adp) = snap.adapter.as_ref() {
+            assert!(adp.has_warp_adapter || adp.dedicated_total_mib > 0);
+            if adp.dedicated_total_mib > 1000 && std::env::var_os("CI").is_none() {
+                assert!(snap.used_mib() > 0, "expected non-zero live VRAM usage on desktop GPU");
+                assert!(!snap.processes.is_empty(), "expected non-empty per-PID VRAM list");
+            }
+        }
+    }
+}

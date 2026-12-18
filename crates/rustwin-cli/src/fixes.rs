@@ -1,0 +1,750 @@
+//! Verified, reversible Windows 11 OS Fix Engine (`rustwin fix --audit | --apply | --rollback`).
+//! Strictly HKCU-only for all registry writes; HKLM system settings (`LongPathsEnabled`,
+//! `NtfsDisableLastAccessUpdate`) are read-only audits so rollback can never break system paths.
+//! Persists a pre-apply snapshot of original values before first mutation.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+
+use crate::sys::{reg_query_value, run_silent_result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixScope {
+    Hkcu,
+    AuditOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegKind {
+    Sz,
+    Dword,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegOp {
+    pub key: &'static str,
+    pub value_name: Option<&'static str>, // None = (Default)
+    pub kind: RegKind,
+    pub target: &'static str,
+    pub stock: Option<&'static str>, // Fallback if no snapshot exists (None = delete value)
+    pub rollback_delete_tree: Option<&'static str>, // Explicit HKCU key tree to remove on rollback
+    pub ntfs_bit0_mask: bool,        // Only true for NtfsDisableLastAccessUpdate
+}
+
+#[derive(Debug, Clone)]
+pub struct WinFix {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub problem: &'static str,
+    pub scope: FixScope,
+    pub ops: Vec<RegOp>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FixStatus {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub problem: &'static str,
+    pub scope: FixScope,
+    pub applied: bool,
+    pub detail: String,
+}
+
+fn reg_op(
+    key: &'static str,
+    value_name: Option<&'static str>,
+    kind: RegKind,
+    target: &'static str,
+    stock: Option<&'static str>,
+) -> RegOp {
+    RegOp {
+        key,
+        value_name,
+        kind,
+        target,
+        stock,
+        rollback_delete_tree: None,
+        ntfs_bit0_mask: false,
+    }
+}
+
+pub fn catalog() -> Vec<WinFix> {
+    vec![
+        WinFix {
+            id: "explorer-folder-type",
+            title: "Disable Automatic Folder Type Sniffing",
+            problem: "Fixes Explorer green loading bar & massive folder freeze on media/download folders",
+            scope: FixScope::Hkcu,
+            ops: vec![reg_op(
+                r"HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell",
+                Some("FolderType"),
+                RegKind::Sz,
+                "NotSpecified",
+                None,
+            )],
+        },
+        WinFix {
+            id: "explorer-classic-context",
+            title: "Fast Classic Right-Click Context Menu",
+            problem: "Eliminates Windows 11 XAML right-click lag in native Explorer & Open/Save dialogs",
+            scope: FixScope::Hkcu,
+            ops: vec![RegOp {
+                key: r"HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e83-a5c9-5291105232b9}\InprocServer32",
+                value_name: None,
+                kind: RegKind::Sz,
+                target: "",
+                stock: None,
+                rollback_delete_tree: Some(r"HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e83-a5c9-5291105232b9}"),
+                ntfs_bit0_mask: false,
+            }],
+        },
+        WinFix {
+            id: "explorer-privacy-hang",
+            title: "Disable Explorer Home Recent/Frequent Hang",
+            problem: "Prevents Explorer freezing when offline/slow paths sit in Quick Access",
+            scope: FixScope::Hkcu,
+            ops: vec![
+                reg_op(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer",
+                    Some("ShowRecent"),
+                    RegKind::Dword,
+                    "0",
+                    Some("1"),
+                ),
+                reg_op(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer",
+                    Some("ShowFrequent"),
+                    RegKind::Dword,
+                    "0",
+                    Some("1"),
+                ),
+            ],
+        },
+        WinFix {
+            id: "explorer-sync-ads",
+            title: "Disable Explorer Sync Provider Ads",
+            problem: "Removes OneDrive promotional banners inside Explorer",
+            scope: FixScope::Hkcu,
+            ops: vec![reg_op(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                Some("ShowSyncProviderNotifications"),
+                RegKind::Dword,
+                "0",
+                Some("1"),
+            )],
+        },
+        WinFix {
+            id: "search-bing-off",
+            title: "Disable Start Menu Bing Web Search Lag",
+            problem: "Stops Start/Search typing micro-stutters caused by cloud Bing queries",
+            scope: FixScope::Hkcu,
+            ops: vec![
+                reg_op(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Search",
+                    Some("BingSearchEnabled"),
+                    RegKind::Dword,
+                    "0",
+                    Some("1"),
+                ),
+                reg_op(
+                    r"HKCU\Software\Policies\Microsoft\Windows\Explorer",
+                    Some("DisableSearchBoxSuggestions"),
+                    RegKind::Dword,
+                    "1",
+                    None,
+                ),
+            ],
+        },
+        WinFix {
+            id: "start-ads-off",
+            title: "Disable Start Menu & Shell Suggestions Bloat",
+            problem: "Stops silent Start/Settings promotional content & background tips",
+            scope: FixScope::Hkcu,
+            ops: vec![
+                reg_op(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+                    Some("SystemPaneSuggestionsEnabled"),
+                    RegKind::Dword,
+                    "0",
+                    Some("1"),
+                ),
+                reg_op(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+                    Some("SoftLandingEnabled"),
+                    RegKind::Dword,
+                    "0",
+                    Some("1"),
+                ),
+                reg_op(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+                    Some("SubscribedContent-338388Enabled"),
+                    RegKind::Dword,
+                    "0",
+                    Some("1"),
+                ),
+                reg_op(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+                    Some("SubscribedContent-338389Enabled"),
+                    RegKind::Dword,
+                    "0",
+                    Some("1"),
+                ),
+            ],
+        },
+        WinFix {
+            id: "gamedvr-off",
+            title: "Disable Background GameDVR Capture Overhead",
+            problem: "Mitigates Win11 24H2/25H2 frame-pacing stutters & GPU capture hooks",
+            scope: FixScope::Hkcu,
+            ops: vec![
+                reg_op(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR",
+                    Some("AppCaptureEnabled"),
+                    RegKind::Dword,
+                    "0",
+                    Some("1"),
+                ),
+                reg_op(
+                    r"HKCU\System\GameConfigStore",
+                    Some("GameDVR_Enabled"),
+                    RegKind::Dword,
+                    "0",
+                    Some("1"),
+                ),
+            ],
+        },
+        WinFix {
+            id: "taskbar-bloat-off",
+            title: "Disable Taskbar Widgets & Sluggish Animations",
+            problem: "Removes Widgets background WebView2 RAM overhead and taskbar delay",
+            scope: FixScope::Hkcu,
+            ops: vec![
+                reg_op(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                    Some("TaskbarDa"),
+                    RegKind::Dword,
+                    "0",
+                    Some("1"),
+                ),
+                reg_op(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                    Some("TaskbarAnimations"),
+                    RegKind::Dword,
+                    "0",
+                    Some("1"),
+                ),
+            ],
+        },
+        WinFix {
+            id: "ui-snappy-cleartype",
+            title: "Instant 0ms Menus & Crisp ClearType",
+            problem: "Replaces sluggish 400ms menu delay with 0ms and enforces ClearType",
+            scope: FixScope::Hkcu,
+            ops: vec![
+                reg_op(
+                    r"HKCU\Control Panel\Desktop",
+                    Some("MenuShowDelay"),
+                    RegKind::Sz,
+                    "0",
+                    Some("400"),
+                ),
+                reg_op(
+                    r"HKCU\Control Panel\Desktop",
+                    Some("FontSmoothing"),
+                    RegKind::Sz,
+                    "2",
+                    Some("2"),
+                ),
+                reg_op(
+                    r"HKCU\Control Panel\Desktop",
+                    Some("FontSmoothingType"),
+                    RegKind::Dword,
+                    "2",
+                    Some("2"),
+                ),
+            ],
+        },
+        WinFix {
+            id: "win-instant-animations",
+            title: "Zero-Latency Minimize/Maximize Windows",
+            problem: "Eliminates 250ms DWM window minimize/maximize animation lag",
+            scope: FixScope::Hkcu,
+            ops: vec![reg_op(
+                r"HKCU\Control Panel\Desktop\WindowMetrics",
+                Some("MinAnimate"),
+                RegKind::Sz,
+                "0",
+                Some("1"),
+            )],
+        },
+        WinFix {
+            id: "win-snappy-input",
+            title: "Instant Keyboard Repeat & 10ms Hover",
+            problem: "Eliminates sluggish stock keyboard repeat delay and 400ms mouse hover lag",
+            scope: FixScope::Hkcu,
+            ops: vec![
+                reg_op(
+                    r"HKCU\Control Panel\Keyboard",
+                    Some("KeyboardDelay"),
+                    RegKind::Sz,
+                    "0",
+                    Some("1"),
+                ),
+                reg_op(
+                    r"HKCU\Control Panel\Keyboard",
+                    Some("KeyboardSpeed"),
+                    RegKind::Sz,
+                    "31",
+                    Some("31"),
+                ),
+                reg_op(
+                    r"HKCU\Control Panel\Mouse",
+                    Some("MouseHoverTime"),
+                    RegKind::Sz,
+                    "10",
+                    Some("400"),
+                ),
+            ],
+        },
+        WinFix {
+            id: "win-startup-delay-zero",
+            title: "Remove 10s Login Startup Throttle",
+            problem: "Eliminates Windows artificial post-sign-in delay for startup apps",
+            scope: FixScope::Hkcu,
+            ops: vec![reg_op(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize",
+                Some("StartupDelayInMSec"),
+                RegKind::Dword,
+                "0",
+                None,
+            )],
+        },
+        WinFix {
+            id: "win-alttab-classic-fast",
+            title: "Zero-Delay Fallback Alt+Tab Switcher",
+            problem: "Makes fallback Windows Alt+Tab instant without heavy XAML thumbnail stalls",
+            scope: FixScope::Hkcu,
+            ops: vec![reg_op(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer",
+                Some("AltTabSettings"),
+                RegKind::Dword,
+                "1",
+                None,
+            )],
+        },
+        WinFix {
+            id: "win-fast-app-close",
+            title: "Fast Hung-App & Shutdown Timeouts",
+            problem: "Cuts sluggish 20s app close/shutdown stalls down to 1.5-2.0s without force-killing unsaved work",
+            scope: FixScope::Hkcu,
+            ops: vec![
+                reg_op(
+                    r"HKCU\Control Panel\Desktop",
+                    Some("HungAppTimeout"),
+                    RegKind::Sz,
+                    "1500",
+                    Some("5000"),
+                ),
+                reg_op(
+                    r"HKCU\Control Panel\Desktop",
+                    Some("WaitToKillAppTimeout"),
+                    RegKind::Sz,
+                    "2000",
+                    Some("20000"),
+                ),
+            ],
+        },
+        WinFix {
+            id: "ntfs-long-paths-audit",
+            title: "Audit Win32 Long Paths (>260 chars, HKLM)",
+            problem: "Verifies HKLM LongPathsEnabled=1 (read-only audit; never reverted on rollback)",
+            scope: FixScope::AuditOnly,
+            ops: vec![reg_op(
+                r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem",
+                Some("LongPathsEnabled"),
+                RegKind::Dword,
+                "1",
+                None,
+            )],
+        },
+        WinFix {
+            id: "ntfs-last-access-audit",
+            title: "Audit NTFS LastAccess Timestamp Overhead",
+            problem: "Verifies SSD write amplification from LastAccess updates is disabled (read-only)",
+            scope: FixScope::AuditOnly,
+            ops: vec![RegOp {
+                key: r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem",
+                value_name: Some("NtfsDisableLastAccessUpdate"),
+                kind: RegKind::Dword,
+                target: "1",
+                stock: None,
+                rollback_delete_tree: None,
+                ntfs_bit0_mask: true,
+            }],
+        },
+    ]
+}
+
+fn value_matches(actual: Option<&str>, op: &RegOp) -> bool {
+    let Some(raw) = actual else { return false };
+    match op.kind {
+        RegKind::Sz => raw.trim().eq_ignore_ascii_case(op.target),
+        RegKind::Dword => {
+            let trimmed = raw.trim();
+            let parsed = if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                trimmed.parse::<u64>().ok()
+            };
+            let exp = op.target.parse::<u64>().ok();
+            match (parsed, exp) {
+                (Some(v), Some(1)) if op.ntfs_bit0_mask && v >= 0x8000_0000 => (v & 1) == 1,
+                (Some(v), Some(e)) => v == e,
+                _ => false,
+            }
+        }
+    }
+}
+
+fn snapshot_path() -> PathBuf {
+    rustwin_vram::paths::data_dir().join("rustwin-reg-snapshot.tsv")
+}
+
+fn snapshot_key(op: &RegOp) -> String {
+    format!("{}|{}", op.key, op.value_name.unwrap_or("(default)"))
+}
+
+/// Saves original HKCU values strictly once per key (preserving prior entries and appending
+/// newly added catalog keys) so rollback restores exact prior state.
+fn ensure_snapshot_saved() -> Result<(), String> {
+    let path = snapshot_path();
+    let existing = load_snapshot();
+    let mut lines: Vec<String> = fs::read_to_string(&path)
+        .map(|t| t.lines().map(ToString::to_string).collect())
+        .unwrap_or_default();
+    let mut added = false;
+    for fix in catalog() {
+        if fix.scope != FixScope::Hkcu {
+            continue;
+        }
+        for op in &fix.ops {
+            let k = snapshot_key(op);
+            if existing.contains_key(&k) {
+                continue;
+            }
+            let encoded = match reg_query_value(op.key, op.value_name) {
+                Some(v) => format!("SET\t{}", v.replace(['\t', '\r', '\n'], " ")),
+                None => "ABSENT\t".to_string(),
+            };
+            lines.push(format!("{k}\t{encoded}"));
+            added = true;
+        }
+    }
+    if !added && path.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create snapshot dir: {e}"))?;
+    }
+    let tmp = path.with_extension(format!("{}.tsv.tmp", std::process::id()));
+    fs::write(&tmp, lines.join("\n")).map_err(|e| format!("write snapshot tmp: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("replace snapshot: {e}"));
+    }
+    Ok(())
+}
+
+#[repr(C)]
+struct AnimationInfo {
+    cb_size: u32,
+    i_min_animate: i32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SystemParametersInfoW(
+        uiAction: u32,
+        uiParam: u32,
+        pvParam: *mut std::ffi::c_void,
+        fWinIni: u32,
+    ) -> i32;
+}
+
+/// Applies instant UI responsiveness parameters live via `SystemParametersInfoW` (no relogin needed).
+pub fn apply_live_spi_responsiveness(fast: bool) {
+    const SPI_SETKEYBOARDDELAY: u32 = 0x0017;
+    const SPI_SETKEYBOARDSPEED: u32 = 0x000B;
+    const SPI_SETANIMATION: u32 = 0x0049;
+    const SPI_SETMOUSEHOVERTIME: u32 = 0x0067;
+    const SPI_SETMENUSHOWDELAY: u32 = 0x006B;
+    const SPI_SETCLIENTAREAANIMATION: u32 = 0x1043;
+    const SPIF_SENDCHANGE: u32 = 0x0002;
+
+    let mut anim = AnimationInfo {
+        cb_size: std::mem::size_of::<AnimationInfo>() as u32,
+        i_min_animate: if fast { 0 } else { 1 },
+    };
+    let menu_delay: u32 = if fast { 0 } else { 400 };
+    let hover_ms: u32 = if fast { 10 } else { 400 };
+    let kb_delay: u32 = if fast { 0 } else { 1 };
+    let kb_speed: u32 = 31;
+    let client_anim: usize = usize::from(!fast);
+
+    // SAFETY: Valid Win32 SPI constants and stack-local pointers.
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETANIMATION,
+            anim.cb_size,
+            (&mut anim as *mut AnimationInfo).cast(),
+            SPIF_SENDCHANGE,
+        );
+        let _ = SystemParametersInfoW(SPI_SETMENUSHOWDELAY, menu_delay, std::ptr::null_mut(), SPIF_SENDCHANGE);
+        let _ = SystemParametersInfoW(SPI_SETMOUSEHOVERTIME, hover_ms, std::ptr::null_mut(), SPIF_SENDCHANGE);
+        let _ = SystemParametersInfoW(SPI_SETKEYBOARDDELAY, kb_delay, std::ptr::null_mut(), SPIF_SENDCHANGE);
+        let _ = SystemParametersInfoW(SPI_SETKEYBOARDSPEED, kb_speed, std::ptr::null_mut(), SPIF_SENDCHANGE);
+        let _ = SystemParametersInfoW(
+            SPI_SETCLIENTAREAANIMATION,
+            0,
+            client_anim as *mut std::ffi::c_void,
+            SPIF_SENDCHANGE,
+        );
+    }
+}
+
+fn load_snapshot() -> HashMap<String, Option<String>> {
+    let mut map = HashMap::new();
+    let Ok(text) = fs::read_to_string(snapshot_path()) else {
+        return map;
+    };
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(k), Some(state), val) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if state == "ABSENT" {
+            map.insert(k.to_string(), None);
+        } else if state == "SET" {
+            map.insert(k.to_string(), Some(val.unwrap_or("").to_string()));
+        }
+    }
+    map
+}
+
+pub fn audit_all() -> Vec<FixStatus> {
+    let mut results = Vec::new();
+    for fix in catalog() {
+        let mut ok_count = 0usize;
+        let mut details = Vec::new();
+        for op in &fix.ops {
+            let val = reg_query_value(op.key, op.value_name);
+            if value_matches(val.as_deref(), op) {
+                ok_count += 1;
+            }
+            let name = op.value_name.unwrap_or("(default)");
+            let shown = match val.as_deref() {
+                Some("") => "\"\"",
+                Some(v) => v,
+                None => "(absent)",
+            };
+            details.push(format!("{name}={shown}"));
+        }
+        results.push(FixStatus {
+            id: fix.id,
+            title: fix.title,
+            problem: fix.problem,
+            scope: fix.scope,
+            applied: ok_count == fix.ops.len(),
+            detail: details.join(", "),
+        });
+    }
+    results
+}
+
+fn reg_set(key: &str, value_name: Option<&str>, kind: RegKind, val: &str) -> Result<(), String> {
+    let reg_type = match kind {
+        RegKind::Sz => "REG_SZ",
+        RegKind::Dword => "REG_DWORD",
+    };
+    let mut args = vec!["add", key];
+    match value_name {
+        Some(v) => {
+            args.push("/v");
+            args.push(v);
+        }
+        None => args.push("/ve"),
+    }
+    args.extend(["/t", reg_type, "/d", val, "/f"]);
+    run_silent_result("reg.exe", &args).map(|_| ())
+}
+
+fn reg_delete_value_or_absent(key: &str, value_name: Option<&str>) -> Result<(), String> {
+    if reg_query_value(key, value_name).is_none() {
+        return Ok(());
+    }
+    let mut args = vec!["delete", key];
+    match value_name {
+        Some(v) => {
+            args.push("/v");
+            args.push(v);
+        }
+        None => args.push("/ve"),
+    }
+    args.push("/f");
+    run_silent_result("reg.exe", &args).map(|_| ())
+}
+
+fn rollback_reg_op(op: &RegOp, snap: &HashMap<String, Option<String>>) -> Result<(), String> {
+    let restore_target: Option<String> = match snap.get(&snapshot_key(op)) {
+        Some(orig) => orig.clone(),
+        None => op.stock.map(ToString::to_string),
+    };
+    match restore_target {
+        Some(val) => {
+            // Convert hex DWORD from `reg query` (e.g. "0x1") back to decimal for `reg add`
+            let normalized = if op.kind == RegKind::Dword {
+                if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
+                    u64::from_str_radix(hex, 16).map_or(val.clone(), |n| n.to_string())
+                } else {
+                    val
+                }
+            } else {
+                val
+            };
+            reg_set(op.key, op.value_name, op.kind, &normalized)
+        }
+        None => {
+            if let Some(tree) = op.rollback_delete_tree {
+                if run_silent_result("reg.exe", &["query", tree]).is_err() {
+                    return Ok(());
+                }
+                return run_silent_result("reg.exe", &["delete", tree, "/f"]).map(|_| ());
+            }
+            reg_delete_value_or_absent(op.key, op.value_name)
+        }
+    }
+}
+
+pub fn apply_all() -> (usize, usize) {
+    if let Err(e) = ensure_snapshot_saved() {
+        eprintln!("ERR: refusing to apply HKCU fixes without pre-mutation snapshot: {e}");
+        return (0, 1);
+    }
+    let _ = rustwin_vram::journal::record_before_mutation(
+        "fixes",
+        "apply_hkcu_catalog",
+        "rustwin-reg-snapshot.tsv",
+        "SNAPSHOT",
+        "saved",
+        "applied",
+    );
+    let mut applied = 0usize;
+    let mut failed = 0usize;
+    for fix in catalog() {
+        if fix.scope != FixScope::Hkcu {
+            continue;
+        }
+        let mut op_errors = 0usize;
+        for op in &fix.ops {
+            if let Err(e) = reg_set(op.key, op.value_name, op.kind, op.target) {
+                eprintln!("WARN fix {} failed: {e}", fix.id);
+                op_errors += 1;
+            }
+        }
+        if op_errors == 0 {
+            applied += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    apply_live_spi_responsiveness(true);
+    (applied, failed)
+}
+
+pub fn rollback_all() -> (usize, usize) {
+    let snap = load_snapshot();
+    let mut rolled = 0usize;
+    let mut failed = 0usize;
+    for fix in catalog() {
+        if fix.scope != FixScope::Hkcu {
+            continue;
+        }
+        let mut op_errors = 0usize;
+        for op in &fix.ops {
+            if let Err(e) = rollback_reg_op(op, &snap) {
+                eprintln!("WARN rollback {} failed: {e}", fix.id);
+                op_errors += 1;
+            }
+        }
+        if op_errors == 0 {
+            rolled += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    apply_live_spi_responsiveness(false);
+    (rolled, failed)
+}
+
+pub fn print_audit_report() {
+    let statuses = audit_all();
+    let passed = statuses.iter().filter(|s| s.applied).count();
+    let total = statuses.len();
+    println!("=== RustWin Windows 11 OS Fix Engine ({passed}/{total} active) ===");
+    println!("{:<6} {:<5} {:<24}  {:<40}  CURRENT", "STATE", "SCOPE", "FIX ID", "TITLE");
+    println!("{}", "-".repeat(114));
+    for st in &statuses {
+        let badge = if st.applied { "OK" } else { "NEED" };
+        let scope_tag = match st.scope {
+            FixScope::Hkcu => "HKCU",
+            FixScope::AuditOnly => "AUDIT",
+        };
+        let short_title: String = st.title.chars().take(40).collect();
+        let short_det: String = if st.applied {
+            st.detail.chars().take(36).collect()
+        } else {
+            st.problem.chars().take(36).collect()
+        };
+        println!("[{badge:<4}] {scope_tag:<5} {:<24}  {short_title:<40}  {short_det}", st.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_dword_empty_sz_and_ntfs_bitmask_only_when_enabled() {
+        let dword1 = reg_op("K", Some("V"), RegKind::Dword, "1", None);
+        assert!(value_matches(Some("0x1"), &dword1));
+        assert!(!value_matches(Some("0x80000001"), &dword1));
+
+        let mut ntfs = reg_op("K", Some("NtfsDisableLastAccessUpdate"), RegKind::Dword, "1", None);
+        ntfs.ntfs_bit0_mask = true;
+        assert!(value_matches(Some("0x80000001"), &ntfs));
+        assert!(value_matches(Some("0x80000003"), &ntfs));
+        assert!(!value_matches(Some("0x80000002"), &ntfs));
+
+        let empty_clsid = reg_op("K", None, RegKind::Sz, "", None);
+        assert!(value_matches(Some(""), &empty_clsid));
+        assert!(!value_matches(Some(r"C:\other.dll"), &empty_clsid));
+        assert!(!value_matches(None, &empty_clsid));
+    }
+
+    #[test]
+    fn catalog_ids_are_unique_and_only_hkcu_mutates() {
+        let items = catalog();
+        assert!(items.len() >= 10);
+        let mut ids = std::collections::HashSet::new();
+        for f in &items {
+            assert!(!f.ops.is_empty(), "{} has no ops", f.id);
+            assert!(ids.insert(f.id), "duplicate fix id: {}", f.id);
+            if f.scope == FixScope::Hkcu {
+                for op in &f.ops {
+                    assert!(op.key.starts_with(r"HKCU\"), "mutating fix {} must be HKCU-only", f.id);
+                }
+            }
+        }
+    }
+}

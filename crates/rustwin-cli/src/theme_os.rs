@@ -1,0 +1,586 @@
+//! OS-wide visual unification (`rustwin theme --apply | --rollback`):
+//! - Applies `<install_dir>\themes\cosmic-carbon\hero.jpg` as Windows 11 Desktop Wallpaper via Win32 `SystemParametersInfoW`
+//! - Enforces Windows DWM Dark Mode (`AppsUseLightTheme=0`, `SystemUsesLightTheme=0`) with neutral dark titlebars (`ColorPrevalence=0`)
+//! - Injects the `RustWin Cosmic Carbon` color scheme into Windows Terminal `settings.json` (with atomic `.bak` backup)
+//! - Snapshots all prior HKCU values before first mutation for clean 1-click rollback.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use crate::sys::{reg_query_value, run_silent_result};
+
+const SPI_SETDESKWALLPAPER: u32 = 0x0014;
+const SPIF_UPDATEINIFILE: u32 = 0x01;
+const SPIF_SENDCHANGE: u32 = 0x02;
+
+fn hero_wallpaper_path() -> PathBuf {
+    let data = rustwin_vram::paths::data_dir();
+    let installed = data.join(r"themes\cosmic-carbon\hero.jpg");
+    if installed.is_file() {
+        return installed;
+    }
+    let sibling = rustwin_vram::paths::install_dir().join(r"themes\cosmic-carbon\hero.jpg");
+    if sibling.is_file() {
+        return sibling;
+    }
+    installed
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SystemParametersInfoW(
+        uiAction: u32,
+        uiParam: u32,
+        pvParam: *mut std::ffi::c_void,
+        fWinIni: u32,
+    ) -> i32;
+}
+
+const ABSENT_MARKER: &str = "__ABSENT__";
+
+fn set_desktop_wallpaper_raw(raw: &str) -> Result<(), String> {
+    let mut wide: Vec<u16> = OsStr::new(raw).encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is null-terminated UTF-16 valid for the duration of the Win32 call.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            wide.as_mut_ptr().cast(),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    };
+    if ok == 0 {
+        return Err("SystemParametersInfoW(SPI_SETDESKWALLPAPER) failed".into());
+    }
+    Ok(())
+}
+
+fn set_desktop_wallpaper(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("wallpaper file not found: {}", path.display()));
+    }
+    set_desktop_wallpaper_raw(&path.to_string_lossy())
+}
+
+fn snapshot_file() -> PathBuf {
+    rustwin_vram::paths::data_dir().join("rustwin-theme-snapshot.tsv")
+}
+
+fn save_theme_snapshot_once() -> Result<(), String> {
+    let path = snapshot_file();
+    if path.exists() {
+        return Ok(());
+    }
+    let q = |key: &str, name: &str| {
+        reg_query_value(key, Some(name)).unwrap_or_else(|| ABSENT_MARKER.to_string())
+    };
+    let wall = q(r"HKCU\Control Panel\Desktop", "WallPaper");
+    let wall_style = q(r"HKCU\Control Panel\Desktop", "WallpaperStyle");
+    let tile_wall = q(r"HKCU\Control Panel\Desktop", "TileWallpaper");
+    let pers = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    let apps_light = q(pers, "AppsUseLightTheme");
+    let sys_light = q(pers, "SystemUsesLightTheme");
+    let pers_prev = q(pers, "ColorPrevalence");
+    let dwm = r"HKCU\Software\Microsoft\Windows\DWM";
+    let accent = q(dwm, "AccentColor");
+    let dwm_prev = q(dwm, "ColorPrevalence");
+
+    let body = format!(
+        "wallpaper\t{wall}\nwall_style\t{wall_style}\ntile_wall\t{tile_wall}\napps_light\t{apps_light}\nsys_light\t{sys_light}\npers_prev\t{pers_prev}\naccent\t{accent}\ndwm_prev\t{dwm_prev}\n"
+    );
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).map_err(|e| format!("create snapshot dir: {e}"))?;
+    }
+    let tmp = path.with_extension("tsv.tmp");
+    fs::write(&tmp, body).map_err(|e| format!("write theme snapshot: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("commit theme snapshot: {e}"))?;
+    Ok(())
+}
+
+fn find_windows_terminal_settings() -> Option<PathBuf> {
+    let local = std::env::var("LOCALAPPDATA").ok()?;
+    let pkg_root = PathBuf::from(local).join("Packages");
+    let rd = fs::read_dir(pkg_root).ok()?;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.starts_with("microsoft.windowsterminal_") {
+            let candidate = entry.path().join(r"LocalState\settings.json");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+const TERMINAL_SCHEME_JSON: &str = r##"{
+            "name": "RustWin Cosmic Carbon",
+            "background": "#060504",
+            "foreground": "#F5F5F7",
+            "cursorColor": "#00F0FF",
+            "selectionBackground": "#35281E",
+            "black": "#171411",
+            "red": "#EE6E45",
+            "green": "#8DD17E",
+            "yellow": "#D99A28",
+            "blue": "#6CA6FF",
+            "purple": "#C89EFF",
+            "cyan": "#00F0FF",
+            "white": "#CDB99D",
+            "brightBlack": "#705018",
+            "brightRed": "#FF8866",
+            "brightGreen": "#B4F0A7",
+            "brightYellow": "#F3CE7D",
+            "brightBlue": "#C9DDFF",
+            "brightPurple": "#E0C4FF",
+            "brightCyan": "#7AF6FF",
+            "brightWhite": "#FFE2D4"
+        }"##;
+
+/// Finds a JSON property key outside `//` line comments and `/* */` block comments, returning
+/// the byte index of the opening `"` of the key.
+fn find_json_key(src: &str, key_quoted: &str) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let kb = key_quoted.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if !in_str && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if !in_str && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if !in_str && bytes[i] == b'"' {
+            if bytes.get(i..i + kb.len()) == Some(kb) {
+                let mut after = i + kb.len();
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                if bytes.get(after) == Some(&b':') {
+                    return Some(i);
+                }
+            }
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if in_str {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns `(open_brace_idx, close_brace_idx)` for the JSON object starting at `open_brace_idx`.
+fn matching_brace_span(src: &str, open_idx: usize) -> Option<(usize, usize)> {
+    let bytes = src.as_bytes();
+    if bytes.get(open_idx) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        if !in_str && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if in_str {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+        } else {
+            match bytes[i] {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some((open_idx, i));
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Cleanly injects `RustWin Cosmic Carbon` into Windows Terminal `settings.json` `"schemes": [...]`
+/// AND activates it under `profiles.defaults.colorScheme` without duplicating keys or corrupting comments.
+pub fn inject_terminal_scheme_str(json: &str) -> Result<(String, bool), String> {
+    let mut out = json.to_string();
+    let mut changed = false;
+
+    if !out.contains("\"name\": \"RustWin Cosmic Carbon\"") {
+        let Some(schemes_pos) = find_json_key(&out, "\"schemes\"") else {
+            return Err("Windows Terminal settings.json has no \"schemes\" array".into());
+        };
+        let after = &out[schemes_pos..];
+        let Some(bracket_rel) = after.find('[') else {
+            return Err("Malformed \"schemes\" section in settings.json".into());
+        };
+        let insert_at = schemes_pos + bracket_rel + 1;
+        let rest_trimmed = out[insert_at..].trim_start();
+        let sep = if rest_trimmed.starts_with(']') { "" } else { "," };
+        let mut next = String::with_capacity(out.len() + TERMINAL_SCHEME_JSON.len() + 32);
+        next.push_str(&out[..insert_at]);
+        next.push('\n');
+        next.push_str("        ");
+        next.push_str(TERMINAL_SCHEME_JSON);
+        next.push_str(sep);
+        next.push_str(&out[insert_at..]);
+        out = next;
+        changed = true;
+    }
+
+    // Activate scheme inside `profiles.defaults` without inserting a duplicate `"colorScheme"` key
+    if let Some(def_pos) = find_json_key(&out, "\"defaults\"")
+        && let Some(brace_rel) = out[def_pos..].find('{')
+        && let Some((open_idx, close_idx)) = matching_brace_span(&out, def_pos + brace_rel)
+    {
+        let block = &out[open_idx..=close_idx];
+        if let Some(cs_rel) = find_json_key(block, "\"colorScheme\"") {
+            let abs_cs = open_idx + cs_rel;
+            if let Some(colon_rel) = out[abs_cs..close_idx].find(':') {
+                let after_colon = abs_cs + colon_rel + 1;
+                // Only update string-valued colorScheme (preserve object-typed {"dark":..,"light":..} untouched)
+                if out[after_colon..close_idx].trim_start().starts_with('"')
+                    && let Some(q1_rel) = out[after_colon..close_idx].find('"')
+                {
+                    let v_start = after_colon + q1_rel + 1;
+                    if let Some(q2_rel) = out[v_start..close_idx].find('"') {
+                        let v_end = v_start + q2_rel;
+                        if &out[v_start..v_end] != "RustWin Cosmic Carbon" {
+                            let mut next = String::with_capacity(out.len() + 32);
+                            next.push_str(&out[..v_start]);
+                            next.push_str("RustWin Cosmic Carbon");
+                            next.push_str(&out[v_end..]);
+                            out = next;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            let body_inner = out[open_idx + 1..close_idx].trim();
+            let mut next = String::with_capacity(out.len() + 64);
+            next.push_str(&out[..open_idx + 1]);
+            if body_inner.is_empty() {
+                next.push_str("\n            \"colorScheme\": \"RustWin Cosmic Carbon\"\n        ");
+            } else {
+                next.push_str("\n            \"colorScheme\": \"RustWin Cosmic Carbon\",");
+            }
+            next.push_str(&out[open_idx + 1..]);
+            out = next;
+            changed = true;
+        }
+    }
+
+    Ok((out, changed))
+}
+
+fn apply_windows_terminal_theme() -> Result<String, String> {
+    let Some(path) = find_windows_terminal_settings() else {
+        return Ok("Windows Terminal not installed (skipped)".into());
+    };
+    let bak = path.with_extension("json.rustwin.bak");
+    let raw = fs::read_to_string(&path).map_err(|e| format!("read terminal settings: {e}"))?;
+    let (updated, changed) = inject_terminal_scheme_str(&raw)?;
+    if !changed {
+        return Ok(format!("already present in {}", path.display()));
+    }
+    if !bak.exists() {
+        let _ = fs::copy(&path, &bak);
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, updated).map_err(|e| format!("write temp settings: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("replace settings.json: {e}"))?;
+    Ok(format!("injected RustWin Cosmic Carbon into {}", path.display()))
+}
+
+fn reg_sz(key: &str, name: &str, val: &str) -> Result<(), String> {
+    run_silent_result("reg.exe", &["add", key, "/v", name, "/t", "REG_SZ", "/d", val, "/f"]).map(|_| ())
+}
+
+fn reg_dword(key: &str, name: &str, val: &str) -> Result<(), String> {
+    run_silent_result("reg.exe", &["add", key, "/v", name, "/t", "REG_DWORD", "/d", val, "/f"]).map(|_| ())
+}
+
+fn parse_reg_dword_dec(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    t.strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .and_then(|h| u64::from_str_radix(h, 16).ok())
+        .or_else(|| t.parse::<u64>().ok())
+        .map(|n| n.to_string())
+}
+
+fn reg_delete_val(key: &str, name: &str) -> Result<(), String> {
+    let _ = run_silent_result("reg.exe", &["delete", key, "/v", name, "/f"]);
+    Ok(())
+}
+
+fn restore_reg_sz(key: &str, name: &str, raw: Option<&String>) -> Result<(), String> {
+    match raw.map(String::as_str) {
+        Some(ABSENT_MARKER) => reg_delete_val(key, name),
+        Some(v) => reg_sz(key, name, v),
+        None => Ok(()),
+    }
+}
+
+fn restore_reg_dword(key: &str, name: &str, raw: Option<&String>) -> Result<(), String> {
+    match raw.map(String::as_str) {
+        Some(ABSENT_MARKER) => reg_delete_val(key, name),
+        Some(v) => match parse_reg_dword_dec(v) {
+            Some(dec) => reg_dword(key, name, &dec),
+            None => Ok(()),
+        },
+        None => Ok(()),
+    }
+}
+
+pub fn apply_os_theme() -> i32 {
+    println!("=== Applying OS-Wide RustWin Cosmic Carbon + Solar Neon Theme ===");
+    if let Err(e) = save_theme_snapshot_once() {
+        eprintln!("  [ERR] Aborted (fail-closed): cannot save pre-mutation theme snapshot: {e}");
+        return 1;
+    }
+    let mut errs = 0;
+
+    let _ = rustwin_vram::journal::record_before_mutation(
+        "theme",
+        "apply_os_theme",
+        "rustwin-theme-snapshot.tsv",
+        "SNAPSHOT",
+        "saved",
+        "cosmic-carbon",
+    );
+    let _ = reg_sz(r"HKCU\Control Panel\Desktop", "WallpaperStyle", "10");
+    let _ = reg_sz(r"HKCU\Control Panel\Desktop", "TileWallpaper", "0");
+    let hero = hero_wallpaper_path();
+    match set_desktop_wallpaper(&hero) {
+        Ok(()) => println!("  [OK] Desktop Wallpaper -> {} (Fill)", hero.display()),
+        Err(e) => {
+            eprintln!("  [ERR] Wallpaper: {e}");
+            errs += 1;
+        }
+    }
+
+    let pers = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    if let Err(e) = reg_dword(pers, "AppsUseLightTheme", "0")
+        .and_then(|()| reg_dword(pers, "SystemUsesLightTheme", "0"))
+        .and_then(|()| reg_dword(pers, "ColorPrevalence", "0"))
+    {
+        eprintln!("  [ERR] Dark mode: {e}");
+        errs += 1;
+    } else {
+        println!("  [OK] Windows 11 System & App Dark Mode enabled (neutral dark chrome)");
+    }
+
+    let dwm = r"HKCU\Software\Microsoft\Windows\DWM";
+    if let Err(e) = reg_dword(dwm, "ColorPrevalence", "0") {
+        eprintln!("  [ERR] DWM Titlebar ColorPrevalence: {e}");
+        errs += 1;
+    } else {
+        println!("  [OK] DWM Titlebars set to neutral dark graphite (ColorPrevalence=0; no harsh amber bars)");
+    }
+
+    // Sync theme.toml into active RustWin data/themes folder from install_dir if present
+    let src_toml = rustwin_vram::paths::install_dir().join(r"themes\cosmic-carbon\theme.toml");
+    let dst_toml = rustwin_vram::paths::data_dir().join(r"themes\cosmic-carbon\theme.toml");
+    if src_toml.is_file() && src_toml != dst_toml {
+        if let Some(p) = dst_toml.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let _ = fs::copy(src_toml, dst_toml);
+    }
+
+    match apply_windows_terminal_theme() {
+        Ok(msg) => println!("  [OK] Windows Terminal: {msg}"),
+        Err(e) => {
+            eprintln!("  [WARN] Windows Terminal: {e}");
+        }
+    }
+
+    i32::from(errs > 0)
+}
+
+pub fn rollback_os_theme() -> i32 {
+    println!("=== Rolling Back OS Theme from Snapshot ===");
+    let Ok(text) = fs::read_to_string(snapshot_file()) else {
+        println!("  No theme snapshot found (nothing to restore).");
+        return 0;
+    };
+    let mut vals: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('\t') {
+            vals.insert(k.to_string(), v.to_string());
+        }
+    }
+    let mut errs = 0usize;
+    let desk = r"HKCU\Control Panel\Desktop";
+    if let Err(e) = restore_reg_sz(desk, "WallpaperStyle", vals.get("wall_style")) {
+        eprintln!("  [ERR] WallpaperStyle restore: {e}");
+        errs += 1;
+    }
+    if let Err(e) = restore_reg_sz(desk, "TileWallpaper", vals.get("tile_wall")) {
+        eprintln!("  [ERR] TileWallpaper restore: {e}");
+        errs += 1;
+    }
+    match vals.get("wallpaper").map(String::as_str) {
+        Some(ABSENT_MARKER) | Some("") => {
+            if let Err(e) = set_desktop_wallpaper_raw("") {
+                eprintln!("  [ERR] Solid-color wallpaper restore: {e}");
+                errs += 1;
+            } else {
+                println!("  [OK] Desktop wallpaper cleared to solid-color baseline");
+            }
+        }
+        Some(wall) if Path::new(wall).is_file() => match set_desktop_wallpaper(Path::new(wall)) {
+            Ok(()) => println!("  [OK] Wallpaper restored -> {wall}"),
+            Err(e) => {
+                eprintln!("  [ERR] Wallpaper restore: {e}");
+                errs += 1;
+            }
+        },
+        _ => {}
+    }
+    let pers = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    for (snap_k, reg_k) in [
+        ("apps_light", "AppsUseLightTheme"),
+        ("sys_light", "SystemUsesLightTheme"),
+        ("pers_prev", "ColorPrevalence"),
+    ] {
+        if let Err(e) = restore_reg_dword(pers, reg_k, vals.get(snap_k)) {
+            eprintln!("  [ERR] Personalize\\{reg_k} restore: {e}");
+            errs += 1;
+        }
+    }
+    let dwm = r"HKCU\Software\Microsoft\Windows\DWM";
+    for (snap_k, reg_k) in [("accent", "AccentColor"), ("dwm_prev", "ColorPrevalence")] {
+        if let Err(e) = restore_reg_dword(dwm, reg_k, vals.get(snap_k)) {
+            eprintln!("  [ERR] DWM\\{reg_k} restore: {e}");
+            errs += 1;
+        }
+    }
+    if errs == 0 {
+        println!("  [OK] DWM Accent, ColorPrevalence, and Light/Dark theme state restored");
+        let _ = fs::remove_file(snapshot_file());
+    }
+    if let Some(term_path) = find_windows_terminal_settings() {
+        let bak = term_path.with_extension("json.rustwin.bak");
+        if bak.is_file() {
+            match fs::copy(&bak, &term_path) {
+                Ok(_) => println!("  [OK] Windows Terminal settings restored from backup"),
+                Err(e) => {
+                    eprintln!("  [ERR] Windows Terminal restore: {e}");
+                    errs += 1;
+                }
+            }
+        }
+    }
+    i32::from(errs > 0)
+}
+
+pub fn print_theme_status() {
+    println!("=== RustWin OS Visual Theme Status ===");
+    let wall = reg_query_value(r"HKCU\Control Panel\Desktop", Some("WallPaper"))
+        .unwrap_or_else(|| "(none)".into());
+    let apps_dark = reg_query_value(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        Some("AppsUseLightTheme"),
+    )
+    .unwrap_or_else(|| "(unset)".into());
+    let accent = reg_query_value(r"HKCU\Software\Microsoft\Windows\DWM", Some("AccentColor"))
+        .unwrap_or_else(|| "(unset)".into());
+    let term_status: &str = match find_windows_terminal_settings() {
+        Some(p) => match fs::read_to_string(&p) {
+            Ok(s) if s.contains("\"RustWin Cosmic Carbon\"") => "installed (RustWin Cosmic Carbon)",
+            Ok(_) => "not installed",
+            Err(_) => "unreadable",
+        },
+        None => "Windows Terminal absent",
+    };
+    println!("  Desktop Wallpaper: {wall}");
+    println!("  AppsUseLightTheme: {apps_dark} (0x0 = Dark)");
+    println!("  DWM AccentColor:   {accent} (0xff289ad9 = Solar Amber #D99A28)");
+    println!("  Windows Terminal:  {term_status}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn injects_terminal_scheme_idempotently() {
+        let sample = "{\n  \"schemes\": [\n    {\"name\": \"Campbell\"}\n  ]\n}\n";
+        let (out, changed) = inject_terminal_scheme_str(sample).unwrap();
+        assert!(changed);
+        assert!(out.contains("\"RustWin Cosmic Carbon\""));
+        assert!(out.contains("\"Campbell\""));
+
+        let (out2, changed2) = inject_terminal_scheme_str(&out).unwrap();
+        assert!(!changed2);
+        assert_eq!(out, out2);
+    }
+
+    #[test]
+    fn injects_into_empty_schemes_array() {
+        let sample = "{\"schemes\": []}";
+        let (out, changed) = inject_terminal_scheme_str(sample).unwrap();
+        assert!(changed);
+        assert!(out.contains("\"RustWin Cosmic Carbon\""));
+        assert!(!out.contains("},]"));
+    }
+
+    #[test]
+    fn updates_non_first_color_scheme_in_defaults_without_duplicating_or_touching_comments() {
+        let sample = r#"{
+  // "defaults": { "commented": true },
+  "profiles": {
+    "defaults": {
+      "font": { "face": "Cascadia Mono" },
+      "colorScheme": "Campbell"
+    }
+  },
+  "schemes": []
+}"#;
+        let (out, changed) = inject_terminal_scheme_str(sample).unwrap();
+        assert!(changed);
+        assert_eq!(out.matches("\"colorScheme\"").count(), 1);
+        assert!(out.contains("\"colorScheme\": \"RustWin Cosmic Carbon\""));
+        assert!(out.contains("// \"defaults\": { \"commented\": true }"));
+        let (out2, changed2) = inject_terminal_scheme_str(&out).unwrap();
+        assert!(!changed2);
+        assert_eq!(out, out2);
+    }
+}

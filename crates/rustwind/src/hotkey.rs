@@ -1,0 +1,634 @@
+//! Global Win32 Hotkey Hub inside `rustwind.exe` — zero keyboard hooks, zero input latency.
+//!
+//! Supports 4 profiles via `hotkeys_profile` in `rustwin-os.toml` + live IPC reload (`hotkey.reload`):
+//! - `auto` (default): always resolves to **`safe`** (`13` bindings: `Win+Alt+<key>` & `Ctrl+Alt+End`) —
+//!   ZERO `Ctrl+Alt+Arrows` / `F1–F6` / `AltGr` / `Ctrl+Shift+Space` IDE or character theft (Doctrine v6.0 Law 1).
+//! - `safe`: explicit `AltGr`-free + IDE-free 13-binding profile.
+//! - `classic`: opt-in legacy `Ctrl+Alt+...` bindings (including tiling & virtual desktop chords).
+//! - `off`: unregisters all global hotkeys cleanly (0 binds).
+
+use std::mem::zeroed;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::tiler::{TileTarget, tile_foreground};
+
+const MOD_ALT: u32 = 0x0001;
+const MOD_CONTROL: u32 = 0x0002;
+const MOD_SHIFT: u32 = 0x0004;
+const MOD_WIN: u32 = 0x0008;
+const MOD_NOREPEAT: u32 = 0x4000;
+
+const VK_SPACE: u32 = 0x20;
+const VK_END: u32 = 0x23;
+const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
+const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
+const VK_1: u32 = 0x31;
+const VK_2: u32 = 0x32;
+const VK_3: u32 = 0x33;
+const VK_4: u32 = 0x34;
+const VK_5: u32 = 0x35;
+const VK_6: u32 = 0x36;
+const VK_A: u32 = 0x41;
+#[cfg(feature = "ai-ecosystem")]
+const VK_H: u32 = 0x48;
+const VK_I: u32 = 0x49;
+const VK_M: u32 = 0x4D;
+const VK_N: u32 = 0x4E;
+const VK_O: u32 = 0x4F;
+const VK_P: u32 = 0x50;
+const VK_Q: u32 = 0x51;
+#[cfg(any(test, feature = "ai-ecosystem"))]
+const VK_R: u32 = 0x52;
+const VK_S: u32 = 0x53;
+const VK_T: u32 = 0x54;
+const VK_U: u32 = 0x55;
+const VK_V: u32 = 0x56;
+const VK_W: u32 = 0x57;
+const VK_X: u32 = 0x58;
+const VK_F1: u32 = 0x70;
+const VK_F2: u32 = 0x71;
+const VK_F3: u32 = 0x72;
+const VK_F4: u32 = 0x73;
+const VK_F5: u32 = 0x74;
+const VK_F6: u32 = 0x75;
+
+const HOTKEY_TASKMGR_END: i32 = 1;
+const HOTKEY_TASKMGR_T: i32 = 2;
+const HOTKEY_PALETTE: i32 = 3;
+const HOTKEY_WINDOW_SWITCHER: i32 = 5;
+const HOTKEY_CLIPBOARD_PICKER: i32 = 6;
+const HOTKEY_AI_HUB: i32 = 7;
+const HOTKEY_AI_PALETTE: i32 = 8;
+const HOTKEY_QUICK_SETTINGS: i32 = 9;
+const HOTKEY_TILE_LEFT: i32 = 10;
+const HOTKEY_TILE_RIGHT: i32 = 11;
+const HOTKEY_TILE_MAX: i32 = 12;
+const HOTKEY_TILE_CENTER: i32 = 13;
+const HOTKEY_TILE_TL: i32 = 14;
+const HOTKEY_TILE_TR: i32 = 15;
+const HOTKEY_TILE_BL: i32 = 16;
+const HOTKEY_TILE_BR: i32 = 17;
+const HOTKEY_MIC_MUTE: i32 = 18;
+const HOTKEY_DND_TOGGLE: i32 = 19;
+const HOTKEY_DESK_1: i32 = 20;
+const HOTKEY_DESK_2: i32 = 21;
+const HOTKEY_DESK_3: i32 = 22;
+const HOTKEY_DESK_4: i32 = 23;
+const HOTKEY_DESK_5: i32 = 24;
+const HOTKEY_DESK_6: i32 = 25;
+const HOTKEY_DESK_MOVE_1: i32 = 26;
+const HOTKEY_DESK_MOVE_2: i32 = 27;
+const HOTKEY_DESK_MOVE_3: i32 = 28;
+const HOTKEY_DESK_MOVE_4: i32 = 29;
+const HOTKEY_DESK_MOVE_5: i32 = 30;
+const HOTKEY_DESK_MOVE_6: i32 = 31;
+const HOTKEY_DESK_PIN: i32 = 32;
+const HOTKEY_OCR_SNIP: i32 = 33;
+#[cfg(feature = "ai-ecosystem")]
+const HOTKEY_VOICE_PTT: i32 = 34;
+#[cfg(feature = "ai-ecosystem")]
+const HOTKEY_ASK_MEI: i32 = 35;
+
+const WM_HOTKEY: u32 = 0x0312;
+const WM_QUIT: u32 = 0x0012;
+const WM_APP_RELOAD: u32 = 0x8010;
+const PM_NOREMOVE: u32 = 0x0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HotkeyProfile {
+    Auto = 0,
+    Safe = 1,
+    Classic = 2,
+    Off = 3,
+}
+
+impl HotkeyProfile {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "safe" | "altgr" | "altgr-safe" => Self::Safe,
+            "classic" | "legacy" => Self::Classic,
+            "off" | "none" | "disabled" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Safe => "safe",
+            Self::Classic => "classic",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn effective(self, _altgr_detected: bool) -> Self {
+        match self {
+            // Doctrine v6.0 Law 1: Auto always defaults to SAFE (`Win+Alt+<key>`) so we never
+            // silently hijack 34 IDE/AltGr shortcuts just because `rustyfiles.exe` is installed.
+            Self::Auto => Self::Safe,
+            other => other,
+        }
+    }
+}
+
+pub fn read_configured_profile() -> HotkeyProfile {
+    rustwin_vram::paths::read_os_config_value("hotkeys_profile")
+        .map_or(HotkeyProfile::Auto, |v| HotkeyProfile::parse(&v))
+}
+
+/// Builds the exact hotkey binding table for the effective profile (`Safe`, `Classic`, or `Off`).
+pub fn build_bindings(effective: HotkeyProfile) -> Vec<(i32, &'static str, u32, u32)> {
+    let ctrl_alt = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+    let ctrl_shift = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
+    let ctrl_shift_alt = MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT;
+    let win_alt = MOD_WIN | MOD_ALT | MOD_NOREPEAT;
+    let win_shift_alt = MOD_WIN | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT;
+
+    match effective {
+        HotkeyProfile::Off => Vec::new(),
+        HotkeyProfile::Safe | HotkeyProfile::Auto => {
+            #[allow(unused_variables)]
+            let _ = win_shift_alt;
+            vec![
+                // Doctrine v6.0 Law 1: SAFE profile binds ONLY live-verified Win+Alt shortcuts + Ctrl+Alt+End.
+                // ZERO AltGr theft, ZERO Ctrl+Shift+Space, ZERO Ctrl+Alt+Arrows/F1..F6, ZERO Xbox Game Bar
+                // (Win+Alt+T/W/M/R/G/B) or Win11 Calendar (Win+Alt+D) collisions!
+                (HOTKEY_TASKMGR_END, "Ctrl+Alt+End (TaskMgr)", ctrl_alt, VK_END),
+                (HOTKEY_TASKMGR_T, "Win+Alt+X (TaskMgr)", win_alt, VK_X),
+                (HOTKEY_PALETTE, "Win+Alt+Space (Palette)", win_alt, VK_SPACE),
+                (HOTKEY_WINDOW_SWITCHER, "Win+Alt+S (Windows)", win_alt, VK_S),
+                (HOTKEY_CLIPBOARD_PICKER, "Win+Alt+V (Clipboard)", win_alt, VK_V),
+                (HOTKEY_AI_HUB, "Win+Alt+A (AI Hub)", win_alt, VK_A),
+                (HOTKEY_AI_PALETTE, "Win+Alt+I (AI Palette)", win_alt, VK_I),
+                (HOTKEY_QUICK_SETTINGS, "Win+Alt+Q (Quick Settings)", win_alt, VK_Q),
+                (HOTKEY_MIC_MUTE, "Win+Alt+U (Mic Mute)", win_alt, VK_U),
+                (HOTKEY_DND_TOGGLE, "Win+Alt+N (DND)", win_alt, VK_N),
+                (HOTKEY_OCR_SNIP, "Win+Alt+O (Screen OCR)", win_alt, VK_O),
+                #[cfg(feature = "ai-ecosystem")]
+                (HOTKEY_VOICE_PTT, "Win+Alt+H (Voice PTT)", win_alt, VK_H),
+                #[cfg(feature = "ai-ecosystem")]
+                (HOTKEY_ASK_MEI, "Win+Shift+Alt+M (Ask Mei)", win_shift_alt, VK_M),
+            ]
+        }
+        HotkeyProfile::Classic => vec![
+            (HOTKEY_TASKMGR_END, "Ctrl+Alt+End (TaskMgr)", ctrl_alt, VK_END),
+            (HOTKEY_TASKMGR_T, "Ctrl+Alt+T (TaskMgr)", ctrl_alt, VK_T),
+            (HOTKEY_PALETTE, "Ctrl+Shift+Space (Palette)", ctrl_shift, VK_SPACE),
+            (HOTKEY_WINDOW_SWITCHER, "Ctrl+Alt+W (Windows)", ctrl_alt, VK_W),
+            (HOTKEY_CLIPBOARD_PICKER, "Ctrl+Alt+V (Clipboard)", ctrl_alt, VK_V),
+            (HOTKEY_AI_HUB, "Ctrl+Alt+A (AI Hub)", ctrl_alt, VK_A),
+            (HOTKEY_AI_PALETTE, "Ctrl+Alt+I (AI Palette)", ctrl_alt, VK_I),
+            (HOTKEY_QUICK_SETTINGS, "Ctrl+Alt+Q (Quick Settings)", ctrl_alt, VK_Q),
+            (HOTKEY_TILE_LEFT, "Ctrl+Alt+Left (Tile L)", ctrl_alt, VK_LEFT),
+            (HOTKEY_TILE_RIGHT, "Ctrl+Alt+Right (Tile R)", ctrl_alt, VK_RIGHT),
+            (HOTKEY_TILE_MAX, "Ctrl+Alt+Up (Tile Max)", ctrl_alt, VK_UP),
+            (HOTKEY_TILE_CENTER, "Ctrl+Alt+Down (Tile Ctr)", ctrl_alt, VK_DOWN),
+            (HOTKEY_TILE_TL, "Ctrl+Alt+1 (Tile TL)", ctrl_alt, VK_1),
+            (HOTKEY_TILE_TR, "Ctrl+Alt+2 (Tile TR)", ctrl_alt, VK_2),
+            (HOTKEY_TILE_BL, "Ctrl+Alt+3 (Tile BL)", ctrl_alt, VK_3),
+            (HOTKEY_TILE_BR, "Ctrl+Alt+4 (Tile BR)", ctrl_alt, VK_4),
+            (HOTKEY_MIC_MUTE, "Ctrl+Alt+M (Mic Mute)", ctrl_alt, VK_M),
+            (HOTKEY_DND_TOGGLE, "Ctrl+Alt+N (DND)", ctrl_alt, VK_N),
+            (HOTKEY_DESK_1, "Ctrl+Alt+F1 (Desk 1)", ctrl_alt, VK_F1),
+            (HOTKEY_DESK_2, "Ctrl+Alt+F2 (Desk 2)", ctrl_alt, VK_F2),
+            (HOTKEY_DESK_3, "Ctrl+Alt+F3 (Desk 3)", ctrl_alt, VK_F3),
+            (HOTKEY_DESK_4, "Ctrl+Alt+F4 (Desk 4)", ctrl_alt, VK_F4),
+            (HOTKEY_DESK_5, "Ctrl+Alt+F5 (Desk 5)", ctrl_alt, VK_F5),
+            (HOTKEY_DESK_6, "Ctrl+Alt+F6 (Desk 6)", ctrl_alt, VK_F6),
+            (HOTKEY_DESK_MOVE_1, "Ctrl+Shift+Alt+1 (Move D1)", ctrl_shift_alt, VK_1),
+            (HOTKEY_DESK_MOVE_2, "Ctrl+Shift+Alt+2 (Move D2)", ctrl_shift_alt, VK_2),
+            (HOTKEY_DESK_MOVE_3, "Ctrl+Shift+Alt+3 (Move D3)", ctrl_shift_alt, VK_3),
+            (HOTKEY_DESK_MOVE_4, "Ctrl+Shift+Alt+4 (Move D4)", ctrl_shift_alt, VK_4),
+            (HOTKEY_DESK_MOVE_5, "Ctrl+Shift+Alt+5 (Move D5)", ctrl_shift_alt, VK_5),
+            (HOTKEY_DESK_MOVE_6, "Ctrl+Shift+Alt+6 (Move D6)", ctrl_shift_alt, VK_6),
+            (HOTKEY_DESK_PIN, "Ctrl+Alt+P (Pin Window)", ctrl_alt, VK_P),
+            (HOTKEY_OCR_SNIP, "Ctrl+Alt+O (Screen OCR)", ctrl_alt, VK_O),
+            #[cfg(feature = "ai-ecosystem")]
+            (HOTKEY_VOICE_PTT, "Ctrl+Alt+R (Voice PTT)", ctrl_alt, VK_R),
+            #[cfg(feature = "ai-ecosystem")]
+            (HOTKEY_ASK_MEI, "Ctrl+Shift+Alt+M (Ask Mei)", ctrl_shift_alt, VK_M),
+        ],
+    }
+}
+
+#[repr(C)]
+pub(crate) struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+pub(crate) struct Msg {
+    pub(crate) hwnd: isize,
+    pub(crate) message: u32,
+    pub(crate) wparam: usize,
+    pub(crate) lparam: isize,
+    pub(crate) time: u32,
+    pub(crate) pt: Point,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentThreadId() -> u32;
+    fn GetLastError() -> u32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterHotKey(hWnd: isize, id: i32, fsModifiers: u32, vk: u32) -> i32;
+    fn UnregisterHotKey(hWnd: isize, id: i32) -> i32;
+    fn PeekMessageW(
+        lpMsg: *mut Msg,
+        hWnd: isize,
+        wMsgFilterMin: u32,
+        wMsgFilterMax: u32,
+        wRemoveMsg: u32,
+    ) -> i32;
+    fn GetMessageW(lpMsg: *mut Msg, hWnd: isize, wMsgFilterMin: u32, wMsgFilterMax: u32) -> i32;
+    fn PostThreadMessageW(idThread: u32, msg: u32, wParam: usize, lParam: isize) -> i32;
+}
+
+fn resolve_sibling_exe(name: &str) -> PathBuf {
+    rustwin_vram::paths::sibling_exe(name)
+}
+
+fn spawn_helper(exe_name: &str, args: &[&str], hidden: bool) {
+    let exe = resolve_sibling_exe(exe_name);
+    let _ = rustwin_vram::nt_basis::spawn_medium_integrity(&exe, args, hidden);
+}
+
+#[derive(Clone, Copy)]
+struct HotkeySnapshot {
+    generation: u64,
+    configured: HotkeyProfile,
+    effective: HotkeyProfile,
+    altgr_detected: bool,
+    registered_count: usize,
+    failed_count: usize,
+}
+
+impl Default for HotkeySnapshot {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            configured: HotkeyProfile::Auto,
+            effective: HotkeyProfile::Auto,
+            altgr_detected: false,
+            registered_count: 0,
+            failed_count: 0,
+        }
+    }
+}
+
+struct HotkeyRuntimeState {
+    snap: Mutex<HotkeySnapshot>,
+    cv: Condvar,
+}
+
+impl Default for HotkeyRuntimeState {
+    fn default() -> Self {
+        Self {
+            snap: Mutex::new(HotkeySnapshot::default()),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+pub struct HotkeyGuard {
+    tid: Mutex<Option<u32>>,
+    state: Arc<HotkeyRuntimeState>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn write_hotkey_status_file(profile: HotkeyProfile, altgr: bool, lines: &[String]) {
+    let path = rustwin_vram::paths::data_dir().join("hotkey-status.tsv");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut body = format!(
+        "# profile={}\taltgr_detected={altgr}\n# id\tlabel\tok\terr\n",
+        profile.as_str()
+    );
+    for l in lines {
+        body.push_str(l);
+        body.push('\n');
+    }
+    if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+unsafe fn apply_profile_bindings(
+    prev_registered: &mut Vec<i32>,
+    osd_queue: &rustwin_vram::ipc::OsdRingQueue,
+    rt: &HotkeyRuntimeState,
+    notify_conflicts: bool,
+) {
+    for id in prev_registered.drain(..) {
+        unsafe {
+            let _ = UnregisterHotKey(0, id);
+        }
+    }
+    let configured = read_configured_profile();
+    let altgr = rustwin_vram::os_native::detect_altgr_keyboard_layout();
+    let effective = configured.effective(altgr);
+
+    let eco_on = rustwin_vram::paths::is_ai_ecosystem_enabled();
+    let bindings: Vec<_> = build_bindings(effective)
+        .into_iter()
+        .filter(|(id, _, _, _)| {
+            if eco_on {
+                return true;
+            }
+            #[cfg(feature = "ai-ecosystem")]
+            {
+                !matches!(*id, HOTKEY_ASK_MEI | HOTKEY_VOICE_PTT | HOTKEY_AI_HUB | HOTKEY_AI_PALETTE)
+            }
+            #[cfg(not(feature = "ai-ecosystem"))]
+            {
+                !matches!(*id, HOTKEY_AI_HUB | HOTKEY_AI_PALETTE)
+            }
+        })
+        .collect();
+    let mut status_lines = Vec::with_capacity(bindings.len());
+    let mut failed_labels = Vec::new();
+    for (id, label, mods, vk) in bindings {
+        if unsafe { RegisterHotKey(0, id, mods, vk) } != 0 {
+            prev_registered.push(id);
+            status_lines.push(format!("{id}\t{label}\t1\t0"));
+        } else {
+            let err = unsafe { GetLastError() };
+            status_lines.push(format!("{id}\t{label}\t0\t{err}"));
+            failed_labels.push(label);
+        }
+    }
+    if let Ok(mut g) = rt.snap.lock() {
+        g.generation = g.generation.wrapping_add(1);
+        g.configured = configured;
+        g.effective = effective;
+        g.altgr_detected = altgr;
+        g.registered_count = prev_registered.len();
+        g.failed_count = failed_labels.len();
+        rt.cv.notify_all();
+    }
+
+    write_hotkey_status_file(effective, altgr, &status_lines);
+    if notify_conflicts && !failed_labels.is_empty() {
+        let mut summary = failed_labels.join(", ");
+        if summary.chars().count() > 96 {
+            summary = summary.chars().take(95).collect::<String>() + "…";
+        }
+        osd_queue.push(rustwin_vram::ipc::OsdEvent {
+            title: format!("КОНФЛИКТ ХОТКЕЕВ ({})", failed_labels.len()),
+            value: summary,
+            pct: 100,
+            tone: "amber".into(),
+        });
+    }
+}
+
+impl HotkeyGuard {
+    pub fn spawn(osd_queue: Arc<rustwin_vram::ipc::OsdRingQueue>) -> Arc<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Option<u32>>(1);
+        let state = Arc::new(HotkeyRuntimeState::default());
+        let rt_clone = Arc::clone(&state);
+
+        let handle = std::thread::Builder::new()
+            .name("rustwind-hotkey".into())
+            .spawn(move || unsafe {
+                let mut msg: Msg = zeroed();
+                let _ = PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE);
+                // Publish TID immediately after message queue creation so Drop/reload never deadlock
+                let _ = tx.send(Some(GetCurrentThreadId()));
+
+                let mut registered: Vec<i32> = Vec::with_capacity(40);
+                apply_profile_bindings(&mut registered, &osd_queue, &rt_clone, true);
+
+                while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                    if msg.message == WM_APP_RELOAD {
+                        apply_profile_bindings(&mut registered, &osd_queue, &rt_clone, false);
+                        continue;
+                    }
+                    if msg.message == WM_HOTKEY {
+                        match msg.wparam as i32 {
+                            HOTKEY_TASKMGR_END | HOTKEY_TASKMGR_T => {
+                                if resolve_sibling_exe("rustwin-hub.exe").is_file() {
+                                    spawn_helper("rustwin-hub.exe", &["--tab", "processes"], false);
+                                } else {
+                                    spawn_helper("rustwin.exe", &["taskmgr"], true);
+                                }
+                            }
+                            HOTKEY_PALETTE => {
+                                spawn_helper("rustwin-palette.exe", &[], false);
+                            }
+                            HOTKEY_WINDOW_SWITCHER => {
+                                spawn_helper("rustwin-palette.exe", &["--windows"], false);
+                            }
+                            HOTKEY_CLIPBOARD_PICKER => {
+                                spawn_helper("rustwin-palette.exe", &["--clip"], false);
+                            }
+                            HOTKEY_AI_HUB => {
+                                spawn_helper("rustwin.exe", &["ai-ui"], true);
+                            }
+                            HOTKEY_AI_PALETTE => {
+                                spawn_helper("rustwin-palette.exe", &["--ai"], false);
+                            }
+                            HOTKEY_QUICK_SETTINGS => {
+                                spawn_helper("rustwin-bar.exe", &["--toggle-qs"], false);
+                            }
+                            HOTKEY_TILE_LEFT => { let _ = tile_foreground(TileTarget::Left); }
+                            HOTKEY_TILE_RIGHT => { let _ = tile_foreground(TileTarget::Right); }
+                            HOTKEY_TILE_MAX => { let _ = tile_foreground(TileTarget::MaxToggle); }
+                            HOTKEY_TILE_CENTER => { let _ = tile_foreground(TileTarget::Center); }
+                            HOTKEY_TILE_TL => { let _ = tile_foreground(TileTarget::TopLeft); }
+                            HOTKEY_TILE_TR => { let _ = tile_foreground(TileTarget::TopRight); }
+                            HOTKEY_TILE_BL => { let _ = tile_foreground(TileTarget::BottomLeft); }
+                            HOTKEY_TILE_BR => { let _ = tile_foreground(TileTarget::BottomRight); }
+                            HOTKEY_MIC_MUTE => {
+                                spawn_helper("rustwin.exe", &["audio", "mic", "toggle"], true);
+                            }
+                            HOTKEY_DND_TOGGLE => {
+                                spawn_helper("rustwin.exe", &["notify", "dnd", "toggle"], true);
+                            }
+                            id @ (HOTKEY_DESK_1..=HOTKEY_DESK_6) => {
+                                let desk = (id - HOTKEY_DESK_1 + 1) as u8;
+                                if rustwin_vram::vdesk::switch_desktop(desk).is_ok() {
+                                    osd_queue.push(rustwin_vram::ipc::OsdEvent {
+                                        title: format!("СТОЛ {desk}"),
+                                        value: rustwin_vram::vdesk::desktop_name(desk).into(),
+                                        pct: (desk as u32 * 100) / 6,
+                                        tone: "cyan".into(),
+                                    });
+                                }
+                            }
+                            id @ (HOTKEY_DESK_MOVE_1..=HOTKEY_DESK_MOVE_6) => {
+                                let desk = (id - HOTKEY_DESK_MOVE_1 + 1) as u8;
+                                if rustwin_vram::vdesk::move_foreground_to_desktop(desk) == Ok(true) {
+                                    osd_queue.push(rustwin_vram::ipc::OsdEvent {
+                                        title: format!("ОКНО → СТОЛ {desk}"),
+                                        value: rustwin_vram::vdesk::desktop_name(desk).into(),
+                                        pct: (desk as u32 * 100) / 6,
+                                        tone: "amber".into(),
+                                    });
+                                }
+                            }
+                            HOTKEY_DESK_PIN => {
+                                if let Ok(pinned) = rustwin_vram::vdesk::toggle_pin_foreground() {
+                                    osd_queue.push(rustwin_vram::ipc::OsdEvent {
+                                        title: "ЗАКРЕПЛЕНИЕ ОКНА".into(),
+                                        value: if pinned { "НА ВСЕХ СТОЛАХ".into() } else { "ОТКРЕПЛЕНО".into() },
+                                        pct: if pinned { 100 } else { 0 },
+                                        tone: if pinned { "green".into() } else { "amber".into() },
+                                    });
+                                }
+                            }
+                            HOTKEY_OCR_SNIP => spawn_helper("rustwin-palette.exe", &["--ocr"], false),
+                            #[cfg(feature = "ai-ecosystem")]
+                            HOTKEY_VOICE_PTT => spawn_helper("rustwin.exe", &["voice", "listen", "5"], true),
+                            #[cfg(feature = "ai-ecosystem")]
+                            HOTKEY_ASK_MEI => {
+                                if let Some(native_mei) = rustwin_vram::paths::resolve_mei_exe() {
+                                    let _ = rustwin_vram::nt_basis::spawn_medium_integrity(
+                                        &native_mei,
+                                        &["--quick", "--autostart-core"],
+                                        false,
+                                    );
+                                } else {
+                                    spawn_helper("rustwin.exe", &["ask-mei"], true);
+                                }
+                                osd_queue.push(rustwin_vram::ipc::OsdEvent {
+                                    title: "MEI".into(),
+                                    value: "NATIVE 0-VRAM".into(),
+                                    pct: 100,
+                                    tone: "cyan".into(),
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                for id in registered {
+                    let _ = UnregisterHotKey(0, id);
+                }
+            })
+            .ok();
+
+        let tid = if handle.is_some() {
+            rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        } else {
+            None
+        };
+        Arc::new(Self {
+            tid: Mutex::new(tid),
+            state,
+            handle: Mutex::new(handle),
+        })
+    }
+
+    /// Triggers a synchronized live unregister + re-register of hotkeys from `rustwin-os.toml`.
+    pub fn reload(&self) {
+        let prev_gen = self
+            .state
+            .snap
+            .lock()
+            .map_or(0, |g| g.generation);
+        let tid = self.tid.lock().ok().and_then(|g| *g);
+        let Some(id) = tid else {
+            return;
+        };
+        unsafe {
+            let _ = PostThreadMessageW(id, WM_APP_RELOAD, 0, 0);
+        }
+        if let Ok(mut g) = self.state.snap.lock() {
+            let deadline = std::time::Instant::now() + Duration::from_millis(800);
+            while g.generation == prev_gen {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                match self.state.cv.wait_timeout(g, rem) {
+                    Ok((guard, _)) => g = guard,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    pub fn status_json(&self) -> String {
+        let s = self
+            .state
+            .snap
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_default();
+        format!(
+            "{{\"ok\":true,\"configured\":\"{}\",\"effective\":\"{}\",\"altgr_detected\":{},\"registered\":{},\"failed\":{}}}",
+            s.configured.as_str(),
+            s.effective.as_str(),
+            s.altgr_detected,
+            s.registered_count,
+            s.failed_count
+        )
+    }
+}
+
+impl Drop for HotkeyGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.tid.lock()
+            && let Some(id) = g.take()
+        {
+            unsafe {
+                let _ = PostThreadMessageW(id, WM_QUIT, 0, 0);
+            }
+        }
+        if let Ok(mut h) = self.handle.lock()
+            && let Some(join) = h.take()
+        {
+            let _ = join.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_profile_never_binds_ctrl_alt_letters_or_ctrl_shift_space() {
+        let safe = build_bindings(HotkeyProfile::Safe);
+        let expected_len = if cfg!(feature = "ai-ecosystem") { 13 } else { 11 };
+        assert_eq!(safe.len(), expected_len);
+        let ctrl_alt = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+        let ctrl_shift = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
+        let ctrl_shift_alt = MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT;
+        let win_alt = MOD_WIN | MOD_ALT | MOD_NOREPEAT;
+        for &(_, label, mods, vk) in &safe {
+            let is_letter_or_digit = (0x30..=0x39).contains(&vk) || (0x41..=0x5A).contains(&vk);
+            let is_arrow_or_fn = matches!(vk, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_F1..=VK_F6);
+            assert!(
+                !((mods == ctrl_alt || mods == ctrl_shift_alt) && (is_letter_or_digit || is_arrow_or_fn)),
+                "Safe profile must NOT steal AltGr/IDE Ctrl+Alt bindings: {label}"
+            );
+            assert!(
+                !(mods == ctrl_shift && vk == VK_SPACE),
+                "Safe profile must NOT steal IDE Ctrl+Shift+Space: {label}"
+            );
+            // Regression: Xbox Game Bar (T/W/M/R/G/B) and Win11 Calendar (D) reserve Win+Alt+<key> -> error 1409
+            assert!(
+                !(mods == win_alt && matches!(vk, VK_T | VK_W | VK_M | VK_R | 0x47 | 0x42 | 0x44)),
+                "Safe profile must NOT collide with Windows 11 / Xbox Game Bar Win+Alt chords: {label}"
+            );
+        }
+        assert!(build_bindings(HotkeyProfile::Off).is_empty());
+        assert_eq!(HotkeyProfile::Auto.effective(true), HotkeyProfile::Safe);
+        assert_eq!(HotkeyProfile::Auto.effective(false), HotkeyProfile::Safe);
+        assert_eq!(HotkeyProfile::Classic.effective(false), HotkeyProfile::Classic);
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "rustwin-palette"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustwin-palette"
+path = "src/main.rs"
+
+[dependencies]
+rustwin-vram = { path = "../rustwin-vram" }

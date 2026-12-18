@@ -1,0 +1,772 @@
+//! Zero-allocation cached Win32 32bpp DIBSection + GDI rendering engine for `rustwin-hub` (0.0 MiB VRAM).
+//!
+//! - Top-down 32bpp `CreateDIBSection` offscreen buffer cached per `(width, height)`
+//! - 8 `HFONT` handles cached per `(dpi, display_face, ui_face, mono_face)`
+//! - Stock `DC_BRUSH` / `DC_PEN` + stack-buffer `draw_text` -> near-zero heap & GDI allocs/frame
+//! - Software anti-aliased gradient sparklines, circular slider thumbs, alpha heat cells,
+//!   clipped rounded table headers, and vector speaker icons — all at strict 0.0 MiB GPU VRAM!
+
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::ptr::null_mut;
+
+use crate::data::to_wide_nul;
+
+const PS_SOLID: i32 = 0;
+const DC_BRUSH: i32 = 18;
+const DC_PEN: i32 = 19;
+const TRANSPARENT: i32 = 1;
+const SRCCOPY: u32 = 0x00CC_0020;
+const CLEARTYPE_QUALITY: u32 = 5;
+const DT_NOPREFIX: u32 = 0x0800;
+const DIB_RGB_COLORS: u32 = 0;
+const BI_RGB: u32 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }
+    }
+    pub fn width(self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+    pub fn height(self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+    pub fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Size {
+    pub cx: i32,
+    pub cy: i32,
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    bmi_header: BitmapInfoHeader,
+    bmi_colors: [u32; 1],
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn DrawTextW(hdc: isize, text: *const u16, len: i32, rc: *mut Rect, fmt: u32) -> i32;
+    fn FillRect(hdc: isize, rc: *const Rect, brush: isize) -> i32;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateCompatibleDC(hdc: isize) -> isize;
+    fn CreateDIBSection(
+        hdc: isize,
+        pbmi: *const BitmapInfo,
+        usage: u32,
+        ppv_bits: *mut *mut c_void,
+        h_section: isize,
+        offset: u32,
+    ) -> isize;
+    fn SelectObject(hdc: isize, obj: isize) -> isize;
+    fn DeleteObject(obj: isize) -> i32;
+    fn DeleteDC(hdc: isize) -> i32;
+    fn GdiFlush() -> i32;
+    fn BitBlt(
+        dst: isize,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        src: isize,
+        sx: i32,
+        sy: i32,
+        rop: u32,
+    ) -> i32;
+    fn GetStockObject(idx: i32) -> isize;
+    fn SetDCBrushColor(hdc: isize, color: u32) -> u32;
+    fn SetDCPenColor(hdc: isize, color: u32) -> u32;
+    fn CreatePen(style: i32, width: i32, color: u32) -> isize;
+    fn CreateSolidBrush(color: u32) -> isize;
+    fn RoundRect(
+        hdc: isize,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        rw: i32,
+        rh: i32,
+    ) -> i32;
+    fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> isize;
+    fn SelectClipRgn(hdc: isize, hrgn: isize) -> i32;
+    fn MoveToEx(hdc: isize, x: i32, y: i32, lppt: *mut c_void) -> i32;
+    fn LineTo(hdc: isize, x: i32, y: i32) -> i32;
+    fn SetBkMode(hdc: isize, mode: i32) -> i32;
+    fn SetTextColor(hdc: isize, color: u32) -> u32;
+    fn GetTextExtentPoint32W(hdc: isize, text: *const u16, len: i32, sz: *mut Size) -> i32;
+    fn CreateFontW(
+        h: i32,
+        w: i32,
+        esc: i32,
+        ori: i32,
+        weight: i32,
+        italic: u32,
+        under: u32,
+        strike: u32,
+        charset: u32,
+        out_prec: u32,
+        clip_prec: u32,
+        quality: u32,
+        pitch: u32,
+        face: *const u16,
+    ) -> isize;
+}
+
+#[derive(Default)]
+pub struct CachedFonts {
+    dpi: u32,
+    pub brand: isize,
+    pub title: isize,
+    pub sub: isize,
+    pub body: isize,
+    pub small: isize,
+    pub kpi: isize,
+    pub mono: isize,
+    pub mono_small: isize,
+}
+
+impl CachedFonts {
+    pub fn ensure(&mut self, dpi: u32, display_face: &str, ui_face: &str, mono_face: &str) {
+        if self.dpi == dpi && self.title != 0 {
+            return;
+        }
+        self.release();
+        let dip = |v: i32| (v as i64 * dpi as i64 / 96).max(8) as i32;
+        self.brand = make_font(display_face, dip(15), 700);
+        self.title = make_font(ui_face, dip(17), 700);
+        self.sub = make_font(ui_face, dip(14), 600);
+        self.body = make_font(ui_face, dip(14), 400);
+        self.small = make_font(ui_face, dip(12), 500);
+        self.kpi = make_font(mono_face, dip(22), 700);
+        self.mono = make_font(mono_face, dip(13), 500);
+        self.mono_small = make_font(mono_face, dip(11), 500);
+        self.dpi = dpi;
+    }
+
+    pub fn release(&mut self) {
+        for f in [
+            &mut self.brand,
+            &mut self.title,
+            &mut self.sub,
+            &mut self.body,
+            &mut self.small,
+            &mut self.kpi,
+            &mut self.mono,
+            &mut self.mono_small,
+        ] {
+            if *f != 0 {
+                unsafe {
+                    let _ = DeleteObject(*f);
+                }
+                *f = 0;
+            }
+        }
+        self.dpi = 0;
+    }
+}
+
+impl Drop for CachedFonts {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+pub struct GdiSurface {
+    mem_dc: isize,
+    bmp: isize,
+    old_bmp: isize,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+    pub fonts: CachedFonts,
+}
+
+impl Default for GdiSurface {
+    fn default() -> Self {
+        Self {
+            mem_dc: 0,
+            bmp: 0,
+            old_bmp: 0,
+            bits: null_mut(),
+            w: 0,
+            h: 0,
+            fonts: CachedFonts::default(),
+        }
+    }
+}
+
+/// Safe view over the top-down 32bpp BGRA pixel buffer of `GdiSurface`.
+#[derive(Clone, Copy)]
+pub struct PixelCanvas {
+    bits: *mut u32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl PixelCanvas {
+    #[inline]
+    pub fn is_valid(self) -> bool {
+        !self.bits.is_null() && self.w > 0 && self.h > 0
+    }
+
+    #[inline]
+    fn blend_px(self, x: i32, y: i32, r: u32, g: u32, b: u32, alpha: u32) {
+        if alpha == 0 || !self.is_valid() || x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return;
+        }
+        let a = alpha.min(255);
+        let inv = 255 - a;
+        unsafe {
+            let idx = (y as usize) * (self.w as usize) + (x as usize);
+            let dst = *self.bits.add(idx);
+            let dr = (dst >> 16) & 0xFF;
+            let dg = (dst >> 8) & 0xFF;
+            let db = dst & 0xFF;
+            let or = (r * a + dr * inv + 127) / 255;
+            let og = (g * a + dg * inv + 127) / 255;
+            let ob = (b * a + db * inv + 127) / 255;
+            *self.bits.add(idx) = 0xFF00_0000 | (or << 16) | (og << 8) | ob;
+        }
+    }
+
+    /// Alpha-blends a translucent rectangle directly onto the 32bpp surface (for heatmaps & peaks).
+    pub fn fill_alpha_rect(self, rc: Rect, colorref: u32, alpha: u8) {
+        if !self.is_valid() || alpha == 0 {
+            return;
+        }
+        unsafe {
+            let _ = GdiFlush();
+        }
+        let x0 = rc.left.max(0);
+        let y0 = rc.top.max(0);
+        let x1 = rc.right.min(self.w);
+        let y1 = rc.bottom.min(self.h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let r = colorref & 0xFF;
+        let g = (colorref >> 8) & 0xFF;
+        let b = (colorref >> 16) & 0xFF;
+        let a = u32::from(alpha);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.blend_px(x, y, r, g, b, a);
+            }
+        }
+    }
+
+    /// Draws an anti-aliased solid circle with crisp 1px outer rim (for modern slider thumbs & dots).
+    pub fn draw_circle_aa(self, cx: f32, cy: f32, radius: f32, fill_col: u32, rim_col: u32) {
+        if !self.is_valid() || radius < 1.0 {
+            return;
+        }
+        unsafe {
+            let _ = GdiFlush();
+        }
+        let fr = fill_col & 0xFF;
+        let fg = (fill_col >> 8) & 0xFF;
+        let fb = (fill_col >> 16) & 0xFF;
+        let rr = rim_col & 0xFF;
+        let rg = (rim_col >> 8) & 0xFF;
+        let rb = (rim_col >> 16) & 0xFF;
+
+        let outer = radius + 1.2;
+        let inner = (radius - 1.3).max(0.0);
+        let x0 = ((cx - outer - 1.0).floor() as i32).max(0);
+        let y0 = ((cy - outer - 1.0).floor() as i32).max(0);
+        let x1 = ((cx + outer + 1.0).ceil() as i32).min(self.w - 1);
+        let y1 = ((cy + outer + 1.0).ceil() as i32).min(self.h - 1);
+        for y in y0..=y1 {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in x0..=x1 {
+                let dx = (x as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist <= inner {
+                    self.blend_px(x, y, fr, fg, fb, 255);
+                } else if dist <= radius + 0.6 {
+                    // Blend smooth transition from fill -> rim -> edge AA
+                    let edge_cov = ((radius + 0.6) - dist).clamp(0.0, 1.0);
+                    let rim_t = ((dist - inner) / (radius - inner).max(0.5)).clamp(0.0, 1.0);
+                    let cr = (fr as f32 * (1.0 - rim_t) + rr as f32 * rim_t).round() as u32;
+                    let cg = (fg as f32 * (1.0 - rim_t) + rg as f32 * rim_t).round() as u32;
+                    let cb = (fb as f32 * (1.0 - rim_t) + rb as f32 * rim_t).round() as u32;
+                    self.blend_px(x, y, cr, cg, cb, (edge_cov * 255.0).round() as u32);
+                }
+            }
+        }
+    }
+
+    /// Draws an anti-aliased sparkline with subtle 25/50/75% gridlines, translucent vertical gradient
+    /// area fill, smooth thick AA curve, and glowing live end-dot — 0.0 MiB GPU VRAM!
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_sparkline_aa(
+        self,
+        hdc: isize,
+        rc: Rect,
+        samples: &[f32],
+        line_col: u32,
+        track_col: u32,
+        grid_col: u32,
+        stroke_px: f32,
+    ) {
+        if rc.width() < 18 || rc.height() < 12 {
+            return;
+        }
+        draw_round_box(hdc, rc, track_col, track_col, 6);
+        if !self.is_valid() {
+            return;
+        }
+        unsafe {
+            let _ = GdiFlush();
+        }
+        let pad = 3;
+        let x0 = rc.left + pad;
+        let y0 = rc.top + pad;
+        let x1 = rc.right - pad;
+        let y1 = rc.bottom - pad;
+        let w = (x1 - x0).max(1);
+        let h = (y1 - y0).max(1);
+
+        // 1. Subtle 25% / 50% / 75% horizontal reference hairlines
+        let gr = grid_col & 0xFF;
+        let gg = (grid_col >> 8) & 0xFF;
+        let gb = (grid_col >> 16) & 0xFF;
+        for frac in [0.25f32, 0.50, 0.75] {
+            let gy = y0 + ((1.0 - frac) * h as f32).round() as i32;
+            for gx in (x0..x1).step_by(2) {
+                self.blend_px(gx, gy, gr, gg, gb, 72);
+            }
+        }
+
+        if samples.len() < 2 {
+            return;
+        }
+
+        let lr = line_col & 0xFF;
+        let lg = (line_col >> 8) & 0xFF;
+        let lb = (line_col >> 16) & 0xFF;
+        let n = samples.len();
+
+        // Sample Y coordinate per pixel column for crisp gradient fill under the curve
+        let mut pts_x: [f32; 64] = [0.0; 64];
+        let mut pts_y: [f32; 64] = [0.0; 64];
+        let count = n.min(64);
+        let skip = n.saturating_sub(count);
+        for (i, &val) in samples[skip..].iter().enumerate() {
+            let fx = x0 as f32 + (i as f32 / (count - 1).max(1) as f32) * (w as f32 - 1.0);
+            let frac = (val / 100.0).clamp(0.0, 1.0);
+            let fy = y1 as f32 - frac * (h as f32 - 2.0) - 1.0;
+            pts_x[i] = fx;
+            pts_y[i] = fy;
+        }
+
+        // 2. Vertical translucent gradient area fill beneath the curve (alpha 78 -> 4)
+        for col_x in x0..x1 {
+            let t = ((col_x - x0) as f32 / (w - 1).max(1) as f32) * (count - 1) as f32;
+            let idx = (t.floor() as usize).min(count - 2);
+            let frac = (t - idx as f32).clamp(0.0, 1.0);
+            let curve_y = pts_y[idx] * (1.0 - frac) + pts_y[idx + 1] * frac;
+            let start_y = (curve_y.ceil() as i32).max(y0);
+            let span = (y1 - start_y).max(1) as f32;
+            for py in start_y..y1 {
+                let fade = 1.0 - ((py - start_y) as f32 / span);
+                let a = (fade * fade * 76.0).round() as u32;
+                self.blend_px(col_x, py, lr, lg, lb, a);
+            }
+        }
+
+        // 3. Anti-aliased line segments (distance-to-segment coverage)
+        let half_w = (stroke_px * 0.5).max(0.75);
+        for seg in 0..(count - 1) {
+            let (ax, ay) = (pts_x[seg], pts_y[seg]);
+            let (bx, by) = (pts_x[seg + 1], pts_y[seg + 1]);
+            let dx = bx - ax;
+            let dy = by - ay;
+            let len_sq = (dx * dx + dy * dy).max(1e-6);
+            let min_x = (ax.min(bx) - half_w - 1.5).floor() as i32;
+            let max_x = (ax.max(bx) + half_w + 1.5).ceil() as i32;
+            let min_y = (ay.min(by) - half_w - 1.5).floor() as i32;
+            let max_y = (ay.max(by) + half_w + 1.5).ceil() as i32;
+            for py in min_y.max(y0)..=max_y.min(y1) {
+                for px in min_x.max(x0)..=max_x.min(x1) {
+                    let fx = px as f32 + 0.5;
+                    let fy = py as f32 + 0.5;
+                    let proj = (((fx - ax) * dx + (fy - ay) * dy) / len_sq).clamp(0.0, 1.0);
+                    let cx = ax + proj * dx;
+                    let cy = ay + proj * dy;
+                    let dist = ((fx - cx) * (fx - cx) + (fy - cy) * (fy - cy)).sqrt();
+                    let cov = (half_w + 0.65 - dist).clamp(0.0, 1.0);
+                    if cov > 0.01 {
+                        self.blend_px(px, py, lr, lg, lb, (cov * 255.0).round() as u32);
+                    }
+                }
+            }
+        }
+
+        // 4. Glowing live end-dot on final sample
+        let lx = pts_x[count - 1];
+        let ly = pts_y[count - 1];
+        self.draw_circle_aa(lx, ly, (stroke_px * 1.45).clamp(2.2, 4.2), line_col, line_col);
+    }
+}
+
+impl GdiSurface {
+    /// Ensures the offscreen 32bpp top-down DIBSection matches `(w, h)` and returns `(HDC, PixelCanvas)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_frame(
+        &mut self,
+        screen_hdc: isize,
+        w: i32,
+        h: i32,
+        dpi: u32,
+        display_face: &str,
+        ui_face: &str,
+        mono_face: &str,
+    ) -> (isize, PixelCanvas) {
+        self.fonts.ensure(dpi, display_face, ui_face, mono_face);
+        if self.mem_dc == 0 || self.w != w || self.h != h {
+            self.release_buffer();
+            unsafe {
+                let dc = CreateCompatibleDC(screen_hdc);
+                let mut bi: BitmapInfo = zeroed();
+                bi.bmi_header.bi_size = size_of::<BitmapInfoHeader>() as u32;
+                bi.bmi_header.bi_width = w.max(1);
+                bi.bmi_header.bi_height = -h.max(1); // top-down DIB
+                bi.bmi_header.bi_planes = 1;
+                bi.bmi_header.bi_bit_count = 32;
+                bi.bmi_header.bi_compression = BI_RGB;
+                let mut bits: *mut c_void = null_mut();
+                let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, 0, 0);
+                let old = SelectObject(dc, bmp);
+                SetBkMode(dc, TRANSPARENT);
+                let _ = SelectObject(dc, GetStockObject(DC_BRUSH));
+                let _ = SelectObject(dc, GetStockObject(DC_PEN));
+                self.mem_dc = dc;
+                self.bmp = bmp;
+                self.old_bmp = old;
+                self.bits = bits.cast::<u32>();
+                self.w = w.max(1);
+                self.h = h.max(1);
+            }
+        }
+        (
+            self.mem_dc,
+            PixelCanvas {
+                bits: self.bits,
+                w: self.w,
+                h: self.h,
+            },
+        )
+    }
+
+    pub fn present(&self, screen_hdc: isize) {
+        if self.mem_dc != 0 {
+            unsafe {
+                let _ = BitBlt(screen_hdc, 0, 0, self.w, self.h, self.mem_dc, 0, 0, SRCCOPY);
+            }
+        }
+    }
+
+    fn release_buffer(&mut self) {
+        if self.mem_dc != 0 {
+            unsafe {
+                if self.old_bmp != 0 {
+                    let _ = SelectObject(self.mem_dc, self.old_bmp);
+                }
+                if self.bmp != 0 {
+                    let _ = DeleteObject(self.bmp);
+                }
+                let _ = DeleteDC(self.mem_dc);
+            }
+            self.mem_dc = 0;
+            self.bmp = 0;
+            self.old_bmp = 0;
+            self.bits = null_mut();
+            self.w = 0;
+            self.h = 0;
+        }
+    }
+}
+
+impl Drop for GdiSurface {
+    fn drop(&mut self) {
+        self.release_buffer();
+        self.fonts.release();
+    }
+}
+
+fn make_font(face: &str, px: i32, weight: i32) -> isize {
+    let w = to_wide_nul(face);
+    unsafe {
+        CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1, // DEFAULT_CHARSET
+            0,
+            0,
+            CLEARTYPE_QUALITY,
+            0,
+            w.as_ptr(),
+        )
+    }
+}
+
+/// Zero-allocation solid rectangle fill using stock `DC_BRUSH`.
+pub fn fill_solid(hdc: isize, rc: Rect, color: u32) {
+    if rc.width() <= 0 || rc.height() <= 0 {
+        return;
+    }
+    unsafe {
+        let br = GetStockObject(DC_BRUSH);
+        let _ = SetDCBrushColor(hdc, color);
+        let _ = FillRect(hdc, &rc, br);
+    }
+}
+
+/// Zero-allocation rounded box using stock `DC_BRUSH` + `DC_PEN`.
+pub fn draw_round_box(hdc: isize, rc: Rect, fill: u32, border: u32, radius: i32) {
+    if rc.width() <= 0 || rc.height() <= 0 {
+        return;
+    }
+    unsafe {
+        let _ = SelectObject(hdc, GetStockObject(DC_BRUSH));
+        let _ = SelectObject(hdc, GetStockObject(DC_PEN));
+        let _ = SetDCBrushColor(hdc, fill);
+        let _ = SetDCPenColor(hdc, border);
+        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    }
+}
+
+/// Draws a rounded-top table header clipped strictly inside `tbl_rc`'s corner radius (zero square corner bleed).
+pub fn draw_clipped_table_header(hdc: isize, tbl_rc: Rect, th_h: i32, radius: i32, fill: u32, border: u32) {
+    if tbl_rc.width() <= 4 || th_h <= 2 {
+        return;
+    }
+    unsafe {
+        let rgn = CreateRoundRectRgn(
+            tbl_rc.left + 1,
+            tbl_rc.top + 1,
+            tbl_rc.right,
+            tbl_rc.bottom,
+            radius,
+            radius,
+        );
+        if rgn != 0 {
+            let _ = SelectClipRgn(hdc, rgn);
+            fill_solid(
+                hdc,
+                Rect::new(tbl_rc.left + 1, tbl_rc.top + 1, tbl_rc.width() - 2, th_h),
+                fill,
+            );
+            let _ = SelectClipRgn(hdc, 0);
+            let _ = DeleteObject(rgn);
+        } else {
+            fill_solid(
+                hdc,
+                Rect::new(tbl_rc.left + 1, tbl_rc.top + 1, tbl_rc.width() - 2, th_h),
+                fill,
+            );
+        }
+        fill_solid(
+            hdc,
+            Rect::new(tbl_rc.left + 1, tbl_rc.top + th_h, tbl_rc.width() - 2, 1),
+            border,
+        );
+    }
+}
+
+/// Draws a crisp GDI vector speaker icon (muted slash or active sound waves).
+pub fn draw_speaker_glyph(hdc: isize, cx: i32, cy: i32, s: i32, color: u32, muted: bool) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, (s / 6).max(2), color);
+        let br = CreateSolidBrush(color);
+        let old_p = SelectObject(hdc, pen);
+        let old_b = SelectObject(hdc, br);
+        let _ = RoundRect(hdc, cx - s / 2, cy - s / 5, cx - s / 8, cy + s / 5, 2, 2);
+        let _ = MoveToEx(hdc, cx - s / 8, cy - s / 5, null_mut());
+        let _ = LineTo(hdc, cx + s / 5, cy - s / 2);
+        let _ = LineTo(hdc, cx + s / 5, cy + s / 2);
+        let _ = LineTo(hdc, cx - s / 8, cy + s / 5);
+        if muted {
+            let _ = MoveToEx(hdc, cx + s / 3, cy - s / 4, null_mut());
+            let _ = LineTo(hdc, cx + s * 3 / 4, cy + s / 4);
+            let _ = MoveToEx(hdc, cx + s * 3 / 4, cy - s / 4, null_mut());
+            let _ = LineTo(hdc, cx + s / 3, cy + s / 4);
+        } else {
+            let _ = MoveToEx(hdc, cx + s * 2 / 5, cy - s / 4, null_mut());
+            let _ = LineTo(hdc, cx + s * 2 / 5, cy + s / 4);
+            let _ = MoveToEx(hdc, cx + s * 2 / 3, cy - s * 2 / 5, null_mut());
+            let _ = LineTo(hdc, cx + s * 2 / 3, cy + s * 2 / 5);
+        }
+        let _ = SelectObject(hdc, old_b);
+        let _ = SelectObject(hdc, old_p);
+        let _ = DeleteObject(br);
+        let _ = DeleteObject(pen);
+        let _ = SelectObject(hdc, GetStockObject(DC_BRUSH));
+        let _ = SelectObject(hdc, GetStockObject(DC_PEN));
+    }
+}
+
+/// Draws a subtle 1px top specular highlight inside rounded cards.
+pub fn draw_top_specular(hdc: isize, rc: Rect, color: u32, inset: i32) {
+    let w = rc.width() - inset * 2;
+    if w > 8 {
+        fill_solid(hdc, Rect::new(rc.left + inset, rc.top + 1, w, 1), color);
+    }
+}
+
+/// Measures single-line text width in pixels (zero-alloc stack fast path).
+pub fn measure_text_width(hdc: isize, font: isize, text: &str) -> i32 {
+    if text.is_empty() || hdc == 0 {
+        return 0;
+    }
+    let mut stack = [0u16; 128];
+    let mut n = 0usize;
+    let mut overflow = false;
+    for u in text.encode_utf16() {
+        if n < stack.len() {
+            stack[n] = u;
+            n += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    let mut sz = Size::default();
+    unsafe {
+        let old = SelectObject(hdc, font);
+        if !overflow {
+            let _ = GetTextExtentPoint32W(hdc, stack.as_ptr(), n as i32, &mut sz);
+        } else {
+            let v: Vec<u16> = text.encode_utf16().collect();
+            let _ = GetTextExtentPoint32W(hdc, v.as_ptr(), v.len() as i32, &mut sz);
+        }
+        let _ = SelectObject(hdc, old);
+    }
+    sz.cx.max(0)
+}
+
+/// Draws text safely with zero-allocation stack `[u16; 256]` fast path for short UI labels.
+pub fn draw_text(hdc: isize, font: isize, color: u32, text: &str, mut rc: Rect, flags: u32) {
+    if text.is_empty() || rc.width() <= 0 || rc.height() <= 0 {
+        return;
+    }
+    let mut stack = [0u16; 256];
+    let mut n = 0usize;
+    let mut overflow = false;
+    for u in text.encode_utf16() {
+        if n + 1 < stack.len() {
+            stack[n] = u;
+            n += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    unsafe {
+        let old = SelectObject(hdc, font);
+        let _ = SetTextColor(hdc, color);
+        if !overflow {
+            stack[n] = 0;
+            let _ = DrawTextW(hdc, stack.as_ptr(), n as i32, &mut rc, flags | DT_NOPREFIX);
+        } else {
+            let w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            let _ = DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut rc, flags | DT_NOPREFIX);
+        }
+        let _ = SelectObject(hdc, old);
+    }
+}
+
+/// Draws a slim modern vertical scrollbar when `total_items > visible_items`.
+pub fn draw_scrollbar(
+    hdc: isize,
+    track: Rect,
+    scroll_pos: usize,
+    visible_items: usize,
+    total_items: usize,
+    track_col: u32,
+    thumb_col: u32,
+) {
+    if total_items <= visible_items || track.height() < 24 {
+        return;
+    }
+    draw_round_box(hdc, track, track_col, track_col, track.width());
+    let ratio = (visible_items as f64 / total_items as f64).clamp(0.08, 1.0);
+    let thumb_h = ((track.height() as f64 * ratio).round() as i32).max(20).min(track.height());
+    let max_scroll = total_items.saturating_sub(vis_clamp(visible_items)).max(1);
+    let frac = (scroll_pos.min(max_scroll) as f64) / max_scroll as f64;
+    let thumb_y = track.top + ((track.height() - thumb_h) as f64 * frac).round() as i32;
+    let thumb = Rect::new(track.left, thumb_y, track.width(), thumb_h);
+    draw_round_box(hdc, thumb, thumb_col, thumb_col, track.width());
+}
+
+#[inline]
+fn vis_clamp(v: usize) -> usize {
+    v.max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_text_handles_empty_string_without_deref() {
+        draw_text(0, 0, 0, "", Rect::default(), 0);
+    }
+
+    #[test]
+    fn rect_geometry_guards_negative_sizes() {
+        let r = Rect::new(10, 20, -5, 30);
+        assert_eq!(r.width(), 0);
+        assert_eq!(r.height(), 30);
+    }
+
+    #[test]
+    fn bitmap_info_header_is_40_bytes() {
+        assert_eq!(size_of::<BitmapInfoHeader>(), 40);
+    }
+}

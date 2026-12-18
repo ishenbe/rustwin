@@ -1,0 +1,17 @@
+[package]
+name = "rustwin-bar"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustwin-bar"
+path = "src/main.rs"
+
+[features]
+default = []
+ai-ecosystem = ["rustwin-vram/ai-ecosystem"]
+
+[dependencies]
+rustwin-vram = { path = "../rustwin-vram" }

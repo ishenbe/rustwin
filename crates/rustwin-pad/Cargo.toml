@@ -1,0 +1,13 @@
+[package]
+name = "rustwin-pad"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustwin-pad"
+path = "src/main.rs"
+
+[dependencies]
+rustwin-vram = { path = "../rustwin-vram" }

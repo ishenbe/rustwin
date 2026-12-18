@@ -11,9 +11,13 @@ InstallerSwitches:
   Silent: --install --scope user --quiet
   SilentWithProgress: --install --scope user --quiet
 UpgradeBehavior: install
+AppsAndFeaturesEntries:
+  - DisplayName: RustWin OS (Stage A Core)
+    Publisher: Ishenbe / RustWin OS
+    DisplayVersion: 0.8.0-alpha.1
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/ishenbe/rustwin/releases/download/v0.8.0-alpha.1/RustWin-Setup-v0.8.0-alpha.1-win64.exe
-    InstallerSha256: 8176C1A724C0257EC138666D93632B7EAC649B0ABFEDB8A2683310FE5A135289
+    InstallerSha256: B36EA218899699394192CD58615874009E51DD3C39631BC4A0CA6E3C0FE488A6
 ManifestType: installer
 ManifestVersion: 1.9.0

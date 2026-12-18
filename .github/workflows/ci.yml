@@ -50,7 +50,7 @@ jobs:
           # 3. Personal paths / Defender tampering / drive-scan denylist across Core files & public docs
           $coreFiles = Get-ChildItem -Recurse -File -Path 'crates','scripts','packaging/winget','docs' -Include *.rs,*.ps1,*.yaml,*.toml,*.md |
             Where-Object { $_.Name -notin @('ai_bridge.rs','browser.rs','mei_bridge.rs','micro_ai.rs','semantic.rs','voice.rs') }
-          $rootDocs = Get-ChildItem -File -Path '.' -Include README.md,CONTRIBUTING.md,SECURITY.md,CHANGELOG.md,ROADMAP.md,DOCTRINE.md
+          $rootDocs = Get-ChildItem -File -Path '.\*' -Include README.md,CONTRIBUTING.md,SECURITY.md,CHANGELOG.md,ROADMAP.md,DOCTRINE.md
           $scanFiles = @($coreFiles) + @($rootDocs)
           $deny = @('find_on_local_drives','Set-MpPreference','E:\\Tools\\','D:\\ishenbe-browser','D:\\RustWin','F:\\Backups','C:\\Users\\Administrator','7656119')
           foreach ($pat in $deny) {
@@ -60,30 +60,43 @@ jobs:
               throw "DENYLIST GATE FAILED on pattern: $pat"
             }
           }
-          Write-Host "Gate G1 PASSED: 0 external crates, 1 audited OpenProcess gateway, 0 denylist hits."
+          Write-Host "Gate G1 PASSED: 0 external crates, 1 audited OpenProcess gateway, 0 denylist hits ($($scanFiles.Count) files scanned)."
 
       - name: Strict Clippy (-D warnings, clean Core + all-features)
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Workspace Unit & ABI Tests (clean Core + all-features)
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --workspace --all-features --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Reproducible Release Build (0 External Crates + /Brepro + Gate G2 & G6)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $sysroot = (rustc --print sysroot).Trim()
           $env:RUSTFLAGS = "-C link-arg=/Brepro -C link-arg=/PDBALTPATH:%_PDB% --remap-path-prefix=$PWD=/rustwin --remap-path-prefix=$sysroot=/rustc --remap-path-prefix=$($env:USERPROFILE)=/user"
           cargo build --release --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           # Gate G2: Empirical bit-for-bit reproducibility check on rustwind.exe
           $h1 = (Get-FileHash (Join-Path $PWD 'target\release\rustwind.exe') -Algorithm SHA256).Hash
           cargo clean --release -p rustwind
           cargo build --release -p rustwind --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $h2 = (Get-FileHash (Join-Path $PWD 'target\release\rustwind.exe') -Algorithm SHA256).Hash
           if ($h1 -ne $h2) { throw "GATE G2 REPRODUCIBILITY FAILED: $h1 != $h2" }
           Write-Host "Gate G2 PASSED: rustwind.exe bit-for-bit reproducible ($h1)."
@@ -93,7 +106,7 @@ jobs:
           foreach ($bin in $allCoreBins) {
             $bytes = [System.IO.File]::ReadAllBytes((Join-Path $PWD "target\release\$bin"))
             $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
-            foreach ($forbidden in @('Win+Shift+Alt+M','rustwind-ipc-mei-lite','ai_universe_online','D:\RustWin','C:\Users\','Mei.exe')) {
+            foreach ($forbidden in @('Win+Shift+Alt+M','rustwind-ipc-mei-lite','ai_universe_online','D:\RustWin',$PWD.Path,'C:\Users\','Mei.exe')) {
               if ($ascii.Contains($forbidden)) {
                 throw "GATE G6 FAILED: clean Core binary $bin leaked forbidden string '$forbidden'"
               }
@@ -134,7 +147,8 @@ jobs:
           if (Test-Path $zip) { Remove-Item -Force $zip }
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          @("$exeHash  $exeName", "$hash  $zipName") | Out-File -Encoding ascii (Join-Path $PWD 'dist\SHA256SUMS.txt')
+          $shaLines = "$exeHash  $exeName`n$hash  $zipName`n"
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'dist\SHA256SUMS.txt'), $shaLines, (New-Object System.Text.UTF8Encoding($false)))
           & (Join-Path $PWD 'target\release\rustwin.exe') update --verify $setupBundle $exeHash
           if ($LASTEXITCODE -ne 0) { throw "rustwin update --verify failed for $exeName" }
           & (Join-Path $PWD 'target\release\rustwin.exe') update --verify $zip $hash
@@ -235,6 +249,7 @@ jobs:
       - name: Attach 1-File Installer, ZIP & SHA256SUMS to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
             dist/RustWin-Setup-v*-win64.exe
             dist/RustWin-Core-v*-win64.zip

@@ -29,7 +29,7 @@ RustWin OS (`Stage A Core`) is a native Win32/NT Windows 11 desktop utility suit
 
 Public `v0.8.0-alpha.1` alpha builds are unsigned while open-source Authenticode signing is being evaluated for future `v1.0` releases. Windows SmartScreen may show *"Unknown publisher"* on unsigned alpha downloads. You can always:
 - Verify binary hashes against `SHA256SUMS.txt` (`rustwin update --verify <file> <sha256>`), or
-- Build directly from source in ~30 seconds with `cargo build --release --workspace` (**0 external crates**).
+- Build directly from source in ~30 seconds with `cargo build --release --workspace --locked` (**0 external crates**).
 
 ## Reporting a Vulnerability
 

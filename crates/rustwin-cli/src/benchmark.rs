@@ -1030,7 +1030,7 @@ pub fn run_prove_cmd(args: &[String]) -> i32 {
     };
     let ledger_cell = match (ac_handles, open_set_info) {
         (Some(ac), Some(si)) => format!("`{ac}` handles to anti-cheat processes (`{si}` allowlisted SET_INFO ops)"),
-        _ => "*Unverified* (deploy/start Wave 4A `rustwind.exe` for live Handle Ledger)".into(),
+        _ => "*Unverified* (start current `rustwind.exe` for live Handle Ledger)".into(),
     };
     let ledger_verdict = match ac_handles {
         Some(0) => "PASS",

@@ -166,7 +166,7 @@ $ProgFiles   = [Environment]::GetFolderPath('ProgramFiles')
 $RecoveryDir = Join-Path $ProgData 'RustWin\recovery'
 $ElevatedDir = Join-Path $ProgData 'RustWin\elevated'
 
-# Security (Fable P0-A): Strict ALLOWLIST — High-IL Scheduled Tasks & HKLM IFEO MUST point ONLY
+# Security: Strict ALLOWLIST — High-IL Scheduled Tasks & HKLM IFEO MUST point ONLY
 # inside Admin-ACL Program Files (with zero NTFS reparse points / junctions in the chain).
 $normInst = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\').ToLowerInvariant()
 $normPf   = [IO.Path]::GetFullPath($ProgFiles).TrimEnd('\').ToLowerInvariant()

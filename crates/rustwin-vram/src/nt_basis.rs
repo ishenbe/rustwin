@@ -793,7 +793,9 @@ pub fn wpn_services_enabled() -> bool {
 fn extract_cmdline_exe(cmd: &str) -> Option<&str> {
     let t = cmd.trim_start();
     if let Some(rest) = t.strip_prefix('"') {
-        rest.split('"').next().filter(|s| !s.is_empty())
+        rest.split_once('"')
+            .map(|(exe, _)| exe)
+            .filter(|s| !s.is_empty())
     } else {
         t.split_whitespace().next().filter(|s| !s.is_empty())
     }
@@ -831,9 +833,12 @@ pub fn audit_nt_basis() -> NtBasisAudit {
     .unwrap_or(0);
     let np_ifeo_ok = np_filter == 0
         && np_dbg.as_deref().is_some_and(|s| {
-            let low = s.to_ascii_lowercase();
-            let exe_exists = extract_cmdline_exe(s).is_some_and(|exe| Path::new(exe).is_file());
-            exe_exists && (low.contains("rustwind.exe") || low.contains("rustwin.exe")) && low.contains("--ifeo")
+            let low_cmd = s.to_ascii_lowercase();
+            extract_cmdline_exe(s).is_some_and(|exe| {
+                let low_exe = exe.to_ascii_lowercase();
+                (low_exe.ends_with("rustwind.exe") || low_exe.ends_with("rustwin.exe"))
+                    && Path::new(exe).is_file()
+            }) && low_cmd.contains("--ifeo")
         });
     let txt_hkcu = reg_read_string(
         HKEY_CURRENT_USER,
@@ -918,8 +923,10 @@ pub fn audit_nt_basis() -> NtBasisAudit {
         "Shell",
     );
     let shell_ok = shell_val.as_deref().is_some_and(|s| {
-        s.to_ascii_lowercase().contains("rustyfiles-shellguard")
-            && extract_cmdline_exe(s).is_some_and(|exe| Path::new(exe).is_file())
+        extract_cmdline_exe(s).is_some_and(|exe| {
+            exe.to_ascii_lowercase().ends_with("rustyfiles-shellguard.exe")
+                && Path::new(exe).is_file()
+        })
     });
 
     let checks = vec![
@@ -1364,7 +1371,7 @@ pub fn spawn_medium_integrity_opts(
     if !exe.is_file() {
         return false;
     }
-    if is_process_elevated() {
+    if !is_confirmed_unprivileged() {
         unsafe {
             let mut self_tok: isize = 0;
             if OpenProcessToken(
@@ -1845,5 +1852,6 @@ mod tests {
             extract_cmdline_exe(r"C:\Tools\shell\shellguard.exe --state-dir x"),
             Some(r"C:\Tools\shell\shellguard.exe")
         );
+        assert_eq!(extract_cmdline_exe(r#""C:\Tools\unclosed.exe"#), None);
     }
 }

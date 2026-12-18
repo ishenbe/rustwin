@@ -177,10 +177,10 @@ fn write_dpapi_atomic_and_remove_legacy(
     legacy_path: &Path,
     text: &str,
 ) -> Result<(), String> {
-    // Security (Wave 4B P1): DPAPI clipboard files are strictly Medium-IL user-scope; never
-    // write/rename inside user-writable directories from an elevated (High IL) process or through junctions.
-    if crate::nt_basis::is_process_elevated() {
-        return Err("refusing DPAPI clipboard write from elevated process".into());
+    // Security: DPAPI clipboard files are strictly Medium-IL user-scope; fail closed unless
+    // caller is confirmed unprivileged and has zero NTFS reparse points / junctions in the chain.
+    if !crate::nt_basis::is_confirmed_unprivileged() {
+        return Err("refusing DPAPI clipboard write from elevated/unverified process".into());
     }
     if !crate::paths::has_no_reparse_in_chain(enc_path) {
         return Err("refusing DPAPI clipboard write through reparse point / junction".into());
@@ -243,7 +243,7 @@ pub fn write_clip_pins_atomic(dir: &Path, tsv: &str) -> Result<(), String> {
 /// to user-bound DPAPI files and removes the plaintext `.tsv` files (called on `rustwind` startup
 /// even when `clipboard_history = false`, so upgrades never leave plaintext on disk).
 pub fn migrate_legacy_plaintext_clipboard_files(dir: &Path) {
-    if crate::nt_basis::is_process_elevated() {
+    if !crate::nt_basis::is_confirmed_unprivileged() {
         return;
     }
     for (enc, legacy) in [
@@ -262,7 +262,13 @@ pub fn migrate_legacy_plaintext_clipboard_files(dir: &Path) {
 
 /// Deletes both encrypted and legacy plaintext clipboard history files cleanly.
 pub fn clear_clip_history(dir: &Path) -> Result<(), String> {
+    if !crate::nt_basis::is_confirmed_unprivileged() {
+        return Err("refusing DPAPI clipboard delete from elevated/unverified process".into());
+    }
     for p in [clip_dpapi_path(dir), clip_legacy_tsv_path(dir)] {
+        if !crate::paths::has_no_reparse_in_chain(&p) {
+            return Err("refusing clipboard delete through reparse point / junction".into());
+        }
         if p.exists() {
             fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
         }

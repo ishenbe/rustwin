@@ -1,9 +1,9 @@
 //! Global Win32 Hotkey Hub inside `rustwind.exe` — zero keyboard hooks, zero input latency.
 //!
 //! Supports 4 profiles via `hotkeys_profile` in `rustwin-os.toml` + live IPC reload (`hotkey.reload`):
-//! - `auto` (default): always resolves to **`safe`** (`13` bindings: `Win+Alt+<key>` & `Ctrl+Alt+End`) —
-//!   ZERO `Ctrl+Alt+Arrows` / `F1–F6` / `AltGr` / `Ctrl+Shift+Space` IDE or character theft (Doctrine v6.0 Law 1).
-//! - `safe`: explicit `AltGr`-free + IDE-free 13-binding profile.
+//! - `auto` (default): always resolves to **`safe`** (`9` active clean-Core bindings: `Win+Alt+<key>` & `Ctrl+Alt+End`,
+//!   plus optional `ai-ecosystem` bindings when enabled) — ZERO `Ctrl+Alt+Arrows` / `F1–F6` / `AltGr` / `Ctrl+Shift+Space` theft.
+//! - `safe`: explicit `AltGr`-free + IDE-free safe profile.
 //! - `classic`: opt-in legacy `Ctrl+Alt+...` bindings (including tiling & virtual desktop chords).
 //! - `off`: unregisters all global hotkeys cleanly (0 binds).
 

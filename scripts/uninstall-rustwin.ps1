@@ -13,7 +13,8 @@ $targetSetup = if ($Scope -eq 'Machine') {
 } else {
   Join-Path $env:LOCALAPPDATA 'RustWin\rustwin-setup.exe'
 }
-$candidates = @($targetSetup, (Join-Path $root 'target\release\rustwin-setup.exe'), (Join-Path $root 'rustwin-setup.exe'))
+# Prefer an external setup stub (repo build) over `$targetSetup` so uninstall completes synchronously.
+$candidates = @((Join-Path $root 'target\release\rustwin-setup.exe'), (Join-Path $root 'rustwin-setup.exe'), $targetSetup)
 $setup = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $setup) { throw "rustwin-setup.exe not found for $Scope uninstall." }
 $argsList = @('--uninstall', '--scope', $Scope.ToLowerInvariant())

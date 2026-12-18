@@ -252,6 +252,12 @@ const FOLDERID_COMMON_PROGRAMS: Guid = Guid {
     data3: 0x49F2,
     data4: [0x86, 0x90, 0x3D, 0xAF, 0xCA, 0xE6, 0xFF, 0xB8],
 };
+const FOLDERID_STARTUP: Guid = Guid {
+    data1: 0xB97D_20BB,
+    data2: 0xF46A,
+    data3: 0x4C97,
+    data4: [0xBA, 0x10, 0x5E, 0x36, 0x08, 0x43, 0x08, 0x54],
+};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -985,20 +991,19 @@ fn sync_env_path(scope: InstallScope, target_dir: &Path, add: bool) -> Result<()
 }
 
 /// Restores any legacy `.lnk` files previously parked in `data\startup-disabled\` before deleting `data\`.
-fn restore_legacy_disabled_startup(target_data: &Path) {
+/// Security: strictly User-scope / confirmed unprivileged only, resolving Startup via `SHGetKnownFolderPath`
+/// (never trusts `%APPDATA%` or writes into Medium-IL user directories from an elevated High-IL process).
+fn restore_legacy_disabled_startup(scope: InstallScope, target_data: &Path) {
+    if scope != InstallScope::User || !rustwin_vram::nt_basis::is_confirmed_unprivileged() {
+        return;
+    }
     let parked = target_data.join("startup-disabled");
     if !parked.is_dir() || !is_safe_non_reparse_path(&parked) {
         return;
     }
-    let Some(appdata) = std::env::var("APPDATA").ok() else {
+    let Some(startup_dir) = known_folder_path(&FOLDERID_STARTUP) else {
         return;
     };
-    let startup_dir = PathBuf::from(appdata)
-        .join("Microsoft")
-        .join("Windows")
-        .join("Start Menu")
-        .join("Programs")
-        .join("Startup");
     if !startup_dir.is_dir() || !is_safe_non_reparse_path(&startup_dir) {
         return;
     }
@@ -1415,7 +1420,7 @@ fn run_uninstall(scope: InstallScope) -> Result<(String, bool), String> {
     }
 
     stop_target_processes(&target);
-    restore_legacy_disabled_startup(&target_data);
+    restore_legacy_disabled_startup(scope, &target_data);
     set_autostart(scope, &target, false)?;
     remove_start_menu_shortcut(scope);
     let _ = sync_env_path(scope, &target, false);
@@ -1450,10 +1455,17 @@ fn run_uninstall(scope: InstallScope) -> Result<(String, bool), String> {
                 let p_str = ping_exe.to_string_lossy();
                 let s_str = s.to_string_lossy();
                 let t_str = target.to_string_lossy();
-                let safe_cmd_arg = |v: &str| !v.is_empty() && !v.chars().any(|c| matches!(c, '"' | '%' | '\r' | '\n'));
+                let safe_cmd_arg = |v: &str| {
+                    !v.is_empty()
+                        && !v
+                            .chars()
+                            .any(|c| matches!(c, '"' | '%' | '!' | '^' | '\r' | '\n'))
+                };
                 if safe_cmd_arg(&p_str) && safe_cmd_arg(&s_str) && safe_cmd_arg(&t_str) {
+                    // Security: `/D /V:OFF` disables HKCU `Command Processor\AutoRun` (prevents Medium->High IL LPE)
+                    // and disables delayed `!var!` expansion during elevated Machine-scope ARP self-cleanup.
                     let raw_args = format!(
-                        "/C \"\"{p_str}\" 127.0.0.1 -n 3 >NUL & del /F /Q \"{s_str}\" >NUL 2>&1 & rmdir \"{t_str}\" >NUL 2>&1\""
+                        "/D /V:OFF /C \"\"{p_str}\" 127.0.0.1 -n 3 >NUL & del /F /Q \"{s_str}\" >NUL 2>&1 & rmdir \"{t_str}\" >NUL 2>&1\""
                     );
                     let _ = Command::new(&cmd_exe)
                         .current_dir(&sys32)

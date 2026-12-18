@@ -126,7 +126,7 @@ IPC = local SDDL-hardened named pipe (`\\.\pipe\rustwin-os`, [docs/GPU_LEASE_PRO
 | Class | Subsystem | Disposition |
 |---|---|---|
 | **Own** | VRAM / GPU / CPU governor + modes (`rustwind`) | Crown jewel — beats stock Win11 and paid tools |
-| **Own** | Native Task Manager + WASAPI mixer + Startup + Settings (`rustwin-hub`) | Crown jewel — replaces TaskMgr + EarTrumpet + Autoruns-lite in ~658 KiB [release], 0 VRAM |
+| **Own** | Native Task Manager + WASAPI mixer + Startup + Settings (`rustwin-hub`) | Crown jewel — replaces TaskMgr + EarTrumpet + Autoruns-lite in ~659 KiB [release], 0 VRAM |
 | **Own** | Unified zero-VRAM launcher + switcher + secret-safe clip (`rustwin-palette`) | Single launcher (Law 1), must pass Laws 2 + 3 |
 | **Own** | Brightness (`\\.\LCD` / DDC/CI), Night Light, OSD (`rustwin-bar`) | Only controls stock Windows lacks |
 | **Own (frozen)** | `rustwin-pad`, `rustwind` tiler | Maintenance only; zero new features, no file-association takeover |

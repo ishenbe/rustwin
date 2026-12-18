@@ -1,4 +1,4 @@
-//! Hybrid CPU Core Topology (`6P + 8E` on Intel i5-14600KF) & Native NT I/O Priority Scheduler.
+//! Hybrid CPU Core Topology (P-Cores + E-Cores) & Native NT I/O Priority Scheduler.
 //!
 //! Dynamically queries exact P-core vs E-core logical bitmasks via Win32
 //! `GetLogicalProcessorInformationEx(RelationProcessorCore)` (`EfficiencyClass`) and enforces:
@@ -57,7 +57,7 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Detects hybrid P-Core vs E-Core logical masks on Intel 12th/13th/14th-gen CPUs (e.g. i5-14600KF).
+/// Detects hybrid P-Core vs E-Core logical masks on Intel 12th/13th/14th-gen & Core Ultra hybrid CPUs.
 ///
 /// `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` (x64) layout for `RelationProcessorCore`:
 /// - `0..4`:   `Relationship` (`u32 == 0`)

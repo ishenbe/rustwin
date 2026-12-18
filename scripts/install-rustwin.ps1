@@ -16,9 +16,12 @@ $candidates = @(
   (Join-Path $root 'rustwin-setup.exe')
 )
 $setup = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-if (-not $setup) { throw "rustwin-setup.exe not found. Build with 'cargo build --release --workspace' or download RustWin-Setup-v*-win64.exe." }
+if (-not $setup) { throw "rustwin-setup.exe not found. Build with 'cargo build --release --workspace --locked' or download RustWin-Setup-v*-win64.exe." }
 $argsList = @('--install', '--scope', $Scope.ToLowerInvariant())
-if ($SourceDir) { $argsList += @('--source', $SourceDir) }
+if ($SourceDir) {
+  if ($SourceDir.Contains('"')) { throw "SourceDir must not contain quotes: $SourceDir" }
+  $argsList += @('--source', "`"$SourceDir`"")
+}
 if ($AutoStart) { $argsList += '--autostart' }
 if ($Quiet) { $argsList += '--quiet' }
 $p = Start-Process -FilePath $setup -ArgumentList $argsList -Wait -PassThru

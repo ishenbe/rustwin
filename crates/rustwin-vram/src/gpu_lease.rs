@@ -396,7 +396,7 @@ impl LeaseBroker {
 
     pub fn status_json(
         &mut self,
-        now_unix: u64,
+        now_mono: u64,
         gpu_name: &str,
         used_mib: u64,
         total_mib: u64,
@@ -404,9 +404,9 @@ impl LeaseBroker {
     ) -> String {
         // TTL-only eviction here so read-only `gpu.lease.status` never calls `OpenProcess`
         // (dead-PID eviction runs in `sync_foreground_game` when anti-cheat is inactive).
-        self.evict_stale(now_unix, false);
+        self.evict_stale(now_mono, false);
         let free_mib = total_mib.saturating_sub(used_mib);
-        let clear = self.is_clear_to_resume(now_unix);
+        let clear = self.is_clear_to_resume(now_mono);
         let yield_active = self.foreground_game.is_some()
             || self.leases.iter().any(|l| l.yield_requested);
         // Keep payload comfortably inside the 16 KiB IPC response cap even when 64 leases exist.

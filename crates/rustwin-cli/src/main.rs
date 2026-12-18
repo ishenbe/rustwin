@@ -529,8 +529,8 @@ fn cmd_doctor_audit() -> i32 {
             i32::from(ac_opened > 0)
         }
         Ok(_) => {
-            println!("  Daemon IPC Status:           ONLINE (predates Wave 4A Handle Ledger -> UNVERIFIED)");
-            println!("  Anti-Cheat Handles Opened:   UNVERIFIED (deploy/restart Wave 4A rustwind)");
+            println!("  Daemon IPC Status:           ONLINE (daemon predates Handle Ledger -> UNVERIFIED)");
+            println!("  Anti-Cheat Handles Opened:   UNVERIFIED (upgrade/restart rustwind)");
             1
         }
         Err(_) => {

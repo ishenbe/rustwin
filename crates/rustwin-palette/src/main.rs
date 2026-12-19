@@ -9,9 +9,14 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod color_picker;
 mod icons;
 mod items;
 mod ocr_snip;
+mod pin_win;
+mod scratchpad;
+mod snip_editor;
+mod transforms;
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -22,8 +27,8 @@ use std::time::{Duration, Instant};
 
 use icons::{PaletteIconStore, WM_APP_ICON_READY};
 use items::{
-    ItemAction, ItemKind, PaletteItem, PaletteMode, close_window_gracefully, collect_ai_actions,
-    collect_clipboard_items, collect_curated_actions, collect_open_windows,
+    ItemAction, ItemKind, PaletteItem, PaletteMode, build_transform_items, close_window_gracefully,
+    collect_ai_actions, collect_clipboard_items, collect_curated_actions, collect_open_windows,
     current_foreground_window, delete_clipboard_entry, execute_action, filter_items,
     resolved_intent_to_palette_item, to_wide_nul, toggle_clipboard_pin,
 };
@@ -89,7 +94,6 @@ const FW_NORMAL: i32 = 400;
 const FW_SEMIBOLD: i32 = 600;
 const FW_BOLD: i32 = 700;
 const PS_SOLID: i32 = 0;
-const CF_UNICODETEXT: u32 = 13;
 
 const FR_PRIVATE: u32 = 0x10;
 
@@ -135,6 +139,24 @@ fn load_palette_style() -> (PalTheme, String) {
         }
     }
     let pal = match theme.as_str() {
+        "system" | "native" | "slate" => PalTheme {
+            bg: rgb(15, 17, 21),
+            header: rgb(22, 25, 31),
+            row_sel: rgb(30, 41, 59),
+            row_hover: rgb(35, 40, 49),
+            border: rgb(46, 53, 66),
+            text: rgb(241, 245, 249),
+            text_row: rgb(220, 228, 238),
+            muted: rgb(148, 163, 184),
+            accent: rgb(76, 154, 255),
+            pill_bg: rgb(28, 33, 42),
+            col_cyan: rgb(56, 189, 248),
+            col_amber: rgb(251, 146, 60),
+            col_violet: rgb(167, 139, 250),
+            col_green: rgb(52, 211, 153),
+            col_coral: rgb(248, 113, 113),
+            col_os: rgb(220, 228, 238),
+        },
         "nebula-glass" => PalTheme {
             bg: rgb(9, 11, 26),
             header: rgb(19, 23, 43),
@@ -324,9 +346,6 @@ struct PaintStruct {
 unsafe extern "system" {
     fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
     fn GetCurrentThreadId() -> u32;
-    fn GlobalSize(hMem: isize) -> usize;
-    fn GlobalLock(hMem: isize) -> *mut c_void;
-    fn GlobalUnlock(hMem: isize) -> i32;
 }
 
 #[link(name = "user32")]
@@ -374,9 +393,6 @@ unsafe extern "system" {
     fn AttachThreadInput(idAttach: u32, idAttachTo: u32, fAttach: i32) -> i32;
     fn FillRect(hDC: isize, lprc: *const Rect, hbr: isize) -> i32;
     fn DrawTextW(hdc: isize, lpchText: *const u16, cchText: i32, lprc: *mut Rect, format: u32) -> i32;
-    fn OpenClipboard(hWndNewOwner: isize) -> i32;
-    fn CloseClipboard() -> i32;
-    fn GetClipboardData(uFormat: u32) -> isize;
     fn MoveWindow(hWnd: isize, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
     fn SetTimer(hWnd: isize, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
     fn KillTimer(hWnd: isize, uIDEvent: usize) -> i32;
@@ -480,6 +496,7 @@ struct AppState {
     query: String,
     all_items: Vec<PaletteItem>,
     clip_items: Vec<PaletteItem>,
+    transform_mode: bool,
     intent_catalog: Arc<Vec<IntentItem>>,
     filtered: Vec<PaletteItem>,
     ai_tx: Option<mpsc::Sender<(u64, isize, String)>>,
@@ -643,6 +660,7 @@ impl AppState {
     }
 
     fn refresh_filter(&mut self) {
+        self.transform_mode = false;
         self.filtered = filter_items(
             self.mode,
             &self.query,
@@ -659,6 +677,33 @@ impl AppState {
             }
             self.ensure_visible();
         }
+    }
+
+    fn toggle_clipboard_transforms(&mut self, hwnd: isize) {
+        if self.transform_mode {
+            self.refresh_filter();
+            return;
+        }
+        let source_text = self
+            .filtered
+            .get(self.selected)
+            .and_then(|it| match &it.action {
+                ItemAction::PasteText(t) | ItemAction::CopyText(t) => Some(t.clone()),
+                _ => None,
+            })
+            .or_else(|| rustwin_vram::clipboard_io::read_clipboard_text(hwnd, 65536));
+        let Some(src) = source_text else {
+            return;
+        };
+        let ru = rustwin_vram::paths::is_ui_russian();
+        let xforms = build_transform_items(&src, ru);
+        if xforms.is_empty() {
+            return;
+        }
+        self.transform_mode = true;
+        self.filtered = xforms;
+        self.selected = 0;
+        self.scroll = 0;
     }
 
     fn schedule_ai_debounce(&mut self, hwnd: isize) {
@@ -785,7 +830,7 @@ impl Drop for AppState {
 
 fn kind_color(kind: ItemKind, p: PalTheme) -> u32 {
     match kind {
-        ItemKind::Window | ItemKind::AiMatch => p.col_cyan,
+        ItemKind::Window | ItemKind::AiMatch | ItemKind::Transform => p.col_cyan,
         ItemKind::App => p.col_amber,
         ItemKind::Setting | ItemKind::Calc => p.col_violet,
         ItemKind::Folder | ItemKind::Clipboard => p.col_green,
@@ -804,36 +849,8 @@ fn delete_last_word(query: &mut String) {
     }
 }
 
-fn read_clipboard_text() -> Option<String> {
-    unsafe {
-        if OpenClipboard(0) == 0 {
-            return None;
-        }
-        let hmem = GetClipboardData(CF_UNICODETEXT);
-        if hmem == 0 {
-            let _ = CloseClipboard();
-            return None;
-        }
-        let max_units = (GlobalSize(hmem) / 2).min(512);
-        if max_units == 0 {
-            let _ = CloseClipboard();
-            return None;
-        }
-        let ptr = GlobalLock(hmem).cast::<u16>();
-        if ptr.is_null() {
-            let _ = CloseClipboard();
-            return None;
-        }
-        let mut len = 0usize;
-        while len < max_units && *ptr.add(len) != 0 {
-            len += 1;
-        }
-        let slice = std::slice::from_raw_parts(ptr, len);
-        let text = String::from_utf16_lossy(slice);
-        let _ = GlobalUnlock(hmem);
-        let _ = CloseClipboard();
-        Some(text)
-    }
+fn read_clipboard_text(hwnd: isize) -> Option<String> {
+    rustwin_vram::clipboard_io::read_clipboard_text(hwnd, 512)
 }
 
 fn draw_text(hdc: isize, font: isize, color: u32, text: &str, mut rc: Rect, flags: u32) {
@@ -882,17 +899,25 @@ fn paint_palette(hwnd: isize, state: &AppState) {
 
         // Mode indicator badge in header left
         let ru = rustwin_vram::paths::is_ui_russian();
-        let mode_label = match state.mode {
-            PaletteMode::Unified => "RUSTWIN",
-            PaletteMode::Windows => if ru { "ОКНА" } else { "WINDOWS" },
-            PaletteMode::Clipboard => if ru { "БУФЕР" } else { "CLIP" },
-            PaletteMode::Ai => "AI HUB",
+        let mode_label = if state.transform_mode {
+            if ru { "ТРАНС" } else { "XFRM" }
+        } else {
+            match state.mode {
+                PaletteMode::Unified => "RUSTWIN",
+                PaletteMode::Windows => if ru { "ОКНА" } else { "WINDOWS" },
+                PaletteMode::Clipboard => if ru { "БУФЕР" } else { "CLIP" },
+                PaletteMode::Ai => "AI HUB",
+            }
         };
-        let mode_col = match state.mode {
-            PaletteMode::Unified => p.accent,
-            PaletteMode::Windows => p.col_cyan,
-            PaletteMode::Clipboard => p.col_green,
-            PaletteMode::Ai => p.col_coral,
+        let mode_col = if state.transform_mode {
+            p.col_cyan
+        } else {
+            match state.mode {
+                PaletteMode::Unified => p.accent,
+                PaletteMode::Windows => p.col_cyan,
+                PaletteMode::Clipboard => p.col_green,
+                PaletteMode::Ai => p.col_coral,
+            }
         };
         let pad_x = state.scale(16);
         let badge_w = state.scale(76);
@@ -935,10 +960,16 @@ fn paint_palette(hwnd: isize, state: &AppState) {
                     }
                 }
                 PaletteMode::Clipboard => {
-                    if ru {
-                        "Поиск буфера… (Enter вставить · Shift+Enter копир · Ctrl+P закрепить)"
+                    if state.transform_mode {
+                        if ru {
+                            "Трансформации (DevToys) · Enter копировать · Tab / Esc назад"
+                        } else {
+                            "Clipboard transforms · Enter copy · Tab / Esc back"
+                        }
+                    } else if ru {
+                        "Поиск буфера… (Enter вставить · Tab трансформ · Ctrl+P закрепить)"
                     } else {
-                        "Search clipboard… (Enter paste · Shift+Enter copy · Ctrl+P pin)"
+                        "Search clipboard… (Enter paste · Tab transform · Ctrl+P pin)"
                     }
                 }
                 PaletteMode::Ai => {
@@ -1126,15 +1157,23 @@ fn paint_palette(hwnd: isize, state: &AppState) {
         let _ = LineTo(mem_dc, w, list_bottom);
         let _ = SelectObject(mem_dc, old_pen);
 
-        let left_hint = match (state.mode, ru) {
-            (PaletteMode::Clipboard, true) => "Enter Вставить · Shift+Enter Копир · Ctrl+P Закрепить · Del Удалить",
-            (PaletteMode::Clipboard, false) => "Enter Paste · Shift+Enter Copy · Ctrl+P Pin · Del Delete",
-            (PaletteMode::Ai, true) => "↑↓ Выбор · Enter Запустить · Esc Выход",
-            (PaletteMode::Ai, false) => "↑↓ Select · Enter Launch · Esc Close",
-            (PaletteMode::Windows, true) => "↑↓ Выбор · Enter Перейти · Shift+Del Закрыть окно · Esc Выход",
-            (PaletteMode::Windows, false) => "↑↓ Select · Enter Focus · Shift+Del Close Window · Esc Close",
-            (PaletteMode::Unified, true) => "Enter Открыть · Ctrl+Enter Папка · Ctrl+Shift+Enter Админ · Esc Выход",
-            (PaletteMode::Unified, false) => "Enter Open · Ctrl+Enter Folder · Ctrl+Shift+Enter Admin · Esc Close",
+        let left_hint = if state.transform_mode {
+            if ru {
+                "Enter Копировать · Shift+Enter Вставить · Tab / Esc Назад к буферу"
+            } else {
+                "Enter Copy · Shift+Enter Paste · Tab / Esc Back to clipboard"
+            }
+        } else {
+            match (state.mode, ru) {
+                (PaletteMode::Clipboard, true) => "Enter Вставить · Tab Трансформ · Ctrl+P Закрепить · Del Удалить",
+                (PaletteMode::Clipboard, false) => "Enter Paste · Tab Transform · Ctrl+P Pin · Del Delete",
+                (PaletteMode::Ai, true) => "↑↓ Выбор · Enter Запустить · Esc Выход",
+                (PaletteMode::Ai, false) => "↑↓ Select · Enter Launch · Esc Close",
+                (PaletteMode::Windows, true) => "↑↓ Выбор · Enter Перейти · Shift+Del Закрыть окно · Esc Выход",
+                (PaletteMode::Windows, false) => "↑↓ Select · Enter Focus · Shift+Del Close Window · Esc Close",
+                (PaletteMode::Unified, true) => "Enter Открыть · Ctrl+Enter Папка · Ctrl+Shift+Enter Админ · Esc Выход",
+                (PaletteMode::Unified, false) => "Enter Open · Ctrl+Enter Folder · Ctrl+Shift+Enter Admin · Esc Close",
+            }
         };
         let right_hint = if state.ai_thinking {
             format!(
@@ -1221,7 +1260,15 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                 let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
                 let should_close = if let Ok(mut state) = cell.try_borrow_mut() {
                     match wparam {
-                        VK_ESCAPE => true,
+                        VK_ESCAPE => {
+                            if state.transform_mode {
+                                state.refresh_filter();
+                                let _ = InvalidateRect(hwnd, null(), 0);
+                                false
+                            } else {
+                                true
+                            }
+                        }
                         VK_DOWN => {
                             state.move_sel(1);
                             state.request_visible_icons(hwnd);
@@ -1237,10 +1284,15 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                             false
                         }
                         VK_TAB => {
-                            state.move_sel(if shift { -1 } else { 1 });
-                            state.request_visible_icons(hwnd);
-                            state.sync_thumbnail(hwnd);
-                            let _ = InvalidateRect(hwnd, null(), 0);
+                            if state.mode == PaletteMode::Clipboard {
+                                state.toggle_clipboard_transforms(hwnd);
+                                let _ = InvalidateRect(hwnd, null(), 0);
+                            } else {
+                                state.move_sel(if shift { -1 } else { 1 });
+                                state.request_visible_icons(hwnd);
+                                state.sync_thumbnail(hwnd);
+                                let _ = InvalidateRect(hwnd, null(), 0);
+                            }
                             false
                         }
                         VK_NEXT => {
@@ -1302,7 +1354,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                             false
                         }
                         VK_V if ctrl => {
-                            if let Some(pasted) = read_clipboard_text() {
+                            if let Some(pasted) = read_clipboard_text(hwnd) {
                                 let remaining = 160usize.saturating_sub(state.query.chars().count());
                                 if remaining > 0 {
                                     let clean: String = pasted
@@ -1362,6 +1414,9 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                         VK_RETURN => {
                             if let Some(item) = state.filtered.get(state.selected) {
                                 state.pending_action = Some(match &item.action {
+                                    ItemAction::CopyText(t) if state.transform_mode && shift => {
+                                        ItemAction::PasteText(t.clone())
+                                    }
                                     ItemAction::PasteText(t) if shift => ItemAction::CopyText(t.clone()),
                                     ItemAction::ShellOpen(p) if ctrl && shift => ItemAction::ShellOpenElevated(p.clone()),
                                     ItemAction::ShellOpen(p) if ctrl => ItemAction::OpenParentFolder(p.clone()),
@@ -1507,9 +1562,61 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
     }
 }
 
+fn parse_lang_override(args: &[String]) -> Option<bool> {
+    let val = args
+        .iter()
+        .position(|a| a == "--lang")
+        .and_then(|i| args.get(i + 1))?;
+    match val.trim().to_ascii_lowercase().as_str() {
+        "ru" | "ru-ru" | "russian" => Some(true),
+        "en" | "en-us" | "english" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_delay_secs(args: &[String]) -> u32 {
+    args.iter()
+        .position(|a| a == "--delay")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|s| s.min(15))
+        .unwrap_or(0)
+}
+
 fn main() {
     rustwin_vram::crash_guard::install("rustwin-palette");
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--test-render-snip") {
+        let Some(out_path) = args.get(1) else {
+            eprintln!(
+                "Usage: rustwin-palette --test-render-snip <out.png> [--dpi <u32>] [--lang ru|en]"
+            );
+            std::process::exit(2);
+        };
+        let dpi = args
+            .iter()
+            .position(|a| a == "--dpi")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(96);
+        let lang_override = parse_lang_override(&args);
+        if let Err(err) = snip_editor::render_snip_test_png_with_lang(
+            std::path::Path::new(out_path),
+            dpi,
+            lang_override,
+        ) {
+            eprintln!("test-render-snip failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    rustwin_vram::paths::migrate_legacy_rustyfiles_clipboard_if_present();
+    if args.iter().any(|a| a == "--snip") {
+        let delay = parse_delay_secs(&args);
+        let lang_override = parse_lang_override(&args);
+        snip_editor::run_snip_editor_with_options(delay, lang_override);
+        return;
+    }
     if args.iter().any(|a| a == "--ocr") {
         let lang = args
             .iter()
@@ -1517,6 +1624,18 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .map(String::as_str);
         ocr_snip::run_interactive_ocr_snip(lang);
+        return;
+    }
+    if args.iter().any(|a| a == "--color") {
+        color_picker::run_standalone_color_picker();
+        return;
+    }
+    if args.iter().any(|a| a == "--pin-clip") {
+        pin_win::run_pin_from_clipboard();
+        return;
+    }
+    if args.iter().any(|a| a == "--note") {
+        scratchpad::run_floating_scratchpad();
         return;
     }
     let mode = if args.iter().any(|a| a == "--windows" || a == "-w") {
@@ -1727,6 +1846,7 @@ fn main() {
             query: initial_query,
             all_items,
             clip_items,
+            transform_mode: false,
             intent_catalog,
             filtered: Vec::new(),
             ai_tx,
@@ -1885,5 +2005,20 @@ mod tests {
         assert_eq!(s, "число\u{00A0}");
         delete_last_word(&mut s);
         assert_eq!(s, "");
+    }
+
+    #[test]
+    fn snip_cli_parsers_handle_delay_clamping_and_lang_override() {
+        let a1 = vec!["--snip".into(), "--delay".into(), "3".into(), "--lang".into(), "ru".into()];
+        assert_eq!(parse_delay_secs(&a1), 3);
+        assert_eq!(parse_lang_override(&a1), Some(true));
+
+        let a2 = vec!["--snip".into(), "--delay".into(), "99".into(), "--lang".into(), "en".into()];
+        assert_eq!(parse_delay_secs(&a2), 15);
+        assert_eq!(parse_lang_override(&a2), Some(false));
+
+        let a3 = vec!["--snip".into()];
+        assert_eq!(parse_delay_secs(&a3), 0);
+        assert_eq!(parse_lang_override(&a3), None);
     }
 }

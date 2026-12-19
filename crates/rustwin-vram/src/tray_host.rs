@@ -127,6 +127,12 @@ unsafe extern "system" {
         pChangeFilterStruct: *mut c_void,
     ) -> i32;
     fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> isize;
+    fn FindWindowExW(
+        hWndParent: isize,
+        hWndChildAfter: isize,
+        lpszClass: *const u16,
+        lpszWindow: *const u16,
+    ) -> isize;
     fn GetWindowThreadProcessId(hWnd: isize, lpdwProcessId: *mut u32) -> u32;
     fn IsWindow(hWnd: isize) -> i32;
     fn RegisterWindowMessageW(lpString: *const u16) -> u32;
@@ -191,8 +197,9 @@ pub struct ShellTrayOwner {
     pub exe: String,
 }
 
-/// Inspects who currently owns `Shell_TrayWnd` without mutating any window state.
-pub fn probe_shell_tray_owner() -> Option<ShellTrayOwner> {
+/// Returns `(hwnd, owner_pid)` of the live `Shell_TrayWnd` via `FindWindowW` + `GetWindowThreadProcessId`
+/// without opening any process handles (`pid > 0` guaranteed).
+pub fn shell_tray_window_pid() -> Option<(isize, u32)> {
     let cls = to_wide_nul("Shell_TrayWnd");
     let hwnd = unsafe { FindWindowW(cls.as_ptr(), null()) };
     if hwnd == 0 {
@@ -202,8 +209,36 @@ pub fn probe_shell_tray_owner() -> Option<ShellTrayOwner> {
     unsafe {
         let _ = GetWindowThreadProcessId(hwnd, &mut pid);
     }
+    (pid != 0).then_some((hwnd, pid))
+}
+
+/// Inspects who currently owns `Shell_TrayWnd` via `FindWindowW` + owning PID without mutating any window state.
+pub fn probe_shell_tray_owner() -> Option<ShellTrayOwner> {
+    let (hwnd, pid) = shell_tray_window_pid()?;
     let exe = query_pid_exe_name(pid);
     Some(ShellTrayOwner { hwnd, pid, exe })
+}
+
+/// Finds a live `Shell_TrayWnd` owned by another process (`pid != 0 && pid != exclude_pid`),
+/// verifying real window ownership via `FindWindowExW` + `GetWindowThreadProcessId`.
+fn probe_external_shell_tray_owner(exclude_pid: u32) -> Option<ShellTrayOwner> {
+    let cls = to_wide_nul("Shell_TrayWnd");
+    let mut cur = 0isize;
+    for _ in 0..32 {
+        cur = unsafe { FindWindowExW(0, cur, cls.as_ptr(), null()) };
+        if cur == 0 {
+            break;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(cur, &mut pid);
+        }
+        if pid != 0 && pid != exclude_pid {
+            let exe = query_pid_exe_name(pid);
+            return Some(ShellTrayOwner { hwnd: cur, pid, exe });
+        }
+    }
+    None
 }
 
 /// Broadcasts the standard Windows `TaskbarCreated` message (non-blocking `SendNotifyMessageW`)
@@ -612,21 +647,15 @@ unsafe extern "system" fn tray_wnd_proc(
                     let _ = DestroyWindow(hwnd);
                     return 0;
                 }
-                // Cooperative Stage-B yield: if rustyfiles.exe or explorer.exe starts later,
-                // immediately surrender our emergency standalone Shell_TrayWnd so the real shell owns it.
-                let external_shell_alive = crate::telemetry::list_processes_with_parent()
-                    .into_iter()
-                    .any(|(_, _, n)| {
-                        matches!(
-                            exe_basename_lower(&n).as_str(),
-                            "rustyfiles.exe" | "explorer.exe"
-                        )
-                    });
-                if external_shell_alive {
+                // Cooperative Stage-B yield: verify real external `Shell_TrayWnd` ownership via
+                // `FindWindowExW` + owning PID (never yield merely because a file-manager `rustyfiles.exe`
+                // process exists without owning `Shell_TrayWnd`).
+                if let Some(owner) = probe_external_shell_tray_owner(std::process::id()) {
                     if let Ok(mut m) = st.model.lock() {
                         m.mode = "delegated".into();
-                        m.owner_exe = "rustyfiles.exe".into();
-                        m.owner_hwnd = 0;
+                        m.owner_exe = owner.exe;
+                        m.owner_pid = owner.pid;
+                        m.owner_hwnd = owner.hwnd;
                     }
                     let _ = DestroyWindow(hwnd);
                 }
@@ -708,20 +737,14 @@ pub fn start_cooperative_tray_host(
                     }
                     thread::sleep(std::time::Duration::from_millis(250));
                 }
-                // Even after grace timeout, if Stage B `rustyfiles.exe` is still starting, stay delegated
-                // instead of stealing `Shell_TrayWnd` in High IL.
-                let shell_running = crate::telemetry::list_processes_with_parent()
-                    .into_iter()
-                    .any(|(_, _, n)| {
-                        matches!(
-                            exe_basename_lower(&n).as_str(),
-                            "rustyfiles.exe" | "rustyfiles-shellguard.exe" | "explorer.exe"
-                        )
-                    });
-                if shell_running {
+                // Verify real `Shell_TrayWnd` ownership via `FindWindowW` + owning PID rather than
+                // trusting mere existence of any `rustyfiles.exe` process in Toolhelp32.
+                if let Some(owner) = probe_shell_tray_owner() {
                     if let Ok(mut m) = st.model.lock() {
                         m.mode = "delegated".into();
-                        m.owner_exe = "rustyfiles.exe".into();
+                        m.owner_exe = owner.exe;
+                        m.owner_pid = owner.pid;
+                        m.owner_hwnd = owner.hwnd;
                     }
                     return;
                 }
@@ -943,5 +966,20 @@ mod tests {
         let mut bad = vec![0u8; 64];
         put_u32(&mut bad, 0, 0xDEAD_BEEF);
         assert!(decode_tray_notify_wire(&bad).is_none());
+    }
+
+    #[test]
+    fn shell_tray_owner_probe_verifies_real_hwnd_and_pid() {
+        if let Some((hwnd, pid)) = shell_tray_window_pid() {
+            assert_ne!(hwnd, 0);
+            assert_ne!(pid, 0);
+            let owner = probe_shell_tray_owner().expect("owner must match live Shell_TrayWnd");
+            assert_eq!(owner.hwnd, hwnd);
+            assert_eq!(owner.pid, pid);
+            // Excluding the live owner's PID must not falsely return that same owner
+            if let Some(other) = probe_external_shell_tray_owner(pid) {
+                assert_ne!(other.pid, pid);
+            }
+        }
     }
 }

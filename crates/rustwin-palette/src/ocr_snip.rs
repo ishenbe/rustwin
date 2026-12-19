@@ -1,19 +1,24 @@
-//! Interactive Zero-VRAM Frozen-Desktop Screen OCR Region Selector (`Win+Alt+O`).
+//! Interactive Zero-VRAM Frozen-Desktop Unified Capture Overlay (`Win+Alt+O`).
 //!
-//! Captures the virtual desktop into a top-down BGRA8 DIB buffer (<10 ms), displays a dimmed
-//! fullscreen crosshair overlay where the selected rectangle shines at 100% original brightness
-//! with a crisp Solar Amber rim, runs native WinRT `Windows.Media.Ocr` directly on the cropped
-//! pixels (<60 ms, 0 extra weights, 0 MiB VRAM), copies text to clipboard, and triggers OSD.
+//! Captures the virtual desktop ONCE into a top-down BGRA8 DIB buffer (<10 ms, 0 MiB VRAM)
+//! and supports THREE instant outcomes from one hotkey:
+//! - **Drag-release (default)**: Native WinRT `Windows.Media.Ocr` (RU+EN) -> safe clipboard copy
+//!   via `rustwin_vram::clipboard_io` + privacy-safe char/line count ONLY via `push_osd_via_ipc`
+//!   (NEVER writes recognized OCR text to OSD or disk!).
+//! - **Press `C`**: 11×11 RAM Color Picker Loupe (`color_picker.rs`, ZERO `GetPixel` calls!).
+//! - **Press `P`** (while dragging a rect, or before dragging to toggle Pin mode): Crops region
+//!   with checked arithmetic (`<= 128 MiB`), immediately drops full-desktop buffers, and opens
+//!   a floating topmost GDI screenshot pin (`pin_win.rs`) at exact 1:1 physical coordinates.
 
 use std::cell::RefCell;
 use std::ffi::{OsStr, c_void};
-use std::fs;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null;
 
-use rustwin_vram::data_dir;
-use rustwin_vram::winrt_ocr::{capture_screen_bgra, copy_text_to_clipboard, ocr_bgra_pixels};
+use rustwin_vram::clipboard_io::write_clipboard_text;
+use rustwin_vram::ipc::push_osd_via_ipc;
+use rustwin_vram::winrt_ocr::{capture_screen_bgra, ocr_bgra_pixels};
 
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_EX_TOPMOST: u32 = 0x0000_0008;
@@ -39,7 +44,11 @@ const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_CAPTURECHANGED: u32 = 0x0215;
+
 const VK_ESCAPE: usize = 0x1B;
+const VK_C: usize = 0x43;
+const VK_E: usize = 0x45;
+const VK_P: usize = 0x50;
 
 const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
@@ -56,8 +65,9 @@ const NULL_BRUSH: i32 = 5;
 
 const WINDOW_CLASS: &str = "RustWinOcrSnipClass";
 const COL_AMBER: u32 = 0x0023_A6F5; // rgb(245, 166, 35)
-const COL_CYAN: u32 = 0x00F5_E62C;  // rgb(44, 230, 245)
-const COL_HUD_BG: u32 = 0x001C_140E; // dark carbon
+const COL_CYAN: u32 = 0x00F5_E62C; // rgb(44, 230, 245)
+const COL_GREEN: u32 = 0x008C_E038; // rgb(56, 224, 140)
+const COL_HUD_BG: u32 = 0x001C_140E;
 const COL_TEXT: u32 = 0x00FA_F7F4;
 
 #[repr(C)]
@@ -141,6 +151,7 @@ unsafe extern "system" {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    fn GetDpiForWindow(hwnd: isize) -> u32;
     fn GetSystemMetrics(nIndex: i32) -> i32;
     fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
     fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> isize;
@@ -215,19 +226,31 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-fn write_osd_trigger(title: &str, value: &str, pct: u32, tone: &str) {
-    let dir = data_dir();
-    let _ = fs::create_dir_all(&dir);
-    let clean = |s: &str| s.replace(['\t', '\r', '\n'], " ");
-    let line = format!("{}\t{}\t{}\t{}\n", clean(title), clean(value), pct.min(100), tone);
-    let target = dir.join("osd-trigger.tsv");
-    let tmp = dir.join(format!("osd-trigger.{}.tmp", std::process::id()));
-    if fs::write(&tmp, line).is_ok() && fs::rename(&tmp, &target).is_err() {
-        let _ = fs::remove_file(&tmp);
+/// Scales a logical 96-DPI pixel size to physical pixels for `dpi` (clamped `>= 96`).
+pub fn scale_px(logical: i32, dpi: u32) -> i32 {
+    ((logical as f32 * (dpi.max(96) as f32 / 96.0)).round() as i32).max(1)
+}
+
+/// Formats privacy-safe OCR OSD metadata strictly containing ONLY char/line counts and elapsed ms
+/// (NEVER includes recognized text content!).
+pub fn format_ocr_osd_summary(text: &str, elapsed_ms: u64, ru: bool) -> (String, String) {
+    let chars = text.chars().count();
+    let lines = text.lines().count().max(1);
+    if ru {
+        (
+            format!("OCR · {elapsed_ms} МС"),
+            format!("Скопировано: {chars} симв. · {lines} стр."),
+        )
+    } else {
+        (
+            format!("OCR · {elapsed_ms} ms"),
+            format!("Copied: {chars} chars · {lines} lines"),
+        )
     }
 }
 
-/// Crops a rectangular sub-region `(rx, ry, rw, rh)` from a top-down BGRA8 buffer.
+/// Crops a rectangular sub-region `(rx, ry, rw, rh)` from a top-down BGRA8 buffer
+/// using strict overflow-checked arithmetic matching `pin_win::checked_crop_bgra`.
 pub fn crop_bgra(
     src: &[u8],
     src_w: u32,
@@ -237,32 +260,75 @@ pub fn crop_bgra(
     rw: u32,
     rh: u32,
 ) -> Vec<u8> {
+    let Some(src_expected) = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    if src_expected == 0 || src.len() < src_expected {
+        return Vec::new();
+    }
     let x0 = rx.min(src_w);
     let y0 = ry.min(src_h);
     let cw = rw.min(src_w.saturating_sub(x0));
     let ch = rh.min(src_h.saturating_sub(y0));
-    let mut out = vec![0u8; (cw as usize) * (ch as usize) * 4];
-    let stride = (src_w as usize) * 4;
-    let row_bytes = (cw as usize) * 4;
+    let Some(out_bytes) = (cw as usize)
+        .checked_mul(ch as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    if out_bytes == 0 || out_bytes > crate::pin_win::MAX_PIN_BYTES {
+        return Vec::new();
+    }
+    let Some(stride) = (src_w as usize).checked_mul(4) else {
+        return Vec::new();
+    };
+    let Some(row_bytes) = (cw as usize).checked_mul(4) else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; out_bytes];
     for row in 0..ch as usize {
-        let s0 = (y0 as usize + row) * stride + (x0 as usize) * 4;
+        let Some(s0) = (y0 as usize)
+            .checked_add(row)
+            .and_then(|y| y.checked_mul(stride))
+            .and_then(|base| base.checked_add((x0 as usize).checked_mul(4)?))
+        else {
+            break;
+        };
+        let Some(s1) = s0.checked_add(row_bytes) else {
+            break;
+        };
         let d0 = row * row_bytes;
-        if s0 + row_bytes <= src.len() {
-            out[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+        if s1 <= src.len() {
+            out[d0..d0 + row_bytes].copy_from_slice(&src[s0..s1]);
         }
     }
     out
 }
 
+#[derive(Clone, Copy)]
+enum SnipOutcome {
+    None,
+    Ocr(Rect),
+    Pin(Rect),
+    ColorPicker,
+    SnipEditor,
+}
+
 struct SnipState {
     width: i32,
     height: i32,
+    dpi: u32,
+    ru: bool,
     bright_bgra: Vec<u8>,
     dim_bgra: Vec<u8>,
     dragging: bool,
+    pin_mode: bool,
     start: Point,
     curr: Point,
-    result_rect: Option<Rect>,
+    outcome: SnipOutcome,
     font: isize,
 }
 
@@ -286,7 +352,9 @@ impl SnipState {
 impl Drop for SnipState {
     fn drop(&mut self) {
         if self.font != 0 {
-            unsafe { let _ = DeleteObject(self.font); }
+            unsafe {
+                let _ = DeleteObject(self.font);
+            }
             self.font = 0;
         }
     }
@@ -324,11 +392,21 @@ fn paint_snip(hwnd: isize, st: &SnipState) {
 
         // 1. Paint dimmed full-desktop frozen frame
         let _ = SetDIBitsToDevice(
-            mem, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32,
-            st.dim_bgra.as_ptr().cast(), &bmi, DIB_RGB_COLORS,
+            mem,
+            0,
+            0,
+            w as u32,
+            h as u32,
+            0,
+            0,
+            0,
+            h as u32,
+            st.dim_bgra.as_ptr().cast(),
+            &bmi,
+            DIB_RGB_COLORS,
         );
 
-        // 2. Paint full-brightness cutout inside active selection rectangle + crisp Solar Amber border
+        // 2. Paint full-brightness cutout inside active selection rectangle + crisp border
         if let Some(sel) = st.normalized_sel() {
             let sw = (sel.right - sel.left) as u32;
             let sh = (sel.bottom - sel.top) as u32;
@@ -358,10 +436,21 @@ fn paint_snip(hwnd: isize, st: &SnipState) {
                 bmi_colors: [0; 3],
             };
             let _ = SetDIBitsToDevice(
-                mem, sel.left, sel.top, sw, sh, 0, 0, 0, sh,
-                crop.as_ptr().cast(), &sub_bmi, DIB_RGB_COLORS,
+                mem,
+                sel.left,
+                sel.top,
+                sw,
+                sh,
+                0,
+                0,
+                0,
+                sh,
+                crop.as_ptr().cast(),
+                &sub_bmi,
+                DIB_RGB_COLORS,
             );
-            let pen = CreatePen(PS_SOLID, 2, COL_AMBER);
+            let border_col = if st.pin_mode { COL_GREEN } else { COL_AMBER };
+            let pen = CreatePen(PS_SOLID, scale_px(2, st.dpi), border_col);
             let old_p = SelectObject(mem, pen);
             let old_b = SelectObject(mem, GetStockObject(NULL_BRUSH));
             let _ = Rectangle(mem, sel.left, sel.top, sel.right, sel.bottom);
@@ -370,16 +459,18 @@ fn paint_snip(hwnd: isize, st: &SnipState) {
             let _ = DeleteObject(pen);
         }
 
-        // 3. Top instruction pill
-        let pill_w = 540.min(w - 32);
-        let pill_h = 44;
+        // 3. Top DPI-scaled instruction pill
+        let dpi = st.dpi;
+        let pill_w = scale_px(760, dpi).min((w - scale_px(32, dpi)).max(240));
+        let pill_h = scale_px(46, dpi);
         let px = (w - pill_w) / 2;
-        let py = 24;
+        let py = scale_px(24, dpi);
+        let rad = scale_px(14, dpi);
         let br_hud = CreateSolidBrush(COL_HUD_BG);
-        let pen_hud = CreatePen(PS_SOLID, 2, COL_CYAN);
+        let pen_hud = CreatePen(PS_SOLID, scale_px(2, dpi), if st.pin_mode { COL_GREEN } else { COL_CYAN });
         let old_b = SelectObject(mem, br_hud);
         let old_p = SelectObject(mem, pen_hud);
-        let _ = RoundRect(mem, px, py, px + pill_w, py + pill_h, 14, 14);
+        let _ = RoundRect(mem, px, py, px + pill_w, py + pill_h, rad, rad);
         let _ = SelectObject(mem, old_b);
         let _ = SelectObject(mem, old_p);
         let _ = DeleteObject(br_hud);
@@ -388,17 +479,41 @@ fn paint_snip(hwnd: isize, st: &SnipState) {
         let old_f = SelectObject(mem, st.font);
         SetBkMode(mem, TRANSPARENT);
         SetTextColor(mem, COL_TEXT);
+        let ru = st.ru;
         let msg = if let Some(sel) = st.normalized_sel() {
-            format!(
-                "OCR (RU+EN) · {} × {} px · Отпустите кнопку для распознавания",
-                sel.right - sel.left,
-                sel.bottom - sel.top
-            )
+            let sw = sel.right - sel.left;
+            let sh = sel.bottom - sel.top;
+            if st.pin_mode {
+                if ru {
+                    format!("PIN · {sw} × {sh} px · Отпустите чтобы закрепить поверх окон")
+                } else {
+                    format!("PIN · {sw} × {sh} px · Release to pin screenshot on screen")
+                }
+            } else if ru {
+                format!("OCR (RU+EN) · {sw} × {sh} px · Отпустите -> OCR · [P] Закрепить")
+            } else {
+                format!("OCR (RU+EN) · {sw} × {sh} px · Release -> OCR · [P] Pin now")
+            }
+        } else if st.pin_mode {
+            if ru {
+                "RustWin PIN · Выделите область для закрепления · [P] Режим OCR · [C] Пипетка · Esc"
+                    .into()
+            } else {
+                "RustWin PIN · Drag region to pin on screen · [P] OCR Mode · [C] Color · Esc".into()
+            }
+        } else if ru {
+            "RustWin Захват · Выделение: OCR · [E] Редактор · [P] Закрепить · [C] Пипетка · Esc".into()
         } else {
-            "RustWin OCR · Выделите область текста мышью · Esc / ПКМ — отмена".into()
+            "RustWin Capture · Drag: OCR · [E] Snip Editor · [P] Pin · [C] Color · Esc".into()
         };
         let wide = to_wide_nul(&msg);
-        let mut trc = Rect { left: px + 10, top: py, right: px + pill_w - 10, bottom: py + pill_h };
+        let inset = scale_px(12, dpi);
+        let mut trc = Rect {
+            left: px + inset,
+            top: py,
+            right: px + pill_w - inset,
+            bottom: py + pill_h,
+        };
         let _ = DrawTextW(
             mem,
             wide.as_ptr(),
@@ -416,7 +531,12 @@ fn paint_snip(hwnd: isize, st: &SnipState) {
     }
 }
 
-unsafe extern "system" fn snip_wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
+unsafe extern "system" fn snip_wnd_proc(
+    hwnd: isize,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SnipState>;
         if ptr.is_null() {
@@ -436,13 +556,51 @@ unsafe extern "system" fn snip_wnd_proc(hwnd: isize, msg: u32, wparam: usize, lp
                 0
             }
             WM_KEYDOWN => {
-                if wparam == VK_ESCAPE {
+                let mut should_close = false;
+                let mut need_repaint = false;
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    match wparam {
+                        VK_ESCAPE => {
+                            st.outcome = SnipOutcome::None;
+                            should_close = true;
+                        }
+                        VK_C => {
+                            st.dragging = false;
+                            st.outcome = SnipOutcome::ColorPicker;
+                            should_close = true;
+                        }
+                        VK_E => {
+                            st.dragging = false;
+                            st.outcome = SnipOutcome::SnipEditor;
+                            should_close = true;
+                        }
+                        VK_P => {
+                            if let Some(sel) = st.normalized_sel() {
+                                // User pressed P while holding a valid selection -> immediately Pin!
+                                st.outcome = SnipOutcome::Pin(sel);
+                                st.dragging = false;
+                                should_close = true;
+                            } else {
+                                // Toggle Pin mode before dragging so drag-release pins!
+                                st.pin_mode = !st.pin_mode;
+                                need_repaint = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if should_close {
                     let _ = ReleaseCapture();
                     let _ = DestroyWindow(hwnd);
+                } else if need_repaint {
+                    let _ = InvalidateRect(hwnd, null(), 0);
                 }
                 0
             }
             WM_RBUTTONDOWN => {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.outcome = SnipOutcome::None;
+                }
                 let _ = ReleaseCapture();
                 let _ = DestroyWindow(hwnd);
                 0
@@ -485,7 +643,13 @@ unsafe extern "system" fn snip_wnd_proc(hwnd: isize, msg: u32, wparam: usize, lp
                             x: (lparam & 0xFFFF) as i16 as i32,
                             y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
                         };
-                        st.result_rect = st.normalized_sel();
+                        if let Some(sel) = st.normalized_sel() {
+                            st.outcome = if st.pin_mode {
+                                SnipOutcome::Pin(sel)
+                            } else {
+                                SnipOutcome::Ocr(sel)
+                            };
+                        }
                         st.dragging = false;
                         true
                     } else {
@@ -520,7 +684,10 @@ unsafe extern "system" fn snip_wnd_proc(hwnd: isize, msg: u32, wparam: usize, lp
     }
 }
 
-/// Runs the interactive frozen-desktop OCR snip overlay and copies recognized text to clipboard.
+/// Runs the unified frozen-desktop Capture Overlay (`Win+Alt+O`):
+/// - Drag-release -> WinRT OCR (copies via `clipboard_io`, pushes ONLY char/line count to OSD!)
+/// - `C` -> 11×11 RAM Color Picker Loupe (zero re-capture, zero `GetPixel`)
+/// - `P` -> Pin cropped screenshot as floating topmost GDI window (immediately drops full-desktop RAM)
 pub fn run_interactive_ocr_snip(lang: Option<&str>) {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(-4isize);
@@ -536,8 +703,14 @@ pub fn run_interactive_ocr_snip(lang: Option<&str>) {
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
         let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
 
+        let ru = rustwin_vram::paths::is_ui_russian();
         let Ok(bright_bgra) = capture_screen_bgra(vx, vy, vw as u32, vh as u32) else {
-            write_osd_trigger("OCR ОШИБКА", "НЕ УДАЛОСЬ ЗАХВАТИТЬ ЭКРАН", 0, "coral");
+            let _ = push_osd_via_ipc(
+                "OCR",
+                if ru { "Ошибка захвата экрана" } else { "Screen capture failed" },
+                0,
+                "coral",
+            );
             return;
         };
         let mut dim_bgra = bright_bgra.clone();
@@ -564,7 +737,7 @@ pub fn run_interactive_ocr_snip(lang: Option<&str>) {
         };
         let _ = RegisterClassExW(&wc);
 
-        let title_w = to_wide_nul("RustWin OCR Snip");
+        let title_w = to_wide_nul("RustWin Capture Overlay");
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             cls_w.as_ptr(),
@@ -583,17 +756,24 @@ pub fn run_interactive_ocr_snip(lang: Option<&str>) {
             return;
         }
 
+        let raw_dpi = GetDpiForWindow(hwnd);
+        let dpi = if raw_dpi == 0 { 96 } else { raw_dpi.max(96) };
         let face = to_wide_nul("Segoe UI Variable Text");
-        let font = CreateFontW(-20, 0, 0, 0, FW_BOLD, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr());
+        let font = CreateFontW(
+            -scale_px(17, dpi), 0, 0, 0, FW_BOLD, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr(),
+        );
         let raw_state = Box::into_raw(Box::new(RefCell::new(SnipState {
             width: vw,
             height: vh,
+            dpi,
+            ru,
             bright_bgra,
             dim_bgra,
             dragging: false,
+            pin_mode: false,
             start: Point { x: 0, y: 0 },
             curr: Point { x: 0, y: 0 },
-            result_rect: None,
+            outcome: SnipOutcome::None,
             font,
         })));
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state as isize);
@@ -609,41 +789,96 @@ pub fn run_interactive_ocr_snip(lang: Option<&str>) {
             let _ = DispatchMessageW(&msg);
         }
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        let st = Box::from_raw(raw_state).into_inner();
+        let mut st = Box::from_raw(raw_state).into_inner();
 
-        let Some(sel) = st.result_rect else {
-            return;
-        };
-        let cw = (sel.right - sel.left) as u32;
-        let ch = (sel.bottom - sel.top) as u32;
-        let crop = crop_bgra(
-            &st.bright_bgra,
-            st.width as u32,
-            st.height as u32,
-            sel.left as u32,
-            sel.top as u32,
-            cw,
-            ch,
-        );
-        match ocr_bgra_pixels(&crop, cw, ch, lang) {
-            Ok(out) => {
-                let trimmed = out.text.trim();
-                if trimmed.is_empty() {
-                    write_osd_trigger("OCR", "ТЕКСТ НЕ НАЙДЕН", 0, "amber");
+        match st.outcome {
+            SnipOutcome::None => {}
+            SnipOutcome::ColorPicker => {
+                // Move frozen bright frame out with zero clone and immediately drop dimmed copy & font!
+                let bright = std::mem::take(&mut st.bright_bgra);
+                drop(st);
+                crate::color_picker::run_with_frozen_frame(vx, vy, vw, vh, bright);
+            }
+            SnipOutcome::SnipEditor => {
+                let bright = std::mem::take(&mut st.bright_bgra);
+                drop(st);
+                crate::snip_editor::run_snip_editor_with_frame(vx, vy, vw, vh, bright);
+            }
+            SnipOutcome::Pin(sel) => {
+                let cw = (sel.right - sel.left) as u32;
+                let ch = (sel.bottom - sel.top) as u32;
+                let cropped = crate::pin_win::checked_crop_bgra(
+                    &st.bright_bgra,
+                    st.width as u32,
+                    st.height as u32,
+                    sel.left as u32,
+                    sel.top as u32,
+                    cw,
+                    ch,
+                );
+                // Immediately drop full-desktop buffers BEFORE opening the pin window!
+                drop(st);
+                if let Some((pw, ph, bgra)) = cropped {
+                    crate::pin_win::run_pin_window(
+                        pw,
+                        ph,
+                        bgra,
+                        Some((vx + sel.left, vy + sel.top)),
+                    );
                 } else {
-                    let _ = copy_text_to_clipboard(trimmed);
-                    let chars = trimmed.chars().count();
-                    let preview: String = trimmed.chars().take(34).collect::<String>().replace('\n', " ");
-                    write_osd_trigger(
-                        &format!("OCR · {chars} СИМВ. ({} МС)", out.elapsed_ms),
-                        &preview,
-                        100,
-                        "green",
+                    let _ = push_osd_via_ipc(
+                        "PIN",
+                        if ru {
+                            "Область превышает лимит 128 МиБ"
+                        } else {
+                            "Region exceeds 128 MiB limit"
+                        },
+                        0,
+                        "coral",
                     );
                 }
             }
-            Err(e) => {
-                write_osd_trigger("OCR ОШИБКА", &e.chars().take(36).collect::<String>(), 0, "coral");
+            SnipOutcome::Ocr(sel) => {
+                let cw = (sel.right - sel.left) as u32;
+                let ch = (sel.bottom - sel.top) as u32;
+                let crop = crop_bgra(
+                    &st.bright_bgra,
+                    st.width as u32,
+                    st.height as u32,
+                    sel.left as u32,
+                    sel.top as u32,
+                    cw,
+                    ch,
+                );
+                drop(st);
+                let ru = rustwin_vram::paths::is_ui_russian();
+                match ocr_bgra_pixels(&crop, cw, ch, lang) {
+                    Ok(out) => {
+                        let trimmed = out.text.trim();
+                        if trimmed.is_empty() {
+                            let _ = push_osd_via_ipc(
+                                "OCR",
+                                if ru { "Текст не найден" } else { "No text found" },
+                                0,
+                                "amber",
+                            );
+                        } else {
+                            let _ = write_clipboard_text(0, trimmed);
+                            // Privacy fix: push ONLY char/line count via IPC (NEVER raw recognized text!)
+                            let (title, summary) =
+                                format_ocr_osd_summary(trimmed, out.elapsed_ms, ru);
+                            let _ = push_osd_via_ipc(&title, &summary, 100, "green");
+                        }
+                    }
+                    Err(_) => {
+                        let _ = push_osd_via_ipc(
+                            "OCR",
+                            if ru { "Ошибка распознавания" } else { "Recognition error" },
+                            0,
+                            "coral",
+                        );
+                    }
+                }
             }
         }
     }
@@ -662,5 +897,29 @@ mod tests {
         let cropped = crop_bgra(&img, 4, 4, 2, 1, 2, 2);
         assert_eq!(cropped.len(), 2 * 2 * 4);
         assert_eq!(&cropped[0..4], &[10, 20, 30, 255]);
+
+        // Overflowing dimensions must return empty safely without panic/OOM
+        assert!(crop_bgra(&img, u32::MAX, u32::MAX, 0, 0, u32::MAX, u32::MAX).is_empty());
+        assert!(crop_bgra(&[], 4, 4, 0, 0, 2, 2).is_empty());
+    }
+
+    #[test]
+    fn ocr_osd_summary_never_leaks_recognized_text() {
+        let secret = "SUPER_SECRET_PASSWORD_12345\nSECOND_LINE_TOKEN";
+        let (title_en, val_en) = format_ocr_osd_summary(secret, 42, false);
+        assert!(!title_en.contains("SUPER_SECRET") && !val_en.contains("SUPER_SECRET"));
+        assert!(!val_en.contains("SECOND_LINE"));
+        assert!(val_en.contains("45 chars") && val_en.contains("2 lines"));
+
+        let (title_ru, val_ru) = format_ocr_osd_summary(secret, 42, true);
+        assert!(!title_ru.contains("SUPER_SECRET") && !val_ru.contains("SUPER_SECRET"));
+        assert!(val_ru.contains("45 симв.") && val_ru.contains("2 стр."));
+    }
+
+    #[test]
+    fn ocr_overlay_scales_cleanly_for_225_pct_dpi() {
+        assert_eq!(scale_px(46, 96), 46);
+        assert_eq!(scale_px(46, 216), 104); // 46 * 2.25 = 103.5 -> 104
+        assert_eq!(scale_px(17, 216), 38);
     }
 }

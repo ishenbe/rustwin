@@ -82,8 +82,9 @@ pub const SERVICE_CATALOG: &[ServiceRule] = &[
         rustwin_replacement: "Not needed (local workstation)",
         caveat: "Per-user Connected Devices template disabled permanently across reboots.",
     },
-    // NOTE: WpnService / WpnUserService are intentionally KEPT active until RustWin implements a
-    // WinRT UserNotificationListener bridge — disabling them blinds Telegram/Brave/Discord toasts.
+    // NOTE: WpnService / WpnUserService are intentionally preserved because Win11 24H2 unpackaged
+    // Win32 cannot use WinRT UserNotificationListener and `wpn_toast.rs` reads `wpndatabase.db`
+    // read-only — disabling them would blind Telegram/Brave/Discord toasts.
     ServiceRule {
         prefix: "XblAuthManager",
         tier: ServiceTier::DemandStart,
@@ -116,7 +117,7 @@ pub const SERVICE_CATALOG: &[ServiceRule] = &[
         prefix: "BcastDVRUserService",
         tier: ServiceTier::Replaceable,
         target_start: "Disabled",
-        rustwin_replacement: "ShareX Portable (0-hook capture & video)",
+        rustwin_replacement: "RustWin Snip Editor (rustwin-palette --snip, 0-VRAM)",
         caveat: "Eliminates GameDVR / Xbox Broadcast FPS-stutter hooks permanently.",
     },
     ServiceRule {

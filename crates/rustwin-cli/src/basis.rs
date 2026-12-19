@@ -1,16 +1,19 @@
 //! Windows NT OS Basis Takeover (`rustwin basis`, `--ifeo`, `apply-os-basis.ps1` / `restore-os-basis.ps1`).
 //!
 //! Moves RustWin beyond a userland shell overlay into the actual Windows NT execution basis:
-//! 1. **Kernel Image-Loader Redirects (`--ifeo taskmgr | notepad`)**: intercepts `CreateProcess`
-//!    calls to `taskmgr.exe` (`Ctrl+Shift+Esc`, `Ctrl+Alt+Del → Task Manager`) and `notepad.exe`
-//!    directly via HKLM Image File Execution Options, routing to RustWin Task Manager & `rustwin-pad.exe`.
+//! 1. **Safe Opt-In Image-Loader Dispatch (`--ifeo taskmgr | resmon | sndvol | notepad`)**:
+//!    `resmon` routes to `rustwin-hub.exe --tab processes`, `sndvol` routes to
+//!    `rustwin-hub.exe --tab audio` (stripping legacy `-f`/`-t`/`-r`/`-p` flags), and opt-in
+//!    `taskmgr`/`notepad` remain supported if invoked manually; `apply-os-basis.ps1` does NOT
+//!    hijack `taskmgr.exe`, `msconfig.exe`, or `notepad.exe` by default (preserving native
+//!    emergency Task Manager and Windows 11 UWP Notepad / Execution Alias).
 //! 2. **Live NT Kernel Telemetry & Control**: queries `nt_basis::audit_nt_basis()` + `rustwind` IPC
 //!    (`0.500 ms` NT timer, `< 1 ms` event-driven foreground scheduler, NT Standby RAM purger,
 //!    Page Priority demotions, OS child supervisor restart counters).
 //! 3. **Transactional Elevated Provisioner (`apply-os-basis.ps1` + `restore-os-basis.ps1`)**:
 //!    backs up every HKLM key & IFEO subkey to `data\os-basis-backup.json` + `.reg` before applying
-//!    IFEO hijacks, `GlobalTimerResolutionRequests=1`, `DisablePagingExecutive=1`, `NtfsMemoryUsage=2`,
-//!    MMCSS `SystemResponsiveness=0`, TCP `BBR2` + port range, and elevated AtLogOn Core Supervisor Task.
+//!    `GlobalTimerResolutionRequests=1`, safe MMCSS defaults, safe RAM/TCP/WPN defaults, ACL
+//!    hardening, and elevated AtLogOn Core Supervisor Task (without hijacking `taskmgr.exe` or `notepad.exe`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,29 +23,85 @@ use rustwin_vram::nt_basis::{
 };
 use rustwin_vram::{data_dir, json_escape};
 
-/// Executes an HKLM Image File Execution Options redirect (`rustwin.exe --ifeo <target> [raw_args...]`).
-/// Hard recursion guard: NEVER spawns `taskmgr.exe` or `notepad.exe`. Always de-elevates user GUI children.
-pub fn dispatch_ifeo(target: &str, raw_args: &[String]) -> i32 {
-    let forwarded = strip_ifeo_target_exe(target, raw_args);
-    match target.trim().to_ascii_lowercase().as_str() {
-        "taskmgr" | "taskmgr.exe" => {
-            // Instant launch of RustWin Cosmic Carbon Task Manager (:8777/taskmgr), Medium Integrity
-            crate::ui::launch_taskmgr_window(8777)
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IfeoDispatchPlan {
+    HubTab { tab: &'static str },
+    Notepad { file_arg: Option<String> },
+    Unsupported(String),
+}
+
+/// Strips legacy `SndVol.exe` flags (`-f`, `-t`, `-r`, `-p`, plus optional numeric coordinate
+/// parameters after `-f`/`-t`) once the leading executable path has been removed.
+fn strip_sndvol_legacy_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip_next_numeric = false;
+    for arg in args {
+        let low = arg.trim().to_ascii_lowercase();
+        if skip_next_numeric {
+            skip_next_numeric = false;
+            if !low.is_empty() && low.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                continue;
+            }
         }
-        "notepad" | "notepad.exe" => {
+        match low.as_str() {
+            "-f" | "/f" | "-t" | "/t" => {
+                skip_next_numeric = true;
+            }
+            "-r" | "/r" | "-p" | "/p" => {}
+            _ => out.push(arg.clone()),
+        }
+    }
+    out
+}
+
+/// Resolves an HKLM IFEO redirect target and cleans target-specific legacy arguments.
+fn resolve_ifeo_plan(target: &str, raw_args: &[String]) -> (IfeoDispatchPlan, Vec<String>) {
+    let norm = target.trim().to_ascii_lowercase();
+    let base_target = norm.strip_suffix(".exe").unwrap_or(&norm);
+    let forwarded = strip_ifeo_target_exe(base_target, raw_args);
+    match base_target {
+        "taskmgr" | "resmon" => (IfeoDispatchPlan::HubTab { tab: "processes" }, forwarded),
+        "sndvol" => {
+            let cleaned = strip_sndvol_legacy_args(&forwarded);
+            (IfeoDispatchPlan::HubTab { tab: "audio" }, cleaned)
+        }
+        "notepad" => {
+            let file_arg = extract_notepad_file_arg(&forwarded);
+            (IfeoDispatchPlan::Notepad { file_arg }, forwarded)
+        }
+        _ => (IfeoDispatchPlan::Unsupported(target.to_string()), forwarded),
+    }
+}
+
+/// Executes an HKLM Image File Execution Options redirect (`rustwin.exe --ifeo <target> [raw_args...]`).
+/// Hard recursion guard: NEVER spawns `taskmgr.exe`, `resmon.exe`, `SndVol.exe`, or `notepad.exe`.
+/// Always de-elevates user GUI children to clean Medium Integrity via `spawn_medium_integrity`.
+pub fn dispatch_ifeo(target: &str, raw_args: &[String]) -> i32 {
+    let (plan, _cleaned) = resolve_ifeo_plan(target, raw_args);
+    match plan {
+        IfeoDispatchPlan::HubTab { tab } => {
+            // Instant launch of native 0-VRAM RustWin Hub on the target tab at Medium Integrity
+            if crate::ui::launch_native_hub(tab) {
+                0
+            } else {
+                eprintln!("[ERR] rustwin-hub.exe not found next to rustwin.exe");
+                1
+            }
+        }
+        IfeoDispatchPlan::Notepad { file_arg } => {
             let pad_exe = rustwin_vram::paths::sibling_exe("rustwin-pad.exe");
             if !pad_exe.is_file() {
                 eprintln!("[ERR] rustwin-pad.exe not found at {}", pad_exe.display());
                 return 1;
             }
-            if let Some(file_arg) = extract_notepad_file_arg(&forwarded) {
-                let _ = spawn_medium_integrity(&pad_exe, &[&file_arg], false);
+            if let Some(arg) = file_arg {
+                let _ = spawn_medium_integrity(&pad_exe, &[&arg], false);
             } else {
                 let _ = spawn_medium_integrity(&pad_exe, &[], false);
             }
             0
         }
-        other => {
+        IfeoDispatchPlan::Unsupported(other) => {
             eprintln!("[ERR] Unsupported IFEO target: {other}");
             2
         }
@@ -257,13 +316,19 @@ if (Test-Path -LiteralPath $tmKey) {{
 }}
 Write-Host '  [OK] Native Ctrl+Alt+Del / Safe Mode TaskMgr intact (RustWin TaskMgr stays on Ctrl+Alt+End)' -ForegroundColor Green
 
-Write-Host '[3/8] Binding NT Kernel IFEO: notepad.exe -> RustWin Pad (sync wait, CWD & spaces preserved)...' -ForegroundColor Cyan
+Write-Host '[3/8] Preserving Native Windows 11 Notepad (removing any legacy IFEO\notepad.exe hijack)...' -ForegroundColor Cyan
 $npKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe'
-if (-not (Test-Path -LiteralPath $npKey)) {{ New-Item -Path $npKey -Force | Out-Null }}
-New-ItemProperty -Path $npKey -Name 'UseFilter' -Value 0 -PropertyType DWord -Force | Out-Null
-$npCmd = "`"$RustWind`" --ifeo notepad"
-New-ItemProperty -Path $npKey -Name 'Debugger' -Value $npCmd -PropertyType String -Force | Out-Null
-Write-Host "  [OK] IFEO notepad.exe -> $npCmd" -ForegroundColor Green
+if (Test-Path -LiteralPath $npKey) {{
+    $hasNpDbg = (Get-ItemProperty -Path $npKey -Name 'Debugger' -ErrorAction SilentlyContinue) -ne $null
+    if ($hasNpDbg) {{
+        Remove-ItemProperty -Path $npKey -Name 'Debugger' -ErrorAction SilentlyContinue
+    }}
+    $npUf = Read-RegVal $npKey 'UseFilter'
+    if ($npUf -eq 0) {{
+        New-ItemProperty -Path $npKey -Name 'UseFilter' -Value 1 -PropertyType DWord -Force | Out-Null
+    }}
+}}
+Write-Host '  [OK] Native Notepad & UWP Execution Alias preserved (bind .txt cleanly via HKCU: `rustwin pad --register`)' -ForegroundColor Green
 
 Write-Host '[4/8] Enabling Windows 11 24H2 Global 0.500 ms NT Timer & Safe MMCSS (10% min reserve)...' -ForegroundColor Cyan
 New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\kernel' -Name 'GlobalTimerResolutionRequests' -Value 1 -PropertyType DWord -Force | Out-Null
@@ -588,22 +653,68 @@ mod tests {
     }
 
     #[test]
-    fn basis_scripts_contain_backup_ifeo_acl_and_rollback() {
+    fn basis_scripts_contain_backup_no_ifeo_hijack_acl_and_rollback() {
         let inst = Path::new(r"C:\Program Files\RustWin");
         let data = Path::new(r"C:\Program Files\RustWin\data");
         let apply = build_apply_basis_ps1(inst, data);
         let restore = build_restore_basis_ps1(inst, data);
         assert!(apply.contains("os-basis-backup.json"));
         assert!(!apply.contains("--ifeo taskmgr"));
-        assert!(apply.contains("--ifeo notepad"));
+        assert!(!apply.contains("--ifeo notepad"));
+        assert!(!apply.contains("--ifeo msconfig"));
+        assert!(!apply.contains("msconfig.exe"));
+        assert!(!apply.contains("-Name 'UseFilter' -Value 0"));
+        assert!(!apply.contains("-Name 'Debugger' -Value"));
         assert!(apply.contains("GlobalTimerResolutionRequests"));
         assert!(apply.contains("icacls.exe"));
         assert!(apply.contains("WpnUserService"));
         assert!(apply.contains("RustWin OS Core Supervisor"));
         assert!(apply.contains("-DontStopOnIdleEnd"));
         assert!(restore.contains("ifeo-notepad-backup.reg"));
+        assert!(restore.contains("Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\notepad.exe' -Name 'Debugger'"));
         assert!(restore.contains("reg.exe add"));
         assert!(restore.contains("Stop-Process -Force"));
         assert!(restore.contains("Unregister-ScheduledTask"));
+    }
+
+    #[test]
+    fn ifeo_resmon_strips_exe_and_dispatches_to_processes_tab() {
+        let args = vec![r"C:\Windows\System32\resmon.exe".to_string()];
+        let (plan, cleaned) = resolve_ifeo_plan("resmon", &args);
+        assert_eq!(plan, IfeoDispatchPlan::HubTab { tab: "processes" });
+        assert!(cleaned.is_empty());
+
+        let (plan_exe, cleaned_exe) = resolve_ifeo_plan("RESMON.EXE", &args);
+        assert_eq!(plan_exe, IfeoDispatchPlan::HubTab { tab: "processes" });
+        assert!(cleaned_exe.is_empty());
+    }
+
+    #[test]
+    fn ifeo_sndvol_strips_exe_and_legacy_flags_and_dispatches_to_audio_tab() {
+        let args = vec![
+            r"C:\Windows\System32\SndVol.exe".to_string(),
+            "-f".to_string(),
+            "49825268".to_string(),
+            "-t".to_string(),
+            "12345".to_string(),
+            "-r".to_string(),
+            "-p".to_string(),
+        ];
+        let (plan, cleaned) = resolve_ifeo_plan("sndvol", &args);
+        assert_eq!(plan, IfeoDispatchPlan::HubTab { tab: "audio" });
+        assert!(cleaned.is_empty());
+
+        let (plan_exe, cleaned_exe) = resolve_ifeo_plan(
+            "SndVol.exe",
+            &[r"C:\Windows\System32\SndVol.exe".to_string(), "/r".to_string(), "/p".to_string()],
+        );
+        assert_eq!(plan_exe, IfeoDispatchPlan::HubTab { tab: "audio" });
+        assert!(cleaned_exe.is_empty());
+    }
+
+    #[test]
+    fn ifeo_unsupported_target_is_rejected() {
+        let (plan, _) = resolve_ifeo_plan("msconfig", &[r"C:\Windows\System32\msconfig.exe".to_string()]);
+        assert_eq!(plan, IfeoDispatchPlan::Unsupported("msconfig".to_string()));
     }
 }

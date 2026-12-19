@@ -1,4 +1,4 @@
-//! Help, Active Hotkeys (<kbd> 2-Column Reference) & About View for `rustwin-hub` (F1 / Ctrl+6).
+//! Help, Active Hotkeys (<kbd> 2-Column Reference) & About View for `rustwin-hub` (F1 / Ctrl+8).
 
 use crate::data::{SettingsState, read_hotkey_bindings};
 use crate::gdi::{Rect, draw_round_box, draw_scrollbar, draw_text, draw_top_specular};
@@ -66,6 +66,27 @@ fn split_chord_and_desc(id: &str, raw_chord: &str, lang: Lang) -> (String, Strin
         "move d5" => tr(lang, "Перенести окно на стол 5", "Move window to Desktop 5"),
         "move d6" => tr(lang, "Перенести окно на стол 6", "Move window to Desktop 6"),
         "pin window" => tr(lang, "Закрепить окно на всех столах", "Pin window across all desktops"),
+        "pin topmost" => tr(
+            lang,
+            "Закрепить окно поверх всех (Win+Ctrl+T / Win+Alt+T)",
+            "Pin / Unpin Window Always on Top",
+        ),
+        "same-app cycle" => tr(
+            lang,
+            "Переключение окон текущего приложения",
+            "Cycle windows of the same app",
+        ),
+        "plain paste" => tr(
+            lang,
+            "Вставка без форматирования (Plain Text)",
+            "Paste as Plain Text (strip formatting)",
+        ),
+        "scratchpad" => tr(lang, "Быстрые заметки (Scratchpad)", "Quick Scratchpad Notes"),
+        "snip & annotate" | "snip editor" | "snip" => tr(
+            lang,
+            "Снимок области и редактор аннотаций",
+            "Snip & Annotate Editor",
+        ),
         "screen ocr" => tr(lang, "Скриншот области с OCR текста", "Screen Region OCR Capture"),
         "voice ptt" => tr(lang, "Голосовой ввод (Push-to-Talk)", "Voice Command (Push-to-Talk)"),
         "ask mei" => tr(lang, "Спросить локального AI-ассистента", "Ask Local AI Assistant"),
@@ -75,18 +96,99 @@ fn split_chord_and_desc(id: &str, raw_chord: &str, lang: Lang) -> (String, Strin
             "windows" | "switcher" => tr(lang, "Переключатель окон (DWM превью)", "Window Switcher (live DWM preview)"),
             "clip" | "clipboard" => tr(lang, "История буфера обмена", "Clipboard History (paste & pins)"),
             "qs" | "quick_settings" => tr(lang, "Быстрый пульт (звук, яркость, ночь)", "Quick Settings (audio, night, mic)"),
+            "snip_editor" | "snip_annotate" => tr(
+                lang,
+                "Снимок области и редактор аннотаций",
+                "Snip & Annotate Editor",
+            ),
             "ocr" | "snip" => tr(lang, "Скриншот области с OCR", "Screen Region OCR Capture"),
+            "pin_topmost" => tr(
+                lang,
+                "Закрепить окно поверх всех (Always on Top)",
+                "Pin / Unpin Window Always on Top",
+            ),
+            "scratchpad" => tr(lang, "Быстрые заметки (Scratchpad)", "Quick Scratchpad Notes"),
+            "plain_paste" => tr(
+                lang,
+                "Вставка без форматирования (Plain Text)",
+                "Paste as Plain Text (strip formatting)",
+            ),
+            "same_app" => tr(
+                lang,
+                "Переключение окон текущего приложения",
+                "Cycle windows of the same app",
+            ),
             "mic" | "mic_mute" => tr(lang, "Выключить / включить микрофон", "Toggle Microphone Mute"),
             "dnd" => tr(lang, "Режим «Не беспокоить» (DND)", "Toggle Do Not Disturb (DND)"),
             "tile_left" => tr(lang, "Тайлинг: левая / правая половина", "Tile active window Left / Right"),
             "tile_down" => tr(lang, "Тайлинг: развернуть / центр", "Maximize / Center active window"),
             "desk_1" => tr(lang, "Виртуальные рабочие столы 1..6", "Switch Virtual Desktops 1..6"),
+            "hub_tabs" => tr(
+                lang,
+                "Вкладки Hub (Ctrl+1..8), Tab, F5",
+                "Hub tabs (Ctrl+1..8), Tab & Refresh",
+            ),
             "hub_nav" => tr(lang, "Навигация вкладок, поиск, справка Hub", "Hub tabs, refresh, copy & help"),
             _ if !tag_part.is_empty() => tag_part,
             _ => id,
         },
     };
     (key_part.to_string(), desc.to_string())
+}
+
+fn augment_shortcut_docs(bindings: &mut Vec<(String, String, bool)>, profile_off: bool) {
+    if bindings.is_empty() && !profile_off {
+        *bindings = vec![
+            ("taskmgr".into(), "Ctrl+Alt+End (TaskMgr)".into(), true),
+            ("taskmgr".into(), "Win+Alt+X (TaskMgr)".into(), true),
+            ("palette".into(), "Win+Alt+Space (Palette)".into(), true),
+            ("windows".into(), "Win+Alt+S (Windows)".into(), true),
+            ("clip".into(), "Win+Alt+V (Clipboard)".into(), true),
+            ("qs".into(), "Win+Alt+Q (Quick Settings)".into(), true),
+            ("snip_editor".into(), "Ctrl+Shift+S (Snip & Annotate)".into(), true),
+            ("ocr".into(), "Win+Alt+O (Screen OCR)".into(), true),
+            ("pin_topmost".into(), "Win+Ctrl+T / Win+Alt+T (Pin Topmost)".into(), true),
+            ("scratchpad".into(), "Win+Alt+J (Scratchpad)".into(), true),
+            ("plain_paste".into(), "Win+Ctrl+Alt+V (Plain Paste)".into(), true),
+            ("same_app".into(), "Win+Alt+` (Same-App Cycle)".into(), true),
+            ("mic".into(), "Win+Alt+U (Mic Mute)".into(), true),
+            ("dnd".into(), "Win+Alt+N (DND)".into(), true),
+            ("hub_tabs".into(), "Ctrl+1..8 / Tab / F5".into(), true),
+            ("hub_nav".into(), "F1 / Ctrl+C / Del".into(), true),
+        ];
+        return;
+    }
+
+    let has_needle = |list: &[(String, String, bool)], needle: &str| {
+        list.iter().any(|(id, ch, _)| {
+            id.to_ascii_lowercase().contains(needle) || ch.to_ascii_lowercase().contains(needle)
+        })
+    };
+
+    if !profile_off {
+        if !has_needle(bindings, "snip") && !has_needle(bindings, "ctrl+shift+s") {
+            bindings.push(("snip_editor".into(), "Ctrl+Shift+S (Snip & Annotate)".into(), true));
+        }
+        if !has_needle(bindings, "pin topmost") {
+            bindings.push((
+                "pin_topmost".into(),
+                "Win+Ctrl+T / Win+Alt+T (Pin Topmost)".into(),
+                true,
+            ));
+        }
+        if !has_needle(bindings, "scratchpad") {
+            bindings.push(("scratchpad".into(), "Win+Alt+J (Scratchpad)".into(), true));
+        }
+        if !has_needle(bindings, "plain paste") {
+            bindings.push(("plain_paste".into(), "Win+Ctrl+Alt+V (Plain Paste)".into(), true));
+        }
+    }
+    if !has_needle(bindings, "ctrl+1..8") {
+        bindings.push(("hub_tabs".into(), "Ctrl+1..8 / Tab / F5".into(), true));
+    }
+    if !has_needle(bindings, "f1 / ctrl+c") {
+        bindings.push(("hub_nav".into(), "F1 / Ctrl+C / Del".into(), true));
+    }
 }
 
 pub(crate) fn paint_about(ctx: &mut AboutCtx<'_>) {
@@ -99,7 +201,7 @@ pub(crate) fn paint_about(ctx: &mut AboutCtx<'_>) {
     let ip = dip(dpi, 18);
 
     // 1. Top Card: Version, License, Safety Guarantees & Diagnostics Paths
-    let top_h = dip(dpi, 174);
+    let top_h = dip(dpi, 198);
     let top_rc = Rect::new(area.left, area.top, area.width(), top_h);
     draw_round_box(hdc, top_rc, p.surface, p.border, dip(dpi, 12));
     draw_top_specular(hdc, top_rc, p.specular, dip(dpi, 12));
@@ -174,6 +276,15 @@ pub(crate) fn paint_about(ctx: &mut AboutCtx<'_>) {
             rustwin_vram::crash_guard::crash_dir().display().to_string(),
         ),
         (
+            tr(lang, "Нативные модули ОС:", "Native OS Modules:"),
+            tr(
+                lang,
+                "Службы (SCM) · Планировщик · Сбои (EventLog) · Питание/DNS/BT · IFEO (resmon/SndVol)",
+                "Services (SCM) · Tasks · Crashes (EventLog) · Power/DNS/BT · IFEO (resmon/SndVol)",
+            )
+            .to_string(),
+        ),
+        (
             tr(lang, "Обновления (0 телеметрии):", "Updates (0 Telemetry):"),
             "CLI: rustwin update --check · rustwin update --verify <zip> <sha256> · winget upgrade Ishenbe.RustWin".to_string(),
         ),
@@ -215,21 +326,7 @@ pub(crate) fn paint_about(ctx: &mut AboutCtx<'_>) {
     let profile_off = std::fs::read_to_string(rustwin_vram::data_dir().join("hotkey-status.tsv"))
         .ok()
         .is_some_and(|raw| raw.lines().any(|l| l.contains("profile=off")));
-    if bindings.is_empty() && !profile_off {
-        bindings = vec![
-            ("taskmgr".into(), "Ctrl+Alt+End".into(), true),
-            ("taskmgr".into(), "Win+Alt+X".into(), true),
-            ("palette".into(), "Win+Alt+Space".into(), true),
-            ("windows".into(), "Win+Alt+S".into(), true),
-            ("clip".into(), "Win+Alt+V".into(), true),
-            ("qs".into(), "Win+Alt+Q".into(), true),
-            ("ocr".into(), "Win+Alt+O".into(), true),
-            ("mic".into(), "Win+Alt+U".into(), true),
-            ("dnd".into(), "Win+Alt+N".into(), true),
-            ("hub_nav".into(), "Ctrl+1..6 / Tab / F5".into(), true),
-            ("hub_nav".into(), "F1 / Ctrl+C / Del".into(), true),
-        ];
-    }
+    augment_shortcut_docs(&mut bindings, profile_off);
 
     let list_top = hk_rc.top + dip(dpi, 44);
     let list_h = (hk_rc.bottom - list_top - dip(dpi, 12)).max(60);
@@ -285,8 +382,8 @@ pub(crate) fn paint_about(ctx: &mut AboutCtx<'_>) {
                 draw_round_box(hdc, rrc, p.surface_alt, p.surface_alt, dip(dpi, 6));
             }
             let (key_chord, desc) = split_chord_and_desc(id, chord, lang);
-            // <kbd> keycap chip (sized to fit Ctrl+Shift+Space / Ctrl+Shift+Alt+M cleanly)
-            let kbd_w = dip(dpi, 148).min((col_w * 46) / 100);
+            // <kbd> keycap chip (sized to fit Win+Ctrl+T / Win+Alt+T and Ctrl+1..8 / Tab / F5 cleanly)
+            let kbd_w = dip(dpi, 162).min((col_w * 48) / 100);
             let kbd_h = dip(dpi, 22);
             let kbd_rc = Rect::new(
                 rrc.left + dip(dpi, 6),
@@ -316,11 +413,12 @@ pub(crate) fn paint_about(ctx: &mut AboutCtx<'_>) {
             draw_round_box(hdc, dot_rc, scol, scol, dot_sz);
 
             // Action description
-            let dx = kbd_rc.right + dip(dpi, 10);
-            let dw = (dot_rc.left - dx - dip(dpi, 8)).max(40);
+            let dx = kbd_rc.right + dip(dpi, 8);
+            let dw = (dot_rc.left - dx - dip(dpi, 6)).max(40);
+            let desc_font = if col_w < dip(dpi, 460) { ctx.f_small } else { ctx.f_body };
             draw_text(
                 hdc,
-                ctx.f_body,
+                desc_font,
                 p.text,
                 &desc,
                 Rect::new(dx, rrc.top, dw, rrc.height()),
@@ -348,5 +446,29 @@ mod tests {
         let (k3, d3) = split_chord_and_desc("14", "Ctrl+Alt+1 (Tile TL)", Lang::En);
         assert_eq!(k3, "Ctrl+Alt+1");
         assert!(d3.contains("Top-Left"));
+
+        let (k4, d4) = split_chord_and_desc("snip_editor", "Ctrl+Shift+S (Snip & Annotate)", Lang::En);
+        assert_eq!(k4, "Ctrl+Shift+S");
+        assert!(d4.contains("Snip & Annotate"));
+
+        let (k5, d5) = split_chord_and_desc("36", "Win+Ctrl+T (Pin Topmost)", Lang::Ru);
+        assert_eq!(k5, "Win+Ctrl+T");
+        assert!(d5.contains("поверх всех"));
+
+        let (k6, d6) = split_chord_and_desc("39", "Win+Alt+J (Scratchpad)", Lang::En);
+        assert_eq!(k6, "Win+Alt+J");
+        assert!(d6.contains("Scratchpad"));
+
+        let (k7, d7) = split_chord_and_desc("38", "Win+Ctrl+Alt+V (Plain Paste)", Lang::En);
+        assert_eq!(k7, "Win+Ctrl+Alt+V");
+        assert!(d7.contains("Plain Text"));
+
+        let mut docs = Vec::new();
+        augment_shortcut_docs(&mut docs, false);
+        assert!(docs.iter().any(|(_, c, _)| c.contains("Ctrl+1..8")));
+        assert!(docs.iter().any(|(_, c, _)| c.contains("Ctrl+Shift+S")));
+        assert!(docs.iter().any(|(_, c, _)| c.contains("Win+Ctrl+T") && c.contains("Win+Alt+T")));
+        assert!(docs.iter().any(|(_, c, _)| c.contains("Scratchpad")));
+        assert!(docs.iter().any(|(_, c, _)| c.contains("Plain Paste")));
     }
 }

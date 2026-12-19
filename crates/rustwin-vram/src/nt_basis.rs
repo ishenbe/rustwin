@@ -481,8 +481,29 @@ pub fn is_confirmed_unprivileged() -> bool {
     process_token_elevation() == Some(false)
 }
 
-fn enable_privilege(name: &str) -> bool {
-    crate::os_native::enable_process_privilege(name).is_ok()
+fn ensure_profile_single_process_privilege() -> bool {
+    static PRIV_OK: OnceLock<bool> = OnceLock::new();
+    *PRIV_OK.get_or_init(|| {
+        crate::os_native::enable_process_privilege("SeProfileSingleProcessPrivilege").is_ok()
+    })
+}
+
+/// Lightweight physical RAM status via `GlobalMemoryStatusEx` only (zero privilege escalation,
+/// zero `NtQuerySystemInformation` calls). Returns `(load_pct, avail_mib, total_mib)`.
+pub fn query_global_memory_status() -> (u32, u64, u64) {
+    unsafe {
+        let mut ms: MemoryStatusEx = zeroed();
+        ms.dw_length = size_of::<MemoryStatusEx>() as u32;
+        if GlobalMemoryStatusEx(&mut ms) != 0 {
+            (
+                ms.dw_memory_load,
+                ms.ull_avail_phys / (1024 * 1024),
+                ms.ull_total_phys / (1024 * 1024),
+            )
+        } else {
+            (0, 0, 0)
+        }
+    }
 }
 
 /// Live physical RAM + NT kernel memory lists snapshot (in MiB).
@@ -517,19 +538,17 @@ fn system_page_size() -> u64 {
 }
 
 pub fn query_memory_lists() -> MemoryListSnapshot {
-    let mut out = MemoryListSnapshot::default();
+    let (load_pct, avail_mib, total_mib) = query_global_memory_status();
+    let mut out = MemoryListSnapshot {
+        total_phys_mib: total_mib,
+        avail_phys_mib: avail_mib,
+        memory_load_pct: load_pct,
+        ..MemoryListSnapshot::default()
+    };
     unsafe {
-        let mut ms: MemoryStatusEx = zeroed();
-        ms.dw_length = size_of::<MemoryStatusEx>() as u32;
-        if GlobalMemoryStatusEx(&mut ms) != 0 {
-            out.total_phys_mib = ms.ull_total_phys / (1024 * 1024);
-            out.avail_phys_mib = ms.ull_avail_phys / (1024 * 1024);
-            out.memory_load_pct = ms.dw_memory_load;
-        }
-
         // SystemMemoryListInformation requires SeProfileSingleProcessPrivilege when elevated;
-        // if unprivileged, NtQuerySystemInformation returns STATUS_ACCESS_DENIED cleanly.
-        let _ = enable_privilege("SeProfileSingleProcessPrivilege");
+        // cached once via OnceLock so repeated queries do not churn OpenProcessToken/AdjustTokenPrivileges.
+        let _ = ensure_profile_single_process_privilege();
         let mut info: SystemMemoryListInformation = zeroed();
         let mut ret_len = 0u32;
         let st = NtQuerySystemInformation(
@@ -574,7 +593,7 @@ pub fn purge_standby_list(low_priority_only: bool) -> Result<StandbyPurgeResult,
     if !is_process_elevated() {
         return Err("Requires Administrator / Elevated rustwind (run apply-os-basis.ps1)".into());
     }
-    if !enable_privilege("SeProfileSingleProcessPrivilege") {
+    if !ensure_profile_single_process_privilege() {
         return Err("Failed to acquire SeProfileSingleProcessPrivilege".into());
     }
     let before = query_memory_lists();
@@ -775,19 +794,45 @@ pub fn is_stage_b_shell_configured() -> bool {
     })
 }
 
-/// Returns `true` when `WpnService` and `WpnUserService` are NOT disabled (`Start != 4`).
+/// Honest read of a Windows service's `Start` `REG_DWORD` under
+/// `HKLM\SYSTEM\CurrentControlSet\Services\<service_name>`.
+/// Returns `None` when the key/value is missing, unreadable, or not a `REG_DWORD`.
+pub fn read_service_start(service_name: &str) -> Option<u32> {
+    if service_name.is_empty()
+        || service_name.contains('\\')
+        || service_name.contains('/')
+        || service_name.contains('\0')
+    {
+        return None;
+    }
+    let subkey = format!(r"SYSTEM\CurrentControlSet\Services\{service_name}");
+    reg_read_dword(HKEY_LOCAL_MACHINE, &subkey, "Start")
+}
+
+fn wpn_services_state_from_values(wpn: Option<u32>, wpn_user: Option<u32>) -> Option<bool> {
+    if wpn == Some(4) || wpn_user == Some(4) {
+        Some(false)
+    } else if wpn.is_some() && wpn_user.is_some() {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Honest tri-state check for `WpnService` and `WpnUserService`:
+/// - `Some(false)` when either service explicitly has `Start == 4` (Disabled).
+/// - `Some(true)` only when both `Start` DWORDs are readable and neither is `4`.
+/// - `None` (`UNKNOWN`) when either `Start` DWORD is missing or unreadable.
+pub fn wpn_services_state() -> Option<bool> {
+    let wpn = read_service_start("WpnService");
+    let wpn_user = read_service_start("WpnUserService");
+    wpn_services_state_from_values(wpn, wpn_user)
+}
+
+/// Returns `true` ONLY when `WpnService` and `WpnUserService` `Start` DWORDs are both
+/// readable and NOT disabled (`Start != 4`). Fails closed (`false`) if either is unreadable.
 pub fn wpn_services_enabled() -> bool {
-    let wpn = reg_read_dword(
-        HKEY_LOCAL_MACHINE,
-        r"SYSTEM\CurrentControlSet\Services\WpnService",
-        "Start",
-    );
-    let wpn_user = reg_read_dword(
-        HKEY_LOCAL_MACHINE,
-        r"SYSTEM\CurrentControlSet\Services\WpnUserService",
-        "Start",
-    );
-    wpn != Some(4) && wpn_user != Some(4)
+    matches!(wpn_services_state(), Some(true))
 }
 
 fn extract_cmdline_exe(cmd: &str) -> Option<&str> {
@@ -799,6 +844,33 @@ fn extract_cmdline_exe(cmd: &str) -> Option<&str> {
     } else {
         t.split_whitespace().next().filter(|s| !s.is_empty())
     }
+}
+
+fn is_ifeo_notepad_hijack_values(dbg: Option<&str>, use_filter: Option<u32>) -> bool {
+    let has_dbg = dbg.is_some_and(|s| !s.trim().is_empty());
+    has_dbg && use_filter.unwrap_or(0) == 0
+}
+
+fn is_valid_pad_file_command(cmd: &str) -> bool {
+    extract_cmdline_exe(cmd).is_some_and(|exe| {
+        exe.to_ascii_lowercase().ends_with("rustwin-pad.exe") && Path::new(exe).is_file()
+    })
+}
+
+/// Returns `true` if `HKLM\...\IFEO\notepad.exe` has a non-empty `Debugger` with `UseFilter == 0`
+/// (global takeover that conflicts with Windows 11 Store/UWP Notepad).
+pub fn has_ifeo_notepad_hijack() -> bool {
+    let np_dbg = reg_read_string(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe",
+        "Debugger",
+    );
+    let np_filter = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe",
+        "UseFilter",
+    );
+    is_ifeo_notepad_hijack_values(np_dbg.as_deref(), np_filter)
 }
 
 /// Audits all 9 Windows NT OS-Basis invariants purely via Win32/NT APIs (0 subprocesses).
@@ -818,35 +890,29 @@ pub fn audit_nt_basis() -> NtBasisAudit {
     .filter(|s| !s.trim().is_empty());
     let tm_safe_ok = tm_dbg.is_none();
 
-    // 2. Fast Notepad replacement (`rustwin-pad.exe` present + verified IFEO or HKCU .txt handler)
-    let pad_exe = crate::paths::sibling_exe("rustwin-pad.exe");
+    // 2. Clean Notepad / RustWin Pad handler:
+    //    - PASS when IFEO\notepad.exe has NO global `Debugger` (`UseFilter=0` hijack), whether
+    //      using HKCU `RustWinPad.File` association or clean stock Windows Notepad.
+    //    - WARN/not-clean when `IFEO\notepad.exe` has a `Debugger` with `UseFilter=0` (UWP conflict).
     let np_dbg = reg_read_string(
         HKEY_LOCAL_MACHINE,
         r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe",
         "Debugger",
-    );
+    )
+    .filter(|s| !s.trim().is_empty());
     let np_filter = reg_read_dword(
         HKEY_LOCAL_MACHINE,
         r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe",
         "UseFilter",
-    )
-    .unwrap_or(0);
-    let np_ifeo_ok = np_filter == 0
-        && np_dbg.as_deref().is_some_and(|s| {
-            let low_cmd = s.to_ascii_lowercase();
-            extract_cmdline_exe(s).is_some_and(|exe| {
-                let low_exe = exe.to_ascii_lowercase();
-                (low_exe.ends_with("rustwind.exe") || low_exe.ends_with("rustwin.exe"))
-                    && Path::new(exe).is_file()
-            }) && low_cmd.contains("--ifeo")
-        });
-    let txt_hkcu = reg_read_string(
+    );
+    let np_ifeo_hijack = is_ifeo_notepad_hijack_values(np_dbg.as_deref(), np_filter);
+    let pad_file_hkcu = reg_read_string(
         HKEY_CURRENT_USER,
-        r"Software\Classes\RustWinPad.txt\shell\open\command",
+        r"Software\Classes\RustWinPad.File\shell\open\command",
         "",
     )
-    .is_some_and(|s| s.to_ascii_lowercase().contains("rustwin-pad.exe"));
-    let np_ok = pad_exe.is_file() && (np_ifeo_ok || txt_hkcu);
+    .is_some_and(|s| is_valid_pad_file_command(&s));
+    let np_ok = !np_ifeo_hijack;
 
     // 3. GlobalTimerResolutionRequests = 1 (Windows 11 24H2 system-wide 0.5ms timer)
     let gtr = reg_read_dword(
@@ -894,7 +960,7 @@ pub fn audit_nt_basis() -> NtBasisAudit {
         r"SYSTEM\CurrentControlSet\Services\WpnUserService",
         "Start",
     );
-    let wpn_ok = wpn_svc != Some(4) && wpn_usr != Some(4);
+    let wpn_ok = wpn_services_state_from_values(wpn_svc, wpn_usr) == Some(true);
 
     // 7. NVMe HMB / Timeout Guard (honest registry state; monitor System Event 129!)
     let hmb_stor = reg_read_dword(
@@ -943,22 +1009,23 @@ pub fn audit_nt_basis() -> NtBasisAudit {
         },
         BasisCheck {
             id: "notepad_fast_handler",
-            title: "Быстрый блокнот RustWin Pad (0 VRAM)",
+            title: "Быстрый блокнот RustWin Pad (без IFEO-конфликта)",
             layer: "Loader / Assoc",
             applied: np_ok,
-            current: if !pad_exe.is_file() {
-                "rustwin-pad.exe отсутствует".into()
-            } else if np_ifeo_ok {
-                np_dbg.unwrap_or_else(|| "IFEO rustwind --ifeo notepad".into())
-            } else if txt_hkcu {
-                "HKCU .txt/.log → rustwin-pad.exe (безопасный режим)".into()
-            } else if np_filter == 1 {
-                "Windows Store UWP Alias (UseFilter=1)".into()
+            current: if np_ifeo_hijack {
+                format!(
+                    "WARN: IFEO notepad.exe UseFilter=0 ({}) — конфликт с UWP Notepad",
+                    np_dbg.as_deref().unwrap_or("Debugger")
+                )
+            } else if pad_file_hkcu {
+                "HKCU RustWinPad.File → rustwin-pad.exe (чистый режим без IFEO)".into()
+            } else if np_filter == Some(1) {
+                "Stock Windows UWP Notepad (чистый UseFilter=1)".into()
             } else {
-                "Stock Windows notepad.exe".into()
+                "Stock Windows notepad.exe (чистый, без IFEO)".into()
             },
-            target: "rustwin-pad.exe (~50 мс, 0 VRAM)",
-            impact: "Мгновенное открытие текстовых файлов без тяжёлого UWP Notepad",
+            target: "HKCU RustWinPad.File или чистый stock Notepad (без IFEO UseFilter=0)",
+            impact: "Безопасная ассоциация текстовых файлов без поломки UWP Notepad через IFEO",
         },
         BasisCheck {
             id: "global_timer_res",
@@ -1009,7 +1076,7 @@ pub fn audit_nt_basis() -> NtBasisAudit {
                 wpn_svc.map_or_else(|| "?".into(), |v| v.to_string()),
                 wpn_usr.map_or_else(|| "?".into(), |v| v.to_string())
             ),
-            target: "Start != 4 (активны после ребута)",
+            target: "Start != 4 (readable, active after reboot)",
             impact: "Гарантирует доставку toast-уведомлений Telegram/Discord/Brave после перезагрузки",
         },
         BasisCheck {
@@ -1828,6 +1895,10 @@ mod tests {
 
         let mem = query_memory_lists();
         assert!(mem.total_phys_mib >= 1024);
+        let (load_pct, avail_mib, total_mib) = query_global_memory_status();
+        assert!(total_mib >= 1024);
+        assert!(avail_mib <= total_mib);
+        assert!(load_pct <= 100);
 
         assert!(!set_process_page_priority(0, PagePriority::VeryLow));
         assert!(!set_process_page_priority(4, PagePriority::VeryLow));
@@ -1853,5 +1924,49 @@ mod tests {
             Some(r"C:\Tools\shell\shellguard.exe")
         );
         assert_eq!(extract_cmdline_exe(r#""C:\Tools\unclosed.exe"#), None);
+    }
+
+    #[test]
+    fn ifeo_notepad_hijack_and_pad_file_progid_predicates() {
+        assert!(!is_ifeo_notepad_hijack_values(None, None));
+        assert!(!is_ifeo_notepad_hijack_values(None, Some(1)));
+        assert!(!is_ifeo_notepad_hijack_values(Some("   "), Some(0)));
+        assert!(!is_ifeo_notepad_hijack_values(
+            Some(r#""C:\Program Files\RustWin\rustwind.exe" --ifeo notepad"#),
+            Some(1)
+        ));
+        assert!(is_ifeo_notepad_hijack_values(
+            Some(r#""C:\Program Files\RustWin\rustwind.exe" --ifeo notepad"#),
+            Some(0)
+        ));
+        assert!(is_ifeo_notepad_hijack_values(
+            Some(r#""C:\Program Files\RustWin\rustwind.exe" --ifeo notepad"#),
+            None
+        ));
+
+        // Non-existent rustwin-pad.exe path must fail is_file() validation
+        assert!(!is_valid_pad_file_command(
+            r#""C:\__nonexistent_rustwin_test__\rustwin-pad.exe" "%1""#
+        ));
+        // Wrong exe name must fail even if file exists
+        assert!(!is_valid_pad_file_command(
+            r#""C:\Windows\System32\notepad.exe" "%1""#
+        ));
+    }
+
+    #[test]
+    fn wpn_services_state_is_honest_on_unreadable_values() {
+        assert_eq!(wpn_services_state_from_values(None, None), None);
+        assert_eq!(wpn_services_state_from_values(Some(2), None), None);
+        assert_eq!(wpn_services_state_from_values(None, Some(3)), None);
+        assert_eq!(wpn_services_state_from_values(Some(4), None), Some(false));
+        assert_eq!(wpn_services_state_from_values(None, Some(4)), Some(false));
+        assert_eq!(wpn_services_state_from_values(Some(4), Some(2)), Some(false));
+        assert_eq!(wpn_services_state_from_values(Some(2), Some(4)), Some(false));
+        assert_eq!(wpn_services_state_from_values(Some(4), Some(4)), Some(false));
+        assert_eq!(wpn_services_state_from_values(Some(2), Some(2)), Some(true));
+        assert_eq!(wpn_services_state_from_values(Some(2), Some(3)), Some(true));
+        assert_eq!(read_service_start(""), None);
+        assert_eq!(read_service_start(r"foo\bar"), None);
     }
 }

@@ -6,6 +6,8 @@
 //! mechanisms to Windows 11 using strictly reversible user-space Win32/HKCU APIs.
 
 pub mod ai_adapters;
+pub mod clipboard_io;
+pub mod conversion;
 pub mod crash_guard;
 pub mod display_mode;
 pub mod dpapi;
@@ -23,6 +25,7 @@ pub mod occlusion;
 pub mod os_native;
 pub mod paths;
 pub mod policy;
+pub mod space_clean;
 pub mod telemetry;
 pub mod tray_host;
 pub mod vdesk;
@@ -38,8 +41,8 @@ pub enum VramProfile {
     /// Safe daily workstation diet: background Win11 XAML/WebView2 shell hosts routed to WARP
     /// (0 MiB RTX VRAM), Chromium Memory Saver ON, DWM compositor diet ON, browsers keep HW accel.
     Lean,
-    /// Maximum VRAM containment for AI / LLM / PyTorch / UE5: everything in Lean plus browsers,
-    /// chat/Electron/Qt apps, and rustyfiles routed to WARP / CPU software rendering.
+    /// Maximum VRAM containment for AI / LLM / PyTorch / UE5: everything in Lean plus browsers
+    /// and chat/Electron/Qt apps routed to WARP / CPU software rendering (shell stays GPU-accelerated).
     Compute,
     /// 1-click atomic rollback to exact pre-apply HKCU snapshot & stock Windows behavior.
     Stock,
@@ -118,6 +121,8 @@ pub const WARP_FORBIDDEN_LIST: &[&str] = &[
     "nvcontainer.exe",
     "rustwind.exe",
     "rustwin.exe",
+    "rustyfiles.exe",
+    "rustyfiles-shellguard.exe",
 ];
 
 /// Processes that MUST NEVER be CPU/GPU throttled or auto-minimized.
@@ -127,8 +132,12 @@ pub const PROTECTED_NEVER_THROTTLE: &[&str] = &[
     "csrss.exe",
     "explorer.exe",
     "rustyfiles.exe",
+    "rustyfiles-shellguard.exe",
     "rustwin.exe",
     "rustwind.exe",
+    "docker desktop.exe",
+    "com.docker.backend.exe",
+    "wsl.exe",
     "unrealeditor.exe",
     "python.exe",
     "pythonw.exe",
@@ -156,6 +165,18 @@ pub const COMPUTE_PRIORITY_APPS: &[&str] = &[
     "comfyui.exe",
 ];
 
+/// Active communication & media apps whose audio/call/playback threads must NOT be
+/// unconditionally throttled to E-cores / VeryLow page priority / GPU Idle during
+/// normal `workstation` mode (only governed under `gaming`/`compute` or VRAM pressure).
+pub const INTERACTIVE_COMM_MEDIA_APPS: &[&str] = &[
+    "discord.exe",
+    "telegram.exe",
+    "ayugram.exe",
+    "spotify.exe",
+    "teams.exe",
+    "ms-teams.exe",
+];
+
 /// Background desktop hogs eligible for EcoQoS + D3DKMT IDLE GPU priority + occluded minimize.
 pub const GOVERNED_DESKTOP_HOGS: &[&str] = &[
     "brave.exe",
@@ -169,7 +190,6 @@ pub const GOVERNED_DESKTOP_HOGS: &[&str] = &[
     "slack.exe",
     "teams.exe",
     "ms-teams.exe",
-    "docker desktop.exe",
     "braveupdate.exe",
     "googleupdate.exe",
     "googleupdater.exe",
@@ -197,7 +217,7 @@ pub const LEAN_WARP_SHELL_APPS: &[&str] = &[
     "LockApp.exe",
 ];
 
-/// Tier 2 (`compute`) additional WARP offload targets: browsers, chat, and file-shell helpers.
+/// Tier 2 (`compute`) additional WARP offload targets: browsers and chat helpers.
 pub const COMPUTE_WARP_EXTRA_APPS: &[&str] = &[
     "brave.exe",
     "chrome.exe",
@@ -206,7 +226,6 @@ pub const COMPUTE_WARP_EXTRA_APPS: &[&str] = &[
     "AyuGram.exe",
     "Telegram.exe",
     "Spotify.exe",
-    "rustyfiles.exe",
     "directlook.exe",
 ];
 
@@ -235,6 +254,14 @@ pub fn is_warp_forbidden(name_or_path: &str) -> bool {
         || COMPUTE_PRIORITY_APPS.iter().any(|&c| c == base)
 }
 
+/// Returns true if a process is an interactive communication or media app
+/// (Discord, Telegram/AyuGram, Spotify, Teams) that should stay unthrottled during
+/// normal `workstation` mode unless under `gaming`/`compute` or VRAM pressure.
+pub fn is_interactive_comm_media_app(exe_name: &str) -> bool {
+    let base = exe_basename_lower(exe_name);
+    INTERACTIVE_COMM_MEDIA_APPS.iter().any(|&a| a == base)
+}
+
 /// Returns true if a process is eligible for background CPU EcoQoS + GPU IDLE demotion when unfocused.
 pub fn should_govern_when_background(exe_name: &str) -> bool {
     let base = exe_basename_lower(exe_name);
@@ -244,6 +271,22 @@ pub fn should_govern_when_background(exe_name: &str) -> bool {
         return false;
     }
     GOVERNED_DESKTOP_HOGS.iter().any(|&h| h == base)
+}
+
+/// Mode/pressure-aware governor eligibility:
+/// - In normal `workstation` mode (`heavy_pressure == false`), active communication & media apps
+///   (`discord.exe`, `telegram.exe`, `ayugram.exe`, `spotify.exe`, `teams.exe`, `ms-teams.exe`)
+///   are NOT throttled so calls, audio playback, and instant messaging remain stutter-free.
+/// - Under `gaming`, `compute`, active foreground 3D game, or VRAM pressure (`heavy_pressure == true`),
+///   they are governed normally alongside other background desktop hogs.
+pub fn should_govern_when_background_for_pressure(exe_name: &str, heavy_pressure: bool) -> bool {
+    if !should_govern_when_background(exe_name) {
+        return false;
+    }
+    if !heavy_pressure && is_interactive_comm_media_app(exe_name) {
+        return false;
+    }
+    true
 }
 
 /// Returns true if a process is strictly protected and must never be throttled or E-core quarantined.
@@ -271,12 +314,15 @@ pub fn classify_process(exe_name: &str) -> ProcCategory {
     if LEAN_WARP_SHELL_APPS
         .iter()
         .any(|s| s.eq_ignore_ascii_case(&base))
-        || base == "explorer.exe"
+        || matches!(
+            base.as_str(),
+            "explorer.exe" | "rustyfiles.exe" | "rustyfiles-shellguard.exe"
+        )
     {
         return ProcCategory::ShellHost;
     }
     if GOVERNED_DESKTOP_HOGS.iter().any(|&h| h == base)
-        || matches!(base.as_str(), "ayugram.exe" | "telegram.exe" | "rustyfiles.exe" | "directlook.exe")
+        || matches!(base.as_str(), "ayugram.exe" | "telegram.exe" | "directlook.exe")
     {
         return ProcCategory::DesktopHog;
     }
@@ -355,5 +401,61 @@ mod tests {
         assert!(!should_govern_when_background("llama-server.exe"));
         assert!(!should_govern_when_background("obs64.exe"));
         assert!(!should_govern_when_background("blender.exe"));
+        assert!(!should_govern_when_background("Docker Desktop.exe"));
+        assert!(!should_govern_when_background("com.docker.backend.exe"));
+        assert!(!should_govern_when_background("wsl.exe"));
+        assert!(!should_govern_when_background("rustyfiles.exe"));
+        assert!(!should_govern_when_background("rustyfiles-shellguard.exe"));
+    }
+
+    #[test]
+    fn rustyfiles_and_docker_classification_and_warp_invariants() {
+        assert_eq!(classify_process("rustyfiles.exe"), ProcCategory::ShellHost);
+        assert_eq!(classify_process("rustyfiles-shellguard.exe"), ProcCategory::ShellHost);
+        assert_eq!(classify_process("Docker Desktop.exe"), ProcCategory::Protected);
+        assert_eq!(classify_process("com.docker.backend.exe"), ProcCategory::Protected);
+        assert_eq!(classify_process("wsl.exe"), ProcCategory::Protected);
+        assert!(is_warp_forbidden("rustyfiles.exe"));
+        assert!(is_warp_forbidden("rustyfiles-shellguard.exe"));
+        assert!(
+            !COMPUTE_WARP_EXTRA_APPS
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("rustyfiles.exe"))
+        );
+        assert!(
+            !GOVERNED_DESKTOP_HOGS
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("docker desktop.exe")
+                    || a.eq_ignore_ascii_case("rustyfiles.exe"))
+        );
+    }
+
+    #[test]
+    fn workstation_mode_does_not_throttle_comm_and_media_apps_until_pressure() {
+        for app in [
+            "discord.exe",
+            "Discord.exe",
+            "telegram.exe",
+            "ayugram.exe",
+            "spotify.exe",
+            "teams.exe",
+            "ms-teams.exe",
+        ] {
+            assert!(is_interactive_comm_media_app(app));
+            assert!(
+                !should_govern_when_background_for_pressure(app, false),
+                "{app} must NOT be throttled in normal workstation mode"
+            );
+            assert!(
+                should_govern_when_background_for_pressure(app, true),
+                "{app} should still be governed under gaming/compute/VRAM pressure"
+            );
+        }
+        // Background browsers / updaters remain governable in normal workstation mode
+        assert!(should_govern_when_background_for_pressure("brave.exe", false));
+        assert!(should_govern_when_background_for_pressure("braveupdate.exe", false));
+        // Protected & compute apps remain never-throttled even under pressure
+        assert!(!should_govern_when_background_for_pressure("audiodg.exe", true));
+        assert!(!should_govern_when_background_for_pressure("llama-server.exe", true));
     }
 }

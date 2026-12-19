@@ -132,6 +132,7 @@ unsafe extern "system" {
         free: *mut u64,
     ) -> i32;
     fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
+    fn ExpandEnvironmentStringsW(src: *const u16, dst: *mut u16, size: u32) -> u32;
     fn MultiByteToWideChar(
         code_page: u32,
         flags: u32,
@@ -237,8 +238,48 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+pub const DEFAULT_NIGHT_STRENGTH: u32 = 45;
+
 pub fn to_wide_nul(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+/// Expands Windows `%VAR%` environment placeholders via `ExpandEnvironmentStringsW`
+/// for registry values stored as `REG_EXPAND_SZ`.
+pub fn expand_env_strings(raw: &str) -> String {
+    if raw.is_empty() || !raw.contains('%') {
+        return raw.to_string();
+    }
+    let wsrc = to_wide_nul(raw);
+    let mut stack = [0u16; 512];
+    let needed = unsafe {
+        ExpandEnvironmentStringsW(wsrc.as_ptr(), stack.as_mut_ptr(), stack.len() as u32)
+    };
+    if needed == 0 {
+        return raw.to_string();
+    }
+    let needed_usize = needed as usize;
+    if needed_usize <= stack.len() {
+        let len = stack[..needed_usize]
+            .iter()
+            .position(|&w| w == 0)
+            .unwrap_or(needed_usize.saturating_sub(1));
+        return String::from_utf16_lossy(&stack[..len]);
+    }
+    if needed_usize <= 32_768 {
+        let mut heap = vec![0u16; needed_usize];
+        let n2 = unsafe {
+            ExpandEnvironmentStringsW(wsrc.as_ptr(), heap.as_mut_ptr(), heap.len() as u32)
+        } as usize;
+        if n2 > 0 && n2 <= heap.len() {
+            let len = heap[..n2]
+                .iter()
+                .position(|&w| w == 0)
+                .unwrap_or(n2.saturating_sub(1));
+            return String::from_utf16_lossy(&heap[..len]);
+        }
+    }
+    raw.to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -305,6 +346,19 @@ pub struct StartupRow {
     pub can_delete: bool,
 }
 
+impl StartupRow {
+    /// Stable cross-refresh identity string (`scope|name|command`, case-folded)
+    /// so async refreshes never shift selection onto a different startup entry.
+    pub fn stable_id(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.scope.to_ascii_lowercase(),
+            self.name.to_ascii_lowercase(),
+            self.command.to_ascii_lowercase()
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SettingsState {
     pub volume_pct: u32,
@@ -318,6 +372,8 @@ pub struct SettingsState {
     pub dnd_on: bool,
     pub hotkeys_profile: String,
     pub altgr_detected: bool,
+    pub display_mode: Option<rustwin_vram::display_mode::DisplayMode>,
+    pub available_hz: Vec<u32>,
 }
 
 impl Default for SettingsState {
@@ -328,12 +384,14 @@ impl Default for SettingsState {
             brightness_pct: 80,
             brightness_supported: true,
             night_on: false,
-            night_strength: 50,
+            night_strength: DEFAULT_NIGHT_STRENGTH,
             hdr_active: false,
             os_mode: "workstation".into(),
             dnd_on: false,
             hotkeys_profile: "auto".into(),
             altgr_detected: false,
+            display_mode: None,
+            available_hz: Vec::new(),
         }
     }
 }
@@ -349,6 +407,11 @@ pub struct SystemSnapshot {
     pub vram_total_mb: f64,
     pub vram_adapter: String,
     pub gpu_temp_c: Option<u32>,
+    pub gpu_power_w: Option<f32>,
+    pub gpu_power_limit_w: Option<f32>,
+    pub gpu_gfx_mhz: Option<u32>,
+    pub gpu_mem_mhz: Option<u32>,
+    pub gpu_pstate: Option<String>,
     pub timer_ms: f64,
     pub ipc_online: bool,
     pub daemon_elevated: bool,
@@ -620,7 +683,7 @@ impl CpuDeltaTracker {
             fg_switches = rustwin_vram::ipc::ipc_get_u64(&j, "fg_switches").unwrap_or(0);
         }
 
-        let gpu_temp_c = read_gpu_temp_from_telemetry();
+        let gpu_ext = read_gpu_extended_telemetry(ipc_online);
 
         SystemSnapshot {
             cpu_name: rustwin_vram::paths::cpu_brand_name().to_string(),
@@ -633,7 +696,12 @@ impl CpuDeltaTracker {
             vram_adapter: vram
                 .adapter
                 .map_or_else(|| "GPU".into(), |a| a.name),
-            gpu_temp_c,
+            gpu_temp_c: gpu_ext.temp_c,
+            gpu_power_w: gpu_ext.power_w,
+            gpu_power_limit_w: gpu_ext.power_limit_w,
+            gpu_gfx_mhz: gpu_ext.gfx_mhz,
+            gpu_mem_mhz: gpu_ext.mem_mhz,
+            gpu_pstate: gpu_ext.pstate,
             timer_ms: basis.timer.current_ms(),
             ipc_online,
             daemon_elevated,
@@ -649,6 +717,9 @@ impl CpuDeltaTracker {
 
 pub fn is_protected_process(pid: u32, self_pid: u32, name: &str) -> bool {
     if pid <= 4 || pid == self_pid {
+        return true;
+    }
+    if rustwin_vram::is_protected_app(name) {
         return true;
     }
     matches!(
@@ -793,6 +864,56 @@ pub fn open_file_location(path: &str, lang: Lang) -> Result<String, String> {
     }
 }
 
+/// Opens a directory in sibling `rustyfiles.exe` (or falls back to `explorer.exe`).
+pub fn open_folder_path(path: &str, lang: Lang) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(tr(lang, "Папка установки не указана", "Install folder unavailable").into());
+    }
+    let p = std::path::Path::new(trimmed);
+    if !p.is_dir() {
+        return Err(format!("{}: {trimmed}", tr(lang, "Папка не найдена", "Folder not found")));
+    }
+    let rf = rustwin_vram::paths::sibling_exe("rustyfiles.exe");
+    let ok = if rf.is_file() {
+        Command::new(&rf)
+            .arg(p)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    } else {
+        Command::new("explorer.exe")
+            .arg(p)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    };
+    if ok {
+        Ok(format!("{}: {trimmed}", tr(lang, "Открыто", "Opened")))
+    } else {
+        Err(tr(lang, "Не удалось открыть папку", "Failed to open folder").into())
+    }
+}
+
+/// Opens a Windows URI or Control Panel applet (`ms-settings:...`, `appwiz.cpl`) via `ShellExecuteW`.
+/// Call strictly outside any `RefCell` borrow (or from a background thread).
+pub fn open_shell_target(target: &str) -> Result<(), String> {
+    let verb_w = to_wide_nul("open");
+    let file_w = to_wide_nul(target);
+    let rc = unsafe {
+        ShellExecuteW(0, verb_w.as_ptr(), file_w.as_ptr(), null(), null(), SW_SHOWNORMAL)
+    };
+    if rc > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW failed for `{target}` (code {rc})"))
+    }
+}
+
 pub fn relaunch_as_admin() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -904,10 +1025,79 @@ pub fn query_disks() -> Vec<DiskRow> {
     out
 }
 
-fn read_gpu_temp_from_telemetry() -> Option<u32> {
-    let raw = rustwin_vram::paths::read_daemon_state_file("rustwind-telemetry.json")
-        .unwrap_or_default();
-    rustwin_vram::ipc::ipc_get_u32(&raw, "gpu_temp_c").filter(|&t| t > 0)
+#[derive(Default)]
+struct GpuExtendedTelemetry {
+    temp_c: Option<u32>,
+    power_w: Option<f32>,
+    power_limit_w: Option<f32>,
+    gfx_mhz: Option<u32>,
+    mem_mhz: Option<u32>,
+    pstate: Option<String>,
+}
+
+fn parse_json_f32(raw: &str, key: &str) -> Option<f32> {
+    let needle = format!("\"{key}\"");
+    let pos = raw.find(&needle)?;
+    let rest = raw[pos + needle.len()..].trim_start().strip_prefix(':')?.trim_start();
+    if rest.starts_with("null") {
+        return None;
+    }
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
+        .unwrap_or(rest.len());
+    rest[..end].parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn read_gpu_extended_telemetry(ipc_online: bool) -> GpuExtendedTelemetry {
+    let raw = if ipc_online {
+        rustwin_vram::ipc::send_request("{\"cmd\":\"os.snapshot\",\"v\":1}", 60)
+            .ok()
+            .filter(|s| s.contains("\"ok\":true"))
+    } else {
+        None
+    }
+    .or_else(|| rustwin_vram::paths::read_daemon_state_file("rustwind-telemetry.json"))
+    .unwrap_or_default();
+
+    GpuExtendedTelemetry {
+        temp_c: rustwin_vram::ipc::ipc_get_u32(&raw, "gpu_temp_c").filter(|&t| t > 0),
+        power_w: parse_json_f32(&raw, "gpu_power_w"),
+        power_limit_w: parse_json_f32(&raw, "gpu_power_limit_w"),
+        gfx_mhz: rustwin_vram::ipc::ipc_get_u32(&raw, "gpu_gfx_mhz").filter(|&m| m > 0),
+        mem_mhz: rustwin_vram::ipc::ipc_get_u32(&raw, "gpu_mem_mhz").filter(|&m| m > 0),
+        pstate: rustwin_vram::ipc::ipc_get_str(&raw, "gpu_pstate").filter(|s| !s.is_empty()),
+    }
+}
+
+/// Auto-detects standard Program Files NVIDIA App / Control Panel path (zero hardcoded usernames)
+/// and launches it via `ShellExecuteW`.
+pub fn open_nvidia_app(lang: Lang) -> Result<String, String> {
+    let pf = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(format!(
+                "{}:\\Program Files",
+                rustwin_vram::paths::system_drive_letter()
+            ))
+        });
+    let candidates = [
+        pf.join(r"NVIDIA Corporation\NVIDIA App\CEF\NVIDIA App.exe"),
+        pf.join(r"NVIDIA Corporation\NVIDIA GeForce Experience\NVIDIA GeForce Experience.exe"),
+    ];
+    let target = candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map_or_else(|| "nvcplui.exe".to_string(), |p| p.to_string_lossy().into_owned());
+    let verb_w = to_wide_nul("open");
+    let file_w = to_wide_nul(&target);
+    let rc = unsafe {
+        ShellExecuteW(0, verb_w.as_ptr(), file_w.as_ptr(), null(), null(), SW_SHOWNORMAL)
+    };
+    if rc > 32 {
+        Ok(tr(lang, "Открыто приложение NVIDIA", "Opened NVIDIA App").into())
+    } else {
+        Err(tr(lang, "NVIDIA App / Панель управления не найдены", "NVIDIA App / Control Panel not found").into())
+    }
 }
 
 unsafe extern "system" fn enum_brightness_cb(
@@ -1010,6 +1200,7 @@ pub fn read_settings_snapshot(
     audio: &crate::audio::AudioSnapshot,
     probe_ddc: bool,
     prev_brightness: (bool, u32),
+    prev_hz: &[u32],
 ) -> SettingsState {
     let mut s = SettingsState::default();
     let dc = fs::read_to_string(rustwin_vram::data_dir().join("display-comfort.toml"))
@@ -1045,8 +1236,11 @@ pub fn read_settings_snapshot(
     s.altgr_detected = rustwin_vram::os_native::detect_altgr_keyboard_layout();
     let np = fs::read_to_string(rustwin_vram::data_dir().join("notify-policy.tsv"))
         .unwrap_or_default();
-    s.dnd_on = parse_dnd_policy(&np);
-    // 100% in-process audio + on-demand DDC/CI brightness (zero periodic I2C micro-stutters!)
+    let policy_dnd = parse_dnd_policy(&np);
+    let win_banners = crate::notifs::read_global_banners();
+    s.dnd_on = crate::notifs::combine_unified_dnd(policy_dnd, win_banners);
+    s.display_mode = rustwin_vram::display_mode::current_display_mode();
+    // 100% in-process audio + on-demand DDC/CI brightness & Hz enumeration (zero periodic stutters!)
     s.volume_pct = audio.master_pct.min(100);
     s.muted = audio.master_muted;
     if probe_ddc {
@@ -1059,9 +1253,11 @@ pub fn read_settings_snapshot(
                 s.brightness_supported = false;
             }
         }
+        s.available_hz = rustwin_vram::display_mode::list_refresh_rates_for_current_res();
     } else {
         s.brightness_supported = prev_brightness.0;
         s.brightness_pct = prev_brightness.1;
+        s.available_hz = prev_hz.to_vec();
     }
     s
 }
@@ -1237,7 +1433,12 @@ fn read_reg_run_entries(
                 .map(|c| u16::from_le_bytes(*c))
                 .take_while(|&w| w != 0)
                 .collect();
-            let command = String::from_utf16_lossy(&u16s);
+            let raw_cmd = String::from_utf16_lossy(&u16s);
+            let command = if ty == REG_EXPAND_SZ {
+                expand_env_strings(&raw_cmd)
+            } else {
+                raw_cmd
+            };
             let enabled = approved
                 .get(&name.to_ascii_lowercase())
                 .copied()
@@ -1982,5 +2183,37 @@ mod tests {
         assert!(parse_dnd_policy("app\tdiscord\tmute\ndnd\ttrue\n"));
         assert!(!parse_dnd_policy("dnd\tfalse\n"));
         assert!(!parse_dnd_policy(""));
+    }
+
+    #[test]
+    fn expand_env_strings_expands_systemroot_and_preserves_plain_paths() {
+        let expanded = expand_env_strings(r"%SystemRoot%\System32\cmd.exe");
+        assert!(
+            !expanded.contains("%SystemRoot%"),
+            "expected %SystemRoot% to expand, got: {expanded}"
+        );
+        assert!(expanded.to_ascii_lowercase().ends_with(r"\system32\cmd.exe"));
+        assert_eq!(expand_env_strings(r"C:\Plain\App.exe"), r"C:\Plain\App.exe");
+        assert_eq!(expand_env_strings(""), "");
+        assert_eq!(SettingsState::default().night_strength, 45);
+    }
+
+    #[test]
+    fn startup_row_stable_id_distinguishes_scope_and_name() {
+        let a = StartupRow {
+            name: "SampleApp".into(),
+            scope: "HKCU\\Run".into(),
+            command: r"C:\Apps\Sample.exe".into(),
+            enabled: true,
+            can_delete: true,
+        };
+        let b = StartupRow {
+            scope: "HKLM\\Run".into(),
+            ..a.clone()
+        };
+        assert_ne!(a.stable_id(), b.stable_id());
+        let mut toggled = a.clone();
+        toggled.enabled = false;
+        assert_eq!(a.stable_id(), toggled.stable_id());
     }
 }

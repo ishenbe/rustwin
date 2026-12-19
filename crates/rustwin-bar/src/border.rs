@@ -12,6 +12,11 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
+
+use rustwin_vram::gpu_prio::is_anticheat_exe_name;
+use rustwin_vram::telemetry::list_processes_with_parent;
+use rustwin_vram::{exe_basename_lower, is_compute_app, is_protected_app};
 
 const CS_HREDRAW: u32 = 0x0002;
 const CS_VREDRAW: u32 = 0x0001;
@@ -22,7 +27,10 @@ const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 const WS_EX_LAYERED: u32 = 0x0008_0000;
 const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+const BORDER_EX_STYLE: u32 =
+    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 const LWA_COLORKEY: u32 = 0x0000_0001;
+const PROC_CACHE_TTL: Duration = Duration::from_millis(1500);
 
 const SW_HIDE: i32 = 0;
 const SW_SHOWNOACTIVATE: i32 = 4;
@@ -151,6 +159,7 @@ unsafe extern "system" {
     fn IsWindowVisible(hWnd: isize) -> i32;
     fn IsIconic(hWnd: isize) -> i32;
     fn GetClassNameW(hWnd: isize, lpClassName: *mut u16, nMaxCount: i32) -> i32;
+    fn GetWindowThreadProcessId(hWnd: isize, lpdwProcessId: *mut u32) -> u32;
     fn GetDpiForWindow(hwnd: isize) -> u32;
     fn MonitorFromWindow(hwnd: isize, dwFlags: u32) -> isize;
     fn GetMonitorInfoW(hMonitor: isize, lpmi: *mut MonitorInfo) -> i32;
@@ -214,6 +223,191 @@ struct BorderInner {
     dragging: bool,
     visible: bool,
     last_rc: Rect,
+    last_checked_pid: u32,
+    last_checked_class: String,
+    last_checked_at: Option<Instant>,
+    last_pid_blocked: bool,
+}
+
+fn is_game_launcher_exe(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "steam.exe"
+            | "epicgameslauncher.exe"
+            | "eadesktop.exe"
+            | "upc.exe"
+            | "battle.net.exe"
+            | "riotclientservices.exe"
+            | "gog galaxy.exe"
+    )
+}
+
+fn is_launcher_helper_or_browser(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "steam.exe"
+            | "steamwebhelper.exe"
+            | "epicgameslauncher.exe"
+            | "epicwebhelper.exe"
+            | "eadesktop.exe"
+            | "eabackgroundservice.exe"
+            | "battle.net.exe"
+            | "upc.exe"
+            | "brave.exe"
+            | "chrome.exe"
+            | "msedge.exe"
+            | "firefox.exe"
+            | "explorer.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "windowsterminal.exe"
+            | "code.exe"
+    )
+}
+
+/// Returns `true` when the focused window belongs to an anti-cheat or windowed/fullscreen 3D GPU
+/// game process (zero `OpenProcess` calls — classified strictly from Toolhelp snapshot + window class).
+fn is_anticheat_or_game_process(
+    fg_exe_lower: &str,
+    fg_class: &str,
+    parent_exe_lower: Option<&str>,
+) -> bool {
+    if is_anticheat_exe_name(fg_exe_lower) {
+        return true;
+    }
+    if matches!(
+        fg_class,
+        "UnityWndClass"
+            | "SDL_app"
+            | "Valve001"
+            | "RiotWindowClass"
+            | "GxWindowClass"
+            | "GxWindowClassD3d"
+            | "LaunchUnrealUWindowsClient"
+            | "CryENGINE"
+            | "Frostbite"
+            | "Direct3DWindowClass"
+    ) {
+        return true;
+    }
+    if fg_class == "UnrealWindow" && !is_compute_app(fg_exe_lower) {
+        return true;
+    }
+    if fg_exe_lower.ends_with("-win64-shipping.exe")
+        || fg_exe_lower.ends_with("-win64-test.exe")
+        || fg_exe_lower.ends_with("-win32-shipping.exe")
+    {
+        return true;
+    }
+    if matches!(
+        fg_exe_lower,
+        "dota2.exe"
+            | "cs2.exe"
+            | "csgo.exe"
+            | "valorant.exe"
+            | "r5apex.exe"
+            | "tslgame.exe"
+            | "overwatch.exe"
+            | "league of legends.exe"
+            | "eldenring.exe"
+            | "cyberpunk2077.exe"
+            | "helldivers2.exe"
+            | "destiny2.exe"
+            | "cod.exe"
+            | "gta5.exe"
+            | "rdr2.exe"
+            | "bg3.exe"
+            | "bg3_dx11.exe"
+            | "starfield.exe"
+            | "witcher3.exe"
+            | "minecraft.windows.exe"
+            | "robloxplayerbeta.exe"
+            | "genshinimpact.exe"
+            | "wuthering waves.exe"
+            | "escapefromtarkov.exe"
+            | "rustclient.exe"
+            | "dayz_x64.exe"
+            | "arma3_x64.exe"
+            | "rainbowsix.exe"
+            | "rainbowsix_vulkan.exe"
+            | "bf2042.exe"
+            | "fc24.exe"
+            | "fc25.exe"
+            | "warthunder.exe"
+            | "aces.exe"
+            | "worldoftanks.exe"
+            | "diablo iv.exe"
+            | "wow.exe"
+            | "wowclassic.exe"
+            | "ffxiv_dx11.exe"
+    ) {
+        return true;
+    }
+    if let Some(parent) = parent_exe_lower
+        && is_game_launcher_exe(parent)
+        && !fg_exe_lower.is_empty()
+        && !is_launcher_helper_or_browser(fg_exe_lower)
+        && !is_compute_app(fg_exe_lower)
+        && !is_protected_app(fg_exe_lower)
+    {
+        return true;
+    }
+    false
+}
+
+/// Evaluates whether the active border should be hidden given the live Toolhelp process snapshot.
+/// Checks for ANY running anti-cheat service (`vgc.exe`, `EasyAntiCheat_EOS.exe`, `BEService.exe`,
+/// etc.) FIRST so any windowed/borderless game running alongside anti-cheat immediately hides the
+/// border even if its executable is not in the explicit game list.
+fn is_blocked_for_process_snapshot(
+    pid: u32,
+    fg_class: &str,
+    procs: &[(u32, u32, String)],
+) -> bool {
+    if procs
+        .iter()
+        .any(|(_, _, n)| is_anticheat_exe_name(&exe_basename_lower(n)))
+    {
+        return true;
+    }
+    if let Some((_, ppid, name)) = procs.iter().find(|(p, _, _)| *p == pid) {
+        let fg_exe = exe_basename_lower(name);
+        let parent_exe = procs
+            .iter()
+            .find(|(p, _, _)| *p == *ppid)
+            .map(|(_, _, pn)| exe_basename_lower(pn));
+        is_anticheat_or_game_process(&fg_exe, fg_class, parent_exe.as_deref())
+    } else {
+        is_anticheat_or_game_process("", fg_class, None)
+    }
+}
+
+/// Resolves whether `pid` (with window class `fg_class`) is an anti-cheat or windowed/fullscreen
+/// game process using `CreateToolhelp32Snapshot` ONLY (zero `OpenProcess` calls), cached in
+/// `BorderInner` so high-frequency `EVENT_OBJECT_LOCATIONCHANGE` events do zero syscalls.
+fn is_foreground_pid_blocked(pid: u32, fg_class: &str, cell: &RefCell<BorderInner>) -> bool {
+    if pid <= 4 {
+        return true;
+    }
+    let now = Instant::now();
+    if let Ok(st) = cell.try_borrow()
+        && st.last_checked_pid == pid
+        && st.last_checked_class == fg_class
+        && st.last_checked_at.is_some_and(|t| now.saturating_duration_since(t) < PROC_CACHE_TTL)
+    {
+        return st.last_pid_blocked;
+    }
+    let procs = list_processes_with_parent();
+    let blocked = is_blocked_for_process_snapshot(pid, fg_class, &procs);
+    if let Ok(mut st) = cell.try_borrow_mut() {
+        st.last_checked_pid = pid;
+        st.last_checked_class.clear();
+        st.last_checked_class.push_str(fg_class);
+        st.last_checked_at = Some(now);
+        st.last_pid_blocked = blocked;
+    }
+    blocked
 }
 
 unsafe extern "system" fn win_event_cb(
@@ -250,7 +444,7 @@ unsafe extern "system" fn win_event_cb(
     }
 }
 
-fn should_decorate_window(fg: isize, own_border: isize) -> Option<Rect> {
+fn should_decorate_window(fg: isize, own_border: isize, cell: &RefCell<BorderInner>) -> Option<Rect> {
     if fg == 0 || fg == own_border {
         return None;
     }
@@ -275,23 +469,34 @@ fn should_decorate_window(fg: isize, own_border: isize) -> Option<Rect> {
         }
         let mut cls = [0u16; 64];
         let n = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32);
-        if n > 0 {
-            let name = String::from_utf16_lossy(&cls[..n as usize]);
-            if matches!(
-                name.as_str(),
-                "Progman"
-                    | "WorkerW"
-                    | "Shell_TrayWnd"
-                    | "RustWinBarRightClass"
-            | "RustWinTopBarClass"
-                    | "RustWinBarLeftClass"
-                    | "RustWinPaletteClass"
-                    | "RustWinCosmicOsdClass"
-                    | "RustWinActiveBorderClass"
-                    | "RustWinQuickSettingsClass"
-            ) {
-                return None;
-            }
+        let class_name = if n > 0 {
+            String::from_utf16_lossy(&cls[..(n as usize).min(cls.len())])
+        } else {
+            String::new()
+        };
+        if matches!(
+            class_name.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "RustWinBarRightClass"
+                | "RustWinTopBarClass"
+                | "RustWinBarLeftClass"
+                | "RustWinPaletteClass"
+                | "RustWinCosmicOsdClass"
+                | "RustWinActiveBorderClass"
+                | "RustWinQuickSettingsClass"
+        ) || class_name.starts_with("rustyfiles.")
+        {
+            return None;
+        }
+
+        // Anti-cheat & windowed/fullscreen GPU game guard (zero OpenProcess calls!)
+        let mut fg_pid = 0u32;
+        let _ = GetWindowThreadProcessId(fg, &mut fg_pid);
+        if is_foreground_pid_blocked(fg_pid, &class_name, cell) {
+            return None;
         }
 
         let mut ext: Rect = zeroed();
@@ -345,7 +550,7 @@ unsafe fn sync_border_now(hwnd: isize, cell: &RefCell<BorderInner>) {
         }
 
         let fg = GetForegroundWindow();
-        let Some(ext) = should_decorate_window(fg, hwnd) else {
+        let Some(ext) = should_decorate_window(fg, hwnd, cell) else {
             let need_hide = cell
                 .try_borrow_mut()
                 .ok()
@@ -519,7 +724,7 @@ impl ActiveWindowBorder {
 
             let title_w = to_wide_nul("RustWin Active Border");
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                BORDER_EX_STYLE,
                 cls_w.as_ptr(),
                 title_w.as_ptr(),
                 WS_POPUP,
@@ -546,6 +751,10 @@ impl ActiveWindowBorder {
                 dragging: false,
                 visible: false,
                 last_rc: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+                last_checked_pid: 0,
+                last_checked_class: String::new(),
+                last_checked_at: None,
+                last_pid_blocked: false,
             })));
             let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
             BORDER_HWND.store(hwnd, Ordering::Release);
@@ -611,5 +820,80 @@ impl Drop for ActiveWindowBorder {
             }
             self.inner = std::ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn border_never_uses_ws_ex_topmost() {
+        const WS_EX_TOPMOST: u32 = 0x0000_0008;
+        assert_eq!(BORDER_EX_STYLE & WS_EX_TOPMOST, 0);
+        assert_ne!(BORDER_EX_STYLE & WS_EX_NOACTIVATE, 0);
+        assert_ne!(BORDER_EX_STYLE & WS_EX_TRANSPARENT, 0);
+        assert_ne!(BORDER_EX_STYLE & WS_EX_LAYERED, 0);
+    }
+
+    #[test]
+    fn border_hides_for_anticheat_and_windowed_games_but_keeps_editors() {
+        // Anti-cheat processes must always hide border
+        assert!(is_anticheat_or_game_process("vgc.exe", "SomeClass", None));
+        assert!(is_anticheat_or_game_process("easyanticheat_eos.exe", "Window", None));
+        assert!(is_anticheat_or_game_process("beservice_x64.exe", "Window", None));
+
+        // Windowed 3D games (known exe, shipping suffix, game class, or Steam-launched child)
+        assert!(is_anticheat_or_game_process("dota2.exe", "SDL_app", Some("steam.exe")));
+        assert!(is_anticheat_or_game_process(
+            "demo-win64-shipping.exe",
+            "UnrealWindow",
+            None
+        ));
+        assert!(is_anticheat_or_game_process("indie.exe", "UnityWndClass", None));
+        assert!(is_anticheat_or_game_process("valorant.exe", "RiotWindowClass", None));
+        assert!(is_anticheat_or_game_process("hades.exe", "CustomWnd", Some("steam.exe")));
+
+        // Normal productivity / browser / compute editors keep border
+        assert!(!is_anticheat_or_game_process("notepad.exe", "Notepad", None));
+        assert!(!is_anticheat_or_game_process("code.exe", "Chrome_WidgetWin_1", None));
+        assert!(!is_anticheat_or_game_process("brave.exe", "Chrome_WidgetWin_1", None));
+        assert!(!is_anticheat_or_game_process("steamwebhelper.exe", "Chrome_WidgetWin_1", Some("steam.exe")));
+        assert!(!is_anticheat_or_game_process("unrealeditor.exe", "UnrealWindow", None));
+    }
+
+    #[test]
+    fn border_hides_unlisted_app_when_session_anticheat_is_running() {
+        let clean_procs = vec![
+            (100, 4, "explorer.exe".to_string()),
+            (200, 100, "custom_unlisted_game.exe".to_string()),
+        ];
+        assert!(!is_blocked_for_process_snapshot(
+            200,
+            "CustomGameWindow",
+            &clean_procs
+        ));
+
+        let with_vanguard = vec![
+            (100, 4, "explorer.exe".to_string()),
+            (150, 4, "vgc.exe".to_string()),
+            (200, 100, "custom_unlisted_game.exe".to_string()),
+        ];
+        assert!(is_blocked_for_process_snapshot(
+            200,
+            "CustomGameWindow",
+            &with_vanguard
+        ));
+
+        let with_eac = vec![
+            (100, 4, "explorer.exe".to_string()),
+            (160, 4, "EasyAntiCheat_EOS.exe".to_string()),
+            (200, 100, "custom_unlisted_game.exe".to_string()),
+        ];
+        assert!(is_blocked_for_process_snapshot(
+            200,
+            "CustomGameWindow",
+            &with_eac
+        ));
     }
 }

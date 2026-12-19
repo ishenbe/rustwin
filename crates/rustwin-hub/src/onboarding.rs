@@ -2,7 +2,7 @@
 //!
 //! Guides first-time users through:
 //! 1. Live Hardware, VRAM, HDR/ACM, and European AltGr Keyboard Audit
-//! 2. Instant Theme (4 Dark + `Daylight Studio`) & Safe Hotkey Profile selection
+//! 2. Instant Theme (System + 4 Dark + `Daylight Studio`) & Safe Hotkey Profile selection
 //! 3. Transparent 1-Click Safe Start (`Stage A — Workstation` vs `Stock Explore Only`) with Rollback
 
 use crate::data::{SettingsState, SystemSnapshot};
@@ -41,17 +41,37 @@ fn dip(dpi: u32, v: i32) -> i32 {
     (v as i64 * dpi as i64 / 96) as i32
 }
 
+/// Computes the 2×3 theme card grid rectangles strictly inside `card_rc` for all 6 themes.
+pub fn onboarding_theme_grid_rects(card_rc: Rect, start_y: i32, dpi: u32, count: usize) -> Vec<Rect> {
+    let d = |v: i32| dip(dpi, v);
+    let ip = d(16);
+    let gap_x = d(8);
+    let gap_y = d(6);
+    let th_h = d(34);
+    let inner_w = (card_rc.width() - ip * 2).max(d(120));
+    let cell_w = ((inner_w - gap_x * 2) / 3).max(d(40));
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let col = (i % 3) as i32;
+        let row = (i / 3) as i32;
+        let x = card_rc.left + ip + col * (cell_w + gap_x);
+        let y = start_y + row * (th_h + gap_y);
+        out.push(Rect::new(x, y, cell_w, th_h));
+    }
+    out
+}
+
 pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
     let hdc = ctx.hdc;
     let p = ctx.p;
     let d = |v: i32| dip(ctx.dpi, v);
     let lang = ctx.lang;
     let area = ctx.area;
-    let gap = d(14);
-    let ip = d(18);
+    let gap = d(12);
+    let ip = d(16);
 
     // 1. Hero Banner
-    let hero_h = d(78);
+    let hero_h = d(74);
     let hero_rc = Rect::new(area.left, area.top, area.width(), hero_h);
     draw_round_box(hdc, hero_rc, p.surface, p.accent, d(12));
     draw_top_specular(hdc, hero_rc, p.specular, d(12));
@@ -64,7 +84,7 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
             "Добро пожаловать в RustWin OS",
             "Welcome to RustWin OS",
         ),
-        Rect::new(hero_rc.left + ip, hero_rc.top + d(12), hero_rc.width() - d(320), d(28)),
+        Rect::new(hero_rc.left + ip, hero_rc.top + d(10), hero_rc.width() - d(290), d(28)),
         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
     draw_text(
@@ -76,11 +96,11 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
             "Нативный ускоритель Windows 11 · 0.0 MiB VRAM · 0 телеметрии · мгновенный откат в Stock",
             "Native Windows 11 companion · 0.0 MiB VRAM · 0 telemetry · instant 1-click Stock rollback",
         ),
-        Rect::new(hero_rc.left + ip, hero_rc.top + d(45), hero_rc.width() - ip * 2, d(22)),
+        Rect::new(hero_rc.left + ip, hero_rc.top + d(42), hero_rc.width() - ip * 2, d(22)),
         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
-    let badge_w = d(248);
-    let badge_rc = Rect::new(hero_rc.right - ip - badge_w, hero_rc.top + d(14), badge_w, d(26));
+    let badge_w = d(244);
+    let badge_rc = Rect::new(hero_rc.right - ip - badge_w, hero_rc.top + d(12), badge_w, d(26));
     draw_round_box(hdc, badge_rc, p.selected, p.accent, d(8));
     draw_text(
         hdc,
@@ -91,8 +111,8 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
-    // 2. Two Middle Cards: Left = Live Hardware & VRAM Scan, Right = Theme & Safe Hotkeys
-    let bot_h = d(116);
+    // 2. Two Middle Cards: Left = Live Hardware & VRAM Scan, Right = Theme (2×3) & Safe Hotkeys
+    let bot_h = d(108);
     let mid_top = hero_rc.bottom + gap;
     let mid_h = (area.bottom - bot_h - gap - mid_top).max(d(220));
     let col_w = (area.width() - gap) / 2;
@@ -101,7 +121,7 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
     let left_rc = Rect::new(area.left, mid_top, col_w, mid_h);
     draw_round_box(hdc, left_rc, p.surface, p.border, d(12));
     draw_top_specular(hdc, left_rc, p.specular, d(12));
-    let mut ly = left_rc.top + d(16);
+    let mut ly = left_rc.top + d(12);
     draw_text(
         hdc,
         ctx.f_title,
@@ -110,7 +130,7 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
         Rect::new(left_rc.left + ip, ly, col_w - ip * 2, d(24)),
         DT_LEFT | DT_SINGLELINE,
     );
-    ly += d(34);
+    ly += d(28);
 
     let (cpu_val, gpu_val, vram_val, ram_val) = if let Some(sn) = ctx.snap {
         let gb = tr(lang, "ГБ", "GB");
@@ -189,12 +209,12 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
         );
     }
 
-    // ---- RIGHT CARD: Look + Safe Hotkeys ----
+    // ---- RIGHT CARD: Look (2×3 Theme Grid) + Safe Hotkeys ----
     let right_x = area.left + col_w + gap;
     let right_rc = Rect::new(right_x, mid_top, col_w, mid_h);
     draw_round_box(hdc, right_rc, p.surface, p.border, d(12));
     draw_top_specular(hdc, right_rc, p.specular, d(12));
-    let mut ry = right_rc.top + d(16);
+    let mut ry = right_rc.top + d(12);
     draw_text(
         hdc,
         ctx.f_title,
@@ -203,18 +223,13 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
         Rect::new(right_x + ip, ry, col_w - ip * 2, d(24)),
         DT_LEFT | DT_SINGLELINE,
     );
-    ry += d(34);
+    ry += d(28);
 
-    // 5 Themes (3 + 2)
-    let th_h = d(36);
-    let row1_w = (col_w - ip * 2 - d(16)) / 3;
-    let row2_w = (col_w - ip * 2 - d(10)) / 2;
-    for (i, t) in UiTheme::ALL.iter().enumerate() {
-        let rc = if i < 3 {
-            Rect::new(right_x + ip + i as i32 * (row1_w + d(8)), ry, row1_w, th_h)
-        } else {
-            Rect::new(right_x + ip + (i - 3) as i32 * (row2_w + d(10)), ry + th_h + d(8), row2_w, th_h)
-        };
+    // 6 Themes in a clean 2×3 grid strictly inside `right_rc`
+    let theme_rects = onboarding_theme_grid_rects(right_rc, ry, ctx.dpi, UiTheme::ALL.len());
+    let mut theme_bottom = ry;
+    for (t, rc) in UiTheme::ALL.iter().zip(theme_rects) {
+        theme_bottom = theme_bottom.max(rc.bottom);
         let active = ctx.theme == *t;
         let hov = rc.contains(ctx.hover_pt.0, ctx.hover_pt.1);
         let tp = t.palette();
@@ -225,26 +240,31 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
             if active { tp.accent } else { p.border },
             d(8),
         );
+        let sw_sz = d(14).max(10);
+        let sw_y = rc.top + (rc.height() - sw_sz) / 2;
         draw_round_box(
             hdc,
-            Rect::new(rc.left + d(10), rc.top + d(10), d(16), d(16)),
+            Rect::new(rc.left + d(8), sw_y, sw_sz, sw_sz),
             tp.bg,
             tp.accent,
-            d(8),
+            sw_sz / 2,
         );
+        let in_sz = (sw_sz / 2).max(4);
+        let in_off = (sw_sz - in_sz) / 2;
         draw_round_box(
             hdc,
-            Rect::new(rc.left + d(14), rc.top + d(14), d(8), d(8)),
+            Rect::new(rc.left + d(8) + in_off, sw_y + in_off, in_sz, in_sz),
             tp.accent,
             tp.accent,
-            d(4),
+            in_sz / 2,
         );
+        let txt_x = rc.left + d(8) + sw_sz + d(6);
         draw_text(
             hdc,
-            ctx.f_body,
+            ctx.f_small,
             p.text,
             t.title(),
-            Rect::new(rc.left + d(32), rc.top, rc.width() - d(38), th_h),
+            Rect::new(txt_x, rc.top, (rc.right - txt_x - d(6)).max(24), rc.height()),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         ctx.hits.push(HitZone {
@@ -252,17 +272,17 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
             action: HitAction::SetTheme(*t),
         });
     }
-    ry += (th_h + d(8)) * 2 + d(14);
+    ry = theme_bottom + d(10);
 
     draw_text(
         hdc,
         ctx.f_sub,
         p.muted,
         tr(lang, "Профиль глобальных горячих клавиш", "Global Hotkey Profile"),
-        Rect::new(right_x + ip, ry, col_w - ip * 2, d(20)),
+        Rect::new(right_x + ip, ry, col_w - ip * 2, d(18)),
         DT_LEFT | DT_SINGLELINE,
     );
-    ry += d(26);
+    ry += d(22);
 
     let hk_modes = [
         ("auto", "AUTO", tr(lang, "Авто-защита AltGr", "Auto AltGr guard")),
@@ -270,14 +290,16 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
         ("classic", "CLASSIC", tr(lang, "Ctrl+Alt+... (US/RU)", "Ctrl+Alt+... (US/RU)")),
         ("off", "OFF", tr(lang, "Без глобальных биндов", "No global hotkeys")),
     ];
-    let hk_h = d(46);
+    let hk_col_w = (col_w - ip * 2 - d(10)) / 2;
+    let hk_gap = d(6);
+    let hk_h = ((right_rc.bottom - ry - d(10) - hk_gap) / 2).clamp(d(34), d(46));
     for (i, (id, title, desc)) in hk_modes.iter().enumerate() {
         let c = (i % 2) as i32;
         let r = (i / 2) as i32;
         let rc = Rect::new(
-            right_x + ip + c * (row2_w + d(10)),
-            ry + r * (hk_h + d(8)),
-            row2_w,
+            right_x + ip + c * (hk_col_w + d(10)),
+            ry + r * (hk_h + hk_gap),
+            hk_col_w,
             hk_h,
         );
         let active = ctx.settings.hotkeys_profile.eq_ignore_ascii_case(id);
@@ -289,21 +311,27 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
             if active { p.accent } else { p.border },
             d(9),
         );
+        let title_h = (hk_h / 2).max(d(16));
         draw_text(
             hdc,
             ctx.f_sub,
             if active { p.accent } else { p.text },
             title,
-            Rect::new(rc.left + d(12), rc.top + d(6), rc.width() - d(18), d(18)),
-            DT_LEFT | DT_SINGLELINE,
+            Rect::new(rc.left + d(10), rc.top + d(3), rc.width() - d(16), title_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         draw_text(
             hdc,
             ctx.f_small,
             p.muted,
             desc,
-            Rect::new(rc.left + d(12), rc.top + d(25), rc.width() - d(18), d(16)),
-            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            Rect::new(
+                rc.left + d(10),
+                rc.top + title_h + d(1),
+                rc.width() - d(16),
+                (rc.height() - title_h - d(4)).max(d(14)),
+            ),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         ctx.hits.push(HitZone {
             rect: rc,
@@ -324,12 +352,12 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
             "3. Гарантия безопасности: 0 системных файлов Windows не меняется · Explorer не заменяется · откат в 1 клик",
             "3. Zero-Risk Guarantee: 0 Windows system files touched · Explorer stays intact · 1-click Stock rollback anytime",
         ),
-        Rect::new(bot_rc.left + ip, bot_rc.top + d(14), bot_rc.width() - ip * 2, d(22)),
+        Rect::new(bot_rc.left + ip, bot_rc.top + d(12), bot_rc.width() - ip * 2, d(22)),
         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
-    let btn_y = bot_rc.top + d(50);
-    let btn_h = d(46);
+    let btn_y = bot_rc.top + d(46);
+    let btn_h = d(44);
     let pri_w = d(340).min((bot_rc.width() - ip * 2 - d(14)) * 60 / 100);
     let sec_w = d(270).min((bot_rc.width() - ip * 2 - d(14)) * 40 / 100);
     let pri_rc = Rect::new(bot_rc.left + ip, btn_y, pri_w, btn_h);
@@ -374,4 +402,60 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
         rect: sec_rc,
         action: HitAction::FinishOnboardingStock,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn onboarding_six_theme_grid_fits_strictly_inside_card_at_96_and_216_dpi() {
+        for dpi in [96u32, 144, 168, 216] {
+            let d = |v: i32| dip(dpi, v);
+            // Minimum window size: 880×580 DIP
+            let content_w = d(880 - 28);
+            let content_h = d(580 - 54 - 28 - 20);
+            let gap = d(12);
+            let col_w = (content_w - gap) / 2;
+            let mid_top = d(74) + gap;
+            let mid_h = (content_h - d(108) - gap - mid_top).max(d(220));
+            let card_rc = Rect::new(col_w + gap, mid_top, col_w, mid_h);
+            let start_y = card_rc.top + d(40);
+
+            let rects = onboarding_theme_grid_rects(card_rc, start_y, dpi, UiTheme::ALL.len());
+            assert_eq!(rects.len(), 6);
+
+            // Exactly 2 rows × 3 columns, strictly inside card_rc with zero overlap
+            assert_eq!(rects[0].top, rects[1].top);
+            assert_eq!(rects[1].top, rects[2].top);
+            assert_eq!(rects[3].top, rects[4].top);
+            assert_eq!(rects[4].top, rects[5].top);
+            assert!(rects[3].top > rects[0].bottom);
+
+            for (idx, r) in rects.iter().enumerate() {
+                assert!(
+                    r.left >= card_rc.left && r.right <= card_rc.right,
+                    "dpi {dpi} theme #{idx} overflowed horizontally: {:?} vs {:?}",
+                    (r.left, r.right),
+                    (card_rc.left, card_rc.right)
+                );
+                assert!(
+                    r.top >= card_rc.top && r.bottom <= card_rc.bottom,
+                    "dpi {dpi} theme #{idx} overflowed vertically: {:?} vs {:?}",
+                    (r.top, r.bottom),
+                    (card_rc.top, card_rc.bottom)
+                );
+                assert!(r.width() > 0 && r.height() > 0);
+            }
+            for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    let a = rects[i];
+                    let b = rects[j];
+                    let overlaps =
+                        a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+                    assert!(!overlaps, "dpi {dpi} theme #{i} and #{j} overlap");
+                }
+            }
+        }
+    }
 }

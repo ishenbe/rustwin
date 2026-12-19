@@ -505,6 +505,33 @@ impl GdiSurface {
         }
     }
 
+    /// Encodes the current offscreen 32bpp top-down BGRA DIB directly into a valid 24-bit RGB PNG
+    /// using zero external crates (`IHDR` + stored-block zlib `IDAT` + Adler-32 + `IEND` + CRC-32).
+    pub fn encode_png(&self) -> Result<Vec<u8>, String> {
+        if self.bits.is_null() || self.w <= 0 || self.h <= 0 {
+            return Err("GdiSurface has no active DIB buffer".into());
+        }
+        unsafe {
+            let _ = GdiFlush();
+        }
+        let w = self.w as usize;
+        let h = self.h as usize;
+        let px_count = w
+            .checked_mul(h)
+            .ok_or_else(|| "Surface pixel count overflow".to_string())?;
+        let mut rgb = Vec::with_capacity(px_count.saturating_mul(3));
+        // SAFETY: `self.bits` points to `w * h` contiguous `u32` BGRA pixels owned by `self.bmp`.
+        let slice = unsafe { std::slice::from_raw_parts(self.bits, px_count) };
+        for &px in slice {
+            // Top-down 32bpp BI_RGB DIB stores `0xAARRGGBB` in little-endian u32 (bytes `[B, G, R, A]`).
+            // GDI drawing leaves A=0, so emit opaque 24-bit RGB (color type 2).
+            rgb.push(((px >> 16) & 0xFF) as u8);
+            rgb.push(((px >> 8) & 0xFF) as u8);
+            rgb.push((px & 0xFF) as u8);
+        }
+        Ok(encode_rgb_png(self.w as u32, self.h as u32, &rgb))
+    }
+
     fn release_buffer(&mut self) {
         if self.mem_dc != 0 {
             unsafe {
@@ -749,6 +776,109 @@ fn vis_clamp(v: usize) -> usize {
     v.max(1)
 }
 
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in bytes {
+        s1 = (s1 + u32::from(b)) % MOD;
+        s2 = (s2 + s1) % MOD;
+    }
+    (s2 << 16) | s1
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32_ieee(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+const MAX_PNG_RAW_BYTES: usize = 128 * 1024 * 1024;
+
+/// Zero-crate pure-Rust 24-bit RGB PNG encoder (`IHDR` + stored-block zlib `IDAT` + `IEND`).
+pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let Some(stride) = (width as usize).checked_mul(3) else {
+        return Vec::new();
+    };
+    let Some(row_bytes) = stride.checked_add(1) else {
+        return Vec::new();
+    };
+    let Some(raw_len) = (height as usize).checked_mul(row_bytes) else {
+        return Vec::new();
+    };
+    if raw_len > MAX_PNG_RAW_BYTES {
+        return Vec::new();
+    }
+    let mut raw = Vec::with_capacity(raw_len);
+    for row in 0..(height as usize) {
+        raw.push(0u8); // filter type 0 (None)
+        let row_start = row.saturating_mul(stride);
+        let row_end = row_start.saturating_add(stride).min(rgb.len());
+        if row_start < row_end {
+            raw.extend_from_slice(&rgb[row_start..row_end]);
+        }
+        let written = row_end.saturating_sub(row_start);
+        if written < stride {
+            raw.resize(raw.len() + (stride - written), 0);
+        }
+    }
+
+    // Stored-block zlib stream (RFC 1950 + RFC 1951): header `78 01`, max 65535-byte blocks, Adler-32 trailer.
+    let block_count = raw.len().div_ceil(65_535).max(1);
+    let mut zlib = Vec::with_capacity(2 + raw.len() + block_count * 5 + 4);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    if raw.is_empty() {
+        zlib.push(0x01);
+        zlib.extend_from_slice(&0u16.to_le_bytes());
+        zlib.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    } else {
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let chunk_len = (raw.len() - offset).min(65_535);
+            let is_last = offset + chunk_len >= raw.len();
+            zlib.push(u8::from(is_last)); // BFINAL | BTYPE=00 (stored)
+            let len16 = chunk_len as u16;
+            zlib.extend_from_slice(&len16.to_le_bytes());
+            zlib.extend_from_slice(&(!len16).to_le_bytes());
+            zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+            offset += chunk_len;
+        }
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(8 + 25 + 12 + zlib.len() + 12);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // 8-bit depth
+    ihdr[9] = 2; // RGB color type
+    ihdr[10] = 0; // deflate
+    ihdr[11] = 0; // adaptive filter
+    ihdr[12] = 0; // no interlace
+    push_png_chunk(&mut png, *b"IHDR", &ihdr);
+    push_png_chunk(&mut png, *b"IDAT", &zlib);
+    push_png_chunk(&mut png, *b"IEND", &[]);
+    png
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,5 +898,19 @@ mod tests {
     #[test]
     fn bitmap_info_header_is_40_bytes() {
         assert_eq!(size_of::<BitmapInfoHeader>(), 40);
+    }
+
+    #[test]
+    fn pure_rust_png_encoder_emits_valid_signature_chunks_and_checksums() {
+        assert_eq!(crc32_ieee(b"IEND"), 0xAE42_6082);
+        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+
+        let rgb = [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 240, 240, 240];
+        let png = encode_rgb_png(2, 2, &rgb);
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes([png[16], png[17], png[18], png[19]]), 2);
+        assert_eq!(u32::from_be_bytes([png[20], png[21], png[22], png[23]]), 2);
+        assert_eq!(&png[png.len() - 12..png.len()], &[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
     }
 }

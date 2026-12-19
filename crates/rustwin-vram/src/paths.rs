@@ -12,9 +12,9 @@ use std::sync::OnceLock;
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
-/// Rejects relative paths, UNC network shares, and reparse points (symlinks/junctions/mount points)
-/// on both the target AND every existing non-root ancestor directory.
-fn is_safe_local_path(p: &Path, expect_dir: bool) -> bool {
+/// Rejects relative paths, UNC network shares, device namespaces, and reparse points
+/// (symlinks/junctions/mount points) on both the target AND every existing non-root ancestor directory.
+pub fn is_safe_local_path(p: &Path, expect_dir: bool) -> bool {
     if !p.is_absolute() {
         return false;
     }
@@ -138,18 +138,26 @@ pub fn read_daemon_state_file(filename: &str) -> Option<String> {
     None
 }
 
+pub use crate::nt_basis::is_confirmed_unprivileged;
+
 /// Verifies `p` (if it exists) and all of its existing non-root ancestors contain zero NTFS
-/// reparse points (symlinks/junctions/mount points) — used fail-closed before privileged writes.
+/// reparse points (symlinks/junctions/mount points) — fails CLOSED on any I/O / permission error.
 pub fn has_no_reparse_in_chain(p: &Path) -> bool {
     let mut cur = Some(p);
     while let Some(node) = cur {
         if node.parent().is_none() {
             break;
         }
-        if let Ok(m) = fs::symlink_metadata(node)
-            && (m.file_type().is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-        {
-            return false;
+        match fs::symlink_metadata(node) {
+            Ok(m) => {
+                if m.file_type().is_symlink()
+                    || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
         }
         cur = node.parent();
     }
@@ -290,28 +298,20 @@ fn is_cargo_build_dir(p: &Path) -> bool {
 
 /// Resolves the active RustWin OS installation directory:
 /// 1. `RUSTWIN_HOME` env var (non-elevated, if set & directory exists)
-/// 2. Parent of `RUSTYFILES_CONFIG_DIR` (non-elevated, if named `data`)
-/// 3. Directory containing the current executable (unless running from Cargo `target/`)
-/// 4. Default per-user install root `%LOCALAPPDATA%\RustWin`
+/// 2. Directory containing the current executable (unless running from Cargo `target/`)
+/// 3. Default per-user install root `%LOCALAPPDATA%\RustWin`
+///
+/// NOTE: `RUSTYFILES_CONFIG_DIR` is intentionally NOT consulted here so decoupled RustyFiles
+/// data paths never hijack RustWin binary resolution.
 pub fn install_dir() -> PathBuf {
     // Security hardening (P0-1): ONLY trust user environment variables when token is
     // CONFIRMED unprivileged (fail-closed if elevated OR if OpenProcessToken fails).
-    if crate::nt_basis::is_confirmed_unprivileged() {
-        if let Ok(home) = std::env::var("RUSTWIN_HOME") {
-            let p = PathBuf::from(home);
-            if is_safe_local_path(&p, true) {
-                return p;
-            }
-        }
-        if let Ok(cfg) = std::env::var("RUSTYFILES_CONFIG_DIR") {
-            let p = PathBuf::from(cfg);
-            if p.file_name()
-                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("data"))
-                && let Some(parent) = p.parent()
-                && is_safe_local_path(parent, true)
-            {
-                return parent.to_path_buf();
-            }
+    if crate::nt_basis::is_confirmed_unprivileged()
+        && let Ok(home) = std::env::var("RUSTWIN_HOME")
+    {
+        let p = PathBuf::from(home);
+        if is_safe_local_path(&p, true) {
+            return p;
         }
     }
     if let Ok(exe) = std::env::current_exe()
@@ -324,28 +324,161 @@ pub fn install_dir() -> PathBuf {
 }
 
 /// Single source of truth for RustWin persistent data directory (`data/`).
-/// Priority (non-elevated): `RUSTYFILES_CONFIG_DIR` -> `RUSTWIN_DATA_DIR` -> `<install_dir>/data`.
-/// When elevated, always resolves deterministically to `<install_dir>/data`.
-pub fn data_dir() -> PathBuf {
-    if crate::nt_basis::is_confirmed_unprivileged() {
-        for var in ["RUSTYFILES_CONFIG_DIR", "RUSTWIN_DATA_DIR"] {
-            if let Ok(v) = std::env::var(var)
-                && !v.trim().is_empty()
-            {
-                return PathBuf::from(v.trim());
-            }
+/// Priority (non-elevated): `RUSTWIN_DATA_DIR` -> `%LOCALAPPDATA%\RustWin\data` (when installed under
+/// read-only `%ProgramFiles%`) -> `<install_dir>\data`.
+/// When elevated, always resolves deterministically to `<install_dir>\data`.
+///
+/// NOTE: `RUSTYFILES_CONFIG_DIR` is intentionally NOT consulted so RustyFiles shell config paths
+/// never split-brain or hijack RustWin's own `data/` directory.
+fn resolve_data_dir_inner(
+    unprivileged: bool,
+    rustwin_data_env: Option<&str>,
+    inst: &Path,
+    program_files: Option<&Path>,
+    local_root: &Path,
+) -> PathBuf {
+    if unprivileged {
+        if let Some(v) = rustwin_data_env.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(v);
         }
         // Machine-scope fallback (Fable P1): when installed under read-only `%ProgramFiles%`,
         // unprivileged Medium-IL UI apps persist per-user settings/themes/clipboard under `%LOCALAPPDATA%\RustWin\data`.
-        let inst = install_dir();
-        if let Some(pf) = crate::crash_guard::known_program_files()
-            && crate::crash_guard::is_under_trusted_root(&inst, &pf)
+        if let Some(pf) = program_files
+            && crate::crash_guard::is_under_trusted_root(inst, pf)
         {
-            return local_appdata_root().join("data");
+            return local_root.join("data");
         }
-        return inst.join("data");
     }
-    install_dir().join("data")
+    inst.join("data")
+}
+
+pub fn data_dir() -> PathBuf {
+    let unpriv = crate::nt_basis::is_confirmed_unprivileged();
+    let env_val = if unpriv {
+        std::env::var("RUSTWIN_DATA_DIR").ok()
+    } else {
+        None
+    };
+    let inst = install_dir();
+    let pf = crate::crash_guard::known_program_files();
+    let local = local_appdata_root();
+    resolve_data_dir_inner(unpriv, env_val.as_deref(), &inst, pf.as_deref(), &local)
+}
+
+/// Returns candidate paths for `display-comfort.toml` so even an elevated `rustwind` daemon can
+/// locate the per-user comfort file written by non-elevated UI/CLI tools under `%LOCALAPPDATA%\RustWin\data`.
+pub fn comfort_config_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(2);
+    let inst = install_dir();
+    if let Some(pf) = crate::crash_guard::known_program_files()
+        && crate::crash_guard::is_under_trusted_root(&inst, &pf)
+    {
+        out.push(local_appdata_root().join("data").join("display-comfort.toml"));
+    }
+    let primary = data_dir().join("display-comfort.toml");
+    if !out.iter().any(|p| p == &primary) {
+        out.push(primary);
+    }
+    out
+}
+
+/// Overwrites a legacy plaintext file in place with zeros, flushes it to disk, and deletes it.
+/// Fails closed if any NTFS reparse point / junction exists in the path chain.
+fn shred_and_remove_file(path: &Path) -> bool {
+    use std::io::{Seek, SeekFrom, Write};
+    if !has_no_reparse_in_chain(path) {
+        return false;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.is_file() {
+            return false;
+        }
+        let len = meta.len() as usize;
+        if len > 0
+            && let Ok(mut f) = fs::OpenOptions::new().write(true).open(path)
+        {
+            let _ = f.seek(SeekFrom::Start(0));
+            let zeros = [0u8; 4096];
+            let mut rem = len;
+            while rem > 0 {
+                let n = rem.min(zeros.len());
+                if f.write_all(&zeros[..n]).is_err() {
+                    break;
+                }
+                rem -= n;
+            }
+            let _ = f.sync_all();
+        }
+    }
+    fs::remove_file(path).is_ok()
+}
+
+/// Migrates any legacy plaintext `clipboard-history.tsv` / `clipboard-pins.tsv` from `legacy_dir`
+/// into user-SID DPAPI storage under `target_dir` and shreds + deletes the plaintext `.tsv` copies.
+pub fn migrate_legacy_clipboard_from_dir(legacy_dir: &Path, target_dir: &Path) -> usize {
+    if !crate::nt_basis::is_confirmed_unprivileged() {
+        return 0;
+    }
+    if !has_no_reparse_in_chain(legacy_dir) || !has_no_reparse_in_chain(target_dir) {
+        return 0;
+    }
+    let mut migrated = 0usize;
+    let pairs = [
+        (
+            crate::dpapi::clip_legacy_tsv_path(legacy_dir),
+            crate::dpapi::clip_dpapi_path(target_dir),
+            false,
+        ),
+        (
+            crate::dpapi::clip_pins_legacy_tsv_path(legacy_dir),
+            crate::dpapi::clip_pins_dpapi_path(target_dir),
+            true,
+        ),
+    ];
+    for (legacy_src, enc_dst, is_pins) in pairs {
+        if !legacy_src.is_file() || !has_no_reparse_in_chain(&legacy_src) {
+            continue;
+        }
+        let ready = if enc_dst.is_file() {
+            true
+        } else if let Ok(raw) = fs::read_to_string(&legacy_src) {
+            if is_pins {
+                crate::dpapi::write_clip_pins_atomic(target_dir, &raw).is_ok()
+            } else {
+                crate::dpapi::write_clip_history_atomic(target_dir, &raw).is_ok()
+            }
+        } else {
+            false
+        };
+        if ready && shred_and_remove_file(&legacy_src) {
+            migrated += 1;
+        }
+    }
+    migrated
+}
+
+/// One-time per-process helper called by non-elevated `rustwin-palette` and `rustwin` CLI:
+/// checks both `data_dir()` and any legacy `RUSTYFILES_CONFIG_DIR` for leftover plaintext
+/// `clipboard-history.tsv` / `clipboard-pins.tsv`, migrates them to DPAPI in `data_dir()`,
+/// and shreds + deletes the plaintext files.
+pub fn migrate_legacy_rustyfiles_clipboard_if_present() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if !crate::nt_basis::is_confirmed_unprivileged() {
+            return;
+        }
+        let target = data_dir();
+        crate::dpapi::migrate_legacy_plaintext_clipboard_files(&target);
+        if let Ok(legacy_env) = std::env::var("RUSTYFILES_CONFIG_DIR") {
+            let trimmed = legacy_env.trim();
+            if !trimmed.is_empty() {
+                let legacy_dir = PathBuf::from(trimmed);
+                if legacy_dir != target && legacy_dir.is_dir() {
+                    let _ = migrate_legacy_clipboard_from_dir(&legacy_dir, &target);
+                }
+            }
+        }
+    });
 }
 
 /// Temporary directory for scratch/archive operations (kept off `C:` when installed on another volume).
@@ -373,6 +506,74 @@ pub fn sibling_exe(name: &str) -> PathBuf {
         return inst;
     }
     inst
+}
+
+fn split_cmdline_tokens(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut had_token = false;
+    for ch in cmd.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            had_token = true;
+        } else if ch.is_whitespace() && !in_quotes {
+            if had_token {
+                tokens.push(std::mem::take(&mut cur));
+                had_token = false;
+            }
+        } else {
+            cur.push(ch);
+            had_token = true;
+        }
+    }
+    if had_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn parse_shell_exe_from_cmdline(cmd: &str) -> Option<PathBuf> {
+    let tokens = split_cmdline_tokens(cmd);
+    if tokens.is_empty() {
+        return None;
+    }
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.eq_ignore_ascii_case("--host") {
+            return tokens
+                .get(idx + 1)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+        }
+        if tok.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("--host=")) {
+            let val = tok[7..].trim().trim_matches('"');
+            if !val.is_empty() {
+                return Some(PathBuf::from(val));
+            }
+        }
+    }
+    let first = tokens[0].trim();
+    (!first.is_empty()).then(|| PathBuf::from(first))
+}
+
+/// Discovers the active desktop shell executable by reading
+/// `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell`, extracting `--host "..."`
+/// (or the primary executable path), validating `Path::is_file()`, and falling back to
+/// `sibling_exe("rustyfiles.exe")` if present on disk.
+pub fn discover_shell_exe() -> Option<PathBuf> {
+    if let Some(crate::policy::RegVal::Sz(shell_cmd) | crate::policy::RegVal::ExpandSz(shell_cmd)) =
+        crate::policy::hkcu_query(
+            r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon",
+            "Shell",
+        )
+        && let Some(cand) = parse_shell_exe_from_cmdline(&shell_cmd)
+        && cand.is_file()
+    {
+        return Some(cand);
+    }
+    let fallback = sibling_exe("rustyfiles.exe");
+    fallback.is_file().then_some(fallback)
 }
 
 /// Returns candidate directories where RustWin themes & private fonts may reside.
@@ -690,5 +891,102 @@ mod tests {
         assert!(!is_safe_elevated_install_dir(Path::new(r"relative\RustWin")));
         // Non-ProgramFiles local directory (e.g. portable ZIP in C:\Windows\Temp or D:\Tools) MUST fail closed!
         assert!(!is_safe_elevated_install_dir(&std::env::temp_dir()));
+    }
+
+    #[test]
+    fn has_no_reparse_in_chain_fails_closed_on_io_errors() {
+        // Non-existent clean path under temp_dir returns true (NotFound is allowed for to-be-created paths)
+        let missing = std::env::temp_dir().join("rustwin_nonexistent_reparse_probe_98765");
+        assert!(has_no_reparse_in_chain(&missing));
+        // Invalid Windows path triggers an OS error != NotFound -> MUST fail closed (false)!
+        assert!(!has_no_reparse_in_chain(Path::new(r"C:\bad?invalid*name\child")));
+    }
+
+    #[test]
+    fn parse_shell_exe_extracts_host_flag_and_direct_paths() {
+        assert_eq!(
+            parse_shell_exe_from_cmdline(
+                r#""C:\Program Files\RustyFiles\rustyfiles-shellguard.exe" --host "C:\Program Files\RustyFiles\rustyfiles.exe" --state-dir "C:\Data""#
+            ),
+            Some(PathBuf::from(r"C:\Program Files\RustyFiles\rustyfiles.exe"))
+        );
+        assert_eq!(
+            parse_shell_exe_from_cmdline(
+                r#"C:\Shell\rustyfiles-shellguard.exe --host="C:\Shell\rustyfiles.exe""#
+            ),
+            Some(PathBuf::from(r"C:\Shell\rustyfiles.exe"))
+        );
+        assert_eq!(
+            parse_shell_exe_from_cmdline(r#""C:\Shell\rustyfiles.exe" --shell"#),
+            Some(PathBuf::from(r"C:\Shell\rustyfiles.exe"))
+        );
+        assert_eq!(
+            parse_shell_exe_from_cmdline(r"C:\Shell\rustyfiles.exe"),
+            Some(PathBuf::from(r"C:\Shell\rustyfiles.exe"))
+        );
+        assert_eq!(parse_shell_exe_from_cmdline("   "), None);
+        // UTF-8 safety check for `--host=` prefix check
+        assert_eq!(
+            parse_shell_exe_from_cmdline("кириллица.exe --flag"),
+            Some(PathBuf::from("кириллица.exe"))
+        );
+    }
+
+    #[test]
+    fn data_dir_uses_rustwin_env_or_localappdata_not_rustyfiles_config_dir() {
+        let pf = Path::new(r"C:\Program Files");
+        let inst_pf = Path::new(r"C:\Program Files\RustWin");
+        let inst_port = Path::new(r"D:\Portable\RustWin");
+        let local = Path::new(r"C:\Users\User\AppData\Local\RustWin");
+
+        // Explicit RUSTWIN_DATA_DIR wins for unprivileged callers
+        assert_eq!(
+            resolve_data_dir_inner(true, Some(r"D:\CustomRustWinData"), inst_pf, Some(pf), local),
+            PathBuf::from(r"D:\CustomRustWinData")
+        );
+        // Program Files install redirects unprivileged data to %LOCALAPPDATA%\RustWin\data
+        assert_eq!(
+            resolve_data_dir_inner(true, None, inst_pf, Some(pf), local),
+            PathBuf::from(r"C:\Users\User\AppData\Local\RustWin\data")
+        );
+        // Portable install keeps sibling data/
+        assert_eq!(
+            resolve_data_dir_inner(true, None, inst_port, Some(pf), local),
+            PathBuf::from(r"D:\Portable\RustWin\data")
+        );
+        // Elevated callers ignore user env overrides deterministically
+        assert_eq!(
+            resolve_data_dir_inner(false, Some(r"D:\Untrusted"), inst_pf, Some(pf), local),
+            PathBuf::from(r"C:\Program Files\RustWin\data")
+        );
+    }
+
+    #[test]
+    fn legacy_clipboard_migration_encrypts_to_dpapi_and_shreds_plaintext() {
+        if !crate::nt_basis::is_confirmed_unprivileged() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "rustwin-clip-mig-test-{}",
+            std::process::id()
+        ));
+        let legacy_dir = base.join("legacy_shell_cfg");
+        let target_dir = base.join("rustwin_data");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&legacy_dir).expect("create legacy dir");
+        fs::create_dir_all(&target_dir).expect("create target dir");
+
+        let legacy_tsv = crate::dpapi::clip_legacy_tsv_path(&legacy_dir);
+        let sample = "1700000001\tnotepad.exe\tMigrated RustWin Clipboard Item\n";
+        fs::write(&legacy_tsv, sample).expect("write legacy tsv");
+
+        let count = migrate_legacy_clipboard_from_dir(&legacy_dir, &target_dir);
+        assert_eq!(count, 1);
+        assert!(!legacy_tsv.exists(), "legacy plaintext TSV must be shredded and removed");
+        assert!(crate::dpapi::clip_dpapi_path(&target_dir).is_file());
+        let decrypted = crate::dpapi::read_clip_history_raw(&target_dir).expect("read DPAPI");
+        assert_eq!(decrypted, sample);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

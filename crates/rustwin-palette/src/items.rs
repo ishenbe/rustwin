@@ -17,8 +17,6 @@ const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const SW_RESTORE: i32 = 9;
 const SW_SHOWNORMAL: i32 = 1;
 const WM_CLOSE: u32 = 0x0010;
-const CF_UNICODETEXT: u32 = 13;
-const GMEM_MOVEABLE: u32 = 0x0002;
 const INPUT_KEYBOARD: u32 = 1;
 const KEYEVENTF_KEYUP: u32 = 0x0002;
 const VK_CONTROL_U16: u16 = 0x11;
@@ -63,10 +61,6 @@ unsafe extern "system" {
     fn ShowWindow(hWnd: isize, nCmdShow: i32) -> i32;
     fn PostMessageW(hWnd: isize, msg: u32, wParam: usize, lParam: isize) -> i32;
     fn AttachThreadInput(idAttach: u32, idAttachTo: u32, fAttach: i32) -> i32;
-    fn OpenClipboard(hWndNewOwner: isize) -> i32;
-    fn CloseClipboard() -> i32;
-    fn EmptyClipboard() -> i32;
-    fn SetClipboardData(uFormat: u32, hMem: isize) -> isize;
     fn MessageBoxW(hWnd: isize, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
     fn SendInput(cInputs: u32, pInputs: *const WinInput, cbSize: i32) -> u32;
 }
@@ -92,10 +86,6 @@ unsafe extern "system" {
         lpdwSize: *mut u32,
     ) -> i32;
     fn GetCurrentThreadId() -> u32;
-    fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> isize;
-    fn GlobalLock(hMem: isize) -> *mut std::ffi::c_void;
-    fn GlobalUnlock(hMem: isize) -> i32;
-    fn GlobalFree(hMem: isize) -> isize;
 }
 
 #[link(name = "shell32")]
@@ -133,6 +123,7 @@ pub enum ItemKind {
     AiAction,
     OsAction,
     Clipboard,
+    Transform,
     Calc,
 }
 
@@ -152,6 +143,8 @@ impl ItemKind {
             (Self::OsAction, false) => "OS",
             (Self::Clipboard, true) => "БУФЕР",
             (Self::Clipboard, false) => "CLIP",
+            (Self::Transform, true) => "ТРАНС",
+            (Self::Transform, false) => "XFRM",
             (Self::Calc, true) => "КАЛЬК",
             (Self::Calc, false) => "CALC",
         }
@@ -1058,52 +1051,28 @@ fn preprocess_math_expr(raw: &str) -> String {
     s
 }
 
-/// Evaluates common unit conversions (`36.6 c to f`, `10 km в mi`, `16 gb to mb`, `70 kg to lb`, etc.).
+/// Evaluates deterministic unit, data-size (exact IEC vs SI), temperature, length,
+/// number-base, and aspect-ratio conversions via `rustwin_vram::conversion`.
+#[cfg(test)]
 pub fn eval_unit_conversion(expr: &str) -> Option<(String, String)> {
-    let clean = expr.trim().replace(',', ".");
-    let lower = clean.to_lowercase();
-    let (left, right) = lower
-        .split_once(" to ")
-        .or_else(|| lower.split_once(" in "))
-        .or_else(|| lower.split_once(" в "))?;
-    let left = left.trim();
-    let dst = right.trim();
-    if dst.is_empty() || left.is_empty() {
-        return None;
-    }
-    // Split leading number and source unit (`36.6c` or `36.6 c`)
-    let split_idx = left
-        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | ' ')))?;
-    let num_str = left[..split_idx].trim();
-    let src = left[split_idx..].trim();
-    let val: f64 = num_str.parse().ok()?;
-    if !val.is_finite() {
-        return None;
-    }
+    let res = rustwin_vram::conversion::evaluate(expr)?;
+    Some((res.copy_value, res.display))
+}
 
-    let (res, unit_label): (f64, &str) = match (src, dst) {
-        ("c" | "°c" | "celsius", "f" | "°f" | "fahrenheit") => (val * 9.0 / 5.0 + 32.0, "°F"),
-        ("f" | "°f" | "fahrenheit", "c" | "°c" | "celsius") => ((val - 32.0) * 5.0 / 9.0, "°C"),
-        ("c" | "°c", "k") => (val + 273.15, "K"),
-        ("k", "c" | "°c") => (val - 273.15, "°C"),
-        ("km" | "км", "mi" | "miles") => (val * 0.621_371_192, "mi"),
-        ("mi" | "miles", "km" | "км") => (val * 1.609_344, "km"),
-        ("m" | "м", "ft") => (val * 3.280_839_9, "ft"),
-        ("ft", "m" | "м") => (val * 0.3048, "m"),
-        ("cm" | "см", "in" | "inch") => (val / 2.54, "in"),
-        ("in" | "inch", "cm" | "см") => (val * 2.54, "cm"),
-        ("kg" | "кг", "lb" | "lbs") => (val * 2.204_622_62, "lb"),
-        ("lb" | "lbs", "kg" | "кг") => (val * 0.453_592_37, "kg"),
-        ("tb" | "тб", "gb" | "гб") => (val * 1024.0, "GiB"),
-        ("gb" | "гб" | "gib", "mb" | "мб" | "mib") => (val * 1024.0, "MiB"),
-        ("mb" | "мб" | "mib", "gb" | "гб" | "gib") => (val / 1024.0, "GiB"),
-        ("mb" | "мб" | "mib", "kb" | "кб" | "kib") => (val * 1024.0, "KiB"),
-        ("kb" | "кб" | "kib", "mb" | "мб" | "mib") => (val / 1024.0, "MiB"),
-        ("gb" | "гб" | "gib", "tb" | "тб" | "tib") => (val / 1024.0, "TiB"),
-        _ => return None,
-    };
-    let formatted = format_math_result(res);
-    Some((formatted.clone(), format!("{formatted} {unit_label}")))
+/// Builds up to 5 deterministic DevToys/Klipper clipboard transform items for `source_text`.
+pub fn build_transform_items(source_text: &str, ru: bool) -> Vec<PaletteItem> {
+    crate::transforms::suggest_transforms(source_text, ru)
+        .into_iter()
+        .enumerate()
+        .map(|(i, offer)| PaletteItem {
+            kind: ItemKind::Transform,
+            title: offer.label,
+            subtitle: offer.preview,
+            search_blob: offer.id.to_string(),
+            base_rank: 3000 - i as i32,
+            action: ItemAction::CopyText(offer.output),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1543,61 +1512,81 @@ pub fn filter_items(
 ) -> Vec<PaletteItem> {
     let trimmed = query.trim();
 
-    // Dynamic live math & unit conversions (`=`, arithmetic, `sqrt(...)`, `15% of 240`, `36.6 c to f`)
-    let math_candidate = trimmed
-        .strip_prefix('=')
-        .map(str::trim)
-        .or_else(|| {
-            let low = trimmed.to_lowercase();
-            let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
-            if has_digit
-                && (trimmed.chars().any(|c| matches!(c, '+' | '-' | '*' | '/' | '^' | '%' | '×' | '÷'))
-                    || low.starts_with("sqrt(")
-                    || low.starts_with("abs(")
-                    || low.starts_with("round(")
-                    || low.contains(" to ")
-                    || low.contains(" in ")
-                    || low.contains(" в "))
-            {
-                Some(trimmed)
-            } else {
-                None
-            }
-        });
-
+    // 1. Deterministic converter: exact IEC/SI data sizes, temperature, length, mass,
+    //    number bases (`0xff`, `255 to hex`), and aspect ratios (`2560x1440 ratio`).
+    let conv_expr = trimmed.strip_prefix('=').map_or(trimmed, str::trim);
     let mut scored: Vec<(i32, PaletteItem)> = Vec::new();
-    if let Some(expr) = math_candidate {
-        if let Some((raw_num, display)) = eval_unit_conversion(expr) {
-            scored.push((
-                50000,
-                PaletteItem {
-                    kind: ItemKind::Calc,
-                    title: format!("= {display}"),
-                    subtitle: format!("{expr} · Enter -> скопировать результат"),
-                    search_blob: String::new(),
-                    base_rank: 5000,
-                    action: ItemAction::CopyText(raw_num),
-                },
-            ));
-        } else if let Some(val) = eval_math(expr) {
-            let formatted = format_math_result(val);
-            let hex_hint = if (val.fract()).abs() < 1e-9 && (0.0..1e15).contains(&val) {
-                format!(" · 0x{:X}", val.round() as u64)
-            } else {
-                String::new()
-            };
-            scored.push((
-                50000,
-                PaletteItem {
-                    kind: ItemKind::Calc,
-                    title: format!("= {formatted}"),
-                    subtitle: format!("{expr}{hex_hint} · Enter -> скопировать результат"),
-                    search_blob: String::new(),
-                    base_rank: 5000,
-                    action: ItemAction::CopyText(formatted),
-                },
-            ));
-        }
+    let mut matched_conv = false;
+    if mode != PaletteMode::Clipboard
+        && let Some(conv) = rustwin_vram::conversion::evaluate(conv_expr)
+    {
+        matched_conv = true;
+        let sub = if conv.detail.is_empty() {
+            format!("[{}] {conv_expr} · Enter -> скопировать результат", conv.category)
+        } else {
+            format!(
+                "[{}] {} · Enter -> скопировать результат",
+                conv.category, conv.detail
+            )
+        };
+        scored.push((
+            50000,
+            PaletteItem {
+                kind: ItemKind::Calc,
+                title: format!("= {}", conv.display),
+                subtitle: sub,
+                search_blob: String::new(),
+                base_rank: 5000,
+                action: ItemAction::CopyText(conv.copy_value),
+            },
+        ));
+    }
+
+    // 2. Dynamic live math (`=`, arithmetic, `sqrt(...)`, `15% of 240`)
+    let math_candidate = if matched_conv {
+        None
+    } else {
+        trimmed
+            .strip_prefix('=')
+            .map(str::trim)
+            .or_else(|| {
+                let low = trimmed.to_lowercase();
+                let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
+                if has_digit
+                    && (trimmed
+                        .chars()
+                        .any(|c| matches!(c, '+' | '-' | '*' | '/' | '^' | '%' | '×' | '÷'))
+                        || low.starts_with("sqrt(")
+                        || low.starts_with("abs(")
+                        || low.starts_with("round("))
+                {
+                    Some(trimmed)
+                } else {
+                    None
+                }
+            })
+    };
+
+    if let Some(expr) = math_candidate
+        && let Some(val) = eval_math(expr)
+    {
+        let formatted = format_math_result(val);
+        let hex_hint = if (val.fract()).abs() < 1e-9 && (0.0..1e15).contains(&val) {
+            format!(" · 0x{:X}", val.round() as u64)
+        } else {
+            String::new()
+        };
+        scored.push((
+            50000,
+            PaletteItem {
+                kind: ItemKind::Calc,
+                title: format!("= {formatted}"),
+                subtitle: format!("{expr}{hex_hint} · Enter -> скопировать результат"),
+                search_blob: String::new(),
+                base_rank: 5000,
+                action: ItemAction::CopyText(formatted),
+            },
+        ));
     }
 
     // Direct URL or existing local filesystem path launcher
@@ -1820,37 +1809,10 @@ pub fn filter_items(
     out
 }
 
+/// Safely writes UTF-8 text to the Windows clipboard via `rustwin_vram::clipboard_io`
+/// (preallocated BEFORE `EmptyClipboard`, real owner HWND with retry, preserves exclusion markers).
 pub fn set_clipboard_text(text: &str) -> bool {
-    let wide = to_wide_nul(text);
-    let bytes = wide.len() * 2;
-    unsafe {
-        if OpenClipboard(0) == 0 {
-            return false;
-        }
-        if EmptyClipboard() == 0 {
-            let _ = CloseClipboard();
-            return false;
-        }
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if hmem == 0 {
-            let _ = CloseClipboard();
-            return false;
-        }
-        let ptr = GlobalLock(hmem).cast::<u8>();
-        if ptr.is_null() {
-            let _ = GlobalFree(hmem);
-            let _ = CloseClipboard();
-            return false;
-        }
-        std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), ptr, bytes);
-        let _ = GlobalUnlock(hmem);
-        let ok = SetClipboardData(CF_UNICODETEXT, hmem) != 0;
-        if !ok {
-            let _ = GlobalFree(hmem);
-        }
-        let _ = CloseClipboard();
-        ok
-    }
+    rustwin_vram::clipboard_io::write_clipboard_text(0, text)
 }
 
 pub fn focus_window(hwnd: isize) {
@@ -2250,8 +2212,25 @@ mod tests {
         let (f_raw, f_disp) = eval_unit_conversion("100 c to f").expect("c to f");
         assert_eq!(f_raw, "212");
         assert_eq!(f_disp, "212 °F");
-        let (mb_raw, _) = eval_unit_conversion("16 gb to mb").expect("gb to mb");
-        assert_eq!(mb_raw, "16384");
+
+        // Exact IEC vs SI semantics + ambiguous lowercase dual reading
+        let (si_raw, si_disp) = eval_unit_conversion("16 GB to MiB").expect("GB to MiB");
+        assert_eq!(si_raw, "15258.79");
+        assert_eq!(si_disp, "15258.79 MiB");
+        let (iec_raw, iec_disp) = eval_unit_conversion("16 GiB to MiB").expect("GiB to MiB");
+        assert_eq!(iec_raw, "16384");
+        assert_eq!(iec_disp, "16384 MiB");
+        let (amb_raw, amb_disp) = eval_unit_conversion("16gb to mib").expect("ambiguous gb to mib");
+        assert_eq!(amb_raw, "15258.79");
+        assert_eq!(amb_disp, "16 GB = 15258.79 MiB · 16 GiB = 16384 MiB");
+
+        // Palette filter surfaces hex literals & aspect ratios with zero false positives on filenames
+        let hex_hits = filter_items(PaletteMode::Unified, "0xff", &[], &[], &[]);
+        assert_eq!(hex_hits[0].title, "= 255");
+        let ratio_hits = filter_items(PaletteMode::Unified, "3440x1440 ratio", &[], &[], &[]);
+        assert_eq!(ratio_hits[0].title, "= 43:18 (21:9)");
+        assert!(filter_items(PaletteMode::Unified, "7-zip", &[], &[], &[]).is_empty());
+        assert!(filter_items(PaletteMode::Unified, "foo.psd", &[], &[], &[]).is_empty());
 
         let url_hits = filter_items(PaletteMode::Unified, "https://github.com/rust-lang", &[], &[], &[]);
         assert!(matches!(&url_hits[0].action, ItemAction::OpenUri(u) if u == "https://github.com/rust-lang"));

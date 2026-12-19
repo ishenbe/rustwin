@@ -1,0 +1,1195 @@
+//! Zero-VRAM Floating Quick Note Scratchpad (`rustwin-palette --note`).
+//!
+//! - Single-instance per user session (`RustWinScratchpadClass` + `WM_APP_TOGGLE_NOTE`).
+//! - 3-state toggle:
+//!   1. Hidden -> Show & focus
+//!   2. Visible unfocused -> Focus
+//!   3. Visible focused -> Flush autosave & hide
+//! - Compact 460×340 (DPI-scaled) `WS_EX_TOOLWINDOW` with toggleable topmost pin button,
+//!   dark-themed `RICHEDIT50W` plain UTF-8 bound to `<data_dir>\scratch.md`.
+//! - Autosaves 500 ms after last keystroke, on hide (`Esc` / toggle), and on `WM_CLOSE` /
+//!   `WM_ENDSESSION` using atomic same-directory temp + `sync_all()` + `MoveFileExW` replace
+//!   (NEVER silently discards edits on failure!).
+//! - 0.0 MiB UI VRAM, 100% non-aliasing `RefCell` `WndProc`.
+
+use std::cell::RefCell;
+use std::ffi::{OsStr, c_void};
+use std::fs::{self, File};
+use std::io::Write;
+use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const WINDOW_CLASS: &str = "RustWinScratchpadClass";
+const MUTEX_NAME: &str = r"Local\RustWinScratchpadMutex";
+const WM_APP_TOGGLE_NOTE: u32 = 0x8042;
+const WM_APP_FLUSH_AND_HIDE: u32 = 0x8043;
+const WM_APP_SAVE_NOW: u32 = 0x8044;
+
+const BASE_W: i32 = 460;
+const BASE_H: i32 = 340;
+const BASE_HEADER_H: i32 = 34;
+
+const ID_EDITOR: usize = 201;
+const TIMER_AUTOSAVE: usize = 11;
+const AUTOSAVE_DEBOUNCE_MS: u32 = 500;
+
+const CS_HREDRAW: u32 = 0x0002;
+const CS_VREDRAW: u32 = 0x0001;
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_THICKFRAME: u32 = 0x0004_0000;
+const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+const WS_CHILD: u32 = 0x4000_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_VSCROLL: u32 = 0x0020_0000;
+const WS_EX_TOPMOST: u32 = 0x0000_0008;
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+
+const ES_MULTILINE: u32 = 0x0004;
+const ES_AUTOVSCROLL: u32 = 0x0040;
+const ES_NOHIDESEL: u32 = 0x0100;
+const ES_WANTRETURN: u32 = 0x1000;
+
+const SW_HIDE: i32 = 0;
+const SW_SHOW: i32 = 5;
+const HWND_TOPMOST: isize = -1;
+const HWND_NOTOPMOST: isize = -2;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOACTIVATE: u32 = 0x0010;
+
+const IDC_ARROW: usize = 32512;
+const GWLP_USERDATA: i32 = -21;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWCP_ROUND: u32 = 2;
+
+const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
+const WM_SETFOCUS: u32 = 0x0007;
+const WM_SETTEXT: u32 = 0x000C;
+const WM_GETTEXT: u32 = 0x000D;
+const WM_GETTEXTLENGTH: u32 = 0x000E;
+const WM_PAINT: u32 = 0x000F;
+const WM_CLOSE: u32 = 0x0010;
+const WM_QUERYENDSESSION: u32 = 0x0011;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_ENDSESSION: u32 = 0x0016;
+const WM_NCHITTEST: u32 = 0x0084;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_COMMAND: u32 = 0x0111;
+const WM_TIMER: u32 = 0x0113;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_DPICHANGED: u32 = 0x02E0;
+
+const HTCLIENT: isize = 1;
+const HTCAPTION: isize = 2;
+
+const VK_CONTROL: i32 = 0x11;
+const VK_ESCAPE: usize = 0x1B;
+const VK_S: usize = 0x53;
+
+const EM_SETMARGINS: u32 = 0x00D3;
+const EM_EXLIMITTEXT: u32 = 0x0435;
+const EM_SETBKGNDCOLOR: u32 = 0x0443;
+const EM_SETCHARFORMAT: u32 = 0x0444;
+const EM_SETEVENTMASK: u32 = 0x0445;
+const EM_SETTEXTMODE: u32 = 0x0459;
+const EC_LEFTMARGIN: usize = 0x0001;
+const EC_RIGHTMARGIN: usize = 0x0002;
+const TM_PLAINTEXT: usize = 1;
+const EN_CHANGE: u16 = 0x0300;
+const ENM_CHANGE: usize = 0x0000_0001;
+const SCF_ALL: usize = 0x0004;
+const CFM_COLOR: u32 = 0x4000_0000;
+const CFM_FACE: u32 = 0x2000_0000;
+const CFM_SIZE: u32 = 0x8000_0000;
+
+const TRANSPARENT: i32 = 1;
+const DT_LEFT: u32 = 0x0000;
+const DT_CENTER: u32 = 0x0001;
+const DT_RIGHT: u32 = 0x0002;
+const DT_VCENTER: u32 = 0x0004;
+const DT_SINGLELINE: u32 = 0x0020;
+const DT_END_ELLIPSIS: u32 = 0x0000_8000;
+const DT_NOPREFIX: u32 = 0x0000_0800;
+const CLEARTYPE_QUALITY: u32 = 5;
+const FW_NORMAL: i32 = 400;
+const FW_BOLD: i32 = 700;
+const PS_SOLID: i32 = 0;
+
+// Dark carbon palette
+const COL_BG: u32 = 0x0012_0D0A;
+const COL_HEADER: u32 = 0x001D_1612;
+const COL_BORDER: u32 = 0x0042_3228;
+const COL_TEXT: u32 = 0x00FA_F7F4;
+const COL_MUTED: u32 = 0x00BC_A89B;
+const COL_AMBER: u32 = 0x0023_A6F5;
+const COL_GREEN: u32 = 0x008C_E038;
+const COL_CORAL: u32 = 0x004C_5DF4;
+const COL_PILL: u32 = 0x002A_201A;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct MonitorInfo {
+    cb_size: u32,
+    rc_monitor: Rect,
+    rc_work: Rect,
+    dw_flags: u32,
+}
+
+#[repr(C)]
+struct PaintStruct {
+    hdc: isize,
+    f_erase: i32,
+    rc_paint: Rect,
+    f_restore: i32,
+    f_inc_update: i32,
+    rgb_reserved: [u8; 32],
+}
+
+#[repr(C)]
+struct WndClassExW {
+    cb_size: u32,
+    style: u32,
+    lpfn_wnd_proc: unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: isize,
+    h_icon: isize,
+    h_cursor: isize,
+    hbr_background: isize,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    h_icon_sm: isize,
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: isize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt: Point,
+}
+
+#[repr(C)]
+struct CharFormatW {
+    cb_size: u32,
+    dw_mask: u32,
+    dw_effects: u32,
+    y_height: i32,
+    y_offset: i32,
+    cr_text_color: u32,
+    b_char_set: u8,
+    b_pitch_and_family: u8,
+    sz_face_name: [u16; 32],
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
+    fn LoadLibraryExW(lpLibFileName: *const u16, hFile: isize, dwFlags: u32) -> isize;
+    fn CreateMutexW(
+        lpMutexAttributes: *const c_void,
+        bInitialOwner: i32,
+        lpName: *const u16,
+    ) -> isize;
+    fn GetLastError() -> u32;
+    fn CloseHandle(hObject: isize) -> i32;
+    fn MoveFileExW(lpExistingFileName: *const u16, lpNewFileName: *const u16, dwFlags: u32) -> i32;
+    fn GetCurrentThreadId() -> u32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    fn GetDpiForWindow(hwnd: isize) -> u32;
+    fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+    fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> isize;
+    fn CreateWindowExW(
+        dwExStyle: u32,
+        lpClassName: *const u16,
+        lpWindowName: *const u16,
+        dwStyle: u32,
+        x: i32,
+        y: i32,
+        nWidth: i32,
+        nHeight: i32,
+        hWndParent: isize,
+        hMenu: isize,
+        hInstance: isize,
+        lpParam: *const c_void,
+    ) -> isize;
+    fn DefWindowProcW(hWnd: isize, msg: u32, wParam: usize, lParam: isize) -> isize;
+    fn ShowWindow(hWnd: isize, nCmdShow: i32) -> i32;
+    fn IsWindowVisible(hWnd: isize) -> i32;
+    fn UpdateWindow(hWnd: isize) -> i32;
+    fn DestroyWindow(hWnd: isize) -> i32;
+    fn PostQuitMessage(nExitCode: i32);
+    fn PostMessageW(hWnd: isize, msg: u32, wParam: usize, lParam: isize) -> i32;
+    fn SendMessageW(hWnd: isize, msg: u32, wParam: usize, lParam: isize) -> isize;
+    fn GetMessageW(lpMsg: *mut Msg, hWnd: isize, wMsgFilterMin: u32, wMsgFilterMax: u32) -> i32;
+    fn TranslateMessage(lpMsg: *const Msg) -> i32;
+    fn DispatchMessageW(lpMsg: *const Msg) -> isize;
+    fn InvalidateRect(hWnd: isize, lpRect: *const Rect, bErase: i32) -> i32;
+    fn BeginPaint(hWnd: isize, lpPaint: *mut PaintStruct) -> isize;
+    fn EndPaint(hWnd: isize, lpPaint: *const PaintStruct) -> i32;
+    fn LoadCursorW(hInstance: isize, lpCursorName: *const u16) -> isize;
+    fn GetCursorPos(lpPoint: *mut Point) -> i32;
+    fn ScreenToClient(hWnd: isize, lpPoint: *mut Point) -> i32;
+    fn MonitorFromPoint(pt: Point, dwFlags: u32) -> isize;
+    fn GetMonitorInfoW(hMonitor: isize, lpmi: *mut MonitorInfo) -> i32;
+    fn GetClientRect(hWnd: isize, lpRect: *mut Rect) -> i32;
+    fn MoveWindow(hWnd: isize, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
+    fn SetWindowPos(
+        hWnd: isize,
+        hWndInsertAfter: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        uFlags: u32,
+    ) -> i32;
+    fn SetWindowLongPtrW(hWnd: isize, nIndex: i32, dwNewLong: isize) -> isize;
+    fn GetWindowLongPtrW(hWnd: isize, nIndex: i32) -> isize;
+    fn GetForegroundWindow() -> isize;
+    fn SetForegroundWindow(hWnd: isize) -> i32;
+    fn SetFocus(hWnd: isize) -> isize;
+    fn GetWindowThreadProcessId(hWnd: isize, lpdwProcessId: *mut u32) -> u32;
+    fn AttachThreadInput(idAttach: u32, idAttachTo: u32, fAttach: i32) -> i32;
+    fn GetKeyState(nVirtKey: i32) -> i16;
+    fn SetTimer(hWnd: isize, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
+    fn KillTimer(hWnd: isize, uIDEvent: usize) -> i32;
+    fn FillRect(hDC: isize, lprc: *const Rect, hbr: isize) -> i32;
+    fn DrawTextW(hdc: isize, lpchText: *const u16, cchText: i32, lprc: *mut Rect, format: u32) -> i32;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn SelectObject(hdc: isize, h: isize) -> isize;
+    fn DeleteObject(ho: isize) -> i32;
+    fn CreateSolidBrush(color: u32) -> isize;
+    fn CreatePen(iStyle: i32, cWidth: i32, color: u32) -> isize;
+    fn RoundRect(hdc: isize, left: i32, top: i32, right: i32, bottom: i32, w: i32, h: i32) -> i32;
+    fn MoveToEx(hdc: isize, x: i32, y: i32, lppt: *mut Point) -> i32;
+    fn LineTo(hdc: isize, x: i32, y: i32) -> i32;
+    fn SetBkMode(hdc: isize, mode: i32) -> i32;
+    fn SetTextColor(hdc: isize, color: u32) -> u32;
+    fn CreateFontW(
+        cHeight: i32, cWidth: i32, cEscapement: i32, cOrientation: i32, cWeight: i32,
+        bItalic: u32, bUnderline: u32, bStrikeOut: u32, iCharSet: u32,
+        iOutPrecision: u32, iClipPrecision: u32, iQuality: u32, iPitchAndFamily: u32,
+        pszFaceName: *const u16,
+    ) -> isize;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: isize,
+        dwAttribute: u32,
+        pvAttribute: *const c_void,
+        cbAttribute: u32,
+    ) -> i32;
+}
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+/// 3-state toggle decision for `rustwin-palette --note`:
+/// - hidden -> `ShowAndFocus`
+/// - visible unfocused -> `Focus`
+/// - visible focused -> `FlushAndHide`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToggleAction {
+    ShowAndFocus,
+    Focus,
+    FlushAndHide,
+}
+
+pub fn decide_toggle_action(visible: bool, focused: bool) -> ToggleAction {
+    if !visible {
+        ToggleAction::ShowAndFocus
+    } else if !focused {
+        ToggleAction::Focus
+    } else {
+        ToggleAction::FlushAndHide
+    }
+}
+
+/// Normalizes RichEdit line endings (`\r\n` / `\r`) cleanly into UTF-8 LF (`\n`).
+pub fn normalize_richedit_text(raw: &str) -> String {
+    raw.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Atomically writes UTF-8 `content` to `target` using a same-directory temp file, `sync_all()`,
+/// and `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
+/// Rejects NTFS reparse points / junctions and NEVER silently discards edits on failure.
+pub fn write_scratch_atomic(target: &Path, content: &str) -> Result<(), String> {
+    if !rustwin_vram::paths::has_no_reparse_in_chain(target) {
+        return Err("refused save through reparse point".into());
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| "scratchpad target has no parent directory".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "scratch.md".into());
+    let tmp = parent.join(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    {
+        let mut f = File::create(&tmp).map_err(|e| format!("create tmp: {e}"))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("write tmp: {e}"))?;
+        f.sync_all().map_err(|e| format!("sync tmp: {e}"))?;
+    }
+    let src_w = to_wide_nul(&tmp.to_string_lossy());
+    let dst_w = to_wide_nul(&target.to_string_lossy());
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        ) != 0
+    };
+    if !ok {
+        let err = unsafe { GetLastError() };
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("atomic replace failed (err={err})"));
+    }
+    Ok(())
+}
+
+struct ScratchState {
+    path: PathBuf,
+    editor: isize,
+    dpi: i32,
+    topmost: bool,
+    dirty: bool,
+    loading: bool,
+    save_error: Option<String>,
+    font_title: isize,
+    font_btn: isize,
+}
+
+impl ScratchState {
+    fn scale(&self, px: i32) -> i32 {
+        (px * self.dpi + 48) / 96
+    }
+
+    fn header_h(&self) -> i32 {
+        self.scale(BASE_HEADER_H)
+    }
+
+    fn pin_btn_rect(&self, client_w: i32) -> Rect {
+        let hh = self.header_h();
+        let bw = self.scale(48);
+        let bh = self.scale(22);
+        let close_w = self.scale(28);
+        let pad = self.scale(8);
+        let right = client_w - pad - close_w - self.scale(6);
+        let top = (hh - bh) / 2;
+        Rect {
+            left: right - bw,
+            top,
+            right,
+            bottom: top + bh,
+        }
+    }
+
+    fn close_btn_rect(&self, client_w: i32) -> Rect {
+        let hh = self.header_h();
+        let bw = self.scale(28);
+        let bh = self.scale(22);
+        let pad = self.scale(8);
+        let right = client_w - pad;
+        let top = (hh - bh) / 2;
+        Rect {
+            left: right - bw,
+            top,
+            right,
+            bottom: top + bh,
+        }
+    }
+
+    fn rebuild_fonts(&mut self, dpi: i32) {
+        self.destroy_fonts();
+        self.dpi = dpi.max(96);
+        let ui = to_wide_nul("Segoe UI Variable Text");
+        let mono = to_wide_nul("Cascadia Mono");
+        unsafe {
+            self.font_title = CreateFontW(
+                -((13 * self.dpi + 48) / 96),
+                0,
+                0,
+                0,
+                FW_BOLD,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                CLEARTYPE_QUALITY,
+                0,
+                ui.as_ptr(),
+            );
+            self.font_btn = CreateFontW(
+                -((11 * self.dpi + 48) / 96),
+                0,
+                0,
+                0,
+                FW_NORMAL,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                CLEARTYPE_QUALITY,
+                0,
+                mono.as_ptr(),
+            );
+        }
+    }
+
+    fn destroy_fonts(&mut self) {
+        unsafe {
+            for f in [&mut self.font_title, &mut self.font_btn] {
+                if *f != 0 {
+                    let _ = DeleteObject(*f);
+                    *f = 0;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ScratchState {
+    fn drop(&mut self) {
+        self.destroy_fonts();
+    }
+}
+
+fn pt_in_rect(rc: Rect, x: i32, y: i32) -> bool {
+    x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+}
+
+fn read_editor_text(editor: isize) -> String {
+    if editor == 0 {
+        return String::new();
+    }
+    unsafe {
+        let len = SendMessageW(editor, WM_GETTEXTLENGTH, 0, 0);
+        if len <= 0 {
+            return String::new();
+        }
+        let cap = (len as usize).min(16 * 1024 * 1024) + 1;
+        let mut buf = vec![0u16; cap];
+        let copied = SendMessageW(editor, WM_GETTEXT, cap, buf.as_mut_ptr() as isize);
+        if copied <= 0 {
+            return String::new();
+        }
+        let raw = String::from_utf16_lossy(&buf[..(copied as usize).min(buf.len())]);
+        normalize_richedit_text(&raw)
+    }
+}
+
+fn configure_richedit_style(editor: isize) {
+    if editor == 0 {
+        return;
+    }
+    unsafe {
+        let _ = SendMessageW(editor, EM_SETTEXTMODE, TM_PLAINTEXT, 0);
+        let _ = SendMessageW(editor, EM_EXLIMITTEXT, 0, 16 * 1024 * 1024);
+        let _ = SendMessageW(editor, EM_SETBKGNDCOLOR, 0, COL_BG as isize);
+        let _ = SendMessageW(editor, EM_SETEVENTMASK, 0, ENM_CHANGE as isize);
+        let margin_lparam = ((10isize) << 16) | 10isize;
+        let _ = SendMessageW(
+            editor,
+            EM_SETMARGINS,
+            EC_LEFTMARGIN | EC_RIGHTMARGIN,
+            margin_lparam,
+        );
+
+        let mut cf: CharFormatW = zeroed();
+        cf.cb_size = size_of::<CharFormatW>() as u32;
+        cf.dw_mask = CFM_COLOR | CFM_FACE | CFM_SIZE;
+        cf.y_height = 210; // 10.5 pt in twips
+        cf.cr_text_color = COL_TEXT;
+        let face = to_wide_nul("Cascadia Mono");
+        let n = face.len().min(cf.sz_face_name.len());
+        cf.sz_face_name[..n].copy_from_slice(&face[..n]);
+        let _ = SendMessageW(editor, EM_SETCHARFORMAT, SCF_ALL, (&raw const cf) as isize);
+    }
+}
+
+fn focus_scratchpad_window(hwnd: isize, editor: isize) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let mut fg_pid = 0u32;
+        let fg_tid = if fg != 0 {
+            GetWindowThreadProcessId(fg, &mut fg_pid)
+        } else {
+            0
+        };
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        if editor != 0 {
+            let _ = SetFocus(editor);
+        } else {
+            let _ = SetFocus(hwnd);
+        }
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+    }
+}
+
+/// Flushes dirty text to disk WITHOUT holding any `RefCell` borrow across `SendMessageW` or disk I/O!
+fn flush_if_dirty(hwnd: isize, cell: &RefCell<ScratchState>, force: bool) -> bool {
+    let snap = cell.try_borrow().ok().and_then(|st| {
+        if st.dirty || force {
+            Some((st.editor, st.path.clone()))
+        } else {
+            None
+        }
+    });
+    let Some((editor, path)) = snap else {
+        return true;
+    };
+    let text = read_editor_text(editor);
+    match write_scratch_atomic(&path, &text) {
+        Ok(()) => {
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.dirty = false;
+                st.save_error = None;
+            }
+            unsafe {
+                let _ = InvalidateRect(hwnd, null(), 0);
+            }
+            true
+        }
+        Err(e) => {
+            // NEVER silently discard edits on failure: retain dirty = true and surface error!
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.dirty = true;
+                st.save_error = Some(e);
+            }
+            unsafe {
+                let _ = InvalidateRect(hwnd, null(), 0);
+            }
+            false
+        }
+    }
+}
+
+fn paint_header(hwnd: isize, st: &ScratchState) {
+    unsafe {
+        let mut ps: PaintStruct = zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc == 0 {
+            return;
+        }
+        let mut crc = Rect::default();
+        let _ = GetClientRect(hwnd, &mut crc);
+        let cw = (crc.right - crc.left).max(1);
+        let hh = st.header_h();
+
+        let br_hdr = CreateSolidBrush(COL_HEADER);
+        let br_bg = CreateSolidBrush(COL_BG);
+        let br_pill = CreateSolidBrush(COL_PILL);
+        let pen_border = CreatePen(PS_SOLID, 1, COL_BORDER);
+        let pen_pin = CreatePen(PS_SOLID, 1, if st.topmost { COL_AMBER } else { COL_BORDER });
+
+        let hdr_rc = Rect { left: 0, top: 0, right: cw, bottom: hh };
+        let _ = FillRect(hdc, &hdr_rc, br_hdr);
+        let body_rc = Rect { left: 0, top: hh, right: cw, bottom: crc.bottom };
+        let _ = FillRect(hdc, &body_rc, br_bg);
+
+        let old_p = SelectObject(hdc, pen_border);
+        let _ = MoveToEx(hdc, 0, hh - 1, null_mut());
+        let _ = LineTo(hdc, cw, hh - 1);
+        let _ = SelectObject(hdc, old_p);
+
+        SetBkMode(hdc, TRANSPARENT);
+        let pad = st.scale(10);
+        let pin_rc = st.pin_btn_rect(cw);
+        let close_rc = st.close_btn_rect(cw);
+
+        // Title
+        let old_f = SelectObject(hdc, st.font_title);
+        SetTextColor(hdc, COL_TEXT);
+        let title_w = to_wide_nul("Scratchpad · scratch.md");
+        let mut t_rc = Rect {
+            left: pad,
+            top: 0,
+            right: (pin_rc.left - st.scale(84)).max(pad + 60),
+            bottom: hh,
+        };
+        let _ = DrawTextW(
+            hdc,
+            title_w.as_ptr(),
+            (title_w.len().saturating_sub(1)) as i32,
+            &mut t_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        // Save status badge
+        let _ = SelectObject(hdc, st.font_btn);
+        let (status_txt, status_col) = if st.save_error.is_some() {
+            ("Save Error!", COL_CORAL)
+        } else if st.dirty {
+            ("Editing…", COL_AMBER)
+        } else {
+            ("Saved", COL_GREEN)
+        };
+        SetTextColor(hdc, status_col);
+        let status_w = to_wide_nul(status_txt);
+        let mut s_rc = Rect {
+            left: (pin_rc.left - st.scale(82)).max(pad),
+            top: 0,
+            right: pin_rc.left - st.scale(8),
+            bottom: hh,
+        };
+        let _ = DrawTextW(
+            hdc,
+            status_w.as_ptr(),
+            (status_w.len().saturating_sub(1)) as i32,
+            &mut s_rc,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        // [PIN] button
+        let old_b = SelectObject(hdc, br_pill);
+        let old_p = SelectObject(hdc, pen_pin);
+        let _ = RoundRect(hdc, pin_rc.left, pin_rc.top, pin_rc.right, pin_rc.bottom, 6, 6);
+        SetTextColor(hdc, if st.topmost { COL_AMBER } else { COL_MUTED });
+        let pin_w = to_wide_nul(if st.topmost { "PIN*" } else { "PIN" });
+        let mut prc = pin_rc;
+        let _ = DrawTextW(
+            hdc,
+            pin_w.as_ptr(),
+            (pin_w.len().saturating_sub(1)) as i32,
+            &mut prc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        // [×] hide button
+        let _ = SelectObject(hdc, pen_border);
+        let _ = RoundRect(
+            hdc,
+            close_rc.left,
+            close_rc.top,
+            close_rc.right,
+            close_rc.bottom,
+            6,
+            6,
+        );
+        SetTextColor(hdc, COL_MUTED);
+        let close_w = to_wide_nul("×");
+        let mut clrc = close_rc;
+        let _ = DrawTextW(
+            hdc,
+            close_w.as_ptr(),
+            (close_w.len().saturating_sub(1)) as i32,
+            &mut clrc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        let _ = SelectObject(hdc, old_b);
+        let _ = SelectObject(hdc, old_p);
+        let _ = SelectObject(hdc, old_f);
+        let _ = DeleteObject(br_hdr);
+        let _ = DeleteObject(br_bg);
+        let _ = DeleteObject(br_pill);
+        let _ = DeleteObject(pen_border);
+        let _ = DeleteObject(pen_pin);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+unsafe extern "system" fn scratch_wnd_proc(
+    hwnd: isize,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<ScratchState>;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let cell = &*ptr;
+        match msg {
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                if let Ok(st) = cell.try_borrow() {
+                    paint_header(hwnd, &st);
+                } else {
+                    let mut ps: PaintStruct = zeroed();
+                    let _ = BeginPaint(hwnd, &mut ps);
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                0
+            }
+            WM_SIZE => {
+                let layout = cell.try_borrow().ok().map(|st| (st.editor, st.header_h()));
+                if let Some((editor, hh)) = layout
+                    && editor != 0
+                {
+                    let cw = (lparam & 0xFFFF) as i16 as i32;
+                    let ch = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                    let _ = MoveWindow(editor, 0, hh, cw.max(1), (ch - hh).max(1), 1);
+                }
+                let _ = InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            WM_SETFOCUS => {
+                let editor = cell.try_borrow().ok().map_or(0, |st| st.editor);
+                if editor != 0 {
+                    let _ = SetFocus(editor);
+                }
+                0
+            }
+            WM_NCHITTEST => {
+                let def = DefWindowProcW(hwnd, msg, wparam, lparam);
+                if def != HTCLIENT {
+                    return def;
+                }
+                let mut pt = Point {
+                    x: (lparam & 0xFFFF) as i16 as i32,
+                    y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let mut crc = Rect::default();
+                let _ = GetClientRect(hwnd, &mut crc);
+                let cw = crc.right - crc.left;
+                let is_caption = cell.try_borrow().ok().is_some_and(|st| {
+                    pt.y >= 0
+                        && pt.y < st.header_h()
+                        && !pt_in_rect(st.pin_btn_rect(cw), pt.x, pt.y)
+                        && !pt_in_rect(st.close_btn_rect(cw), pt.x, pt.y)
+                });
+                if is_caption { HTCAPTION } else { HTCLIENT }
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let mut crc = Rect::default();
+                let _ = GetClientRect(hwnd, &mut crc);
+                let cw = crc.right - crc.left;
+                let hit = if let Ok(mut st) = cell.try_borrow_mut() {
+                    if pt_in_rect(st.pin_btn_rect(cw), x, y) {
+                        st.topmost = !st.topmost;
+                        Some((true, st.topmost))
+                    } else if pt_in_rect(st.close_btn_rect(cw), x, y) {
+                        Some((false, false))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                match hit {
+                    Some((true, now_topmost)) => {
+                        let insert_after = if now_topmost {
+                            HWND_TOPMOST
+                        } else {
+                            HWND_NOTOPMOST
+                        };
+                        let _ = SetWindowPos(
+                            hwnd,
+                            insert_after,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                        let _ = InvalidateRect(hwnd, null(), 0);
+                    }
+                    Some((false, _)) => {
+                        let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
+                        let _ = flush_if_dirty(hwnd, cell, false);
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    None => {}
+                }
+                0
+            }
+            WM_COMMAND => {
+                let ctl_id = wparam & 0xFFFF;
+                let notif = ((wparam >> 16) & 0xFFFF) as u16;
+                if ctl_id == ID_EDITOR && notif == EN_CHANGE {
+                    let should_arm = if let Ok(mut st) = cell.try_borrow_mut() {
+                        if st.loading {
+                            false
+                        } else {
+                            st.dirty = true;
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    if should_arm {
+                        let _ = SetTimer(hwnd, TIMER_AUTOSAVE, AUTOSAVE_DEBOUNCE_MS, null());
+                        let _ = InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+                0
+            }
+            WM_TIMER if wparam == TIMER_AUTOSAVE => {
+                let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
+                let _ = flush_if_dirty(hwnd, cell, false);
+                0
+            }
+            WM_APP_TOGGLE_NOTE => {
+                let visible = IsWindowVisible(hwnd) != 0;
+                let fg = GetForegroundWindow();
+                let editor = cell.try_borrow().ok().map_or(0, |st| st.editor);
+                let focused = fg == hwnd || (editor != 0 && fg == editor);
+                match decide_toggle_action(visible, focused) {
+                    ToggleAction::ShowAndFocus | ToggleAction::Focus => {
+                        focus_scratchpad_window(hwnd, editor);
+                    }
+                    ToggleAction::FlushAndHide => {
+                        let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
+                        let _ = flush_if_dirty(hwnd, cell, false);
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                }
+                0
+            }
+            WM_APP_FLUSH_AND_HIDE => {
+                let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
+                let _ = flush_if_dirty(hwnd, cell, false);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                0
+            }
+            WM_APP_SAVE_NOW => {
+                let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
+                let _ = flush_if_dirty(hwnd, cell, true);
+                0
+            }
+            WM_DPICHANGED => {
+                let new_dpi = ((wparam & 0xFFFF) as i32).max(96);
+                let changed = if let Ok(mut st) = cell.try_borrow_mut() {
+                    if new_dpi != st.dpi {
+                        st.rebuild_fonts(new_dpi);
+                        Some((st.editor, st.header_h()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((editor, hh)) = changed {
+                    let mut crc = Rect::default();
+                    let _ = GetClientRect(hwnd, &mut crc);
+                    if editor != 0 {
+                        let _ = MoveWindow(
+                            editor,
+                            0,
+                            hh,
+                            (crc.right - crc.left).max(1),
+                            (crc.bottom - crc.top - hh).max(1),
+                            1,
+                        );
+                    }
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_QUERYENDSESSION => {
+                let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
+                let _ = flush_if_dirty(hwnd, cell, false);
+                1
+            }
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
+                    let _ = flush_if_dirty(hwnd, cell, false);
+                }
+                0
+            }
+            WM_CLOSE => {
+                let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
+                let _ = flush_if_dirty(hwnd, cell, false);
+                let _ = DestroyWindow(hwnd);
+                0
+            }
+            WM_DESTROY => {
+                let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+/// Runs or toggles the single-instance Floating Quick Note Scratchpad (`--note`).
+pub fn run_floating_scratchpad() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(-4isize);
+        let cls_w = to_wide_nul(WINDOW_CLASS);
+
+        // Fast single-instance toggle: if already running, send 3-state toggle and exit!
+        let existing = FindWindowW(cls_w.as_ptr(), null());
+        if existing != 0 {
+            let _ = PostMessageW(existing, WM_APP_TOGGLE_NOTE, 0, 0);
+            return;
+        }
+
+        // Session mutex prevents duplicate startup on rapid double-press
+        let mtx_w = to_wide_nul(MUTEX_NAME);
+        let h_mtx = CreateMutexW(null(), 1, mtx_w.as_ptr());
+        if h_mtx != 0 && GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(h_mtx);
+            let existing2 = FindWindowW(cls_w.as_ptr(), null());
+            if existing2 != 0 {
+                let _ = PostMessageW(existing2, WM_APP_TOGGLE_NOTE, 0, 0);
+            }
+            return;
+        }
+
+        // Load RichEdit50W (`msftedit.dll`) strictly from System32
+        let dll = to_wide_nul("msftedit.dll");
+        let _ = LoadLibraryExW(dll.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
+
+        let hinst = GetModuleHandleW(null());
+        let wc = WndClassExW {
+            cb_size: size_of::<WndClassExW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfn_wnd_proc: scratch_wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinst,
+            h_icon: 0,
+            h_cursor: LoadCursorW(0, IDC_ARROW as *const u16),
+            hbr_background: 0,
+            lpsz_menu_name: null(),
+            lpsz_class_name: cls_w.as_ptr(),
+            h_icon_sm: 0,
+        };
+        let _ = RegisterClassExW(&wc);
+
+        // Position near top-right/center of the monitor holding the user's cursor
+        let mut cur = Point::default();
+        let _ = GetCursorPos(&mut cur);
+        let hmon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MonitorInfo = zeroed();
+        mi.cb_size = size_of::<MonitorInfo>() as u32;
+        let work = if hmon != 0 && GetMonitorInfoW(hmon, &mut mi) != 0 {
+            mi.rc_work
+        } else {
+            Rect { left: 0, top: 0, right: 1920, bottom: 1080 }
+        };
+        let x0 = work.right - BASE_W - 36;
+        let y0 = work.top + 48;
+
+        let title_w = to_wide_nul("RustWin Scratchpad");
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            cls_w.as_ptr(),
+            title_w.as_ptr(),
+            WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN,
+            x0,
+            y0,
+            BASE_W,
+            BASE_H,
+            0,
+            0,
+            hinst,
+            null(),
+        );
+        if hwnd == 0 {
+            if h_mtx != 0 {
+                let _ = CloseHandle(h_mtx);
+            }
+            return;
+        }
+
+        let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
+        let scaled_w = (BASE_W * dpi + 48) / 96;
+        let scaled_h = (BASE_H * dpi + 48) / 96;
+        let sx = (work.right - scaled_w - (36 * dpi / 96)).max(work.left + 8);
+        let sy = (work.top + (48 * dpi / 96)).max(work.top + 8);
+        let _ = MoveWindow(hwnd, sx, sy, scaled_w, scaled_h, 0);
+
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            size_of::<u32>() as u32,
+        );
+        let border = COL_AMBER;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const border).cast(),
+            size_of::<u32>() as u32,
+        );
+
+        let scratch_path = rustwin_vram::paths::data_dir().join("scratch.md");
+        let mut st = ScratchState {
+            path: scratch_path.clone(),
+            editor: 0,
+            dpi,
+            topmost: true,
+            dirty: false,
+            loading: true,
+            save_error: None,
+            font_title: 0,
+            font_btn: 0,
+        };
+        st.rebuild_fonts(dpi);
+        let hh = st.header_h();
+
+        let mut crc = Rect::default();
+        let _ = GetClientRect(hwnd, &mut crc);
+        let re_cls = to_wide_nul("RICHEDIT50W");
+        let editor = CreateWindowExW(
+            0,
+            re_cls.as_ptr(),
+            null(),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_VSCROLL
+                | ES_MULTILINE
+                | ES_AUTOVSCROLL
+                | ES_NOHIDESEL
+                | ES_WANTRETURN,
+            0,
+            hh,
+            (crc.right - crc.left).max(1),
+            (crc.bottom - crc.top - hh).max(1),
+            hwnd,
+            ID_EDITOR as isize,
+            hinst,
+            null(),
+        );
+        st.editor = editor;
+
+        let raw_state = Box::into_raw(Box::new(RefCell::new(st)));
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state as isize);
+
+        // Configure dark plain-text RichEdit50W and load existing `<data_dir>\scratch.md`
+        configure_richedit_style(editor);
+        if let Ok(initial) = fs::read_to_string(&scratch_path)
+            && !initial.is_empty()
+            && editor != 0
+        {
+            let w_init = to_wide_nul(&initial);
+            let _ = SendMessageW(editor, WM_SETTEXT, 0, w_init.as_ptr() as isize);
+        }
+        if let Ok(mut s) = (*raw_state).try_borrow_mut() {
+            s.loading = false;
+            s.dirty = false;
+        }
+
+        focus_scratchpad_window(hwnd, editor);
+        let _ = UpdateWindow(hwnd);
+
+        let mut msg: Msg = zeroed();
+        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            // Intercept Esc (flush & hide) and Ctrl+S (instant flush) even when RichEdit has focus!
+            if msg.message == WM_KEYDOWN && (msg.hwnd == hwnd || msg.hwnd == editor) {
+                if msg.wparam == VK_ESCAPE {
+                    let _ = PostMessageW(hwnd, WM_APP_FLUSH_AND_HIDE, 0, 0);
+                    continue;
+                }
+                let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
+                if ctrl && msg.wparam == VK_S {
+                    let _ = PostMessageW(hwnd, WM_APP_SAVE_NOW, 0, 0);
+                    continue;
+                }
+            }
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _ = Box::from_raw(raw_state);
+        if h_mtx != 0 {
+            let _ = CloseHandle(h_mtx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn three_state_toggle_transitions_match_spec() {
+        assert_eq!(decide_toggle_action(false, false), ToggleAction::ShowAndFocus);
+        assert_eq!(decide_toggle_action(false, true), ToggleAction::ShowAndFocus);
+        assert_eq!(decide_toggle_action(true, false), ToggleAction::Focus);
+        assert_eq!(decide_toggle_action(true, true), ToggleAction::FlushAndHide);
+    }
+
+    #[test]
+    fn atomic_scratch_save_roundtrips_utf8_and_replaces_existing() {
+        let dir = std::env::temp_dir().join(format!("rw-scratch-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("scratch.md");
+
+        write_scratch_atomic(&file, "First note\nПривет мир!").expect("initial atomic save");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "First note\nПривет мир!");
+
+        write_scratch_atomic(&file, "Updated note\nLine 2").expect("replace atomic save");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "Updated note\nLine 2");
+
+        // Ensure no leftover .tmp files remain in directory
+        let leftover_tmp = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp, "atomic save must not leave .tmp files behind");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn richedit_text_normalizer_and_abi_sizes_are_valid() {
+        assert_eq!(normalize_richedit_text("a\r\nb\rc\n"), "a\nb\nc\n");
+        assert_eq!(size_of::<CharFormatW>(), 92);
+        assert_eq!(size_of::<WndClassExW>(), 80);
+        assert_eq!(size_of::<MonitorInfo>(), 40);
+    }
+}

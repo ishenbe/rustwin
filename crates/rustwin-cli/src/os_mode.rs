@@ -74,12 +74,33 @@ fn read_existing_bool_key(raw: &str, key_name: &str) -> Option<bool> {
     None
 }
 
+fn parse_vram_threshold_pct(raw: &str) -> Option<u32> {
+    for line in raw.lines() {
+        let t = line.split('#').next().unwrap_or("").trim();
+        if let Some((k, v)) = t.split_once('=')
+            && k.trim() == "vram_threshold_pct"
+            && let Ok(n) = v.trim().trim_matches('"').parse::<u32>()
+        {
+            return Some(n.clamp(1, 100));
+        }
+    }
+    None
+}
+
+pub fn read_vram_threshold_pct() -> u32 {
+    let Ok(text) = fs::read_to_string(manifest_path()) else {
+        return 85;
+    };
+    parse_vram_threshold_pct(&text).unwrap_or(85)
+}
+
 const MANAGED_MANIFEST_KEYS: &[&str] = &[
     "mode",
     "renderer_policy",
     "eco_qos_background",
     "eco_qos_aggressive",
     "auto_minimize_occluded",
+    "auto_standby_purge",
     "c_drive_guard_gb",
     "vram_threshold_pct",
     "active_border",
@@ -121,6 +142,7 @@ fn format_manifest_preserving(
     existing: &str,
 ) -> String {
     let auto_min = read_existing_bool_key(existing, "auto_minimize_occluded").unwrap_or(false);
+    let auto_standby_purge = read_existing_bool_key(existing, "auto_standby_purge").unwrap_or(false);
     let mut content = format_manifest_with_auto_min(
         mode,
         active_border,
@@ -129,6 +151,7 @@ fn format_manifest_preserving(
         intercept_alt_tab,
         intercept_win_key,
         auto_min,
+        auto_standby_purge,
     );
     for extra in extract_extra_manifest_lines(existing) {
         content.push_str(&extra);
@@ -154,9 +177,11 @@ fn format_manifest(
         intercept_alt_tab,
         intercept_win_key,
         false,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_manifest_with_auto_min(
     mode: OsMode,
     active_border: Option<bool>,
@@ -165,6 +190,7 @@ fn format_manifest_with_auto_min(
     intercept_alt_tab: Option<bool>,
     intercept_win_key: Option<bool>,
     auto_min: bool,
+    auto_standby_purge: bool,
 ) -> String {
     let eco_aggressive = matches!(mode, OsMode::Compute | OsMode::Gaming);
     let renderer_policy = match mode {
@@ -173,11 +199,12 @@ fn format_manifest_with_auto_min(
         OsMode::Stock => "stock",
     };
     let mut content = format!(
-        "# RustWin OS Declarative State Manifest\nmode = \"{}\"\nrenderer_policy = \"{}\"\neco_qos_background = true\neco_qos_aggressive = {}\nauto_minimize_occluded = {}\nc_drive_guard_gb = 6.0\nvram_threshold_pct = 80\n",
+        "# RustWin OS Declarative State Manifest\nmode = \"{}\"\nrenderer_policy = \"{}\"\neco_qos_background = true\neco_qos_aggressive = {}\nauto_minimize_occluded = {}\nauto_standby_purge = {}\nc_drive_guard_gb = 6.0\nvram_threshold_pct = 85\n",
         mode.as_str(),
         renderer_policy,
         eco_aggressive,
-        auto_min
+        auto_min,
+        auto_standby_purge
     );
     if let Some(ab) = active_border {
         content.push_str(&format!("active_border = {ab}\n"));
@@ -185,9 +212,8 @@ fn format_manifest_with_auto_min(
     if let Some(tb) = top_bar {
         content.push_str(&format!("top_bar = {tb}\n"));
     }
-    if let Some(rlx) = reap_legacy_xaml {
-        content.push_str(&format!("reap_legacy_xaml = {rlx}\n"));
-    }
+    let rlx = reap_legacy_xaml.unwrap_or(false);
+    content.push_str(&format!("reap_legacy_xaml = {rlx}\n"));
     if let Some(at) = intercept_alt_tab {
         content.push_str(&format!("intercept_alt_tab = {at}\n"));
     }
@@ -310,7 +336,7 @@ pub fn switch_mode(mode: OsMode) -> i32 {
             if fail > 0 {
                 exit_code = 1;
             }
-            println!("  [OK] Adaptive VRAM/NVDEC renderer restored (auto <75% GPU / >=75% CPU WARP)");
+            println!("  [OK] Shell renderer restored from snapshot (GPU hardware accel by default; opt-in WARP for WebView2/shell helpers in Lean)");
             println!("  [OK] HKCU OS fixes verified ({ok} applied, {fail} failed)");
         }
         OsMode::Compute => {
@@ -432,8 +458,18 @@ mod tests {
         assert!(next.contains("stage_a_floating_wings = true"));
         assert!(next.contains("endpoint = \"http://127.0.0.1:8780\""));
 
-        // Default Compute manifest without explicit opt-in must keep auto_minimize_occluded = false
+        // Default Compute manifest without explicit opt-in must keep safety flags false and threshold 85
         let fresh = format_manifest_preserving(OsMode::Compute, None, None, None, None, None, "");
         assert_eq!(read_existing_bool_key(&fresh, "auto_minimize_occluded"), Some(false));
+        assert_eq!(read_existing_bool_key(&fresh, "auto_standby_purge"), Some(false));
+        assert_eq!(read_existing_bool_key(&fresh, "reap_legacy_xaml"), Some(false));
+        assert_eq!(parse_vram_threshold_pct(&fresh), Some(85));
+
+        for m in [OsMode::Workstation, OsMode::Gaming, OsMode::Compute] {
+            let generated = format_manifest_preserving(m, None, None, None, None, None, "");
+            assert_eq!(parse_vram_threshold_pct(&generated), Some(85));
+            assert_eq!(read_existing_bool_key(&generated, "reap_legacy_xaml"), Some(false));
+            assert_eq!(read_existing_bool_key(&generated, "auto_standby_purge"), Some(false));
+        }
     }
 }

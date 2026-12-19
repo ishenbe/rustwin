@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, c_void};
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::{
     COMPUTE_WARP_EXTRA_APPS, LEAN_WARP_SHELL_APPS, VramProfile, data_dir, exe_basename_lower,
@@ -692,37 +692,101 @@ fn unescape_tsv(s: &str) -> String {
     out
 }
 
-/// Fail-closed pre-apply snapshot: saves exact prior HKCU values (including `REG_EXPAND_SZ`)
-/// strictly once before the first mutation. Returns `Err` if snapshot cannot be durably written.
-pub fn ensure_vram_snapshot_saved() -> Result<(), String> {
-    let path = snapshot_path();
-    if path.exists() {
-        return Ok(());
+const WEBVIEW2_WARP_ARG_SENTINEL: &str = "--use-angle=warp";
+const RUSTYFILES_CPU_SENTINEL: &str = "cpu";
+
+fn is_exact_reg_str(val: &RegVal, expected: &str) -> bool {
+    matches!(val, RegVal::Sz(s) | RegVal::ExpandSz(s) if s == expected)
+}
+
+fn is_leaked_managed_env_sentinel(subkey: &str, name: &str, val: &RegVal) -> bool {
+    if !subkey.eq_ignore_ascii_case("Environment") {
+        return false;
     }
-    let mut lines = Vec::new();
+    (name.eq_ignore_ascii_case("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+        && is_exact_reg_str(val, WEBVIEW2_WARP_ARG_SENTINEL))
+        || (name.eq_ignore_ascii_case("RUSTYFILES_RENDERER")
+            && is_exact_reg_str(val, RUSTYFILES_CPU_SENTINEL))
+}
+
+fn encode_snapshot_line(subkey: &str, name: &str, val: Option<&RegVal>) -> String {
+    let key = format!("{subkey}|{name}");
+    let encoded = match val {
+        Some(RegVal::Dword(v)) => format!("DWORD\t{v}"),
+        Some(RegVal::Sz(s)) => format!("SZ\t{}", escape_tsv(s)),
+        Some(RegVal::ExpandSz(s)) => format!("EXPAND_SZ\t{}", escape_tsv(s)),
+        None => "ABSENT\t".to_string(),
+    };
+    format!("{key}\t{encoded}")
+}
+
+fn ensure_vram_snapshot_saved_at<F>(path: &Path, query_fn: F) -> Result<usize, String>
+where
+    F: Fn(&str, &str) -> Option<RegVal>,
+{
+    let existed = path.exists();
+    let mut lines: Vec<String> = Vec::new();
+    let mut existing_keys: HashSet<String> = HashSet::new();
+
+    if existed {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("read existing VRAM snapshot {}: {e}", path.display()))?;
+        for line in text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some((k, _)) = line.split_once('\t') {
+                existing_keys.insert(k.to_string());
+            }
+            lines.push(line.to_string());
+        }
+    }
+
+    let mut added = 0usize;
     for entry in all_snapshotted_entries() {
         let key = format!("{}|{}", entry.subkey, entry.name);
-        let encoded = match hkcu_query(entry.subkey, entry.name) {
-            Some(RegVal::Dword(v)) => format!("DWORD\t{v}"),
-            Some(RegVal::Sz(s)) => format!("SZ\t{}", escape_tsv(&s)),
-            Some(RegVal::ExpandSz(s)) => format!("EXPAND_SZ\t{}", escape_tsv(&s)),
-            None => "ABSENT\t".to_string(),
+        if existing_keys.contains(&key) {
+            continue;
+        }
+        let queried = query_fn(entry.subkey, entry.name);
+        // When appending newly-added keys to an existing pre-upgrade snapshot, avoid locking in
+        // RustWin's own previously-leaked sentinel values as the user's "original" state.
+        let effective = match queried {
+            Some(ref v) if existed && is_leaked_managed_env_sentinel(entry.subkey, entry.name, v) => {
+                None
+            }
+            other => other,
         };
-        lines.push(format!("{key}\t{encoded}"));
+        lines.push(encode_snapshot_line(entry.subkey, entry.name, effective.as_ref()));
+        added += 1;
     }
+
+    if existed && added == 0 {
+        return Ok(0);
+    }
+
     if let Some(p) = path.parent() {
         fs::create_dir_all(p).map_err(|e| format!("create snapshot dir {}: {e}", p.display()))?;
     }
     let tmp = path.with_extension(format!("tsv.{}.tmp", std::process::id()));
     fs::write(&tmp, lines.join("\n"))
         .map_err(|e| format!("write VRAM snapshot tmp {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &path)
-        .map_err(|e| format!("commit VRAM snapshot {}: {e}", path.display()))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("commit VRAM snapshot {}: {e}", path.display()));
+    }
+    Ok(added)
+}
+
+/// Fail-closed pre-apply snapshot: saves exact prior HKCU values (including `REG_EXPAND_SZ`)
+/// before mutation. If the snapshot file already exists, preserves all previously recorded
+/// entries verbatim and appends any newly introduced keys from `all_snapshotted_entries()`.
+pub fn ensure_vram_snapshot_saved() -> Result<(), String> {
+    let _ = ensure_vram_snapshot_saved_at(&snapshot_path(), hkcu_query)?;
     Ok(())
 }
 
-fn load_vram_snapshot() -> Option<HashMap<String, Option<RegVal>>> {
-    let text = fs::read_to_string(snapshot_path()).ok()?;
+fn parse_vram_snapshot_str(text: &str) -> HashMap<String, Option<RegVal>> {
     let mut map = HashMap::new();
     for line in text.lines() {
         let mut parts = line.splitn(3, '\t');
@@ -750,7 +814,65 @@ fn load_vram_snapshot() -> Option<HashMap<String, Option<RegVal>>> {
             _ => {}
         }
     }
-    Some(map)
+    map
+}
+
+fn load_vram_snapshot() -> Option<HashMap<String, Option<RegVal>>> {
+    let text = fs::read_to_string(snapshot_path()).ok()?;
+    Some(parse_vram_snapshot_str(&text))
+}
+
+fn restore_env_or_remove_sentinel_with<Q, S, D>(
+    snap: &HashMap<String, Option<RegVal>>,
+    name: &str,
+    sentinel: &str,
+    query_fn: Q,
+    set_fn: S,
+    delete_fn: D,
+) -> Result<bool, String>
+where
+    Q: Fn(&str, &str) -> Option<RegVal>,
+    S: Fn(&str, &str, &RegVal) -> Result<(), String>,
+    D: Fn(&str, &str) -> Result<(), String>,
+{
+    let key = format!("Environment|{name}");
+    match snap.get(&key) {
+        Some(Some(orig)) => {
+            set_fn("Environment", name, orig)?;
+            Ok(true)
+        }
+        Some(None) => {
+            let existed = query_fn("Environment", name).is_some();
+            delete_fn("Environment", name)?;
+            Ok(existed)
+        }
+        None => {
+            if query_fn("Environment", name)
+                .as_ref()
+                .is_some_and(|v| is_exact_reg_str(v, sentinel))
+            {
+                delete_fn("Environment", name)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
+fn restore_env_or_remove_sentinel(
+    snap: &HashMap<String, Option<RegVal>>,
+    name: &str,
+    sentinel: &str,
+) -> Result<bool, String> {
+    restore_env_or_remove_sentinel_with(
+        snap,
+        name,
+        sentinel,
+        hkcu_query,
+        hkcu_set,
+        hkcu_delete_value,
+    )
 }
 
 fn restore_single_from_snapshot(
@@ -848,20 +970,26 @@ pub fn apply_vram_profile(profile: VramProfile) -> Result<PolicyApplyReport, Str
         }
     }
 
-    // 4. HKCU Environment software-offload hints
+    // 4. HKCU Environment software-offload hints:
+    // - Lean keeps WebView2/IDE apps GPU-accelerated (restores or removes exact `--use-angle=warp`).
+    // - Neither Lean nor Compute forces `RUSTYFILES_RENDERER=cpu` (preserves user's GPU shell).
     let mut env_vars_updated = 0usize;
-    hkcu_set(
-        "Environment",
-        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-        &RegVal::Sz("--use-angle=warp".into()),
-    )?;
-    env_vars_updated += 1;
     if profile == VramProfile::Compute {
-        hkcu_set("Environment", "RUSTYFILES_RENDERER", &RegVal::Sz("cpu".into()))?;
+        hkcu_set(
+            "Environment",
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            &RegVal::Sz(WEBVIEW2_WARP_ARG_SENTINEL.into()),
+        )?;
         env_vars_updated += 1;
-    } else {
-        // Compute -> Lean restores exact pre-apply RUSTYFILES_RENDERER from snapshot
-        let _ = restore_single_from_snapshot(&snap, "Environment", "RUSTYFILES_RENDERER")?;
+    } else if restore_env_or_remove_sentinel(
+        &snap,
+        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+        WEBVIEW2_WARP_ARG_SENTINEL,
+    )? {
+        env_vars_updated += 1;
+    }
+    if restore_env_or_remove_sentinel(&snap, "RUSTYFILES_RENDERER", RUSTYFILES_CPU_SENTINEL)? {
+        env_vars_updated += 1;
     }
     broadcast_setting_change("Environment");
 
@@ -888,16 +1016,42 @@ pub fn apply_vram_profile(profile: VramProfile) -> Result<PolicyApplyReport, Str
 /// - Always removes `RustWinManaged=1` `Direct3D\ApplicationN` entries (preserving user entries).
 /// - If `rustwin-vram-snapshot.tsv` exists, restores every snapshotted key losslessly (`Some(val)` -> set,
 ///   `Some(None)` -> delete) and removes the consumed snapshot so future applies capture fresh state.
-/// - If no snapshot exists (never applied on this machine), NEVER deletes unsnapshotted user HKCU keys.
+/// - Even if the snapshot is missing or lacked a key, safely removes exact RustWin-managed env sentinels
+///   (`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS == "--use-angle=warp"` and `RUSTYFILES_RENDERER == "cpu"`)
+///   without ever touching custom user-defined values.
 pub fn rollback_vram_policy() -> Result<PolicyApplyReport, String> {
     let _ = sync_managed_warp_apps(&[])?;
-    let mut restored = 0usize;
-    if let Some(snap) = load_vram_snapshot() {
+    let mut dwm_restored = 0usize;
+    let mut browser_restored = 0usize;
+    let mut env_restored = 0usize;
+    let snap = load_vram_snapshot();
+    if let Some(ref s) = snap {
         for entry in all_snapshotted_entries() {
-            if restore_single_from_snapshot(&snap, entry.subkey, entry.name)? {
-                restored += 1;
+            if entry.subkey == "Environment" {
+                continue;
+            }
+            if restore_single_from_snapshot(s, entry.subkey, entry.name)? {
+                if BROWSER_POLICY_KEYS.contains(&entry.subkey) {
+                    browser_restored += 1;
+                } else {
+                    dwm_restored += 1;
+                }
             }
         }
+    }
+    let empty_snap = HashMap::new();
+    let env_snap = snap.as_ref().unwrap_or(&empty_snap);
+    if restore_env_or_remove_sentinel(
+        env_snap,
+        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+        WEBVIEW2_WARP_ARG_SENTINEL,
+    )? {
+        env_restored += 1;
+    }
+    if restore_env_or_remove_sentinel(env_snap, "RUSTYFILES_RENDERER", RUSTYFILES_CPU_SENTINEL)? {
+        env_restored += 1;
+    }
+    if snap.is_some() {
         let _ = fs::remove_file(snapshot_path());
     }
     let _ = fs::remove_file(data_dir().join("rustwin-vram-profile.txt"));
@@ -907,9 +1061,9 @@ pub fn rollback_vram_policy() -> Result<PolicyApplyReport, String> {
     Ok(PolicyApplyReport {
         profile: VramProfile::Stock,
         warp_apps_configured: 0,
-        dwm_keys_set: restored,
-        browser_policies_set: 0,
-        env_vars_updated: 0,
+        dwm_keys_set: dwm_restored,
+        browser_policies_set: browser_restored,
+        env_vars_updated: env_restored,
     })
 }
 
@@ -1070,5 +1224,160 @@ mod tests {
         assert_eq!(parse_application_index_ci("application12"), Some(12));
         assert_eq!(parse_application_index_ci("APPLICATION3"), Some(3));
         assert_eq!(parse_application_index_ci("OtherKey"), None);
+    }
+
+    #[test]
+    fn snapshot_appends_missing_keys_without_overwriting_existing_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustwin_snap_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let snap_file = dir.join("rustwin-vram-snapshot.tsv");
+        // Seed a partial legacy snapshot missing WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS and RUSTYFILES_RENDERER
+        fs::write(
+            &snap_file,
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize|EnableTransparency\tDWORD\t1\n",
+        )
+        .expect("write partial snapshot");
+
+        let added = ensure_vram_snapshot_saved_at(&snap_file, |subkey, name| {
+            if subkey == r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+                && name == "EnableTransparency"
+            {
+                // Even if live registry now says 0, existing snapshot entry (1) MUST be preserved!
+                return Some(RegVal::Dword(0));
+            }
+            if subkey == "Environment" && name == "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS" {
+                // Previously leaked sentinel during upgrade must be recorded as ABSENT
+                return Some(RegVal::Sz("--use-angle=warp".into()));
+            }
+            if subkey == "Environment" && name == "RUSTYFILES_RENDERER" {
+                return Some(RegVal::Sz("dx12".into()));
+            }
+            None
+        })
+        .expect("append missing keys");
+        assert!(added > 0);
+
+        let text = fs::read_to_string(&snap_file).expect("read updated snapshot");
+        let parsed = parse_vram_snapshot_str(&text);
+        assert_eq!(
+            parsed.get(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize|EnableTransparency"),
+            Some(&Some(RegVal::Dword(1))),
+            "existing snapshot value must never be overwritten"
+        );
+        assert_eq!(
+            parsed.get("Environment|WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"),
+            Some(&None),
+            "missing key must be appended (and leaked sentinel treated as ABSENT)"
+        );
+        assert_eq!(
+            parsed.get("Environment|RUSTYFILES_RENDERER"),
+            Some(&Some(RegVal::Sz("dx12".into()))),
+            "user custom env value must be snapshotted faithfully"
+        );
+
+        // Second call must be a no-op (0 missing keys)
+        let added2 = ensure_vram_snapshot_saved_at(&snap_file, |_, _| None).expect("second call");
+        assert_eq!(added2, 0);
+
+        let _ = fs::remove_file(&snap_file);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn env_fallback_cleanup_removes_only_exact_sentinels_and_preserves_user_values() {
+        use std::cell::RefCell;
+
+        let reg: RefCell<HashMap<String, RegVal>> = RefCell::new(HashMap::new());
+        reg.borrow_mut().insert(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS".into(),
+            RegVal::Sz("--use-angle=warp".into()),
+        );
+        reg.borrow_mut().insert(
+            "RUSTYFILES_RENDERER".into(),
+            RegVal::Sz("cpu".into()),
+        );
+
+        let empty_snap = HashMap::new();
+        let q = |_: &str, n: &str| reg.borrow().get(n).cloned();
+        let s = |_: &str, n: &str, v: &RegVal| {
+            reg.borrow_mut().insert(n.to_string(), v.clone());
+            Ok(())
+        };
+        let d = |_: &str, n: &str| {
+            reg.borrow_mut().remove(n);
+            Ok(())
+        };
+
+        assert!(
+            restore_env_or_remove_sentinel_with(
+                &empty_snap,
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                WEBVIEW2_WARP_ARG_SENTINEL,
+                q,
+                s,
+                d,
+            )
+            .expect("cleanup webview2")
+        );
+        assert!(
+            restore_env_or_remove_sentinel_with(
+                &empty_snap,
+                "RUSTYFILES_RENDERER",
+                RUSTYFILES_CPU_SENTINEL,
+                q,
+                s,
+                d,
+            )
+            .expect("cleanup rustyfiles")
+        );
+        assert!(reg.borrow().is_empty(), "both exact sentinels must be removed");
+
+        // Custom user values must NEVER be deleted when unsnapshotted
+        reg.borrow_mut().insert(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS".into(),
+            RegVal::Sz("--remote-debugging-port=9222".into()),
+        );
+        reg.borrow_mut().insert(
+            "RUSTYFILES_RENDERER".into(),
+            RegVal::Sz("vulkan".into()),
+        );
+        assert!(
+            !restore_env_or_remove_sentinel_with(
+                &empty_snap,
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                WEBVIEW2_WARP_ARG_SENTINEL,
+                q,
+                s,
+                d,
+            )
+            .expect("preserve custom webview2")
+        );
+        assert!(
+            !restore_env_or_remove_sentinel_with(
+                &empty_snap,
+                "RUSTYFILES_RENDERER",
+                RUSTYFILES_CPU_SENTINEL,
+                q,
+                s,
+                d,
+            )
+            .expect("preserve custom rustyfiles")
+        );
+        assert_eq!(reg.borrow().len(), 2);
+    }
+
+    #[test]
+    fn rustyfiles_is_never_in_warp_lists_and_sync_rejects_it() {
+        assert!(
+            !LEAN_WARP_SHELL_APPS
+                .iter()
+                .chain(COMPUTE_WARP_EXTRA_APPS.iter())
+                .any(|app| app.eq_ignore_ascii_case("rustyfiles.exe"))
+        );
+        assert!(sync_managed_warp_apps(&["rustyfiles.exe"]).is_err());
+        assert!(add_managed_warp_app("rustyfiles.exe").is_err());
     }
 }

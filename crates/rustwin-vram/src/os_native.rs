@@ -583,8 +583,13 @@ pub fn wifi_connect_profile(profile_or_ssid: &str) -> Result<String, String> {
             if c_rc == 0 {
                 Ok(format!("Подключение к Wi-Fi «{target}» инициировано"))
             } else {
+                let hint = if crate::paths::sibling_exe("rustwin-hub.exe").is_file() {
+                    "откройте RustWin Hub (`rustwin-hub.exe --tab settings`)"
+                } else {
+                    "откройте ms-settings:network-wifi"
+                };
                 Err(format!(
-                    "WlanConnect error {c_rc} (профиль «{target}» не сохранён в Windows; откройте ms-settings:network-wifi для ввода пароля)"
+                    "WlanConnect error {c_rc} (профиль «{target}» не сохранён в Windows; {hint} для ввода пароля)"
                 ))
             }
         };

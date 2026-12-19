@@ -14,6 +14,7 @@ const ENUM_CURRENT_SETTINGS: u32 = u32::MAX; // -1
 const DM_PELSWIDTH: u32 = 0x0008_0000;
 const DM_PELSHEIGHT: u32 = 0x0010_0000;
 const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+const CDS_UPDATEREGISTRY: u32 = 0x0000_0001;
 const CDS_TEST: u32 = 0x0000_0002;
 const DISP_CHANGE_SUCCESSFUL: i32 = 0;
 
@@ -258,6 +259,75 @@ pub fn apply_exact_mode(width: u32, height: u32, hz: u32) -> Result<DisplayMode,
     apply_raw_mode(width, height, hz, 0)
 }
 
+/// Lists deduplicated, sorted refresh rates (Hz) supported at the primary monitor's current
+/// resolution, each validated via `ChangeDisplaySettingsExW(..., CDS_TEST)`.
+pub fn list_refresh_rates_for_current_res() -> Vec<u32> {
+    let Some(cur) = current_display_mode() else {
+        return Vec::new();
+    };
+    let mut set = std::collections::BTreeSet::new();
+    for idx in 0u32..1024 {
+        let mut dm = DevModeW::default();
+        // SAFETY: `dm.dm_size` equals `size_of::<DevModeW>() == 220`.
+        let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), idx, &mut dm) };
+        if ok == 0 {
+            break;
+        }
+        if dm.dm_bits_per_pel == 32
+            && dm.dm_pels_width == cur.width
+            && dm.dm_pels_height == cur.height
+            && (50..=540).contains(&dm.dm_display_frequency)
+        {
+            set.insert(dm.dm_display_frequency);
+        }
+    }
+    if (50..=540).contains(&cur.hz) {
+        set.insert(cur.hz);
+    }
+    set.into_iter()
+        .filter(|&hz| hz == cur.hz || apply_raw_mode(cur.width, cur.height, hz, CDS_TEST).is_ok())
+        .collect()
+}
+
+/// Switches primary monitor refresh rate at the current resolution in TEMPORARY mode (`dwflags = 0`,
+/// NOT written to registry) after `CDS_TEST` validation.
+///
+/// Captures and returns the FRESH in-memory previous `DisplayMode` (never relies on any stale
+/// cross-reboot snapshot file). Caller MUST spawn the detached 15s revert watchdog BEFORE calling
+/// this function, and call `commit_current_mode_persistent()` only if the user clicks "Keep".
+pub fn apply_hz_temporary(hz: u32) -> Result<DisplayMode, String> {
+    if !(50..=540).contains(&hz) {
+        return Err(format!("refresh rate {hz} Hz out of safe bounds (50..=540)"));
+    }
+    let prev = current_display_mode().ok_or_else(|| "cannot read current display mode".to_string())?;
+    let _ = apply_raw_mode(prev.width, prev.height, hz, CDS_TEST)?;
+    let _ = apply_raw_mode(prev.width, prev.height, hz, 0)?;
+    Ok(prev)
+}
+
+/// Reverts the primary monitor to an exact in-memory `(width, height, hz)` mode (`dwflags = 0`).
+pub fn revert_display_mode_exact(prev: DisplayMode) -> Result<DisplayMode, String> {
+    if !(640..=7680).contains(&prev.width)
+        || !(480..=4320).contains(&prev.height)
+        || !(24..=540).contains(&prev.hz)
+    {
+        return Err(format!(
+            "revert display mode {}x{}@{} out of safe bounds",
+            prev.width, prev.height, prev.hz
+        ));
+    }
+    apply_raw_mode(prev.width, prev.height, prev.hz, 0)
+}
+
+/// Persists the currently active primary display mode to the registry (`CDS_UPDATEREGISTRY`)
+/// once the user explicitly confirms "Keep" within the 15-second safety window.
+pub fn commit_current_mode_persistent() -> Result<(), String> {
+    let cur = current_display_mode().ok_or_else(|| "cannot read current display mode".to_string())?;
+    let _ = apply_raw_mode(cur.width, cur.height, cur.hz, CDS_TEST)?;
+    let _ = apply_raw_mode(cur.width, cur.height, cur.hz, CDS_UPDATEREGISTRY)?;
+    Ok(())
+}
+
 /// Restores exact saved native resolution & refresh rate from `rustwin-display-snapshot.toml`.
 pub fn restore_display_mode() -> Result<DisplayMode, String> {
     let Some(saved) = saved_display_snapshot() else {
@@ -282,5 +352,16 @@ mod tests {
     fn reads_live_primary_display_mode() {
         let mode = current_display_mode().expect("should read primary display resolution");
         assert!(mode.width >= 640 && mode.height >= 480);
+    }
+
+    #[test]
+    fn refresh_rate_enumeration_is_sorted_unique_and_bounds_checked() {
+        let rates = list_refresh_rates_for_current_res();
+        for w in rates.windows(2) {
+            assert!(w[0] < w[1], "refresh rates must be strictly sorted and deduplicated");
+        }
+        assert!(apply_hz_temporary(10).is_err());
+        assert!(apply_hz_temporary(999).is_err());
+        assert!(revert_display_mode_exact(DisplayMode { width: 100, height: 100, hz: 60 }).is_err());
     }
 }

@@ -78,6 +78,31 @@ pub const fn tr(lang: Lang, ru: &'static str, en: &'static str) -> &'static str 
     }
 }
 
+/// Formats byte counts cleanly in bilingual RU/EN units (`GB`/`ГБ`, `MB`/`МБ`, `KB`/`КБ`).
+pub fn format_size_bilingual(bytes: u64, lang: Lang) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} {}", b / GIB, tr(lang, "ГБ", "GB"))
+    } else if b >= MIB {
+        format!("{:.1} {}", b / MIB, tr(lang, "МБ", "MB"))
+    } else if b >= KIB {
+        format!("{:.0} {}", b / KIB, tr(lang, "КБ", "KB"))
+    } else {
+        format!("{bytes} {}", tr(lang, "Б", "B"))
+    }
+}
+
+/// Formats KiB counts cleanly in bilingual RU/EN units (`ГБ`/`GB`, `МБ`/`MB`, `КБ`/`KB`), or `—` when zero.
+pub fn format_kb_bilingual(kb: u64, lang: Lang) -> String {
+    if kb == 0 {
+        return "—".into();
+    }
+    format_size_bilingual(kb.saturating_mul(1024), lang)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcPriority {
     Eco,

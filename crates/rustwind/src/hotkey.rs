@@ -7,8 +7,12 @@
 //! - `classic`: opt-in legacy `Ctrl+Alt+...` bindings (including tiling & virtual desktop chords).
 //! - `off`: unregisters all global hotkeys cleanly (0 binds).
 
+use std::ffi::{OsStr, c_void};
 use std::mem::zeroed;
+use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::ptr::null;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -28,6 +32,7 @@ const VK_LEFT: u32 = 0x25;
 const VK_UP: u32 = 0x26;
 const VK_RIGHT: u32 = 0x27;
 const VK_DOWN: u32 = 0x28;
+const VK_SNAPSHOT: u32 = 0x2C;
 const VK_1: u32 = 0x31;
 const VK_2: u32 = 0x32;
 const VK_3: u32 = 0x33;
@@ -38,6 +43,9 @@ const VK_A: u32 = 0x41;
 #[cfg(feature = "ai-ecosystem")]
 const VK_H: u32 = 0x48;
 const VK_I: u32 = 0x49;
+const VK_J: u32 = 0x4A;
+#[cfg(test)]
+const VK_K: u32 = 0x4B;
 const VK_M: u32 = 0x4D;
 const VK_N: u32 = 0x4E;
 const VK_O: u32 = 0x4F;
@@ -57,6 +65,7 @@ const VK_F3: u32 = 0x72;
 const VK_F4: u32 = 0x73;
 const VK_F5: u32 = 0x74;
 const VK_F6: u32 = 0x75;
+const VK_OEM_3: u32 = 0xC0;
 
 const HOTKEY_TASKMGR_END: i32 = 1;
 const HOTKEY_TASKMGR_T: i32 = 2;
@@ -94,6 +103,17 @@ const HOTKEY_OCR_SNIP: i32 = 33;
 const HOTKEY_VOICE_PTT: i32 = 34;
 #[cfg(feature = "ai-ecosystem")]
 const HOTKEY_ASK_MEI: i32 = 35;
+const HOTKEY_PIN_TOPMOST: i32 = 36;
+const HOTKEY_SAME_APP_CYCLE: i32 = 37;
+const HOTKEY_PLAIN_PASTE: i32 = 38;
+const HOTKEY_SCRATCHPAD: i32 = 39;
+const HOTKEY_SNIP_PRIMARY: i32 = 40;
+const HOTKEY_SNIP_FALLBACK: i32 = 41;
+const HOTKEY_SNIP_PRTSC: i32 = 42;
+
+const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
+
+const HWND_MESSAGE: isize = -3;
 
 const WM_HOTKEY: u32 = 0x0312;
 const WM_QUIT: u32 = 0x0012;
@@ -149,17 +169,18 @@ pub fn build_bindings(effective: HotkeyProfile) -> Vec<(i32, &'static str, u32, 
     let ctrl_shift = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
     let ctrl_shift_alt = MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT;
     let win_alt = MOD_WIN | MOD_ALT | MOD_NOREPEAT;
+    let win_ctrl = MOD_WIN | MOD_CONTROL | MOD_NOREPEAT;
+    let win_ctrl_alt = MOD_WIN | MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
     let win_shift_alt = MOD_WIN | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT;
 
     match effective {
         HotkeyProfile::Off => Vec::new(),
         HotkeyProfile::Safe | HotkeyProfile::Auto => {
-            #[allow(unused_variables)]
-            let _ = win_shift_alt;
             vec![
-                // Doctrine v6.0 Law 1: SAFE profile binds ONLY live-verified Win+Alt shortcuts + Ctrl+Alt+End.
+                // Doctrine v6.0 Law 1: SAFE profile binds ONLY live-verified Win+Alt / PowerToys chords + Ctrl+Alt+End
+                // plus the dedicated global Snip Editor chord `Ctrl+Shift+S` (+ `Win+Shift+Alt+S` fallback).
                 // ZERO AltGr theft, ZERO Ctrl+Shift+Space, ZERO Ctrl+Alt+Arrows/F1..F6, ZERO Xbox Game Bar
-                // (Win+Alt+T/W/M/R/G/B) or Win11 Calendar (Win+Alt+D) collisions!
+                // (Win+Alt+T/W/M/R/G/B), Win11 Calendar (Win+Alt+D), or Win11 Mic Mute (Win+Alt+K) collisions!
                 (HOTKEY_TASKMGR_END, "Ctrl+Alt+End (TaskMgr)", ctrl_alt, VK_END),
                 (HOTKEY_TASKMGR_T, "Win+Alt+X (TaskMgr)", win_alt, VK_X),
                 (HOTKEY_PALETTE, "Win+Alt+Space (Palette)", win_alt, VK_SPACE),
@@ -171,6 +192,12 @@ pub fn build_bindings(effective: HotkeyProfile) -> Vec<(i32, &'static str, u32, 
                 (HOTKEY_MIC_MUTE, "Win+Alt+U (Mic Mute)", win_alt, VK_U),
                 (HOTKEY_DND_TOGGLE, "Win+Alt+N (DND)", win_alt, VK_N),
                 (HOTKEY_OCR_SNIP, "Win+Alt+O (Screen OCR)", win_alt, VK_O),
+                (HOTKEY_PIN_TOPMOST, "Win+Ctrl+T (Pin Topmost)", win_ctrl, VK_T),
+                (HOTKEY_SAME_APP_CYCLE, "Win+Alt+` (Same-App Cycle)", win_alt, VK_OEM_3),
+                (HOTKEY_PLAIN_PASTE, "Win+Ctrl+Alt+V (Plain Paste)", win_ctrl_alt, VK_V),
+                (HOTKEY_SCRATCHPAD, "Win+Alt+J (Scratchpad)", win_alt, VK_J),
+                (HOTKEY_SNIP_PRIMARY, "Ctrl+Shift+S (Snip Editor)", ctrl_shift, VK_S),
+                (HOTKEY_SNIP_FALLBACK, "Win+Shift+Alt+S (Snip Editor)", win_shift_alt, VK_S),
                 #[cfg(feature = "ai-ecosystem")]
                 (HOTKEY_VOICE_PTT, "Win+Alt+H (Voice PTT)", win_alt, VK_H),
                 #[cfg(feature = "ai-ecosystem")]
@@ -210,6 +237,12 @@ pub fn build_bindings(effective: HotkeyProfile) -> Vec<(i32, &'static str, u32, 
             (HOTKEY_DESK_MOVE_6, "Ctrl+Shift+Alt+6 (Move D6)", ctrl_shift_alt, VK_6),
             (HOTKEY_DESK_PIN, "Ctrl+Alt+P (Pin Window)", ctrl_alt, VK_P),
             (HOTKEY_OCR_SNIP, "Ctrl+Alt+O (Screen OCR)", ctrl_alt, VK_O),
+            (HOTKEY_PIN_TOPMOST, "Win+Ctrl+T (Pin Topmost)", win_ctrl, VK_T),
+            (HOTKEY_SAME_APP_CYCLE, "Win+Alt+` (Same-App Cycle)", win_alt, VK_OEM_3),
+            (HOTKEY_PLAIN_PASTE, "Win+Ctrl+Alt+V (Plain Paste)", win_ctrl_alt, VK_V),
+            (HOTKEY_SCRATCHPAD, "Win+Alt+J (Scratchpad)", win_alt, VK_J),
+            (HOTKEY_SNIP_PRIMARY, "Ctrl+Shift+S (Snip Editor)", ctrl_shift, VK_S),
+            (HOTKEY_SNIP_FALLBACK, "Win+Shift+Alt+S (Snip Editor)", win_shift_alt, VK_S),
             #[cfg(feature = "ai-ecosystem")]
             (HOTKEY_VOICE_PTT, "Ctrl+Alt+R (Voice PTT)", ctrl_alt, VK_R),
             #[cfg(feature = "ai-ecosystem")]
@@ -238,12 +271,28 @@ pub(crate) struct Msg {
 unsafe extern "system" {
     fn GetCurrentThreadId() -> u32;
     fn GetLastError() -> u32;
+    fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
 }
 
 #[link(name = "user32")]
 unsafe extern "system" {
     fn RegisterHotKey(hWnd: isize, id: i32, fsModifiers: u32, vk: u32) -> i32;
     fn UnregisterHotKey(hWnd: isize, id: i32) -> i32;
+    fn CreateWindowExW(
+        dwExStyle: u32,
+        lpClassName: *const u16,
+        lpWindowName: *const u16,
+        dwStyle: u32,
+        x: i32,
+        y: i32,
+        nWidth: i32,
+        nHeight: i32,
+        hWndParent: isize,
+        hMenu: isize,
+        hInstance: isize,
+        lpParam: *const c_void,
+    ) -> isize;
+    fn DestroyWindow(hWnd: isize) -> i32;
     fn PeekMessageW(
         lpMsg: *mut Msg,
         hWnd: isize,
@@ -255,6 +304,31 @@ unsafe extern "system" {
     fn PostThreadMessageW(idThread: u32, msg: u32, wParam: usize, lParam: isize) -> i32;
 }
 
+fn create_clip_owner_window() -> isize {
+    let cls: Vec<u16> = OsStr::new("STATIC").encode_wide().chain(Some(0)).collect();
+    let title: Vec<u16> = OsStr::new("RustWinClipOwner")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            title.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            0,
+            hinst,
+            null(),
+        )
+    }
+}
+
 fn resolve_sibling_exe(name: &str) -> PathBuf {
     rustwin_vram::paths::sibling_exe(name)
 }
@@ -264,7 +338,15 @@ fn spawn_helper(exe_name: &str, args: &[&str], hidden: bool) {
     let _ = rustwin_vram::nt_basis::spawn_medium_integrity(&exe, args, hidden);
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+struct HotkeyEntry {
+    id: i32,
+    label: &'static str,
+    ok: bool,
+    err: u32,
+}
+
+#[derive(Clone)]
 struct HotkeySnapshot {
     generation: u64,
     configured: HotkeyProfile,
@@ -272,6 +354,8 @@ struct HotkeySnapshot {
     altgr_detected: bool,
     registered_count: usize,
     failed_count: usize,
+    conflicts: Vec<String>,
+    entries: Vec<HotkeyEntry>,
 }
 
 impl Default for HotkeySnapshot {
@@ -283,6 +367,8 @@ impl Default for HotkeySnapshot {
             altgr_detected: false,
             registered_count: 0,
             failed_count: 0,
+            conflicts: Vec::new(),
+            entries: Vec::new(),
         }
     }
 }
@@ -307,18 +393,72 @@ pub struct HotkeyGuard {
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
-fn write_hotkey_status_file(profile: HotkeyProfile, altgr: bool, lines: &[String]) {
-    let path = rustwin_vram::paths::data_dir().join("hotkey-status.tsv");
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+fn collision_fallbacks(id: i32) -> &'static [(&'static str, u32, u32)] {
+    match id {
+        HOTKEY_PIN_TOPMOST => &[
+            ("Win+Alt+T (Pin Topmost)", MOD_WIN | MOD_ALT | MOD_NOREPEAT, VK_T),
+            (
+                "Win+Shift+Alt+T (Pin Topmost)",
+                MOD_WIN | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT,
+                VK_T,
+            ),
+        ],
+        _ => &[],
     }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+}
+
+/// Registers `(id, label, mods, vk)` and automatically falls back on Win32 `1409`
+/// (`ERROR_HOTKEY_ALREADY_REGISTERED`) to collision-free alternates (e.g. `Win+Ctrl+T` -> `Win+Alt+T`).
+fn register_hotkey_with_fallback<F>(
+    id: i32,
+    label: &'static str,
+    mods: u32,
+    vk: u32,
+    mut try_reg: F,
+) -> (&'static str, bool, u32)
+where
+    F: FnMut(i32, u32, u32) -> Result<(), u32>,
+{
+    match try_reg(id, mods, vk) {
+        Ok(()) => (label, true, 0),
+        Err(err) => {
+            if err == ERROR_HOTKEY_ALREADY_REGISTERED {
+                for &(fb_label, fb_mods, fb_vk) in collision_fallbacks(id) {
+                    if try_reg(id, fb_mods, fb_vk).is_ok() {
+                        return (fb_label, true, 0);
+                    }
+                }
+            }
+            (label, false, err)
+        }
+    }
+}
+
+fn write_hotkey_status_file(
+    profile: HotkeyProfile,
+    altgr: bool,
+    lines: &[String],
+    optional_notes: &[String],
+) {
+    let dir = rustwin_vram::paths::daemon_state_dir();
+    let path = dir.join("hotkey-status.tsv");
+    let tmp = dir.join(format!("hotkey-status.{}.tsv.tmp", std::process::id()));
+    if !rustwin_vram::paths::has_no_reparse_in_chain(&path)
+        || !rustwin_vram::paths::has_no_reparse_in_chain(&tmp)
+    {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&dir);
     let mut body = format!(
         "# profile={}\taltgr_detected={altgr}\n# id\tlabel\tok\terr\n",
         profile.as_str()
     );
     for l in lines {
         body.push_str(l);
+        body.push('\n');
+    }
+    for note in optional_notes {
+        body.push_str(note);
         body.push('\n');
     }
     if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_err() {
@@ -358,18 +498,55 @@ unsafe fn apply_profile_bindings(
             }
         })
         .collect();
-    let mut status_lines = Vec::with_capacity(bindings.len());
-    let mut failed_labels = Vec::new();
+    let mut status_lines = Vec::with_capacity(bindings.len() + 1);
+    let mut optional_notes = Vec::new();
+    let mut entries = Vec::with_capacity(bindings.len() + 1);
+    let mut failed_labels: Vec<String> = Vec::new();
+
     for (id, label, mods, vk) in bindings {
-        if unsafe { RegisterHotKey(0, id, mods, vk) } != 0 {
+        let (actual_label, ok, err) =
+            register_hotkey_with_fallback(id, label, mods, vk, |rid, rmods, rvk| unsafe {
+                if RegisterHotKey(0, rid, rmods, rvk) != 0 {
+                    Ok(())
+                } else {
+                    Err(GetLastError())
+                }
+            });
+        if ok {
             prev_registered.push(id);
-            status_lines.push(format!("{id}\t{label}\t1\t0"));
+            status_lines.push(format!("{id}\t{actual_label}\t1\t0"));
+        } else {
+            status_lines.push(format!("{id}\t{actual_label}\t0\t{err}"));
+            failed_labels.push(actual_label.to_string());
+        }
+        entries.push(HotkeyEntry {
+            id,
+            label: actual_label,
+            ok,
+            err,
+        });
+    }
+
+    // Best-effort bare PrintScreen capture binding (non-fatal if Windows Snipping Tool or another app holds it)
+    if effective != HotkeyProfile::Off {
+        if unsafe { RegisterHotKey(0, HOTKEY_SNIP_PRTSC, MOD_NOREPEAT, VK_SNAPSHOT) } != 0 {
+            prev_registered.push(HOTKEY_SNIP_PRTSC);
+            let lbl = "PrintScreen (Snip Editor)";
+            status_lines.push(format!("{HOTKEY_SNIP_PRTSC}\t{lbl}\t1\t0"));
+            entries.push(HotkeyEntry {
+                id: HOTKEY_SNIP_PRTSC,
+                label: lbl,
+                ok: true,
+                err: 0,
+            });
         } else {
             let err = unsafe { GetLastError() };
-            status_lines.push(format!("{id}\t{label}\t0\t{err}"));
-            failed_labels.push(label);
+            optional_notes.push(format!(
+                "# optional_skipped={HOTKEY_SNIP_PRTSC}\tPrintScreen (Snip Editor)\terr={err}"
+            ));
         }
     }
+
     if let Ok(mut g) = rt.snap.lock() {
         g.generation = g.generation.wrapping_add(1);
         g.configured = configured;
@@ -377,10 +554,12 @@ unsafe fn apply_profile_bindings(
         g.altgr_detected = altgr;
         g.registered_count = prev_registered.len();
         g.failed_count = failed_labels.len();
+        g.conflicts = failed_labels.clone();
+        g.entries = entries;
         rt.cv.notify_all();
     }
 
-    write_hotkey_status_file(effective, altgr, &status_lines);
+    write_hotkey_status_file(effective, altgr, &status_lines, &optional_notes);
     if notify_conflicts && !failed_labels.is_empty() {
         let mut summary = failed_labels.join(", ");
         if summary.chars().count() > 96 {
@@ -396,7 +575,12 @@ unsafe fn apply_profile_bindings(
 }
 
 impl HotkeyGuard {
-    pub fn spawn(osd_queue: Arc<rustwin_vram::ipc::OsdRingQueue>) -> Arc<Self> {
+    pub fn spawn(
+        osd_queue: Arc<rustwin_vram::ipc::OsdRingQueue>,
+        win_ops: Arc<crate::win_ops::WinOpsState>,
+        anticheat_flag: &'static AtomicBool,
+        on_pins_changed: Arc<dyn Fn(u32) + Send + Sync>,
+    ) -> Arc<Self> {
         let (tx, rx) = mpsc::sync_channel::<Option<u32>>(1);
         let state = Arc::new(HotkeyRuntimeState::default());
         let rt_clone = Arc::clone(&state);
@@ -406,10 +590,11 @@ impl HotkeyGuard {
             .spawn(move || unsafe {
                 let mut msg: Msg = zeroed();
                 let _ = PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE);
+                let clip_owner_hwnd = create_clip_owner_window();
                 // Publish TID immediately after message queue creation so Drop/reload never deadlock
                 let _ = tx.send(Some(GetCurrentThreadId()));
 
-                let mut registered: Vec<i32> = Vec::with_capacity(40);
+                let mut registered: Vec<i32> = Vec::with_capacity(48);
                 apply_profile_bindings(&mut registered, &osd_queue, &rt_clone, true);
 
                 while GetMessageW(&mut msg, 0, 0, 0) > 0 {
@@ -491,6 +676,29 @@ impl HotkeyGuard {
                                 }
                             }
                             HOTKEY_OCR_SNIP => spawn_helper("rustwin-palette.exe", &["--ocr"], false),
+                            HOTKEY_PIN_TOPMOST => {
+                                let _ = win_ops.toggle_pin_foreground(
+                                    anticheat_flag.load(Ordering::Acquire),
+                                    &osd_queue,
+                                );
+                                on_pins_changed(win_ops.pinned_count());
+                            }
+                            HOTKEY_SAME_APP_CYCLE => {
+                                let _ = win_ops.cycle_same_app_foreground();
+                            }
+                            HOTKEY_PLAIN_PASTE => {
+                                win_ops.paste_plain_text(
+                                    clip_owner_hwnd,
+                                    anticheat_flag.load(Ordering::Acquire),
+                                    &osd_queue,
+                                );
+                            }
+                            HOTKEY_SCRATCHPAD => {
+                                spawn_helper("rustwin-palette.exe", &["--note"], false);
+                            }
+                            HOTKEY_SNIP_PRIMARY | HOTKEY_SNIP_FALLBACK | HOTKEY_SNIP_PRTSC => {
+                                spawn_helper("rustwin-palette.exe", &["--snip"], false);
+                            }
                             #[cfg(feature = "ai-ecosystem")]
                             HOTKEY_VOICE_PTT => spawn_helper("rustwin.exe", &["voice", "listen", "5"], true),
                             #[cfg(feature = "ai-ecosystem")]
@@ -517,6 +725,9 @@ impl HotkeyGuard {
                 }
                 for id in registered {
                     let _ = UnregisterHotKey(0, id);
+                }
+                if clip_owner_hwnd != 0 {
+                    let _ = DestroyWindow(clip_owner_hwnd);
                 }
             })
             .ok();
@@ -566,15 +777,35 @@ impl HotkeyGuard {
             .state
             .snap
             .lock()
-            .map(|g| *g)
+            .map(|g| g.clone())
             .unwrap_or_default();
+        let conflicts_json: Vec<String> = s
+            .conflicts
+            .iter()
+            .map(|c| format!("\"{}\"", rustwin_vram::json_escape(c)))
+            .collect();
+        let entries_json: Vec<String> = s
+            .entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "{{\"id\":{},\"label\":\"{}\",\"ok\":{},\"err\":{}}}",
+                    e.id,
+                    rustwin_vram::json_escape(e.label),
+                    e.ok,
+                    e.err
+                )
+            })
+            .collect();
         format!(
-            "{{\"ok\":true,\"configured\":\"{}\",\"effective\":\"{}\",\"altgr_detected\":{},\"registered\":{},\"failed\":{}}}",
+            "{{\"ok\":true,\"configured\":\"{}\",\"effective\":\"{}\",\"altgr_detected\":{},\"registered\":{},\"failed\":{},\"conflicts\":[{}],\"entries\":[{}]}}",
             s.configured.as_str(),
             s.effective.as_str(),
             s.altgr_detected,
             s.registered_count,
-            s.failed_count
+            s.failed_count,
+            conflicts_json.join(","),
+            entries_json.join(","),
         )
     }
 }
@@ -603,13 +834,27 @@ mod tests {
     #[test]
     fn safe_profile_never_binds_ctrl_alt_letters_or_ctrl_shift_space() {
         let safe = build_bindings(HotkeyProfile::Safe);
-        let expected_len = if cfg!(feature = "ai-ecosystem") { 13 } else { 11 };
+        let expected_len = if cfg!(feature = "ai-ecosystem") { 19 } else { 17 };
         assert_eq!(safe.len(), expected_len);
         let ctrl_alt = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
         let ctrl_shift = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
         let ctrl_shift_alt = MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT;
         let win_alt = MOD_WIN | MOD_ALT | MOD_NOREPEAT;
-        for &(_, label, mods, vk) in &safe {
+        let win_ctrl = MOD_WIN | MOD_CONTROL | MOD_NOREPEAT;
+        let win_ctrl_alt = MOD_WIN | MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+        let win_shift_alt = MOD_WIN | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT;
+
+        let mut seen_chords = std::collections::HashSet::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        for &(id, label, mods, vk) in &safe {
+            assert!(
+                seen_ids.insert(id),
+                "Safe profile contains duplicate hotkey id {id}: {label}"
+            );
+            assert!(
+                seen_chords.insert((mods, vk)),
+                "Safe profile contains colliding chord ({mods:#x}, {vk:#x}): {label}"
+            );
             let is_letter_or_digit = (0x30..=0x39).contains(&vk) || (0x41..=0x5A).contains(&vk);
             let is_arrow_or_fn = matches!(vk, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_F1..=VK_F6);
             assert!(
@@ -620,15 +865,55 @@ mod tests {
                 !(mods == ctrl_shift && vk == VK_SPACE),
                 "Safe profile must NOT steal IDE Ctrl+Shift+Space: {label}"
             );
-            // Regression: Xbox Game Bar (T/W/M/R/G/B) and Win11 Calendar (D) reserve Win+Alt+<key> -> error 1409
+            // Regression: Xbox Game Bar (T/W/M/R/G/B), Win11 Calendar (D), and Win11 Mic Mute (K)
+            // reserve Win+Alt+<key> -> error 1409.
             assert!(
-                !(mods == win_alt && matches!(vk, VK_T | VK_W | VK_M | VK_R | 0x47 | 0x42 | 0x44)),
+                !(mods == win_alt && matches!(vk, VK_T | VK_W | VK_M | VK_R | VK_K | 0x47 | 0x42 | 0x44)),
                 "Safe profile must NOT collide with Windows 11 / Xbox Game Bar Win+Alt chords: {label}"
             );
         }
+        // Verify exact daily superpower chords + Ctrl+Shift+S primary Snip Editor + Win+Alt+N DND
+        assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_PIN_TOPMOST && m == win_ctrl && v == VK_T));
+        assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_SAME_APP_CYCLE && m == win_alt && v == VK_OEM_3));
+        assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_PLAIN_PASTE && m == win_ctrl_alt && v == VK_V));
+        assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_SCRATCHPAD && m == win_alt && v == VK_J));
+        assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_SNIP_PRIMARY && m == ctrl_shift && v == VK_S));
+        assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_SNIP_FALLBACK && m == win_shift_alt && v == VK_S));
+        assert_eq!(
+            safe.iter().filter(|&&(_, _, m, v)| m == win_alt && v == VK_N).count(),
+            1,
+            "Win+Alt+N must remain uniquely bound to DND toggle"
+        );
         assert!(build_bindings(HotkeyProfile::Off).is_empty());
         assert_eq!(HotkeyProfile::Auto.effective(true), HotkeyProfile::Safe);
         assert_eq!(HotkeyProfile::Auto.effective(false), HotkeyProfile::Safe);
         assert_eq!(HotkeyProfile::Classic.effective(false), HotkeyProfile::Classic);
+    }
+
+    #[test]
+    fn pin_topmost_falls_back_to_win_alt_t_on_error_1409() {
+        let win_ctrl = MOD_WIN | MOD_CONTROL | MOD_NOREPEAT;
+        let win_alt = MOD_WIN | MOD_ALT | MOD_NOREPEAT;
+        let mut attempts = Vec::new();
+        let (bound_label, ok, err) = register_hotkey_with_fallback(
+            HOTKEY_PIN_TOPMOST,
+            "Win+Ctrl+T (Pin Topmost)",
+            win_ctrl,
+            VK_T,
+            |_id, m, v| {
+                attempts.push((m, v));
+                if m == win_ctrl {
+                    Err(ERROR_HOTKEY_ALREADY_REGISTERED)
+                } else if m == win_alt && v == VK_T {
+                    Ok(())
+                } else {
+                    Err(ERROR_HOTKEY_ALREADY_REGISTERED)
+                }
+            },
+        );
+        assert!(ok);
+        assert_eq!(err, 0);
+        assert_eq!(bound_label, "Win+Alt+T (Pin Topmost)");
+        assert_eq!(attempts, vec![(win_ctrl, VK_T), (win_alt, VK_T)]);
     }
 }

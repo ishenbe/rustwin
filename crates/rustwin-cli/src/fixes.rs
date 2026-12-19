@@ -280,15 +280,15 @@ pub fn catalog() -> Vec<WinFix> {
         },
         WinFix {
             id: "win-snappy-input",
-            title: "Instant Keyboard Repeat & 10ms Hover",
-            problem: "Eliminates sluggish stock keyboard repeat delay and 400ms mouse hover lag",
+            title: "Responsive Keyboard Repeat & 100ms Hover",
+            problem: "Shortens 400ms mouse hover lag to 100ms without causing double-typing or jittery tooltips",
             scope: FixScope::Hkcu,
             ops: vec![
                 reg_op(
                     r"HKCU\Control Panel\Keyboard",
                     Some("KeyboardDelay"),
                     RegKind::Sz,
-                    "0",
+                    "1",
                     Some("1"),
                 ),
                 reg_op(
@@ -302,7 +302,7 @@ pub fn catalog() -> Vec<WinFix> {
                     r"HKCU\Control Panel\Mouse",
                     Some("MouseHoverTime"),
                     RegKind::Sz,
-                    "10",
+                    "100",
                     Some("400"),
                 ),
             ],
@@ -321,36 +321,23 @@ pub fn catalog() -> Vec<WinFix> {
             )],
         },
         WinFix {
-            id: "win-alttab-classic-fast",
-            title: "Zero-Delay Fallback Alt+Tab Switcher",
-            problem: "Makes fallback Windows Alt+Tab instant without heavy XAML thumbnail stalls",
-            scope: FixScope::Hkcu,
-            ops: vec![reg_op(
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer",
-                Some("AltTabSettings"),
-                RegKind::Dword,
-                "1",
-                None,
-            )],
-        },
-        WinFix {
             id: "win-fast-app-close",
-            title: "Fast Hung-App & Shutdown Timeouts",
-            problem: "Cuts sluggish 20s app close/shutdown stalls down to 1.5-2.0s without force-killing unsaved work",
+            title: "Safe Hung-App & Shutdown Timeouts",
+            problem: "Cuts sluggish 20s shutdown stalls to 10s while preserving 5s hang grace for SQLite/IDE/Docker flushes",
             scope: FixScope::Hkcu,
             ops: vec![
                 reg_op(
                     r"HKCU\Control Panel\Desktop",
                     Some("HungAppTimeout"),
                     RegKind::Sz,
-                    "1500",
+                    "5000",
                     Some("5000"),
                 ),
                 reg_op(
                     r"HKCU\Control Panel\Desktop",
                     Some("WaitToKillAppTimeout"),
                     RegKind::Sz,
-                    "2000",
+                    "10000",
                     Some("20000"),
                 ),
             ],
@@ -487,8 +474,8 @@ pub fn apply_live_spi_responsiveness(fast: bool) {
         i_min_animate: if fast { 0 } else { 1 },
     };
     let menu_delay: u32 = if fast { 0 } else { 400 };
-    let hover_ms: u32 = if fast { 10 } else { 400 };
-    let kb_delay: u32 = if fast { 0 } else { 1 };
+    let hover_ms: u32 = if fast { 100 } else { 400 };
+    let kb_delay: u32 = 1;
     let kb_speed: u32 = 31;
     let client_anim: usize = usize::from(!fast);
 
@@ -740,11 +727,41 @@ mod tests {
         for f in &items {
             assert!(!f.ops.is_empty(), "{} has no ops", f.id);
             assert!(ids.insert(f.id), "duplicate fix id: {}", f.id);
+            assert_ne!(f.id, "win-alttab-classic-fast", "classic Alt+Tab must never be forced");
+            for op in &f.ops {
+                assert_ne!(
+                    op.value_name,
+                    Some("AltTabSettings"),
+                    "catalog must not force AltTabSettings"
+                );
+            }
             if f.scope == FixScope::Hkcu {
                 for op in &f.ops {
                     assert!(op.key.starts_with(r"HKCU\"), "mutating fix {} must be HKCU-only", f.id);
                 }
             }
         }
+    }
+
+    #[test]
+    fn daily_driver_timeouts_and_input_defaults_are_safe() {
+        let items = catalog();
+        let close = items
+            .iter()
+            .find(|f| f.id == "win-fast-app-close")
+            .expect("win-fast-app-close present");
+        let hung = close.ops.iter().find(|o| o.value_name == Some("HungAppTimeout")).unwrap();
+        let wait = close.ops.iter().find(|o| o.value_name == Some("WaitToKillAppTimeout")).unwrap();
+        assert_eq!(hung.target, "5000");
+        assert_eq!(wait.target, "10000");
+
+        let input = items
+            .iter()
+            .find(|f| f.id == "win-snappy-input")
+            .expect("win-snappy-input present");
+        let hover = input.ops.iter().find(|o| o.value_name == Some("MouseHoverTime")).unwrap();
+        let kb = input.ops.iter().find(|o| o.value_name == Some("KeyboardDelay")).unwrap();
+        assert_eq!(hover.target, "100");
+        assert_eq!(kb.target, "1");
     }
 }

@@ -1055,6 +1055,7 @@ pub struct NightLightState {
 }
 
 const VALID_THEMES: &[&str] = &[
+    "system",
     "solar-forge",
     "nebula-glass",
     "orbital-cockpit",
@@ -1139,24 +1140,47 @@ fn parse_comfort_toml(raw: &str) -> NightLightState {
     }
 }
 
-fn save_comfort_state(st: &NightLightState) {
-    let path = comfort_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-        let tmp = dir.join(format!("display-comfort.{}.tmp", std::process::id()));
-        let body = format!(
-            "# RustWin OS Display Comfort & Visual Theme State\nnight_enabled = {}\nnight_strength = {}\nnight_auto = {}\nnight_start_hour = {}\nnight_end_hour = {}\nui_theme = \"{}\"\nui_font = \"{}\"\n",
-            st.enabled,
-            st.strength.min(100),
-            st.auto,
-            st.start_hour.min(23),
-            st.end_hour.min(23),
-            st.ui_theme,
-            st.ui_font
-        );
-        if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+fn save_comfort_state_to_path(path: &std::path::Path, st: &NightLightState) -> Result<(), String> {
+    if !rustwin_vram::paths::has_no_reparse_in_chain(path) {
+        return Err(format!(
+            "refusing to write display comfort config through reparse point: {}",
+            path.display()
+        ));
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("invalid display comfort path: {}", path.display()))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed creating config dir {}: {e}", dir.display()))?;
+    let tmp = dir.join(format!("display-comfort.{}.tmp", std::process::id()));
+    let body = format!(
+        "# RustWin OS Display Comfort & Visual Theme State\nnight_enabled = {}\nnight_strength = {}\nnight_auto = {}\nnight_start_hour = {}\nnight_end_hour = {}\nui_theme = \"{}\"\nui_font = \"{}\"\n",
+        st.enabled,
+        st.strength.min(100),
+        st.auto,
+        st.start_hour.min(23),
+        st.end_hour.min(23),
+        st.ui_theme,
+        st.ui_font
+    );
+    std::fs::write(&tmp, body)
+        .map_err(|e| format!("failed writing temp comfort config {}: {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed committing comfort config {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn save_comfort_state(st: &NightLightState) -> Result<(), String> {
+    save_comfort_state_to_path(&comfort_path(), st)
+}
+
+fn format_gamma_ramp_error(hdr_active: bool) -> String {
+    if hdr_active {
+        "SetDeviceGammaRamp rejected: Windows HDR or Auto Color Management (ACM) is active and locks legacy hardware gamma LUTs. Disable HDR/ACM in Windows Display Settings or use Windows built-in Night Light.".into()
+    } else {
+        "SetDeviceGammaRamp rejected by display driver (check if Windows HDR, Auto Color Management (ACM), or ICC profile lock is active in Display Settings).".into()
     }
 }
 
@@ -1178,7 +1202,7 @@ pub fn set_night_auto(
     if let Some(e) = end_hour {
         cur.end_hour = e.min(23);
     }
-    save_comfort_state(&cur);
+    save_comfort_state(&cur)?;
     Ok(cur)
 }
 
@@ -1194,7 +1218,7 @@ pub fn set_ui_theme(theme: &str, font: &str) -> Result<(String, String), String>
     let mut cur = get_night_light();
     cur.ui_theme = t.clone();
     cur.ui_font = f.clone();
-    save_comfort_state(&cur);
+    save_comfort_state(&cur)?;
     Ok((t, f))
 }
 
@@ -1234,7 +1258,9 @@ pub fn set_night_light(enabled: bool, strength: u32) -> Result<NightLightState, 
         }
     };
     if !ok {
-        return Err("SetDeviceGammaRamp rejected by display driver".into());
+        return Err(format_gamma_ramp_error(
+            rustwin_vram::os_native::is_hdr_or_acm_active(),
+        ));
     }
     let _ = rustwin_vram::journal::record_before_mutation(
         "night_light",
@@ -1252,7 +1278,7 @@ pub fn set_night_light(enabled: bool, strength: u32) -> Result<NightLightState, 
     } else {
         6500
     };
-    save_comfort_state(&next);
+    save_comfort_state(&next)?;
     Ok(next)
 }
 
@@ -1886,6 +1912,37 @@ mod tests {
         assert!(is_valid_ui_theme("daylight-studio"));
         assert_eq!(light.ui_theme, "daylight-studio");
         assert_eq!(light.ui_font, "manrope");
+
+        // Regression: "system" theme must be accepted and persist cleanly without reverting to solar-forge
+        assert!(is_valid_ui_theme("system"));
+        let sys = parse_comfort_toml("ui_theme = \"system\"\nui_font = \"geologica\"\n");
+        assert_eq!(sys.ui_theme, "system");
+        assert_eq!(sys.ui_font, "geologica");
+    }
+
+    #[test]
+    fn gamma_ramp_error_mentions_hdr_and_acm_and_save_propagates_io_errors() {
+        let hdr_err = format_gamma_ramp_error(true);
+        assert!(hdr_err.contains("HDR") && hdr_err.contains("ACM"));
+        let sdr_err = format_gamma_ramp_error(false);
+        assert!(sdr_err.contains("HDR") && sdr_err.contains("ACM"));
+
+        let st = parse_comfort_toml("ui_theme = \"system\"\n");
+        // Invalid path with illegal Windows filename characters must return Err (never silently swallowed)
+        let bad_path = std::path::Path::new(r"C:\bad?invalid*dir\display-comfort.toml");
+        assert!(save_comfort_state_to_path(bad_path, &st).is_err());
+
+        // Valid temp path persists "system" cleanly and roundtrips
+        let dir = std::env::temp_dir().join(format!(
+            "rustwin-comfort-save-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ok_path = dir.join("display-comfort.toml");
+        save_comfort_state_to_path(&ok_path, &st).expect("save succeeds");
+        let reloaded = parse_comfort_toml(&std::fs::read_to_string(&ok_path).unwrap());
+        assert_eq!(reloaded.ui_theme, "system");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

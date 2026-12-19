@@ -1,25 +1,172 @@
-//! Theme palettes (4 Dark + 1 Daylight Studio) & bundled OFL font loader (`Onest`, `Unbounded`,
-//! `Exo 2`, `JetBrains Mono`) for native Win32 `rustwin-hub`.
+//! Theme palettes (Calm `System` + 4 Dark + 1 Daylight Studio) & bundled OFL font loader
+//! (`Segoe UI`, `Onest`, `Unbounded`, `Exo 2`, `JetBrains Mono`) for native Win32 `rustwin-hub`.
 //! Zero external dependencies, 0.0 MiB GPU VRAM, synchronized via `display-comfort.toml`.
 
 use std::ffi::{OsStr, c_void};
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const DWM_ACCENT_UNINIT: u32 = u32::MAX;
+static CACHED_DWM_ACCENT: AtomicU32 = AtomicU32::new(DWM_ACCENT_UNINIT);
 
 const FR_PRIVATE: u32 = 0x10;
+const HKEY_CURRENT_USER: isize = -2147483647isize;
+const KEY_READ: u32 = 0x20019;
+const REG_DWORD: u32 = 4;
 
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn AddFontResourceExW(name: *const u16, fl: u32, res: *mut c_void) -> i32;
 }
 
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegOpenKeyExW(
+        h_key: isize,
+        sub_key: *const u16,
+        opts: u32,
+        sam: u32,
+        result: *mut isize,
+    ) -> u32;
+    fn RegQueryValueExW(
+        h_key: isize,
+        value_name: *const u16,
+        reserved: *mut u32,
+        val_type: *mut u32,
+        data: *mut u8,
+        cb_data: *mut u32,
+    ) -> u32;
+    fn RegCloseKey(h_key: isize) -> u32;
+}
+
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
+/// Reads the live Windows 11 DWM Accent Color from `HKCU\Software\Microsoft\Windows\DWM`
+/// (`AccentColor` ABGR DWORD, falling back to `ColorizationColor` ARGB DWORD, or calm slate blue).
+pub fn read_windows_dwm_accent() -> u32 {
+    let sub: Vec<u16> = OsStr::new(r"Software\Microsoft\Windows\DWM")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut hkey: isize = 0;
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) } != 0
+        || hkey == 0
+    {
+        return rgb(76, 154, 255);
+    }
+    let query_dw = |name: &str| -> Option<u32> {
+        let w: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
+        let mut ty = 0u32;
+        let mut val = 0u32;
+        let mut cb = 4u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                w.as_ptr(),
+                null_mut(),
+                &mut ty,
+                (&raw mut val).cast(),
+                &mut cb,
+            )
+        };
+        (rc == 0 && ty == REG_DWORD && cb == 4).then_some(val)
+    };
+    let colorref = if let Some(abgr) = query_dw("AccentColor") {
+        // AccentColor is stored as 0xAABBGGRR (low 24 bits are already COLORREF 0x00BBGGRR)
+        let r = (abgr & 0xFF) as u8;
+        let g = ((abgr >> 8) & 0xFF) as u8;
+        let b = ((abgr >> 16) & 0xFF) as u8;
+        clamp_calm_accent(r, g, b)
+    } else if let Some(argb) = query_dw("ColorizationColor") {
+        // ColorizationColor is stored as 0xAARRGGBB
+        let r = ((argb >> 16) & 0xFF) as u8;
+        let g = ((argb >> 8) & 0xFF) as u8;
+        let b = (argb & 0xFF) as u8;
+        clamp_calm_accent(r, g, b)
+    } else {
+        rgb(76, 154, 255)
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    colorref
+}
+
+/// Returns the cached Windows 11 DWM accent color without hitting the registry on every paint.
+/// Refreshed explicitly via `refresh_windows_dwm_accent()` on `WM_DWMCOLORIZATIONCOLORCHANGED` / `WM_SETTINGCHANGE`.
+pub fn cached_windows_dwm_accent() -> u32 {
+    let cached = CACHED_DWM_ACCENT.load(Ordering::Acquire);
+    if cached != DWM_ACCENT_UNINIT {
+        return cached;
+    }
+    refresh_windows_dwm_accent()
+}
+
+/// Re-reads the live Windows 11 DWM accent color from the registry and updates the process cache.
+pub fn refresh_windows_dwm_accent() -> u32 {
+    let accent = read_windows_dwm_accent();
+    CACHED_DWM_ACCENT.store(accent, Ordering::Release);
+    accent
+}
+
+/// Ensures dark-surface legibility for any user Windows accent color (lifts overly dark accents).
+fn clamp_calm_accent(r: u8, g: u8, b: u8) -> u32 {
+    let luma = u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114;
+    if luma < 75_000 {
+        rgb(
+            r.saturating_add(72),
+            g.saturating_add(72),
+            b.saturating_add(82),
+        )
+    } else {
+        rgb(r, g, b)
+    }
+}
+
+fn srgb_channel_to_linear(channel: u32) -> f64 {
+    let c = (channel & 0xFF) as f64 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Computes WCAG 2.1 relative luminance (`0.0..=1.0`) for a Win32 `COLORREF` (`0x00BBGGRR`).
+pub fn relative_luminance(colorref: u32) -> f64 {
+    let r = srgb_channel_to_linear(colorref & 0xFF);
+    let g = srgb_channel_to_linear((colorref >> 8) & 0xFF);
+    let b = srgb_channel_to_linear((colorref >> 16) & 0xFF);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Computes WCAG 2.1 contrast ratio (`1.0..=21.0`) between two Win32 `COLORREF` colors.
+pub fn contrast_ratio(a: u32, b: u32) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Chooses the highest-contrast readable ink (near-black or near-white) for any button background fill.
+/// Uses exact WCAG 2.1 relative luminance so `UiTheme::System` and all colored pills maintain accessible contrast.
+pub fn contrasting_ink(bg: u32) -> u32 {
+    const DARK_INK: u32 = rgb(15, 18, 24);
+    const LIGHT_INK: u32 = rgb(248, 250, 252);
+    if contrast_ratio(DARK_INK, bg) >= contrast_ratio(LIGHT_INK, bg) {
+        DARK_INK
+    } else {
+        LIGHT_INK
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiTheme {
+    System,
     SolarForge,
     NebulaGlass,
     OrbitalCockpit,
@@ -28,7 +175,8 @@ pub enum UiTheme {
 }
 
 impl UiTheme {
-    pub const ALL: [UiTheme; 5] = [
+    pub const ALL: [UiTheme; 6] = [
+        UiTheme::System,
         UiTheme::SolarForge,
         UiTheme::NebulaGlass,
         UiTheme::OrbitalCockpit,
@@ -38,6 +186,7 @@ impl UiTheme {
 
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "system" | "native" | "slate" => Self::System,
             "nebula-glass" => Self::NebulaGlass,
             "orbital-cockpit" => Self::OrbitalCockpit,
             "luminous-studio" => Self::LuminousStudio,
@@ -48,6 +197,7 @@ impl UiTheme {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::System => "system",
             Self::SolarForge => "solar-forge",
             Self::NebulaGlass => "nebula-glass",
             Self::OrbitalCockpit => "orbital-cockpit",
@@ -58,6 +208,7 @@ impl UiTheme {
 
     pub fn title(self) -> &'static str {
         match self {
+            Self::System => "System",
             Self::SolarForge => "Solar Forge",
             Self::NebulaGlass => "Nebula Glass",
             Self::OrbitalCockpit => "Orbital Cockpit",
@@ -72,6 +223,30 @@ impl UiTheme {
 
     pub fn palette(self) -> Palette {
         match self {
+            Self::System => {
+                // Calm, cohesive neutral dark slate matching RustyFiles Dock + cached Windows DWM accent
+                let accent = cached_windows_dwm_accent();
+                Palette {
+                    bg: rgb(15, 17, 21),
+                    surface: rgb(22, 25, 31),
+                    surface_alt: rgb(27, 31, 38),
+                    hover: rgb(35, 40, 49),
+                    selected: rgb(30, 41, 59),
+                    track: rgb(17, 20, 26),
+                    border: rgb(46, 53, 66),
+                    specular: rgb(62, 72, 88),
+                    text: rgb(241, 245, 249),
+                    muted: rgb(148, 163, 184),
+                    accent,
+                    accent_ink: contrasting_ink(accent),
+                    cyan: rgb(56, 189, 248),
+                    green: rgb(52, 211, 153),
+                    coral: rgb(248, 113, 113),
+                    warm: rgb(251, 146, 60),
+                    violet: rgb(167, 139, 250),
+                    pill_bg: rgb(28, 33, 42),
+                }
+            }
             Self::SolarForge => Palette {
                 bg: rgb(10, 13, 18),
                 surface: rgb(18, 23, 31),
@@ -162,14 +337,14 @@ impl UiTheme {
                 border: rgb(203, 213, 225),
                 specular: rgb(255, 255, 255),
                 text: rgb(15, 23, 42),
-                muted: rgb(71, 85, 105),       // WCAG >6.8:1
-                accent: rgb(180, 83, 9),       // #B45309 WCAG 5.02:1 on white
+                muted: rgb(71, 85, 105),
+                accent: rgb(180, 83, 9),
                 accent_ink: rgb(255, 255, 255),
-                cyan: rgb(3, 105, 161),        // #0369A1 WCAG 5.9:1
-                green: rgb(21, 128, 61),       // #15803D WCAG 5.1:1
-                coral: rgb(185, 28, 28),       // #B91C1C WCAG 6.4:1
-                warm: rgb(194, 65, 12),        // #C2410C WCAG 5.2:1
-                violet: rgb(109, 40, 217),     // #6D28D9 WCAG 6.7:1
+                cyan: rgb(3, 105, 161),
+                green: rgb(21, 128, 61),
+                coral: rgb(185, 28, 28),
+                warm: rgb(194, 65, 12),
+                violet: rgb(109, 40, 217),
                 pill_bg: rgb(238, 242, 247),
             },
         }
@@ -206,7 +381,8 @@ pub struct FontPair {
 }
 
 /// Loads the real bundled OFL TTF fonts (`Onest`, `Unbounded`, `Exo 2`, `JetBrains Mono`) into
-/// process-private GDI font memory (`FR_PRIVATE`) so numbers align in `JetBrains Mono`.
+/// process-private GDI font memory (`FR_PRIVATE`) so numbers align in `JetBrains Mono`, while
+/// using crisp Windows 11 `Segoe UI Variable Text` / `Segoe UI` for the calm `System` theme.
 pub fn load_private_fonts() -> FontPair {
     let mut has_onest = false;
     let mut has_unbounded = false;
@@ -232,12 +408,28 @@ pub fn load_private_fonts() -> FontPair {
     let raw = fs::read_to_string(rustwin_vram::data_dir().join("display-comfort.toml"))
         .unwrap_or_default();
     let mut pref = String::new();
+    let mut theme_pref = String::new();
     for line in raw.lines() {
-        if let Some((k, v)) = line.split_once('=')
-            && k.trim() == "ui_font"
-        {
-            pref = v.trim().trim_matches('"').to_ascii_lowercase();
+        if let Some((k, v)) = line.split_once('=') {
+            let val = v.trim().trim_matches('"').to_ascii_lowercase();
+            match k.trim() {
+                "ui_font" => pref = val,
+                "ui_theme" => theme_pref = val,
+                _ => {}
+            }
         }
+    }
+    let mono = if has_jbmono {
+        "JetBrains Mono".into()
+    } else {
+        "Consolas".into()
+    };
+    if theme_pref == "system" || pref == "system" || pref == "segoe" {
+        return FontPair {
+            display: "Segoe UI Variable Text".into(),
+            ui: "Segoe UI Variable Text".into(),
+            mono,
+        };
     }
     let ui: String = match pref.as_str() {
         "exo2" if has_exo2 => "Exo 2".into(),
@@ -249,11 +441,6 @@ pub fn load_private_fonts() -> FontPair {
         "Unbounded".into()
     } else {
         ui.clone()
-    };
-    let mono = if has_jbmono {
-        "JetBrains Mono".into()
-    } else {
-        "Consolas".into()
     };
     FontPair { display, ui, mono }
 }
@@ -303,7 +490,7 @@ pub fn read_active_theme() -> UiTheme {
             }
         }
     }
-    UiTheme::SolarForge
+    UiTheme::System
 }
 
 pub fn persist_hub_theme(theme: UiTheme) {
@@ -314,7 +501,7 @@ pub fn persist_hub_theme(theme: UiTheme) {
     if fs::write(&tmp, theme.as_str()).is_ok() && fs::rename(&tmp, &p).is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    // Also sync `ui_theme` in `display-comfort.toml` so Bar, Palette, and Pad follow Daylight Studio too!
+    // Sync `ui_theme` in `display-comfort.toml` so Bar, Palette, and Pad follow the active theme!
     let dc = dir.join("display-comfort.toml");
     let raw = fs::read_to_string(&dc).unwrap_or_else(|_| {
         "# RustWin OS Display Comfort & Visual Theme State\nnight_enabled = false\nnight_strength = 45\nui_font = \"unbounded\"\n".into()
@@ -346,14 +533,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_five_themes_roundtrip_and_distinct() {
+    fn all_six_themes_roundtrip_and_distinct() {
         let mut bgs = Vec::new();
         for t in UiTheme::ALL {
             assert_eq!(UiTheme::parse(t.as_str()), t);
             bgs.push(t.palette().bg);
         }
-        assert_eq!(bgs.len(), 5);
+        assert_eq!(bgs.len(), 6);
+        assert_eq!(UiTheme::parse("system"), UiTheme::System);
+        assert!(UiTheme::System.is_dark());
         assert!(!UiTheme::DaylightStudio.is_dark());
         assert!(UiTheme::SolarForge.is_dark());
+    }
+
+    #[test]
+    fn contrasting_ink_guarantees_accessible_contrast_across_all_fills_and_dwm_accents() {
+        const DARK_INK: u32 = rgb(15, 18, 24);
+        const LIGHT_INK: u32 = rgb(248, 250, 252);
+
+        // Extremes and representative Windows DWM accent colors
+        assert_eq!(contrasting_ink(rgb(0, 0, 0)), LIGHT_INK);
+        assert_eq!(contrasting_ink(rgb(255, 255, 255)), DARK_INK);
+        assert_eq!(contrasting_ink(rgb(255, 215, 0)), DARK_INK);
+        assert_eq!(contrasting_ink(rgb(0, 120, 215)), LIGHT_INK);
+        assert_eq!(contrasting_ink(rgb(52, 211, 153)), DARK_INK);
+        assert_eq!(contrasting_ink(rgb(248, 113, 113)), DARK_INK);
+        assert_eq!(contrasting_ink(rgb(185, 28, 28)), LIGHT_INK);
+        assert_eq!(contrasting_ink(rgb(21, 128, 61)), LIGHT_INK);
+
+        // Every colored button fill across all 6 themes must have >= 4.2:1 contrast with contrasting_ink
+        for t in UiTheme::ALL {
+            let p = t.palette();
+            assert!(
+                contrast_ratio(p.accent_ink, p.accent) >= 4.2,
+                "theme {:?} accent_ink contrast too low",
+                t
+            );
+            for fill in [p.accent, p.coral, p.green, p.violet, p.warm, p.cyan] {
+                let ink = contrasting_ink(fill);
+                let ratio = contrast_ratio(ink, fill);
+                assert!(
+                    ratio >= 4.2,
+                    "theme {:?} fill 0x{fill:06X} ink 0x{ink:06X} had low contrast {ratio:.2}",
+                    t
+                );
+            }
+        }
+
+        // Cached DWM accent returns stable valid COLORREF
+        let refreshed = refresh_windows_dwm_accent();
+        assert_eq!(cached_windows_dwm_accent(), refreshed);
     }
 }

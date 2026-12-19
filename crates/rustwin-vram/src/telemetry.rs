@@ -12,6 +12,7 @@ use std::ffi::{OsStr, c_void};
 use std::fs;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::Mutex;
 
 use crate::{ProcCategory, classify_process, json_escape};
 
@@ -143,17 +144,69 @@ unsafe extern "system" {
     fn CreateDXGIFactory1(riid: *const Guid, ppFactory: *mut *mut c_void) -> i32;
 }
 
-struct PdhQueryGuard(isize);
-impl Drop for PdhQueryGuard {
+struct PersistentPdh {
+    query: isize,
+    h_adp: isize,
+    h_loc: isize,
+    h_shr: isize,
+    ok_adp: bool,
+    ok_loc: bool,
+    ok_shr: bool,
+}
+
+impl PersistentPdh {
+    fn open() -> Option<Self> {
+        let mut query: isize = 0;
+        // SAFETY: Standard PDH query lifecycle; closed on Drop.
+        let open_st = unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) };
+        if open_st != 0 || query == 0 {
+            return None;
+        }
+        let mut h_adp: isize = 0;
+        let mut h_loc: isize = 0;
+        let mut h_shr: isize = 0;
+
+        let p_adp = to_wide(r"\GPU Adapter Memory(*)\Dedicated Usage");
+        let p_loc = to_wide(r"\GPU Process Memory(*)\Local Usage");
+        let p_shr = to_wide(r"\GPU Process Memory(*)\Shared Usage");
+
+        // SAFETY: Valid PDH query handle and null-terminated UTF-16 counter paths.
+        let ok_adp = unsafe { PdhAddEnglishCounterW(query, p_adp.as_ptr(), 0, &mut h_adp) == 0 };
+        let ok_loc = unsafe { PdhAddEnglishCounterW(query, p_loc.as_ptr(), 0, &mut h_loc) == 0 };
+        let ok_shr = unsafe { PdhAddEnglishCounterW(query, p_shr.as_ptr(), 0, &mut h_shr) == 0 };
+
+        if !ok_adp && !ok_loc && !ok_shr {
+            // SAFETY: Valid PDH query handle opened above.
+            unsafe {
+                let _ = PdhCloseQuery(query);
+            }
+            return None;
+        }
+        Some(Self {
+            query,
+            h_adp,
+            h_loc,
+            h_shr,
+            ok_adp,
+            ok_loc,
+            ok_shr,
+        })
+    }
+}
+
+impl Drop for PersistentPdh {
     fn drop(&mut self) {
-        if self.0 != 0 {
+        if self.query != 0 {
             // SAFETY: Valid PDH query handle opened by PdhOpenQueryW.
             unsafe {
-                let _ = PdhCloseQuery(self.0);
+                let _ = PdhCloseQuery(self.query);
             }
+            self.query = 0;
         }
     }
 }
+
+static PERSISTENT_PDH: Mutex<Option<PersistentPdh>> = Mutex::new(None);
 
 struct ComPtr(*mut c_void);
 impl ComPtr {
@@ -388,7 +441,11 @@ pub fn parse_pdh_pid(instance_name: &str) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
-fn read_pdh_large_array(counter: isize) -> Vec<(String, u64)> {
+fn is_fatal_pdh_error(status: u32) -> bool {
+    status != 0 && status != PDH_MORE_DATA && (status & 0xC000_0000) == 0xC000_0000
+}
+
+fn read_pdh_large_array_checked(counter: isize) -> Result<Vec<(String, u64)>, u32> {
     for attempt in 0..2 {
         let mut buf_bytes = 0u32;
         let mut item_count = 0u32;
@@ -402,8 +459,11 @@ fn read_pdh_large_array(counter: isize) -> Vec<(String, u64)> {
                 std::ptr::null_mut(),
             )
         };
+        if is_fatal_pdh_error(st) {
+            return Err(st);
+        }
         if st != PDH_MORE_DATA || buf_bytes == 0 || buf_bytes > 16 * 1024 * 1024 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         // Add +4096 B headroom in case a GPU process appears between the two calls.
         let padded_bytes = (buf_bytes as usize).saturating_add(4096).min(16 * 1024 * 1024);
@@ -424,8 +484,11 @@ fn read_pdh_large_array(counter: isize) -> Vec<(String, u64)> {
         if st2 == PDH_MORE_DATA && attempt == 0 {
             continue;
         }
+        if is_fatal_pdh_error(st2) {
+            return Err(st2);
+        }
         if st2 != 0 || actual_count == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let alloc_bytes = backing.len() * size_of::<u64>();
         let valid_bytes = (actual_bytes as usize).min(alloc_bytes);
@@ -443,9 +506,9 @@ fn read_pdh_large_array(counter: isize) -> Vec<(String, u64)> {
                 results.push((name, item.fmt_value.large_value as u64));
             }
         }
-        return results;
+        return Ok(results);
     }
-    Vec::new()
+    Ok(Vec::new())
 }
 
 /// Per-process physical resident (`local_bytes`) and evicted/shared (`shared_bytes`) VRAM.
@@ -659,60 +722,83 @@ pub fn collect_vram_snapshot() -> VramSnapshot {
     let mut adapter_dedicated_bytes = 0u64;
     let mut by_pid: HashMap<u32, (u64, u64)> = HashMap::new();
 
-    let mut query_handle: isize = 0;
-    // SAFETY: Standard PDH query lifecycle wrapped in PdhQueryGuard for guaranteed cleanup.
-    let open_st = unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query_handle) };
-    if open_st == 0 && query_handle != 0 {
-        let _guard = PdhQueryGuard(query_handle);
-        let mut h_adp: isize = 0;
-        let mut h_loc: isize = 0;
-        let mut h_shr: isize = 0;
-
-        let p_adp = to_wide(r"\GPU Adapter Memory(*)\Dedicated Usage");
-        let p_loc = to_wide(r"\GPU Process Memory(*)\Local Usage");
-        let p_shr = to_wide(r"\GPU Process Memory(*)\Shared Usage");
-
-        // SAFETY: Valid PDH query handle (`_guard`) and null-terminated UTF-16 counter paths.
-        let ok_adp = unsafe { PdhAddEnglishCounterW(query_handle, p_adp.as_ptr(), 0, &mut h_adp) == 0 };
-        let ok_loc = unsafe { PdhAddEnglishCounterW(query_handle, p_loc.as_ptr(), 0, &mut h_loc) == 0 };
-        let ok_shr = unsafe { PdhAddEnglishCounterW(query_handle, p_shr.as_ptr(), 0, &mut h_shr) == 0 };
-
-        // SAFETY: Collects data on valid PDH query owned by `_guard`.
-        if (ok_adp || ok_loc || ok_shr) && unsafe { PdhCollectQueryData(query_handle) } == 0 {
-            let luid_filter = adapter.as_ref().map(|a| a.pdh_luid_tag());
-            let matches_luid = |inst: &str| -> bool {
-                match luid_filter.as_deref() {
-                    Some(tag) => inst.to_ascii_lowercase().contains(tag),
-                    None => true,
-                }
+    if let Ok(mut guard) = PERSISTENT_PDH.lock() {
+        let luid_filter = adapter.as_ref().map(|a| a.pdh_luid_tag());
+        let matches_luid = |inst: &str| -> bool {
+            match luid_filter.as_deref() {
+                Some(tag) => inst.to_ascii_lowercase().contains(tag),
+                None => true,
+            }
+        };
+        for attempt in 0..2 {
+            if guard.is_none() {
+                *guard = PersistentPdh::open();
+            }
+            let Some(pdh) = guard.as_ref() else {
+                break;
             };
-            if ok_adp {
-                for (inst, bytes) in read_pdh_large_array(h_adp) {
-                    if matches_luid(&inst) {
-                        adapter_dedicated_bytes = adapter_dedicated_bytes.saturating_add(bytes);
+            // SAFETY: Collects data on valid persistent PDH query protected by PERSISTENT_PDH mutex.
+            let collect_st = unsafe { PdhCollectQueryData(pdh.query) };
+            if collect_st != 0 {
+                *guard = None;
+                if attempt == 0 {
+                    continue;
+                }
+                break;
+            }
+            let mut had_err = false;
+            if pdh.ok_adp {
+                match read_pdh_large_array_checked(pdh.h_adp) {
+                    Ok(items) => {
+                        for (inst, bytes) in items {
+                            if matches_luid(&inst) {
+                                adapter_dedicated_bytes =
+                                    adapter_dedicated_bytes.saturating_add(bytes);
+                            }
+                        }
                     }
+                    Err(_) => had_err = true,
                 }
             }
-            if ok_loc {
-                for (inst, bytes) in read_pdh_large_array(h_loc) {
-                    if matches_luid(&inst)
-                        && let Some(pid) = parse_pdh_pid(&inst)
-                    {
-                        let entry = by_pid.entry(pid).or_insert((0, 0));
-                        entry.0 = entry.0.saturating_add(bytes);
+            if pdh.ok_loc {
+                match read_pdh_large_array_checked(pdh.h_loc) {
+                    Ok(items) => {
+                        for (inst, bytes) in items {
+                            if matches_luid(&inst)
+                                && let Some(pid) = parse_pdh_pid(&inst)
+                            {
+                                let entry = by_pid.entry(pid).or_insert((0, 0));
+                                entry.0 = entry.0.saturating_add(bytes);
+                            }
+                        }
                     }
+                    Err(_) => had_err = true,
                 }
             }
-            if ok_shr {
-                for (inst, bytes) in read_pdh_large_array(h_shr) {
-                    if matches_luid(&inst)
-                        && let Some(pid) = parse_pdh_pid(&inst)
-                    {
-                        let entry = by_pid.entry(pid).or_insert((0, 0));
-                        entry.1 = entry.1.saturating_add(bytes);
+            if pdh.ok_shr {
+                match read_pdh_large_array_checked(pdh.h_shr) {
+                    Ok(items) => {
+                        for (inst, bytes) in items {
+                            if matches_luid(&inst)
+                                && let Some(pid) = parse_pdh_pid(&inst)
+                            {
+                                let entry = by_pid.entry(pid).or_insert((0, 0));
+                                entry.1 = entry.1.saturating_add(bytes);
+                            }
+                        }
                     }
+                    Err(_) => had_err = true,
                 }
             }
+            if had_err {
+                *guard = None;
+                if attempt == 0 {
+                    adapter_dedicated_bytes = 0;
+                    by_pid.clear();
+                    continue;
+                }
+            }
+            break;
         }
     }
 
@@ -766,6 +852,63 @@ pub fn collect_vram_snapshot() -> VramSnapshot {
     }
 }
 
+/// Input row for ranking the top CPU and RAM/VRAM resource consumers ("Why Is My PC Lagging?").
+#[derive(Debug, Clone, PartialEq)]
+pub struct LagCulpritInput {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_pct: f64,
+    pub ram_mb: f64,
+    pub vram_mb: f64,
+    pub protected: bool,
+}
+
+/// Ranked top resource consumers split into CPU hotspots and Memory/VRAM hotspots.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LagCulprits {
+    pub top_cpu: Vec<LagCulpritInput>,
+    pub top_mem_vram: Vec<LagCulpritInput>,
+}
+
+/// Ranks the top `limit` CPU consumers and top `limit` RAM/VRAM consumers from a process snapshot.
+/// Ignores kernel idle pseudo-PIDs (`pid <= 4`) and zero-usage entries.
+pub fn compute_top_culprits(procs: &[LagCulpritInput], limit: usize) -> LagCulprits {
+    if limit == 0 || procs.is_empty() {
+        return LagCulprits::default();
+    }
+    let mut by_cpu: Vec<LagCulpritInput> = procs
+        .iter()
+        .filter(|p| p.pid > 4 && p.cpu_pct >= 0.2)
+        .cloned()
+        .collect();
+    by_cpu.sort_by(|a, b| {
+        b.cpu_pct
+            .total_cmp(&a.cpu_pct)
+            .then_with(|| b.ram_mb.total_cmp(&a.ram_mb))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    by_cpu.truncate(limit);
+
+    let mut by_mem: Vec<LagCulpritInput> = procs
+        .iter()
+        .filter(|p| p.pid > 4 && (p.ram_mb >= 32.0 || p.vram_mb >= 32.0))
+        .cloned()
+        .collect();
+    by_mem.sort_by(|a, b| {
+        let score = |x: &LagCulpritInput| x.ram_mb + x.vram_mb * 2.0;
+        score(b)
+            .total_cmp(&score(a))
+            .then_with(|| b.vram_mb.total_cmp(&a.vram_mb))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    by_mem.truncate(limit);
+
+    LagCulprits {
+        top_cpu: by_cpu,
+        top_mem_vram: by_mem,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,14 +943,40 @@ mod tests {
     }
 
     #[test]
+    fn computes_top_cpu_and_ram_vram_lag_culprits() {
+        let sample = vec![
+            LagCulpritInput { pid: 4, name: "System".into(), cpu_pct: 99.0, ram_mb: 5000.0, vram_mb: 0.0, protected: true },
+            LagCulpritInput { pid: 101, name: "brave.exe".into(), cpu_pct: 28.5, ram_mb: 2400.0, vram_mb: 420.0, protected: false },
+            LagCulpritInput { pid: 102, name: "worker.exe".into(), cpu_pct: 61.0, ram_mb: 350.0, vram_mb: 0.0, protected: false },
+            LagCulpritInput { pid: 103, name: "renderer.exe".into(), cpu_pct: 12.0, ram_mb: 1100.0, vram_mb: 4096.0, protected: false },
+            LagCulpritInput { pid: 104, name: "idle_app.exe".into(), cpu_pct: 0.0, ram_mb: 12.0, vram_mb: 0.0, protected: false },
+            LagCulpritInput { pid: 105, name: "compiler.exe".into(), cpu_pct: 19.0, ram_mb: 900.0, vram_mb: 0.0, protected: true },
+        ];
+        let res = compute_top_culprits(&sample, 3);
+        assert_eq!(res.top_cpu.len(), 3);
+        assert_eq!(res.top_cpu[0].pid, 102);
+        assert_eq!(res.top_cpu[1].pid, 101);
+        assert_eq!(res.top_cpu[2].pid, 105);
+
+        assert_eq!(res.top_mem_vram.len(), 3);
+        assert_eq!(res.top_mem_vram[0].pid, 103); // 4096 MiB VRAM ranks #1
+        assert_eq!(res.top_mem_vram[1].pid, 101); // 2400 MiB RAM + 420 MiB VRAM
+        assert_eq!(res.top_mem_vram[2].pid, 105);
+        assert!(res.top_mem_vram[2].protected);
+    }
+
+    #[test]
     fn live_dxgi_and_pdh_snapshot_returns_valid_gpu_data() {
         let snap = collect_vram_snapshot();
+        // Second call verifies persistent PDH handle reuse across ticks
+        let snap2 = collect_vram_snapshot();
         // Headless CI runners (e.g., GitHub Actions windows-latest) only expose WARP/software adapters
         if let Some(adp) = snap.adapter.as_ref() {
             assert!(adp.has_warp_adapter || adp.dedicated_total_mib > 0);
             if adp.dedicated_total_mib > 1000 && std::env::var_os("CI").is_none() {
                 assert!(snap.used_mib() > 0, "expected non-zero live VRAM usage on desktop GPU");
                 assert!(!snap.processes.is_empty(), "expected non-empty per-PID VRAM list");
+                assert!(snap2.used_mib() > 0, "expected persistent PDH query reuse to return live VRAM");
             }
         }
     }

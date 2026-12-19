@@ -2,6 +2,35 @@
 
 All notable changes to **RustWin** are documented in this file.
 
+## [0.9.0] - 2026-12-19
+
+> **Status:** Major workstation release (`0.9.0`). Expands RustWin from a GPU/VRAM control plane into a complete **0.0 MiB UI VRAM, 0-external-crate Windows 11 Workstation Control Plane & Native Subsystem Replacement** with an 8-tab Native Hub, ShareX-grade Snip & Annotate editor, safe opt-in IFEO redirects, and unified native settings routing.
+
+### Added
+- **8-Tab Zero-VRAM Native Hub (`rustwin-hub.exe`):**
+  - **Installed Apps & Components (`appwiz.cpl` replacement):** Native Uninstall registry browser with search and clean uninstall launch.
+  - **Per-App Notifications Center:** Read-only WPN toast reader (`wpndatabase.db`), System-toast filter, per-app mute rules, and unified DND toggle.
+  - **System Control Center Sub-Views:** Overview & Cache Cleaner + **Native SCM Services Manager** + **Scheduled Tasks Viewer** + **Native `wevtapi.dll` Event/Crash Viewer** (AppCrash, AppHang, GPU TDR, KP41, BSOD).
+  - **Expanded Native Control Panel:** Live NVML GPU watts/clocks/temp telemetry, **15-second auto-revert Display Hz switcher**, DDC/CI & `\\.\LCD` brightness, Hardware LUT Night Light, Power Plan switcher, Bluetooth radios/devices, Network DNS, and **6 WCAG-checked themes** including Windows `System` accent.
+- **ShareX-Grade Native Rust Snip & Annotate Editor (`rustwin-palette.exe --snip`, `Ctrl+Shift+S`):**
+  - 0.0 MiB VRAM screen/window capture with hover auto-snap, 9×9 pixel magnifier loupe + `#RRGGBB` live readout, full annotation tools (Arrow, Line, Rect, Ellipse, Pen, Highlighter, Blur, RU+EN Text, Numbered Steps + `Shift` snap), instant `Copy+PNG`, `--delay` capture timer, Pin to Screen, Native WinRT OCR, Color Picker, and Scratchpad.
+- **Safe Opt-In IFEO Targets (`rustwin.exe --ifeo resmon | sndvol`):**
+  - Added `resmon` (`resmon.exe` → `rustwin-hub.exe --tab processes`) and `sndvol` (`SndVol.exe` → `rustwin-hub.exe --tab audio`, stripping legacy `-f`/`-t`/`-r`/`-p` flags and numeric coordinate parameters) at clean Medium Integrity via `spawn_medium_integrity`, alongside existing opt-in `taskmgr` and `notepad`.
+  - `apply-os-basis.ps1` remains strictly conservative (never hijacking `taskmgr.exe`, `msconfig.exe`, or `notepad.exe` by default).
+- **CLI Version Command (`rustwin --version` / `-V` / `version`):** Reports `env!("CARGO_PKG_VERSION")` directly from the workspace manifest.
+
+### Changed & Fixed
+- **Native Hub Routing Instead of `ms-settings:` Exits:**
+  - `rustwin-bar.exe` Quick Settings Bluetooth and VPN tiles now route directly to `rustwin-hub.exe --tab settings` first, falling back to `ms-settings:` only when `rustwin-hub.exe` is missing.
+  - `rustwin-vram` Wi-Fi connection guidance (`os_native.rs`) now points users to `rustwin-hub.exe --tab settings` first (falling back to `ms-settings:network-wifi` only if `rustwin-hub.exe` is absent).
+- **Workstation Mode Comm/Media Protection:** P-Core Shield & WDDM GPU priority respect active communication and media applications in `workstation` mode.
+- **CLI Usage & Service Documentation Accuracy:** Updated `rustwin basis` help text to reflect safe opt-in IFEO (`resmon`/`sndvol`) and CUBIC TCP defaults, and clarified `WpnService`/`WpnUserService` preservation notes for Windows 11 24H2 unpackaged Win32 read-only `wpndatabase.db` access.
+
+### Security & Reliability Hardening
+- Maintained **0 external Rust crates** in `Cargo.lock` and **0.0 MiB UI VRAM** across all native Win32 surfaces.
+- Preserved single audited `OpenProcess` gateway invariant (`crates/rustwin-vram/src/gpu_prio.rs`) across `rustwind` and `rustwin-vram`.
+- Enforced strict `RefCell` non-aliasing discipline across all `WndProc` handlers (no borrow held across re-entrant Win32 calls).
+
 ## [0.8.0-alpha.1] — Initial Public Alpha
 
 > **Status:** Early public alpha (`0.8.0-alpha.1`). Core architecture, zero-dependency build, security gates, and local GPU arbitration are working and tested on real Windows 11 hardware, but builds are currently unsigned and multi-machine paired benchmarks (`rustwin prove`) are still pending before `v1.0.0`.

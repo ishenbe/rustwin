@@ -308,6 +308,25 @@ fn decode_utf16_bytes(raw: &[u8]) -> String {
     String::from_utf16_lossy(&units[..end])
 }
 
+/// Returns `true` if the specified registry key exists and is readable.
+pub fn reg_key_exists(key: &str) -> bool {
+    let Some((hive, sub)) = split_reg_hive(key) else {
+        return false;
+    };
+    let Some(sub_w) = to_wide_nul(sub) else {
+        return false;
+    };
+    let mut hkey: isize = 0;
+    // SAFETY: Valid NUL-terminated UTF-16 subkey and handle output pointer.
+    let rc = unsafe { RegOpenKeyExW(hive, sub_w.as_ptr(), 0, KEY_READ, &raw mut hkey) };
+    if rc == ERROR_SUCCESS && hkey != 0 {
+        let _guard = KeyGuard(hkey);
+        true
+    } else {
+        false
+    }
+}
+
 /// Native Win32 `advapi32::RegQueryValueExW` reader (~0.02 ms vs ~17 ms `reg.exe` spawn).
 /// Returns `"0x{:x}"` for `REG_DWORD` (matching legacy `reg.exe` format) and UTF-8 text for `REG_SZ`/`REG_EXPAND_SZ`.
 pub fn reg_query_value(key: &str, value_name: Option<&str>) -> Option<String> {

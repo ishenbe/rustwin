@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Instant;
 
 use crate::sys::format_bytes;
 
@@ -115,195 +115,79 @@ pub fn print_space_report(root: &Path, top_n: usize) {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct CacheTarget {
-    pub label: &'static str,
-    pub path: PathBuf,
-    pub min_age_hours: u64,
-    pub safe_auto_clean: bool,
-}
-
-pub fn known_c_caches() -> Vec<CacheTarget> {
-    let user = rustwin_vram::paths::user_profile_dir().to_string_lossy().into_owned();
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| format!(r"{user}\AppData\Local"));
-    let mut list = vec![
-        CacheTarget {
-            label: "User %TEMP% (>24h)",
-            path: PathBuf::from(format!(r"{local}\Temp")),
-            min_age_hours: 24,
-            safe_auto_clean: true,
-        },
-        CacheTarget {
-            label: "Windows CrashDumps",
-            path: PathBuf::from(format!(r"{local}\CrashDumps")),
-            min_age_hours: 0,
-            safe_auto_clean: true,
-        },
-        CacheTarget {
-            label: "Direct3D Shader Cache (D3DSCache)",
-            path: PathBuf::from(format!(r"{local}\D3DSCache")),
-            min_age_hours: 72,
-            safe_auto_clean: true,
-        },
-        CacheTarget {
-            label: "NVIDIA DXCache (>7d)",
-            path: PathBuf::from(format!(r"{local}\NVIDIA\DXCache")),
-            min_age_hours: 168,
-            safe_auto_clean: true,
-        },
-        CacheTarget {
-            label: "pip cache",
-            path: PathBuf::from(format!(r"{local}\pip\cache")),
-            min_age_hours: 0,
-            safe_auto_clean: true,
-        },
-        CacheTarget {
-            label: "uv cache",
-            path: PathBuf::from(format!(r"{local}\uv\cache")),
-            min_age_hours: 0,
-            safe_auto_clean: false,
-        },
-        CacheTarget {
-            label: "npm-cache",
-            path: PathBuf::from(format!(r"{local}\npm-cache")),
-            min_age_hours: 0,
-            safe_auto_clean: true,
-        },
-        CacheTarget {
-            label: "Cargo registry cache",
-            path: PathBuf::from(format!(r"{user}\.cargo\registry\cache")),
-            min_age_hours: 0,
-            safe_auto_clean: false,
-        },
-        CacheTarget {
-            label: "RustWin portable tmp (>1h)",
-            path: rustwin_vram::paths::tmp_dir(),
-            min_age_hours: 1,
-            safe_auto_clean: true,
-        },
-    ];
-    // Optional user-configured project `.gc\tmp` roots via `rustwin-os.toml` (`gc_roots = "path1;path2"`)
-    if let Some(roots) = rustwin_vram::paths::read_os_config_value("gc_roots") {
-        for r in roots.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-            let p = PathBuf::from(r);
-            if p.is_dir() {
-                list.push(CacheTarget {
-                    label: "Configured .gc/tmp (>72h)",
-                    path: p,
-                    min_age_hours: 72,
-                    safe_auto_clean: true,
-                });
-            }
-        }
-    }
-    list.retain(|c| c.path.exists());
-    list
-}
-
-/// Recursively audits or cleans files strictly older than `min_age`, never traversing
-/// symlinks/junctions and only removing subdirectories once they are completely empty.
-fn clean_dir_recursive(dir: &Path, now: SystemTime, min_age: Duration, apply: bool, is_root: bool) -> (u64, u64) {
-    let Ok(root_meta) = fs::symlink_metadata(dir) else { return (0, 0) };
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return (0, 0);
-    }
-
-    let mut bytes = 0u64;
-    let mut files = 0u64;
-    let Ok(rd) = fs::read_dir(dir) else { return (0, 0) };
-    for entry in rd.flatten() {
-        let Ok(ft) = entry.file_type() else { continue };
-        // Never follow symlinks or NTFS junctions!
-        if ft.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        if ft.is_dir() {
-            let (sb, sf) = clean_dir_recursive(&path, now, min_age, apply, false);
-            bytes += sb;
-            files += sf;
-            if apply {
-                // Only succeeds if `path` is now completely empty (zero active nested files lost)
-                let _ = fs::remove_dir(&path);
-            }
-        } else if ft.is_file() {
-            let Ok(meta) = entry.metadata() else { continue };
-            let old_enough = min_age.is_zero()
-                || meta
-                    .modified()
-                    .ok()
-                    .and_then(|m| now.duration_since(m).ok())
-                    .is_some_and(|age| age >= min_age);
-            if !old_enough {
-                continue;
-            }
-            let sz = meta.len();
-            if apply {
-                if fs::remove_file(&path).is_ok() {
-                    bytes += sz;
-                    files += 1;
-                }
-            } else {
-                bytes += sz;
-                files += 1;
-            }
-        }
-    }
-    let _ = is_root;
-    (bytes, files)
-}
-
 pub fn run_clean_with_opts(apply: bool, quiet: bool) -> (u64, u64) {
-    let mode = if apply { "APPLY" } else { "DRY-RUN (pass --apply to clean safe caches)" };
+    let mode = if apply {
+        "APPLY"
+    } else {
+        "DRY-RUN (pass --apply to clean safe caches)"
+    };
     if !quiet {
         println!("=== RustWin Safe Cache Audit [{mode}] ===");
     }
-    let now = SystemTime::now();
-    let targets = known_c_caches();
+    let categories = rustwin_vram::space_clean::scan_cache_categories();
+    let safe_ids: Vec<&'static str> = categories
+        .iter()
+        .filter(|c| c.safe_auto_clean)
+        .map(|c| c.id)
+        .collect();
     let mut total_safe_bytes = 0u64;
     let mut total_safe_files = 0u64;
     let mut total_info_bytes = 0u64;
-    for t in &targets {
-        let age = Duration::from_secs(t.min_age_hours.saturating_mul(3600));
-        let do_apply = apply && t.safe_auto_clean;
-        let (bytes, files) = clean_dir_recursive(&t.path, now, age, do_apply, true);
-        let tag = if t.safe_auto_clean {
-            total_safe_bytes += bytes;
-            total_safe_files += files;
-            if apply { "CLEANED" } else { "SAFE   " }
-        } else {
-            total_info_bytes += bytes;
-            "INFO   "
-        };
+
+    if apply {
+        let summary = rustwin_vram::space_clean::clean_selected_categories(&safe_ids, true);
+        total_safe_bytes = summary.reclaimed_bytes;
+        total_safe_files = summary.deleted_files;
+        for c in &categories {
+            if !c.safe_auto_clean {
+                total_info_bytes = total_info_bytes.saturating_add(c.bytes);
+            }
+            if !quiet {
+                let tag = if c.safe_auto_clean { "CLEANED" } else { "OPT-IN " };
+                println!(
+                    "[{tag}] {:>10} ({:>6} files)  {:<42}  id={}",
+                    format_bytes(c.bytes),
+                    c.files,
+                    c.label_en,
+                    c.id
+                );
+            }
+        }
         if !quiet {
             println!(
-                "[{tag}] {:>10} ({:>6} files)  {:<36}  {}",
-                format_bytes(bytes),
-                files,
-                t.label,
-                t.path.display()
+                "\nSummary: Freed {} ({total_safe_files} files, {} locked skipped) | {} opt-in (kept untouched)",
+                format_bytes(total_safe_bytes),
+                summary.skipped_locked,
+                format_bytes(total_info_bytes)
             );
         }
-    }
-    if apply {
-        let ts = now
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let p = rustwin_vram::paths::data_dir().join("last-clean.tsv");
-        let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
-        if fs::write(&tmp, format!("{ts}\t{total_safe_bytes}\t{total_safe_files}\n")).is_ok()
-            && fs::rename(&tmp, &p).is_err()
-        {
-            let _ = fs::remove_file(&tmp);
+    } else {
+        for c in &categories {
+            let tag = if c.safe_auto_clean {
+                total_safe_bytes = total_safe_bytes.saturating_add(c.bytes);
+                total_safe_files = total_safe_files.saturating_add(c.files);
+                "SAFE   "
+            } else {
+                total_info_bytes = total_info_bytes.saturating_add(c.bytes);
+                "OPT-IN "
+            };
+            if !quiet {
+                println!(
+                    "[{tag}] {:>10} ({:>6} files)  {:<42}  id={}",
+                    format_bytes(c.bytes),
+                    c.files,
+                    c.label_en,
+                    c.id
+                );
+            }
         }
-    }
-    if !quiet {
-        println!(
-            "\nSummary: {} {} ({total_safe_files} files) | {} informational (kept untouched)",
-            if apply { "Freed" } else { "Reclaimable (safe)" },
-            format_bytes(total_safe_bytes),
-            format_bytes(total_info_bytes)
-        );
+        if !quiet {
+            println!(
+                "\nSummary: Reclaimable (safe) {} ({total_safe_files} files) | {} opt-in (kept untouched)",
+                format_bytes(total_safe_bytes),
+                format_bytes(total_info_bytes)
+            );
+        }
     }
     (total_safe_bytes, total_safe_files)
 }
@@ -311,6 +195,7 @@ pub fn run_clean_with_opts(apply: bool, quiet: bool) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, SystemTime};
 
     #[test]
     fn scans_temp_directory_accurately() {
@@ -338,7 +223,12 @@ mod tests {
         fs::write(base.join("app/sub/active.db"), b"fresh").unwrap();
 
         // Require age >= 24h: freshly created nested file must NOT be removed
-        let (bytes, files) = clean_dir_recursive(&base, SystemTime::now(), Duration::from_secs(86400), true, true);
+        let (bytes, files, _locked) = rustwin_vram::space_clean::scan_or_clean_dir_safe(
+            &base,
+            SystemTime::now(),
+            Duration::from_secs(86400),
+            true,
+        );
         assert_eq!(bytes, 0);
         assert_eq!(files, 0);
         assert!(base.join("app/sub/active.db").exists());

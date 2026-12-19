@@ -16,6 +16,7 @@ use std::thread;
 use crate::json_escape;
 
 pub const OS_PIPE_NAME: &str = r"\\.\pipe\rustwin-os";
+pub const OS_PROTOCOL: &str = "rustwin-os/1";
 
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
 const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
@@ -27,13 +28,15 @@ const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
 const MAX_PIPE_INSTANCES: u32 = 16;
 const MAX_IPC_WORKERS: usize = 16;
 const IPC_IO_TIMEOUT_MS: u32 = 3000;
+const PIPE_DRAIN_TIMEOUT_MS: u32 = 50;
 const INVALID_HANDLE_VALUE: isize = -1;
+const ERROR_PIPE_BUSY: u32 = 231;
 const ERROR_PIPE_CONNECTED: u32 = 535;
 const ERROR_IO_PENDING: u32 = 997;
 const WAIT_OBJECT_0: u32 = 0;
 const PIPE_CLIENT_RW_ACCESS: u32 = 0x0010_0003; // FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE
 const OPEN_EXISTING: u32 = 3;
-const MAX_IPC_MSG_BYTES: usize = 16 * 1024;
+pub const MAX_IPC_MSG_BYTES: usize = 16 * 1024;
 const MAX_OSD_QUEUE: usize = 32;
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_USER_CLASS: u32 = 1;
@@ -397,13 +400,13 @@ fn parse_json_string(s: &str, start: usize) -> Option<(String, usize)> {
                     }
                 }
                 _ => {
-                    let ch = s[i..].chars().next()?;
+                    let ch = s.get(i..)?.chars().next()?;
                     out.push(ch);
                     i += ch.len_utf8();
                 }
             }
         } else {
-            let ch = s[i..].chars().next()?;
+            let ch = s.get(i..)?.chars().next()?;
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -511,7 +514,7 @@ pub fn ipc_get_str(json: &str, key: &str) -> Option<String> {
 /// Structurally extracts a boolean field from JSON (requires valid JSON delimiter after literal).
 pub fn ipc_get_bool(json: &str, key: &str) -> Option<bool> {
     let vstart = find_json_value_start(json, key)?;
-    let rest = &json[vstart..];
+    let rest = json.get(vstart..)?;
     if rest.starts_with("true") && is_json_delim(rest.as_bytes().get(4)) {
         Some(true)
     } else if rest.starts_with("false") && is_json_delim(rest.as_bytes().get(5)) {
@@ -529,18 +532,40 @@ pub fn ipc_get_u32(json: &str, key: &str) -> Option<u32> {
 /// Structurally extracts an unsigned 64-bit integer field from JSON (requires exact integer token).
 pub fn ipc_get_u64(json: &str, key: &str) -> Option<u64> {
     let vstart = find_json_value_start(json, key)?;
-    let rest = &json[vstart..];
+    let rest = json.get(vstart..)?;
     let len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if len == 0 || !is_json_delim(rest.as_bytes().get(len)) {
         return None;
     }
-    rest[..len].parse::<u64>().ok()
+    rest.get(..len)?.parse::<u64>().ok()
 }
 
-fn read_pipe_line_overlapped(handle: isize, timeout_ms: u32) -> Option<String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadLineError {
+    InvalidUtf8,
+    TooLarge,
+    ClosedOrTimeout,
+}
+
+fn decode_ipc_frame(raw: &[u8], saw_newline: bool) -> Result<String, ReadLineError> {
+    if raw.is_empty() {
+        return Err(ReadLineError::ClosedOrTimeout);
+    }
+    if raw.len() >= MAX_IPC_MSG_BYTES && !saw_newline {
+        return Err(ReadLineError::TooLarge);
+    }
+    let text = std::str::from_utf8(raw).map_err(|_| ReadLineError::InvalidUtf8)?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ReadLineError::ClosedOrTimeout);
+    }
+    Ok(trimmed.to_string())
+}
+
+fn read_pipe_line_overlapped_checked(handle: isize, timeout_ms: u32) -> Result<String, ReadLineError> {
     let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
     if ev == 0 {
-        return None;
+        return Err(ReadLineError::ClosedOrTimeout);
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
     let mut out = Vec::with_capacity(512);
@@ -600,10 +625,44 @@ fn read_pipe_line_overlapped(handle: isize, timeout_ms: u32) -> Option<String> {
     unsafe {
         let _ = CloseHandle(ev);
     }
-    if out.is_empty() || (out.len() >= MAX_IPC_MSG_BYTES && !saw_newline) {
-        None
-    } else {
-        Some(String::from_utf8_lossy(&out).trim().to_string())
+    decode_ipc_frame(&out, saw_newline)
+}
+
+/// Bounded post-write completion drain before `DisconnectNamedPipe`: waits briefly (up to
+/// `timeout_ms`) for the client to finish reading the response and close its pipe handle
+/// (`ERROR_BROKEN_PIPE` / EOF), cancelling overlapped I/O cleanly if a client stalls.
+fn drain_pipe_before_disconnect(handle: isize, timeout_ms: u32) {
+    let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if ev == 0 {
+        return;
+    }
+    let mut byte = [0u8; 1];
+    let mut n = 0u32;
+    let mut ov = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        h_event: ev,
+    };
+    let ok = unsafe { ReadFile(handle, byte.as_mut_ptr(), 1, &mut n, (&raw mut ov).cast()) };
+    if ok == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING {
+        let wr = unsafe { WaitForSingleObject(ev, timeout_ms) };
+        if wr != WAIT_OBJECT_0 {
+            unsafe {
+                let _ = CancelIoEx(handle, &raw mut ov);
+                let mut dummy = 0u32;
+                let _ = GetOverlappedResult(handle, &raw mut ov, &mut dummy, 1);
+            }
+        } else {
+            let mut dummy = 0u32;
+            unsafe {
+                let _ = GetOverlappedResult(handle, &raw mut ov, &mut dummy, 0);
+            }
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(ev);
     }
 }
 
@@ -805,6 +864,7 @@ where
                         "{\"ok\":false,\"error\":\"ipc busy\"}",
                         100,
                     );
+                    drain_pipe_before_disconnect(h, PIPE_DRAIN_TIMEOUT_MS);
                     unsafe {
                         let _ = DisconnectNamedPipe(h);
                         let _ = CloseHandle(h);
@@ -818,9 +878,25 @@ where
                     .name("rustwind-ipc-req".into())
                     .spawn(move || {
                         let _slot = slot;
-                        if let Some(req) = read_pipe_line_overlapped(h, IPC_IO_TIMEOUT_MS) {
-                            let resp = cb(&req, caller);
-                            let _ = write_pipe_line_overlapped(h, &resp, IPC_IO_TIMEOUT_MS);
+                        let wrote = match read_pipe_line_overlapped_checked(h, IPC_IO_TIMEOUT_MS) {
+                            Ok(req) => {
+                                let resp = cb(&req, caller);
+                                write_pipe_line_overlapped(h, &resp, IPC_IO_TIMEOUT_MS)
+                            }
+                            Err(ReadLineError::InvalidUtf8) => write_pipe_line_overlapped(
+                                h,
+                                "{\"ok\":false,\"error\":\"invalid_utf8\"}",
+                                250,
+                            ),
+                            Err(ReadLineError::TooLarge) => write_pipe_line_overlapped(
+                                h,
+                                "{\"ok\":false,\"error\":\"frame_too_large\"}",
+                                250,
+                            ),
+                            Err(ReadLineError::ClosedOrTimeout) => false,
+                        };
+                        if wrote {
+                            drain_pipe_before_disconnect(h, PIPE_DRAIN_TIMEOUT_MS);
                         }
                         unsafe {
                             let _ = DisconnectNamedPipe(h);
@@ -869,25 +945,38 @@ pub fn is_pipe_available(pipe_name: &str, wait_ms: u32) -> bool {
 
 /// Sends a single NDJSON request over an arbitrary local Win32 Named Pipe using overlapped I/O
 /// with strict bounded timeouts (`< 1 ms` typical RTT; never hangs on a stalled server).
+///
+/// Connects via `CreateFileW` directly first; ONLY on `ERROR_PIPE_BUSY (231)` calls
+/// `WaitNamedPipeW(..., 25)` and retries up to 2 times.
 pub fn send_request_to_checked(
     pipe_name: &str,
     json_req: &str,
-    connect_wait_ms: u32,
+    _connect_wait_ms: u32,
     io_timeout_ms: u32,
 ) -> Result<String, PipeClientError> {
     let pipe_w = to_wide_nul(pipe_name);
     // SAFETY: Overlapped Win32 handle opened with `FILE_FLAG_OVERLAPPED` and closed before return.
     unsafe {
-        let _ = WaitNamedPipeW(pipe_w.as_ptr(), connect_wait_ms.max(20));
-        let h = CreateFileW(
-            pipe_w.as_ptr(),
-            PIPE_CLIENT_RW_ACCESS,
-            0,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
-            0,
-        );
+        let mut h = INVALID_HANDLE_VALUE;
+        for attempt in 0..3u8 {
+            h = CreateFileW(
+                pipe_w.as_ptr(),
+                PIPE_CLIENT_RW_ACCESS,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                0,
+            );
+            if h != INVALID_HANDLE_VALUE && h != 0 {
+                break;
+            }
+            let err = GetLastError();
+            if err != ERROR_PIPE_BUSY || attempt == 2 {
+                break;
+            }
+            let _ = WaitNamedPipeW(pipe_w.as_ptr(), 25);
+        }
         if h == INVALID_HANDLE_VALUE || h == 0 {
             return Err(PipeClientError::Offline(format!("IPC pipe offline: {pipe_name}")));
         }
@@ -899,11 +988,20 @@ pub fn send_request_to_checked(
                 "IPC write failed/timed out: {pipe_name}"
             )));
         }
-        let resp = read_pipe_line_overlapped(h, io_ms);
+        let resp = read_pipe_line_overlapped_checked(h, io_ms);
         let _ = CloseHandle(h);
-        resp.ok_or_else(|| {
-            PipeClientError::AfterWrite(format!("IPC read timed out or empty: {pipe_name}"))
-        })
+        match resp {
+            Ok(line) => Ok(line),
+            Err(ReadLineError::InvalidUtf8) => Err(PipeClientError::AfterWrite(format!(
+                "IPC response contained invalid UTF-8: {pipe_name}"
+            ))),
+            Err(ReadLineError::TooLarge) => Err(PipeClientError::AfterWrite(format!(
+                "IPC response exceeded frame limit: {pipe_name}"
+            ))),
+            Err(ReadLineError::ClosedOrTimeout) => Err(PipeClientError::AfterWrite(format!(
+                "IPC read timed out or empty: {pipe_name}"
+            ))),
+        }
     }
 }
 
@@ -984,8 +1082,9 @@ pub fn parse_osd_drain_response(resp: &str) -> Option<Vec<OsdEvent>> {
             Some(b']') => return Some(out),
             Some(b',') => cursor += 1,
             Some(b'{') => {
-                let close_rel = find_json_object_end(&resp[cursor..])?;
-                let obj = &resp[cursor..=cursor + close_rel];
+                let rest = resp.get(cursor..)?;
+                let close_rel = find_json_object_end(rest)?;
+                let obj = resp.get(cursor..=cursor + close_rel)?;
                 let title = ipc_get_str(obj, "title").unwrap_or_default();
                 let value = ipc_get_str(obj, "value").unwrap_or_default();
                 let pct = ipc_get_u32(obj, "pct").unwrap_or(0).min(100);
@@ -1020,6 +1119,114 @@ pub fn stop_daemon_via_ipc() -> bool {
 /// Signals `rustwin-bar` to exit via `rustwind` state (replaces dead `rustwin-bar.stop` channel!).
 pub fn signal_bar_stop_via_ipc() -> bool {
     send_request("{\"cmd\":\"bar.stop\"}", 100).is_ok_and(|r| r.contains("\"ok\":true"))
+}
+
+/// Structurally extracts a top-level JSON array of strings (e.g. `"conflicts":["..."]`).
+pub fn ipc_get_str_array(json: &str, key: &str) -> Option<Vec<String>> {
+    let vstart = find_json_value_start(json, key)?;
+    let bytes = json.as_bytes();
+    if bytes.get(vstart) != Some(&b'[') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut cursor = vstart + 1;
+    while cursor < bytes.len() {
+        cursor = skip_ws(bytes, cursor);
+        match bytes.get(cursor) {
+            Some(b']') => return Some(out),
+            Some(b',') => cursor += 1,
+            Some(b'"') => {
+                let (val, next) = parse_json_string(json, cursor)?;
+                out.push(val);
+                cursor = next;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Live global hotkey status snapshot returned by `rustwind` over `"hotkey.status"` IPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyStatusSummary {
+    pub configured: String,
+    pub effective: String,
+    pub altgr_detected: bool,
+    pub registered: usize,
+    pub failed: usize,
+    pub conflicts: Vec<String>,
+}
+
+/// Parses a `"hotkey.status"` JSON response from `rustwind`.
+pub fn parse_hotkey_status_response(resp: &str) -> Option<HotkeyStatusSummary> {
+    if ipc_get_bool(resp, "ok") != Some(true) {
+        return None;
+    }
+    let configured = ipc_get_str(resp, "configured").unwrap_or_else(|| "auto".into());
+    let effective = ipc_get_str(resp, "effective").unwrap_or_else(|| "safe".into());
+    let altgr_detected = ipc_get_bool(resp, "altgr_detected").unwrap_or(false);
+    let registered = ipc_get_u32(resp, "registered")? as usize;
+    let failed = ipc_get_u32(resp, "failed").unwrap_or(0) as usize;
+    let conflicts = ipc_get_str_array(resp, "conflicts").unwrap_or_default();
+    Some(HotkeyStatusSummary {
+        configured,
+        effective,
+        altgr_detected,
+        registered,
+        failed,
+        conflicts,
+    })
+}
+
+/// Queries live global hotkey status directly from the resident `rustwind` daemon over IPC.
+pub fn query_hotkey_status_via_ipc() -> Option<HotkeyStatusSummary> {
+    let resp = send_request("{\"cmd\":\"hotkey.status\"}", 150).ok()?;
+    parse_hotkey_status_response(&resp)
+}
+
+/// Live Night Light status returned by `rustwind` over `"night.status"` / `"night.toggle"` IPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NightLightIpcStatus {
+    pub enabled: bool,
+    pub strength: u32,
+    pub kelvin: u32,
+    pub hdr_active: bool,
+}
+
+/// Parses a `"night.status"` or `"night.toggle"` JSON response from `rustwind`.
+pub fn parse_night_status_response(resp: &str) -> Result<NightLightIpcStatus, String> {
+    if ipc_get_bool(resp, "ok") != Some(true) {
+        let err = ipc_get_str(resp, "error").unwrap_or_else(|| "night light IPC failed".into());
+        return Err(err);
+    }
+    let enabled = ipc_get_bool(resp, "enabled").unwrap_or(false);
+    let strength = ipc_get_u32(resp, "strength").unwrap_or(45).min(100);
+    let kelvin = ipc_get_u32(resp, "kelvin").unwrap_or_else(|| {
+        if enabled {
+            crate::paths::night_strength_to_kelvin(strength)
+        } else {
+            6500
+        }
+    });
+    let hdr_active = ipc_get_bool(resp, "hdr_active").unwrap_or(false);
+    Ok(NightLightIpcStatus {
+        enabled,
+        strength,
+        kelvin,
+        hdr_active,
+    })
+}
+
+/// Queries Night Light status via `rustwind` IPC (`"night.status"`).
+pub fn query_night_status_via_ipc() -> Result<NightLightIpcStatus, String> {
+    let resp = send_request("{\"cmd\":\"night.status\"}", 250)?;
+    parse_night_status_response(&resp)
+}
+
+/// Toggles Night Light cleanly via `rustwind` IPC (`"night.toggle"`).
+pub fn toggle_night_via_ipc() -> Result<NightLightIpcStatus, String> {
+    let resp = send_request("{\"cmd\":\"night.toggle\"}", 1500)?;
+    parse_night_status_response(&resp)
 }
 
 #[cfg(test)]
@@ -1105,5 +1312,162 @@ mod tests {
         assert_eq!(parsed[0].pct, 42);
         assert_eq!(parsed[1].title, "SECOND");
         assert_eq!(parsed[1].value, "AFTER BRACE");
+    }
+
+    #[test]
+    fn ipc_frame_decoder_rejects_invalid_utf8_and_oversized_frames() {
+        assert_eq!(
+            decode_ipc_frame(b"{\"cmd\":\"os.hello\"}\r", true),
+            Ok("{\"cmd\":\"os.hello\"}".to_string())
+        );
+        assert_eq!(
+            decode_ipc_frame("{\"q\":\"привет\"}".as_bytes(), true),
+            Ok("{\"q\":\"привет\"}".to_string())
+        );
+        assert_eq!(
+            decode_ipc_frame(&[b'{', 0xFF, 0xFE, b'}'], true),
+            Err(ReadLineError::InvalidUtf8)
+        );
+        assert_eq!(
+            decode_ipc_frame(&[0xE2, 0x82], true),
+            Err(ReadLineError::InvalidUtf8)
+        );
+        assert_eq!(
+            decode_ipc_frame(&vec![b'a'; MAX_IPC_MSG_BYTES], false),
+            Err(ReadLineError::TooLarge)
+        );
+        assert_eq!(decode_ipc_frame(b"", false), Err(ReadLineError::ClosedOrTimeout));
+        assert_eq!(decode_ipc_frame(b"   \r", true), Err(ReadLineError::ClosedOrTimeout));
+    }
+
+    #[test]
+    fn ipc_server_rejects_invalid_utf8_and_roundtrips_with_bounded_drain() {
+        let pipe_name = format!(r"\\.\pipe\rustwin-ipc-test-{}", std::process::id());
+        let pipe_w = to_wide_nul(&pipe_name);
+        let pipe_name_srv = pipe_name.clone();
+        let srv = thread::spawn(move || {
+            let pw = to_wide_nul(&pipe_name_srv);
+            for _ in 0..2 {
+                let h = unsafe {
+                    CreateNamedPipeW(
+                        pw.as_ptr(),
+                        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                        4,
+                        MAX_IPC_MSG_BYTES as u32,
+                        MAX_IPC_MSG_BYTES as u32,
+                        500,
+                        null(),
+                    )
+                };
+                if h == INVALID_HANDLE_VALUE || h == 0 {
+                    return;
+                }
+                if connect_pipe_overlapped(h) {
+                    let wrote = match read_pipe_line_overlapped_checked(h, 1500) {
+                        Ok(req) => write_pipe_line_overlapped(
+                            h,
+                            &format!("{{\"ok\":true,\"echo\":\"{}\"}}", json_escape(&req)),
+                            1500,
+                        ),
+                        Err(ReadLineError::InvalidUtf8) => write_pipe_line_overlapped(
+                            h,
+                            "{\"ok\":false,\"error\":\"invalid_utf8\"}",
+                            500,
+                        ),
+                        Err(_) => false,
+                    };
+                    if wrote {
+                        drain_pipe_before_disconnect(h, PIPE_DRAIN_TIMEOUT_MS);
+                    }
+                    unsafe {
+                        let _ = DisconnectNamedPipe(h);
+                    }
+                }
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+        });
+
+        // Wait briefly for server to listen
+        for _ in 0..20 {
+            if is_pipe_available(&pipe_name, 10) {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // 1. Valid UTF-8 request via hardened CreateFileW-first client
+        let resp = send_request_to_checked(&pipe_name, "{\"cmd\":\"os.hello\"}", 25, 1000)
+            .expect("valid roundtrip");
+        assert!(resp.contains("\"ok\":true"));
+
+        // 2. Raw invalid UTF-8 frame MUST be rejected with explicit error (not silently lossy)
+        unsafe {
+            let mut h = INVALID_HANDLE_VALUE;
+            for _ in 0..10 {
+                h = CreateFileW(
+                    pipe_w.as_ptr(),
+                    PIPE_CLIENT_RW_ACCESS,
+                    0,
+                    null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    0,
+                );
+                if h != INVALID_HANDLE_VALUE && h != 0 {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(h != INVALID_HANDLE_VALUE && h != 0);
+            let bad_bytes: &[u8] = &[b'{', 0xFF, 0x80, b'}', b'\n'];
+            let ev = CreateEventW(null(), 1, 0, null());
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: ev,
+            };
+            let mut written = 0u32;
+            let ok = WriteFile(h, bad_bytes.as_ptr(), bad_bytes.len() as u32, &mut written, (&raw mut ov).cast());
+            if ok == 0 && GetLastError() == ERROR_IO_PENDING {
+                let _ = WaitForSingleObject(ev, 500);
+                let _ = GetOverlappedResult(h, &raw mut ov, &mut written, 0);
+            }
+            let _ = CloseHandle(ev);
+            let err_resp = read_pipe_line_overlapped_checked(h, 1000).expect("error frame");
+            let _ = CloseHandle(h);
+            assert!(err_resp.contains("\"error\":\"invalid_utf8\""), "got: {err_resp}");
+        }
+
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn hotkey_and_night_ipc_parsers_extract_structured_responses() {
+        let hk_json = r#"{"ok":true,"configured":"auto","effective":"safe","altgr_detected":false,"registered":17,"failed":1,"conflicts":["Win+Alt+X (TaskMgr)"]}"#;
+        let hk = parse_hotkey_status_response(hk_json).expect("parse hotkey status");
+        assert_eq!(hk.configured, "auto");
+        assert_eq!(hk.effective, "safe");
+        assert!(!hk.altgr_detected);
+        assert_eq!(hk.registered, 17);
+        assert_eq!(hk.failed, 1);
+        assert_eq!(hk.conflicts, vec!["Win+Alt+X (TaskMgr)"]);
+
+        let night_ok = r#"{"ok":true,"enabled":true,"strength":50,"kelvin":4750,"hdr_active":false}"#;
+        let ns = parse_night_status_response(night_ok).expect("parse night status");
+        assert!(ns.enabled);
+        assert_eq!(ns.strength, 50);
+        assert_eq!(ns.kelvin, 4750);
+        assert!(!ns.hdr_active);
+
+        let night_err = r#"{"ok":false,"error":"HDR or ACM active"}"#;
+        assert_eq!(
+            parse_night_status_response(night_err),
+            Err("HDR or ACM active".to_string())
+        );
     }
 }

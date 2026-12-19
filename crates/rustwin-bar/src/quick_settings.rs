@@ -304,6 +304,14 @@ fn spawn_helper(exe_name: &str, args: &[&str], hidden: bool) {
     let _ = cmd.spawn();
 }
 
+fn open_hub_settings_or_fallback(fallback_uri: &str) {
+    if sibling_exe("rustwin-hub.exe").is_file() {
+        spawn_helper("rustwin-hub.exe", &["--tab", "settings"], false);
+    } else {
+        open_ms_settings(fallback_uri);
+    }
+}
+
 fn open_ms_settings(uri: &str) {
     let op = to_wide_nul("open");
     let target = to_wide_nul(uri);
@@ -1438,20 +1446,7 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
                     hide_after = true;
                 }
                 HitZone::FootSnip => {
-                    let sx = rustwin_vram::paths::resolve_tools_root()
-                        .map(|r| r.join("ShareX").join("ShareX.exe"))
-                        .filter(|p| p.is_file());
-                    if let Some(exe) = sx {
-                        let _ = Command::new(&exe)
-                            .arg("-RectangleRegion")
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn();
-                    } else {
-                        // Portable fallback: built-in zero-VRAM WinRT OCR snip
-                        spawn_helper("rustwin-palette.exe", &["--ocr"], false);
-                    }
+                    spawn_helper("rustwin-palette.exe", &["--snip"], false);
                     hide_after = true;
                 }
                 HitZone::FootLock => {
@@ -1461,7 +1456,7 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
             }
         }
         if let Some(uri) = ms_settings_uri {
-            open_ms_settings(uri);
+            open_hub_settings_or_fallback(uri);
         }
         if let Some((outputs, rc)) = audio_menu_req {
             let hmenu = CreatePopupMenu();

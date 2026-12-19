@@ -24,14 +24,15 @@ mod kbd_hook;
 mod nvml;
 mod tiler;
 mod tray_icon;
+mod win_ops;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -48,6 +49,13 @@ static PAGE_THROTTLED_LIVE: AtomicU64 = AtomicU64::new(0);
 /// across `gpu.lease.acquire`, `gpu.lease.yield`, and foreground-game auto-yield (Fable P0-1).
 static LEASE_YIELD_BUSY: AtomicBool = AtomicBool::new(false);
 static ANTICHEAT_ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
+static GLOBAL_WIN_OPS: OnceLock<Arc<win_ops::WinOpsState>> = OnceLock::new();
+
+fn unpin_all_global() {
+    if let Some(ops) = GLOBAL_WIN_OPS.get() {
+        let _ = ops.unpin_all();
+    }
+}
 
 struct AtomicFlagClearGuard(&'static AtomicBool);
 impl Drop for AtomicFlagClearGuard {
@@ -147,6 +155,7 @@ fn is_anticheat_process_name(base_lower: &str) -> bool {
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
     SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    unpin_all_global();
     let _ = vdesk::restore_all_desktop_windows();
     1
 }
@@ -159,13 +168,15 @@ unsafe extern "system" fn shutdown_wnd_proc(
 ) -> isize {
     match msg {
         WM_QUERYENDSESSION => {
-            // Restore every hidden virtual-desktop window BEFORE Windows closes user apps!
+            // Restore every hidden virtual-desktop window & unpin owned topmost windows BEFORE shutdown!
+            unpin_all_global();
             let _ = vdesk::restore_all_desktop_windows();
             1
         }
         WM_ENDSESSION => {
             if wparam != 0 {
                 SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+                unpin_all_global();
                 let _ = vdesk::restore_all_desktop_windows();
             }
             0
@@ -251,11 +262,18 @@ use rustwin_vram::policy::read_active_vram_profile;
 use rustwin_vram::telemetry::{VramSnapshot, collect_vram_snapshot, list_processes_with_parent};
 use rustwin_vram::vdesk;
 use rustwin_vram::{
-    data_dir, exe_basename_lower, is_compute_app, json_escape, should_govern_when_background,
+    data_dir, exe_basename_lower, is_compute_app, json_escape,
+    should_govern_when_background_for_pressure,
 };
+#[cfg(test)]
+use rustwin_vram::should_govern_when_background;
 
 const OCCLUDED_MINIMIZE_SECS: u64 = 90;
-const WORKING_SET_TRIM_COOLDOWN_SECS: u64 = 120;
+const WORKING_SET_TRIM_COOLDOWN_SECS: u64 = 600;
+const FAILED_GOVERN_BACKOFF_SECS: u64 = 300;
+const OOM_PRESSURE_LOAD_PCT: u32 = 94;
+const OOM_PRESSURE_AVAIL_MIB: u64 = 1536;
+const STANDBY_PURGE_MIN_STANDBY_MIB: u64 = 512;
 const COMPUTE_BOOST_MIN_BYTES: u64 = 128 * 1024 * 1024;
 const PRESSURE_VRAM_PCT: u32 = 80;
 const INVALID_HANDLE_VALUE: isize = -1;
@@ -420,6 +438,7 @@ fn supervise_ai_universe(enabled: bool, backoff: &mut ChildBackoff) -> bool {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetTickCount64() -> u64;
     fn CreateMutexW(
         lpMutexAttributes: *const std::ffi::c_void,
         bInitialOwner: i32,
@@ -518,8 +537,11 @@ fn query_c_free_gb() -> f64 {
 #[derive(Debug, Clone)]
 struct ManifestConfig {
     mode: String,
+    #[allow(dead_code)]
+    renderer_policy: String,
     vram_threshold_pct: u32,
     auto_minimize_occluded: bool,
+    auto_ws_trim: bool,
     top_bar: bool,
     reap_legacy_xaml: bool,
     intercept_alt_tab: bool,
@@ -565,10 +587,12 @@ impl Default for ManifestConfig {
     fn default() -> Self {
         Self {
             mode: "workstation".into(),
+            renderer_policy: "auto".into(),
             vram_threshold_pct: PRESSURE_VRAM_PCT,
             auto_minimize_occluded: false,
+            auto_ws_trim: false,
             top_bar: true,
-            reap_legacy_xaml: true,
+            reap_legacy_xaml: false,
             intercept_alt_tab: false,
             intercept_win_key: false,
             clipboard_history: false,
@@ -610,6 +634,9 @@ fn parse_manifest_str(text: &str) -> ManifestConfig {
         let val = v.trim().trim_matches('"');
         match key {
             "mode" if !val.is_empty() => cfg.mode = val.to_string(),
+            "renderer_policy" if !val.is_empty() => {
+                cfg.renderer_policy = val.to_ascii_lowercase();
+            }
             "vram_threshold_pct" => {
                 if let Ok(n) = val.parse::<u32>() {
                     cfg.vram_threshold_pct = n.clamp(40, 98);
@@ -618,11 +645,14 @@ fn parse_manifest_str(text: &str) -> ManifestConfig {
             "auto_minimize_occluded" => {
                 cfg.auto_minimize_occluded = val.eq_ignore_ascii_case("true");
             }
+            "auto_ws_trim" => {
+                cfg.auto_ws_trim = val.eq_ignore_ascii_case("true");
+            }
             "top_bar" => {
                 cfg.top_bar = !val.eq_ignore_ascii_case("false");
             }
             "reap_legacy_xaml" => {
-                cfg.reap_legacy_xaml = !val.eq_ignore_ascii_case("false");
+                cfg.reap_legacy_xaml = val.eq_ignore_ascii_case("true");
             }
             "intercept_alt_tab" => {
                 cfg.intercept_alt_tab = val.eq_ignore_ascii_case("true");
@@ -767,6 +797,20 @@ fn is_foreground_gpu_game(fg_pid: u32, fg_exe: Option<&str>, fg_vram_bytes: u64)
         )
 }
 
+fn is_extreme_oom_pressure(load_pct: u32, avail_mib: u64) -> bool {
+    load_pct >= OOM_PRESSURE_LOAD_PCT && avail_mib < OOM_PRESSURE_AVAIL_MIB
+}
+
+fn should_purge_standby_now(
+    load_pct: u32,
+    avail_mib: u64,
+    mem: &nt_basis::MemoryListSnapshot,
+) -> bool {
+    is_extreme_oom_pressure(load_pct, avail_mib)
+        && mem.lists_available
+        && mem.standby_mib >= STANDBY_PURGE_MIN_STANDBY_MIB
+}
+
 /// Process identity keyed by `(pid, creation_time_100ns)` so PID reuse can never cause
 /// restore/throttle operations to touch an unrelated or protected process.
 type ProcKey = (u32, u64);
@@ -781,6 +825,9 @@ struct GovernorState {
     ecore_quarantined: HashSet<ProcKey>,
     io_throttled: HashSet<ProcKey>,
     page_throttled: HashSet<ProcKey>,
+    failed_govern: HashMap<ProcKey, Instant>,
+    pid_ctime: HashMap<u32, (u64, String)>,
+    pid_ctime_denied: HashMap<u32, (Instant, String)>,
     occluded_since: HashMap<isize, Instant>,
     last_ws_trim: HashMap<ProcKey, Instant>,
     last_fg_pid: u32,
@@ -791,11 +838,171 @@ struct GovernorState {
 }
 
 impl GovernorState {
-    fn has_quarantined_pid(&self, pid: u32) -> bool {
+    fn has_governed_pid(&self, pid: u32) -> bool {
         self.eco_throttled.iter().any(|&(p, _)| p == pid)
+            || self.gpu_demoted.iter().any(|&(p, _)| p == pid)
             || self.ecore_quarantined.iter().any(|&(p, _)| p == pid)
             || self.io_throttled.iter().any(|&(p, _)| p == pid)
             || self.page_throttled.iter().any(|&(p, _)| p == pid)
+    }
+
+    fn is_governed_key(&self, key: &ProcKey) -> bool {
+        self.eco_throttled.contains(key)
+            || self.gpu_demoted.contains(key)
+            || self.ecore_quarantined.contains(key)
+            || self.io_throttled.contains(key)
+            || self.page_throttled.contains(key)
+    }
+
+    fn is_failed_backoff(&self, key: &ProcKey, now: Instant) -> bool {
+        self.failed_govern
+            .get(key)
+            .is_some_and(|t| now.duration_since(*t).as_secs() < FAILED_GOVERN_BACKOFF_SECS)
+    }
+
+    fn prune_stale_key(&mut self, stale: ProcKey) {
+        self.eco_throttled.remove(&stale);
+        self.gpu_demoted.remove(&stale);
+        self.gpu_boosted.remove(&stale);
+        self.pcore_shielded.remove(&stale);
+        self.pcore_affinity_pinned.remove(&stale);
+        self.ecore_quarantined.remove(&stale);
+        self.io_throttled.remove(&stale);
+        self.page_throttled.remove(&stale);
+        self.failed_govern.remove(&stale);
+        self.last_ws_trim.remove(&stale);
+    }
+
+    fn cached_creation_time_with<F>(
+        &mut self,
+        pid: u32,
+        base_exe: &str,
+        now: Instant,
+        query_fn: F,
+    ) -> Option<u64>
+    where
+        F: FnOnce(u32) -> Option<u64>,
+    {
+        if let Some((ct, cached_exe)) = self.pid_ctime.get(&pid)
+            && cached_exe == base_exe
+        {
+            return Some(*ct);
+        }
+        if let Some((t, denied_exe)) = self.pid_ctime_denied.get(&pid) {
+            if denied_exe == base_exe
+                && now.duration_since(*t).as_secs() < FAILED_GOVERN_BACKOFF_SECS
+            {
+                return None;
+            }
+            self.pid_ctime_denied.remove(&pid);
+        }
+        match query_fn(pid) {
+            Some(ct) => {
+                self.pid_ctime_denied.remove(&pid);
+                if let Some((old_ct, _)) = self.pid_ctime.insert(pid, (ct, base_exe.to_string()))
+                    && old_ct != ct
+                {
+                    self.prune_stale_key((pid, old_ct));
+                }
+                Some(ct)
+            }
+            None => {
+                if let Some((old_ct, _)) = self.pid_ctime.remove(&pid) {
+                    self.prune_stale_key((pid, old_ct));
+                }
+                self.pid_ctime_denied
+                    .insert(pid, (now, base_exe.to_string()));
+                None
+            }
+        }
+    }
+
+    fn cached_creation_time(&mut self, pid: u32, base_exe: &str, now: Instant) -> Option<u64> {
+        self.cached_creation_time_with(pid, base_exe, now, process_creation_time)
+    }
+
+    /// Verifies and refreshes `pid`'s real creation time immediately before a first mutation or
+    /// restore, eliminating same-exe PID-reuse TOCTOU across 5s ticks. If the live creation time
+    /// differs from `cached_ctime`, updates `pid_ctime` and prunes stale `(pid, old_ctime)` entries.
+    fn verify_fresh_key_with<F>(
+        &mut self,
+        pid: u32,
+        base_exe: &str,
+        cached_ctime: u64,
+        now: Instant,
+        query_fn: F,
+    ) -> Option<ProcKey>
+    where
+        F: FnOnce(u32) -> Option<u64>,
+    {
+        match query_fn(pid) {
+            Some(fresh_ct) => {
+                self.pid_ctime_denied.remove(&pid);
+                if fresh_ct != cached_ctime {
+                    self.prune_stale_key((pid, cached_ctime));
+                }
+                if let Some((prev_ct, _)) =
+                    self.pid_ctime.insert(pid, (fresh_ct, base_exe.to_string()))
+                    && prev_ct != fresh_ct
+                {
+                    self.prune_stale_key((pid, prev_ct));
+                }
+                Some((pid, fresh_ct))
+            }
+            None => {
+                self.prune_stale_key((pid, cached_ctime));
+                if let Some((prev_ct, _)) = self.pid_ctime.remove(&pid) {
+                    self.prune_stale_key((pid, prev_ct));
+                }
+                self.pid_ctime_denied
+                    .insert(pid, (now, base_exe.to_string()));
+                None
+            }
+        }
+    }
+
+    fn verify_fresh_key(
+        &mut self,
+        pid: u32,
+        base_exe: &str,
+        cached_ctime: u64,
+        now: Instant,
+    ) -> Option<ProcKey> {
+        self.verify_fresh_key_with(pid, base_exe, cached_ctime, now, process_creation_time)
+    }
+
+    fn restore_governed_key(&mut self, key: ProcKey, topo: &HybridTopology) {
+        if !self.is_governed_key(&key) {
+            return;
+        }
+        let (pid, ctime) = key;
+        let fresh_ct = process_creation_time(pid);
+        if fresh_ct != Some(ctime) {
+            self.prune_stale_key(key);
+            if let Some(new_ct) = fresh_ct {
+                if let Some((_, exe)) = self.pid_ctime.get(&pid).cloned() {
+                    self.pid_ctime.insert(pid, (new_ct, exe));
+                }
+            } else {
+                self.pid_ctime.remove(&pid);
+            }
+            return;
+        }
+        if self.eco_throttled.remove(&key) {
+            let _ = set_process_eco_qos(pid, false);
+        }
+        if self.gpu_demoted.remove(&key) {
+            let _ = set_gpu_priority(pid, GpuSchedulingPriority::Normal);
+        }
+        if self.ecore_quarantined.remove(&key) && topo.is_hybrid {
+            let _ = set_process_affinity(pid, topo.full_mask);
+        }
+        if self.io_throttled.remove(&key) {
+            let _ = set_process_io_priority(pid, IoPriority::Normal);
+        }
+        if self.page_throttled.remove(&key) {
+            let _ = set_process_page_priority(pid, PagePriority::Normal);
+        }
     }
 
     fn restore_all(&mut self, topo: &HybridTopology) {
@@ -836,6 +1043,9 @@ impl GovernorState {
         }
         PAGE_THROTTLED_LIVE.store(0, Ordering::Relaxed);
         self.pcore_shielded.clear();
+        self.failed_govern.clear();
+        self.pid_ctime.clear();
+        self.pid_ctime_denied.clear();
         self.occluded_since.clear();
         self.last_ws_trim.clear();
         self.last_fg_pid = 0;
@@ -853,7 +1063,7 @@ fn run_governor_pass(
     cfg: &ManifestConfig,
     vram: &VramSnapshot,
     topo: &HybridTopology,
-) -> (u32, Option<String>, bool, bool) {
+) -> (u32, Option<String>, bool, bool, bool) {
     let fg_pid = foreground_pid();
     let procs = list_processes_with_parent();
     let anticheat_active = procs
@@ -863,6 +1073,12 @@ fn run_governor_pass(
         .iter()
         .find(|(pid, _, _)| *pid == fg_pid)
         .map(|(_, _, name)| exe_basename_lower(name));
+    let stage_b_rustyfiles_active = match rustwin_vram::tray_host::shell_tray_window_pid() {
+        Some((_, tray_pid)) => procs
+            .iter()
+            .any(|(p, _, n)| *p == tray_pid && exe_basename_lower(n) == "rustyfiles.exe"),
+        None => nt_basis::is_stage_b_shell_configured(),
+    };
 
     if anticheat_active {
         rustwin_vram::gpu_prio::record_anticheat_pause();
@@ -873,12 +1089,16 @@ fn run_governor_pass(
             let _ = vdesk::restore_all_desktop_windows();
             state.was_stock = true;
         }
-        return (fg_pid, fg_exe, anticheat_active, false);
+        return (fg_pid, fg_exe, anticheat_active, false, stage_b_rustyfiles_active);
     }
     state.was_stock = false;
 
     let fg_changed = state.last_fg_pid != fg_pid;
     state.last_fg_pid = fg_pid;
+
+    let live_pids: HashSet<u32> = procs.iter().map(|(pid, _, _)| *pid).collect();
+    state.pid_ctime.retain(|pid, _| live_pids.contains(pid));
+    state.pid_ctime_denied.retain(|pid, _| live_pids.contains(pid));
 
     let vram_by_pid: HashMap<u32, u64> = vram
         .processes
@@ -890,26 +1110,41 @@ fn run_governor_pass(
 
     let mut live_keys: HashSet<ProcKey> = HashSet::with_capacity(procs.len());
     let now = Instant::now();
-    // During active 3D gaming OR compute mode, aggressively quarantine background desktop hogs
-    // (browsers/Electron/chat) so 100% of GPU & P-cores belong to the active game & compute.
-    let aggressive = !vram.is_integrated_uma()
-        && (cfg.mode == "compute"
-            || cfg.mode == "gaming"
-            || fg_is_gpu_game
-            || vram.vram_pct() >= cfg.vram_threshold_pct);
-    // Gate background working-set trim strictly on genuine RAM pressure (>= 88%) and pause under anti-cheat.
-    let ram_under_pressure = !anticheat_active && nt_basis::query_memory_lists().memory_load_pct >= 88;
+    // During active 3D gaming OR compute mode OR VRAM pressure, aggressively quarantine background
+    // desktop hogs (including communication/media apps) so 100% of GPU & P-cores belong to the
+    // active game or compute workload. In normal `workstation` mode, active communication & media
+    // apps (Discord, Telegram/AyuGram, Spotify, Teams) stay unthrottled for zero audio/call stutter.
+    let heavy_pressure = cfg.mode == "compute"
+        || cfg.mode == "gaming"
+        || fg_is_gpu_game
+        || vram.vram_pct() >= cfg.vram_threshold_pct;
+    let aggressive = !vram.is_integrated_uma() && heavy_pressure;
+    // Opt-in working-set trim (`auto_ws_trim = true` ONLY) gated on true extreme OOM pressure
+    // via lightweight `GlobalMemoryStatusEx` (zero privilege escalation, zero QLC NVMe thrashing).
+    let (mem_load_pct, mem_avail_mib, _) = nt_basis::query_global_memory_status();
+    let ram_under_pressure = !anticheat_active
+        && cfg.auto_ws_trim
+        && is_extreme_oom_pressure(mem_load_pct, mem_avail_mib);
 
     // 0. Anti-Cheat-Safe Foreground Restoration: NEVER call `OpenProcess(PROCESS_SET_INFORMATION)`
     // blindly on arbitrary foreground apps (prevents kernel ObRegisterCallbacks flags in Vanguard /
-    // EAC / BattlEye / FACEIT). Only restore EcoQoS, affinity, I/O, or page priority for exact
-    // `(pid, ctime)` pairs that rustwind itself previously quarantined.
-    if fg_changed && fg_pid > 4 && state.has_quarantined_pid(fg_pid)
-        && let Some(ctime) = process_creation_time(fg_pid)
+    // EAC / BattlEye / FACEIT). Only restore EcoQoS, affinity, I/O, GPU, or page priority for exact
+    // live-verified `(pid, ctime)` pairs that rustwind itself previously quarantined.
+    if fg_changed && fg_pid > 4 && state.has_governed_pid(fg_pid)
+        && let Some(fresh_ct) = process_creation_time(fg_pid)
     {
-        let key: ProcKey = (fg_pid, ctime);
+        if let Some(ref exe) = fg_exe
+            && let Some((old_ct, _)) = state.pid_ctime.insert(fg_pid, (fresh_ct, exe.clone()))
+            && old_ct != fresh_ct
+        {
+            state.prune_stale_key((fg_pid, old_ct));
+        }
+        let key: ProcKey = (fg_pid, fresh_ct);
         if state.eco_throttled.remove(&key) {
             let _ = opt_out_eco_qos(fg_pid);
+        }
+        if state.gpu_demoted.remove(&key) {
+            let _ = set_gpu_priority(fg_pid, GpuSchedulingPriority::Normal);
         }
         if state.ecore_quarantined.remove(&key) && topo.is_hybrid {
             let _ = set_process_affinity(fg_pid, topo.full_mask);
@@ -924,19 +1159,36 @@ fn run_governor_pass(
 
     for (pid, _, name) in &procs {
         let base = exe_basename_lower(name);
-        if *pid > 4 && matches!(base.as_str(), "rustyfiles.exe" | "rustwin-bar.exe") {
-            if let Some(ctime) = process_creation_time(*pid) {
-                let key: ProcKey = (*pid, ctime);
+        if *pid > 4
+            && matches!(
+                base.as_str(),
+                "rustyfiles.exe" | "rustyfiles-shellguard.exe" | "rustwin-bar.exe"
+            )
+        {
+            if let Some(ctime) = state.cached_creation_time(*pid, &base, now) {
+                let mut key: ProcKey = (*pid, ctime);
                 live_keys.insert(key);
-                if !state.pcore_shielded.contains(&key) {
-                    // Shield shell UI out of EcoQoS + Normal I/O WITHOUT clamping process affinity to
-                    // P-cores: Windows `CreateProcess` inherits parent affinity onto every terminal,
-                    // `cargo`, `UnrealEditor`, `python`, or game launched from the shell (would strip
-                    // all 8 E-cores / 40% CPU threads from child apps!).
-                    let qos_ok = opt_out_eco_qos(*pid);
-                    let _ = set_process_io_priority(*pid, IoPriority::Normal);
-                    if qos_ok {
-                        state.pcore_shielded.insert(key);
+                if state.is_governed_key(&key) {
+                    state.restore_governed_key(key, topo);
+                }
+                if !state.pcore_shielded.contains(&key) && !state.is_failed_backoff(&key, now) {
+                    let Some(fresh_key) = state.verify_fresh_key(*pid, &base, ctime, now) else {
+                        continue;
+                    };
+                    key = fresh_key;
+                    live_keys.insert(key);
+                    if !state.pcore_shielded.contains(&key) && !state.is_failed_backoff(&key, now) {
+                        // Shield shell UI out of EcoQoS + Normal I/O WITHOUT clamping process affinity to
+                        // P-cores: Windows `CreateProcess` inherits parent affinity onto every terminal,
+                        // `cargo`, `UnrealEditor`, `python`, or game launched from the shell (would strip
+                        // all 8 E-cores / 40% CPU threads from child apps!).
+                        let qos_ok = opt_out_eco_qos(*pid);
+                        let _ = set_process_io_priority(*pid, IoPriority::Normal);
+                        if qos_ok {
+                            state.pcore_shielded.insert(key);
+                        } else {
+                            state.failed_govern.insert(key, now);
+                        }
                     }
                 }
             }
@@ -947,106 +1199,175 @@ fn run_governor_pass(
             || cfg.extra_protected.iter().any(|e| e == &base);
         let is_hog = !is_compute
             && !is_protected
-            && (should_govern_when_background(name) || cfg.extra_hogs.iter().any(|e| e == &base));
+            && (should_govern_when_background_for_pressure(name, heavy_pressure)
+                || cfg.extra_hogs.iter().any(|e| e == &base));
         if !is_compute && !is_hog {
+            // Immediately restore any previously governed process that just became protected
+            // (e.g. added to `extra_protected`) or was removed from `extra_hogs` so it is NEVER
+            // stranded throttled.
+            if state.has_governed_pid(*pid)
+                && let Some(ctime) = state.cached_creation_time(*pid, &base, now)
+                && let Some(fresh_key) = state.verify_fresh_key(*pid, &base, ctime, now)
+            {
+                state.restore_governed_key(fresh_key, topo);
+                state.failed_govern.remove(&fresh_key);
+            }
             continue;
         }
-        let Some(ctime) = process_creation_time(*pid) else {
+        let Some(ctime) = state.cached_creation_time(*pid, &base, now) else {
             continue;
         };
-        let key: ProcKey = (*pid, ctime);
+        let mut key: ProcKey = (*pid, ctime);
         live_keys.insert(key);
 
         // 1. Shield & boost active Compute / AI / 3D workloads (HighQoS P-core priority without
         // capping all-core 20-thread compute + Normal I/O + WDDM HIGH GPU priority >= 128 MiB).
         if is_compute {
-            if !state.pcore_shielded.contains(&key) && opt_out_eco_qos(*pid) {
-                let _ = set_process_io_priority(*pid, IoPriority::Normal);
-                state.pcore_shielded.insert(key);
+            // If previously governed as a hog before being moved to `extra_compute`, restore first!
+            if state.is_governed_key(&key) {
+                state.restore_governed_key(key, topo);
+                state.failed_govern.remove(&key);
             }
             let holding_vram = vram_by_pid
                 .get(pid)
                 .is_some_and(|&b| b >= COMPUTE_BOOST_MIN_BYTES);
             let want_gpu_high =
                 should_boost_compute_gpu_high(&cfg.mode, *pid, fg_pid, holding_vram, fg_is_gpu_game);
-            if want_gpu_high {
-                if !state.gpu_boosted.contains(&key)
-                    && set_gpu_priority(*pid, GpuSchedulingPriority::High)
-                {
-                    state.gpu_boosted.insert(key);
+            let need_shield =
+                !state.pcore_shielded.contains(&key) && !state.is_failed_backoff(&key, now);
+            let need_boost = want_gpu_high
+                && !state.gpu_boosted.contains(&key)
+                && !state.is_failed_backoff(&key, now);
+            if need_shield || need_boost {
+                let Some(fresh_key) = state.verify_fresh_key(*pid, &base, ctime, now) else {
+                    continue;
+                };
+                key = fresh_key;
+                live_keys.insert(key);
+                if !state.pcore_shielded.contains(&key) && !state.is_failed_backoff(&key, now) {
+                    if opt_out_eco_qos(*pid) {
+                        let _ = set_process_io_priority(*pid, IoPriority::Normal);
+                        state.pcore_shielded.insert(key);
+                    } else {
+                        state.failed_govern.insert(key, now);
+                    }
                 }
-            } else if state.gpu_boosted.remove(&key) {
-                let _ = set_gpu_priority(*pid, GpuSchedulingPriority::Normal);
+                if want_gpu_high
+                    && !state.gpu_boosted.contains(&key)
+                    && !state.is_failed_backoff(&key, now)
+                {
+                    if set_gpu_priority(*pid, GpuSchedulingPriority::High) {
+                        state.gpu_boosted.insert(key);
+                    } else {
+                        state.failed_govern.insert(key, now);
+                    }
+                }
+            } else if !want_gpu_high
+                && state.gpu_boosted.contains(&key)
+                && let Some(fresh_key) = state.verify_fresh_key(*pid, &base, ctime, now)
+            {
+                live_keys.insert(fresh_key);
+                if state.gpu_boosted.remove(&fresh_key) {
+                    let _ = set_gpu_priority(*pid, GpuSchedulingPriority::Normal);
+                }
             }
             continue;
         }
 
         // 2. Govern unfocused background desktop hogs (CPU EcoQoS + E-Core quarantine + Low NT I/O + WDDM IDLE)
-        // Re-check live foreground PID right before demoting to avoid mid-pass focus race (P1-2).
-        let live_fg = foreground_pid();
-        let is_focused_family = *pid == live_fg || fg_exe.as_deref().is_some_and(|fg| fg == base);
+        let is_focused_family = *pid == fg_pid || fg_exe.as_deref().is_some_and(|fg| fg == base);
 
         if is_focused_family {
-            // Clear EcoQoS/IDLE/E-Core/Low-IO whenever tracked OR once on focus transition
-            let was_eco = state.eco_throttled.remove(&key);
-            let was_gpu = state.gpu_demoted.remove(&key);
-            let was_ecore = state.ecore_quarantined.remove(&key);
-            let was_io = state.io_throttled.remove(&key);
-            let was_page = state.page_throttled.remove(&key);
-            if was_eco || fg_changed {
-                let _ = set_process_eco_qos(*pid, false);
-            }
-            if was_gpu || fg_changed {
-                let _ = set_gpu_priority(*pid, GpuSchedulingPriority::Normal);
-            }
-            if topo.is_hybrid && (was_ecore || fg_changed) {
-                let _ = set_process_affinity(*pid, topo.full_mask);
-            }
-            if was_io || fg_changed {
-                let _ = set_process_io_priority(*pid, IoPriority::Normal);
-            }
-            if was_page || fg_changed {
-                let _ = set_process_page_priority(*pid, PagePriority::Normal);
-            }
-        } else {
-            if !state.eco_throttled.contains(&key) && set_process_eco_qos(*pid, true) {
-                state.eco_throttled.insert(key);
-            }
-            if topo.is_hybrid
-                && !state.ecore_quarantined.contains(&key)
-                && set_process_affinity(*pid, topo.e_core_mask)
-            {
-                state.ecore_quarantined.insert(key);
-            }
-            if !state.io_throttled.contains(&key)
-                && set_process_io_priority(*pid, IoPriority::Low)
-            {
-                state.io_throttled.insert(key);
-            }
-            if !state.page_throttled.contains(&key)
-                && set_process_page_priority(*pid, PagePriority::VeryLow)
-            {
-                state.page_throttled.insert(key);
-            }
+            // Restore ONLY attributes that rustwind actually tracked as mutated (no `|| fg_changed` storm).
+            state.restore_governed_key(key, topo);
+        } else if !state.is_failed_backoff(&key, now) {
             let holds_gpu = vram_by_pid.contains_key(pid) || aggressive;
-            if holds_gpu
-                && !state.gpu_demoted.contains(&key)
-                && set_gpu_priority(*pid, GpuSchedulingPriority::Idle)
-            {
-                state.gpu_demoted.insert(key);
-            }
-            if aggressive && ram_under_pressure {
-                let due = state.last_ws_trim.get(&key).is_none_or(|t| {
-                    now.duration_since(*t).as_secs() >= WORKING_SET_TRIM_COOLDOWN_SECS
-                });
-                if due && trim_process_working_set(*pid) {
+            let need_any = !state.eco_throttled.contains(&key)
+                || (topo.is_hybrid && !state.ecore_quarantined.contains(&key))
+                || !state.io_throttled.contains(&key)
+                || !state.page_throttled.contains(&key)
+                || (holds_gpu && !state.gpu_demoted.contains(&key))
+                || (ram_under_pressure
+                    && state.last_ws_trim.get(&key).is_none_or(|t| {
+                        now.duration_since(*t).as_secs() >= WORKING_SET_TRIM_COOLDOWN_SECS
+                    }));
+
+            if need_any {
+                // Verify real live creation time immediately before mutating so PID reuse within
+                // 5s can never insert a stale `(pid, old_ctime)` into tracking sets.
+                let Some(fresh_key) = state.verify_fresh_key(*pid, &base, ctime, now) else {
+                    continue;
+                };
+                key = fresh_key;
+                live_keys.insert(key);
+                if state.is_failed_backoff(&key, now) {
+                    continue;
+                }
+                let need_eco = !state.eco_throttled.contains(&key);
+                let need_ecore = topo.is_hybrid && !state.ecore_quarantined.contains(&key);
+                let need_io = !state.io_throttled.contains(&key);
+                let need_page = !state.page_throttled.contains(&key);
+                let need_gpu = holds_gpu && !state.gpu_demoted.contains(&key);
+                let need_ws = ram_under_pressure
+                    && state.last_ws_trim.get(&key).is_none_or(|t| {
+                        now.duration_since(*t).as_secs() >= WORKING_SET_TRIM_COOLDOWN_SECS
+                    });
+                if !(need_eco || need_ecore || need_io || need_page || need_gpu || need_ws) {
+                    continue;
+                }
+                // Re-check live foreground PID right before mutating a hog to prevent mid-pass focus race (P1-2).
+                if *pid == foreground_pid() {
+                    state.restore_governed_key(key, topo);
+                    continue;
+                }
+                let mut any_failed = false;
+                if need_eco {
+                    if set_process_eco_qos(*pid, true) {
+                        state.eco_throttled.insert(key);
+                    } else {
+                        any_failed = true;
+                    }
+                }
+                if !any_failed && need_ecore {
+                    if set_process_affinity(*pid, topo.e_core_mask) {
+                        state.ecore_quarantined.insert(key);
+                    } else {
+                        any_failed = true;
+                    }
+                }
+                if !any_failed && need_io {
+                    if set_process_io_priority(*pid, IoPriority::Low) {
+                        state.io_throttled.insert(key);
+                    } else {
+                        any_failed = true;
+                    }
+                }
+                if !any_failed && need_page {
+                    if set_process_page_priority(*pid, PagePriority::VeryLow) {
+                        state.page_throttled.insert(key);
+                    } else {
+                        any_failed = true;
+                    }
+                }
+                if !any_failed && need_gpu {
+                    if set_gpu_priority(*pid, GpuSchedulingPriority::Idle) {
+                        state.gpu_demoted.insert(key);
+                    } else {
+                        any_failed = true;
+                    }
+                }
+                if !any_failed && need_ws && trim_process_working_set(*pid) {
                     state.last_ws_trim.insert(key, now);
+                }
+                if any_failed {
+                    state.failed_govern.insert(key, now);
                 }
             }
         }
     }
 
     // 3. macOS App Nap / Wayland 2D Occlusion Eviction (paused automatically under anti-cheat):
+    //    NEVER calls unconditional K32EmptyWorkingSet on minimize (prevents QLC NVMe pagefile thrashing).
     if !anticheat_active && should_minimize_occluded_now(cfg, vram) {
         let wins = scan_window_occlusion();
         let mut active_occluded: HashSet<isize> = HashSet::new();
@@ -1059,10 +1380,6 @@ fn run_governor_pass(
                 {
                     state.occluded_minimized_total += 1;
                     state.occluded_since.remove(&w.hwnd);
-                    if let Some(ct) = process_creation_time(w.pid) {
-                        let _ = trim_process_working_set(w.pid);
-                        state.last_ws_trim.insert((w.pid, ct), now);
-                    }
                 }
             }
         }
@@ -1071,13 +1388,14 @@ fn run_governor_pass(
         state.occluded_since.clear();
     }
 
-    // 4. Stage-B Legacy XAML Host Reaper: when explorer.exe = 0 and RustWin owns the shell,
-    // gently reap idle superseded stock Win11 XAML hosts (StartMenu, SearchHost, ShellExperienceHost)
-    // that Windows background brokers respawn silently. Never touches dwm, TextInputHost, or user apps.
+    // 4. Stage-B Legacy XAML Host Reaper (opt-in OFF by default, paused under anti-cheat):
+    //    when explorer.exe = 0 and RustWin owns the shell, gently reap idle superseded stock Win11
+    //    XAML hosts (StartMenu, SearchHost, ShellExperienceHost). Never touches dwm, TextInputHost, or user apps.
     let explorer_running = procs
         .iter()
         .any(|(_, _, n)| exe_basename_lower(n) == "explorer.exe");
     if cfg.reap_legacy_xaml
+        && !anticheat_active
         && !explorer_running
         && state
             .last_xaml_reap
@@ -1127,6 +1445,19 @@ fn run_governor_pass(
         }
     }
 
+    // Defensive restore for any still-live PID that dropped out of `live_keys` (e.g. removed from `extra_compute`)
+    let stale_boosted: Vec<ProcKey> = state
+        .gpu_boosted
+        .iter()
+        .copied()
+        .filter(|k| !live_keys.contains(k) && live_pids.contains(&k.0))
+        .collect();
+    for key in stale_boosted {
+        if process_creation_time(key.0) == Some(key.1) {
+            let _ = set_gpu_priority(key.0, GpuSchedulingPriority::Normal);
+        }
+    }
+
     state.eco_throttled.retain(|k| live_keys.contains(k));
     state.gpu_demoted.retain(|k| live_keys.contains(k));
     state.gpu_boosted.retain(|k| live_keys.contains(k));
@@ -1136,9 +1467,12 @@ fn run_governor_pass(
     state.io_throttled.retain(|k| live_keys.contains(k));
     state.page_throttled.retain(|k| live_keys.contains(k));
     state.last_ws_trim.retain(|k, _| live_keys.contains(k));
+    state.failed_govern.retain(|k, t| {
+        live_keys.contains(k) && now.duration_since(*t).as_secs() < FAILED_GOVERN_BACKOFF_SECS
+    });
     PAGE_THROTTLED_LIVE.store(state.page_throttled.len() as u64, Ordering::Relaxed);
 
-    (fg_pid, fg_exe, anticheat_active, fg_is_gpu_game)
+    (fg_pid, fg_exe, anticheat_active, fg_is_gpu_game, stage_b_rustyfiles_active)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1174,9 +1508,24 @@ fn format_telemetry_json(
     let gpu_util_json = thermals
         .util_pct
         .map_or_else(|| "null".into(), |u| u.to_string());
+    let gpu_power_json = thermals
+        .power_w
+        .map_or_else(|| "null".into(), |w| format!("{w:.1}"));
+    let gpu_power_limit_json = thermals
+        .power_limit_w
+        .map_or_else(|| "null".into(), |w| format!("{w:.1}"));
+    let gpu_gfx_mhz_json = thermals
+        .gfx_mhz
+        .map_or_else(|| "null".into(), |m| m.to_string());
+    let gpu_mem_mhz_json = thermals
+        .mem_mhz
+        .map_or_else(|| "null".into(), |m| m.to_string());
+    let gpu_pstate_json = thermals
+        .pstate_label()
+        .map_or_else(|| "null".into(), |p| format!("\"{p}\""));
 
     format!(
-        "{{\n  \"pid\": {},\n  \"timestamp_unix\": {now},\n  \"uptime_secs\": {uptime_secs},\n  \"mode\": \"{}\",\n  \"vram_profile\": \"{profile}\",\n  \"active_desktop\": {active_desk},\n  \"foreground_pid\": {fg_pid},\n  \"hybrid_cpu\": {},\n  \"p_threads\": {},\n  \"e_threads\": {},\n  \"pcore_shielded_procs\": {},\n  \"ecore_quarantined_procs\": {},\n  \"io_throttled_procs\": {},\n  \"eco_throttled_procs\": {},\n  \"gpu_demoted_procs\": {},\n  \"gpu_boosted_procs\": {},\n  \"occluded_minimized_total\": {},\n  \"reaped_xaml_total\": {},\n  \"c_free_gb\": {c_free_gb:.2},\n  \"gpu_temp_c\": {gpu_temp_json},\n  \"gpu_util_pct\": {gpu_util_json},\n  \"vram_adapter\": \"{}\",\n  \"vram_used_mib\": {},\n  \"vram_total_mib\": {},\n  \"vram_budget_mib\": {budget_mib},\n  \"vram_pct\": {},\n  \"desktop_vram_mib\": {:.1},\n  \"compositor_vram_mib\": {:.1},\n  \"shell_vram_mib\": {:.1},\n  \"compute_vram_mib\": {:.1},\n  \"active_leases\": [{}],\n  \"top_vram_procs\": {}\n}}\n",
+        "{{\n  \"pid\": {},\n  \"timestamp_unix\": {now},\n  \"uptime_secs\": {uptime_secs},\n  \"mode\": \"{}\",\n  \"vram_profile\": \"{profile}\",\n  \"active_desktop\": {active_desk},\n  \"foreground_pid\": {fg_pid},\n  \"hybrid_cpu\": {},\n  \"p_threads\": {},\n  \"e_threads\": {},\n  \"pcore_shielded_procs\": {},\n  \"ecore_quarantined_procs\": {},\n  \"io_throttled_procs\": {},\n  \"eco_throttled_procs\": {},\n  \"gpu_demoted_procs\": {},\n  \"gpu_boosted_procs\": {},\n  \"occluded_minimized_total\": {},\n  \"reaped_xaml_total\": {},\n  \"c_free_gb\": {c_free_gb:.2},\n  \"gpu_temp_c\": {gpu_temp_json},\n  \"gpu_util_pct\": {gpu_util_json},\n  \"gpu_power_w\": {gpu_power_json},\n  \"gpu_power_limit_w\": {gpu_power_limit_json},\n  \"gpu_gfx_mhz\": {gpu_gfx_mhz_json},\n  \"gpu_mem_mhz\": {gpu_mem_mhz_json},\n  \"gpu_pstate\": {gpu_pstate_json},\n  \"vram_adapter\": \"{}\",\n  \"vram_used_mib\": {},\n  \"vram_total_mib\": {},\n  \"vram_budget_mib\": {budget_mib},\n  \"vram_pct\": {},\n  \"desktop_vram_mib\": {:.1},\n  \"compositor_vram_mib\": {:.1},\n  \"shell_vram_mib\": {:.1},\n  \"compute_vram_mib\": {:.1},\n  \"active_leases\": [{}],\n  \"top_vram_procs\": {}\n}}\n",
         std::process::id(),
         json_escape(mode),
         topo.is_hybrid,
@@ -1215,6 +1564,342 @@ fn write_telemetry_atomic(dir: &Path, json: &str) {
     if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &target).is_err() {
         let _ = fs::remove_file(&tmp);
     }
+}
+
+fn empty_vram_snapshot() -> VramSnapshot {
+    VramSnapshot {
+        adapter: None,
+        adapter_dedicated_bytes: 0,
+        desktop_local_bytes: 0,
+        compositor_local_bytes: 0,
+        shell_local_bytes: 0,
+        compute_local_bytes: 0,
+        other_local_bytes: 0,
+        processes: Vec::new(),
+        active_leases: Vec::new(),
+        gpu_owners: Vec::new(),
+    }
+}
+
+fn generate_boot_epoch() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    let tick = unsafe { GetTickCount64() };
+    let pid = u64::from(std::process::id());
+    let mut z = (nanos as u64)
+        ^ ((nanos >> 64) as u64).rotate_left(17)
+        ^ tick.rotate_left(29)
+        ^ pid.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    // SplitMix64 finalizer for uniform 64-bit boot epoch hex string
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    format!("{z:016x}")
+}
+
+/// Cached daemon state served over `rustwin-os/1` `"os.snapshot"` in `<0.3 ms`
+/// without EVER waking a sleeping laptop dGPU (`D3cold`) or running synchronous DXGI/NVML/PDH calls.
+#[derive(Debug, Clone)]
+struct CachedShellSnapshot {
+    epoch: String,
+    rev: u64,
+    mode: String,
+    gpu_used_mib: u64,
+    gpu_total_mib: u64,
+    gpu_free_mib: u64,
+    gpu_temp_c: Option<i32>,
+    gpu_power_w: Option<f32>,
+    gpu_power_limit_w: Option<f32>,
+    gpu_gfx_mhz: Option<u32>,
+    gpu_mem_mhz: Option<u32>,
+    gpu_pstate: Option<String>,
+    sample_age_ms: u64,
+    sampled_at: Instant,
+    gpu_available: bool,
+    leases_active: u32,
+    yield_requested: bool,
+    anti_cheat: bool,
+    fullscreen: bool,
+    battery: bool,
+    pins_count: u32,
+}
+
+impl CachedShellSnapshot {
+    fn new(epoch: String, mode: String, battery: bool) -> Self {
+        Self {
+            epoch,
+            rev: 0,
+            mode,
+            gpu_used_mib: 0,
+            gpu_total_mib: 0,
+            gpu_free_mib: 0,
+            gpu_temp_c: None,
+            gpu_power_w: None,
+            gpu_power_limit_w: None,
+            gpu_gfx_mhz: None,
+            gpu_mem_mhz: None,
+            gpu_pstate: None,
+            sample_age_ms: 0,
+            sampled_at: Instant::now(),
+            gpu_available: false,
+            leases_active: 0,
+            yield_requested: false,
+            anti_cheat: false,
+            fullscreen: false,
+            battery,
+            pins_count: 0,
+        }
+    }
+
+    fn to_json(&self) -> String {
+        let age_ms = self
+            .sampled_at
+            .elapsed()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        let reported_age = age_ms.max(self.sample_age_ms);
+        let temp_json = self
+            .gpu_temp_c
+            .map_or_else(|| "null".to_string(), |t| t.to_string());
+        let power_json = self
+            .gpu_power_w
+            .map_or_else(|| "null".to_string(), |w| format!("{w:.1}"));
+        let limit_json = self
+            .gpu_power_limit_w
+            .map_or_else(|| "null".to_string(), |w| format!("{w:.1}"));
+        let gfx_json = self
+            .gpu_gfx_mhz
+            .map_or_else(|| "null".to_string(), |m| m.to_string());
+        let mem_json = self
+            .gpu_mem_mhz
+            .map_or_else(|| "null".to_string(), |m| m.to_string());
+        let pstate_json = self
+            .gpu_pstate
+            .as_deref()
+            .map_or_else(|| "null".to_string(), |p| format!("\"{}\"", json_escape(p)));
+        format!(
+            "{{\"ok\":true,\"v\":1,\"protocol\":\"{}\",\"epoch\":\"{}\",\"rev\":{},\"mode\":\"{}\",\"gpu_used_mib\":{},\"gpu_total_mib\":{},\"gpu_free_mib\":{},\"gpu_temp_c\":{temp_json},\"gpu_power_w\":{power_json},\"gpu_power_limit_w\":{limit_json},\"gpu_gfx_mhz\":{gfx_json},\"gpu_mem_mhz\":{mem_json},\"gpu_pstate\":{pstate_json},\"sample_age_ms\":{reported_age},\"gpu_available\":{},\"leases_active\":{},\"yield_requested\":{},\"anti_cheat\":{},\"fullscreen\":{},\"battery\":{},\"pins_count\":{}}}",
+            rustwin_vram::ipc::OS_PROTOCOL,
+            json_escape(&self.epoch),
+            self.rev,
+            json_escape(&self.mode),
+            self.gpu_used_mib,
+            self.gpu_total_mib,
+            self.gpu_free_mib,
+            self.gpu_available,
+            self.leases_active,
+            self.yield_requested,
+            self.anti_cheat,
+            self.fullscreen,
+            self.battery,
+            self.pins_count,
+        )
+    }
+}
+
+fn format_os_hello_json(epoch: &str) -> String {
+    format!(
+        "{{\"ok\":true,\"v\":1,\"protocol\":\"{}\",\"epoch\":\"{}\",\"caps\":[\"os.snapshot\",\"intent.resolve\",\"win.unpin_all\",\"gpu.lease.yield\",\"palette.snip\",\"hotkey.status\",\"night.status\",\"night.toggle\"],\"max_frame\":{}}}",
+        rustwin_vram::ipc::OS_PROTOCOL,
+        json_escape(epoch),
+        rustwin_vram::ipc::MAX_IPC_MSG_BYTES,
+    )
+}
+
+fn parse_comfort_night_toml(raw: &str) -> (bool, u32, u32) {
+    let mut enabled = false;
+    let mut strength = 45u32;
+    for line in raw.lines() {
+        let t = line.split('#').next().unwrap_or("").trim();
+        if let Some((k, v)) = t.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"');
+            match key {
+                "night_enabled" => enabled = val.eq_ignore_ascii_case("true"),
+                "night_strength" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        strength = n.min(100);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let kelvin = if enabled {
+        rustwin_vram::paths::night_strength_to_kelvin(strength)
+    } else {
+        6500
+    };
+    (enabled, strength, kelvin)
+}
+
+fn read_comfort_night_state() -> (bool, u32, u32) {
+    let mut best: Option<(Option<SystemTime>, String)> = None;
+    for p in rustwin_vram::paths::comfort_config_candidates() {
+        if !rustwin_vram::paths::has_no_reparse_in_chain(&p) {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&p) {
+            let mt = fs::metadata(&p).and_then(|m| m.modified()).ok();
+            let take = match &best {
+                None => true,
+                Some((prev_mt, _)) => match (prev_mt, mt) {
+                    (Some(a), Some(b)) => b > *a,
+                    (None, Some(_)) => true,
+                    _ => false,
+                },
+            };
+            if take {
+                best = Some((mt, raw));
+            }
+        }
+    }
+    match best {
+        Some((_, raw)) => parse_comfort_night_toml(&raw),
+        None => (false, 45, 6500),
+    }
+}
+
+fn format_night_status_json(enabled: bool, strength: u32, kelvin: u32, hdr_active: bool) -> String {
+    format!(
+        "{{\"ok\":true,\"enabled\":{enabled},\"strength\":{strength},\"kelvin\":{kelvin},\"hdr_active\":{hdr_active}}}"
+    )
+}
+
+fn handle_night_toggle_ipc(osd_queue: &rustwin_vram::ipc::OsdRingQueue) -> String {
+    let (before_enabled, before_strength, _) = read_comfort_night_state();
+    let cli_exe = rustwin_vram::paths::sibling_exe("rustwin.exe");
+    let hdr_active = rustwin_vram::os_native::is_hdr_or_acm_active();
+
+    if cli_exe.is_file() {
+        let launched = nt_basis::spawn_medium_integrity_opts(
+            &cli_exe,
+            &["night", "toggle"],
+            true,
+            false,
+            true,
+        );
+        let (after_enabled, after_strength, after_kelvin) = read_comfort_night_state();
+        if launched && after_enabled != before_enabled {
+            let ru = rustwin_vram::paths::is_ui_russian();
+            osd_queue.push(rustwin_vram::ipc::OsdEvent {
+                title: if ru { "НОЧНОЙ СВЕТ".into() } else { "NIGHT LIGHT".into() },
+                value: if after_enabled {
+                    format!("{}% · {}K", after_strength, after_kelvin)
+                } else if ru {
+                    "ВЫКЛ · 6500K".into()
+                } else {
+                    "OFF · 6500K".into()
+                },
+                pct: if after_enabled { after_strength } else { 0 },
+                tone: if after_enabled { "amber".into() } else { "cyan".into() },
+            });
+            return format_night_status_json(after_enabled, after_strength, after_kelvin, hdr_active);
+        }
+        let err = if hdr_active {
+            "Night Light gamma LUT blocked by active Windows HDR or Auto Color Management (ACM)"
+        } else if !launched {
+            "Failed to launch rustwin.exe night toggle helper"
+        } else {
+            "Display driver rejected Night Light gamma ramp (check Windows HDR/ACM settings)"
+        };
+        return format!(
+            "{{\"ok\":false,\"error\":\"{}\",\"enabled\":{after_enabled},\"strength\":{after_strength},\"kelvin\":{after_kelvin},\"hdr_active\":{hdr_active}}}",
+            json_escape(err)
+        );
+    }
+
+    // Fallback when rustwin.exe is unavailable: apply gamma LUT directly across attached monitors
+    let next_enabled = !before_enabled;
+    let next_strength = if before_strength == 0 { 45 } else { before_strength };
+    let (applied, _) =
+        rustwin_vram::os_native::apply_night_light_all_monitors(next_enabled, next_strength);
+    if applied > 0 {
+        let kelvin = if next_enabled {
+            rustwin_vram::paths::night_strength_to_kelvin(next_strength)
+        } else {
+            6500
+        };
+        format_night_status_json(next_enabled, next_strength, kelvin, hdr_active)
+    } else {
+        let err = if hdr_active {
+            "Night Light gamma LUT blocked by active Windows HDR or Auto Color Management (ACM)"
+        } else {
+            "SetDeviceGammaRamp rejected by display driver"
+        };
+        format!("{{\"ok\":false,\"error\":\"{}\",\"hdr_active\":{hdr_active}}}", json_escape(err))
+    }
+}
+
+/// Panic-free UTF-8 char-boundary truncation capped strictly to `<= max_bytes`.
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    s.get(..end).unwrap_or("")
+}
+
+fn intent_target_to_string(target: &rustwin_vram::intent::IntentTarget) -> String {
+    use rustwin_vram::intent::{HardwareOp, IntentTarget};
+    match target {
+        IntentTarget::Uri(u) => u.clone(),
+        IntentTarget::ControlPanel(c) => c.clone(),
+        IntentTarget::Folder(p) => p.to_string_lossy().into_owned(),
+        IntentTarget::RustwinCmd(args) => format!("rustwin:{}", args.join(" ")),
+        IntentTarget::Hardware(op) => match op {
+            HardwareOp::Volume => "hw:volume".into(),
+            HardwareOp::Brightness => "hw:brightness".into(),
+            HardwareOp::NightLight => "hw:night_light".into(),
+            HardwareOp::MicMute => "hw:mic".into(),
+            HardwareOp::Dnd => "hw:dnd".into(),
+            HardwareOp::DesktopSwitch => "hw:desktop".into(),
+            HardwareOp::LockWorkstation => "hw:lock".into(),
+        },
+    }
+}
+
+/// Deterministic T0-only intent resolution for `rustwin-os/1` `"intent.resolve"`:
+/// caps query `<= 512` UTF-8 bytes and `max <= 6`, ZERO HTTP, ZERO execution.
+fn format_intent_resolve_json(
+    query: &str,
+    max_items: usize,
+    catalog: &[rustwin_vram::intent::IntentItem],
+) -> String {
+    let capped_q = truncate_utf8_bytes(query, 512).trim();
+    let capped_max = max_items.min(6);
+    let hits = if capped_q.is_empty() || capped_max == 0 {
+        Vec::new()
+    } else {
+        rustwin_vram::intent::resolve_t0(capped_q, catalog, capped_max)
+    };
+    let items: Vec<String> = hits
+        .into_iter()
+        .map(|h| {
+            let target = intent_target_to_string(&h.item.target);
+            format!(
+                "{{\"id\":\"{}\",\"label\":\"{}\",\"kind\":\"{}\",\"target\":\"{}\",\"score\":{}}}",
+                json_escape(&h.item.id),
+                json_escape(&h.item.title),
+                json_escape(h.item.kind.as_str()),
+                json_escape(&target),
+                h.score,
+            )
+        })
+        .collect();
+    format!(
+        "{{\"ok\":true,\"v\":1,\"protocol\":\"{}\",\"items\":[{}]}}",
+        rustwin_vram::ipc::OS_PROTOCOL,
+        items.join(","),
+    )
 }
 
 fn recover_all_orphaned_governed_pids(topo: &HybridTopology) {
@@ -1337,6 +2022,7 @@ fn main() {
     let panic_topo = topo;
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        unpin_all_global();
         let _ = vdesk::restore_all_desktop_windows();
         recover_all_orphaned_governed_pids(&panic_topo);
         default_hook(info);
@@ -1368,7 +2054,31 @@ fn main() {
 
     let _tray_icon = tray_icon::TrayIconGuard::spawn(&SHUTDOWN_REQUESTED);
     let fg_hook = fg_hook::FgHookGuard::spawn(topo.is_hybrid, topo.full_mask);
-    let hotkey_guard = hotkey::HotkeyGuard::spawn(Arc::clone(&osd_queue));
+    let boot_epoch = generate_boot_epoch();
+    let startup_battery = is_on_battery();
+    let shell_snapshot = Arc::new(Mutex::new(CachedShellSnapshot::new(
+        boot_epoch.clone(),
+        startup_cfg.mode.clone(),
+        startup_battery,
+    )));
+    let win_ops_state = Arc::new(win_ops::WinOpsState::default());
+    let _ = GLOBAL_WIN_OPS.set(Arc::clone(&win_ops_state));
+    let intent_catalog = Arc::new(rustwin_vram::intent::build_catalog());
+    let pin_snap_ref = Arc::clone(&shell_snapshot);
+    let on_pins_changed: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(move |pins| {
+        if let Ok(mut s) = pin_snap_ref.lock()
+            && s.pins_count != pins
+        {
+            s.pins_count = pins;
+            s.rev = s.rev.saturating_add(1);
+        }
+    });
+    let hotkey_guard = hotkey::HotkeyGuard::spawn(
+        Arc::clone(&osd_queue),
+        Arc::clone(&win_ops_state),
+        &ANTICHEAT_ACTIVE_FLAG,
+        on_pins_changed,
+    );
     let lease_broker = Arc::new(rustwin_vram::gpu_lease::SharedLeaseBroker::new());
     let ipc_fg = Arc::clone(&fg_hook.shared);
     let ipc_osd = Arc::clone(&osd_queue);
@@ -1377,6 +2087,10 @@ fn main() {
     let ipc_kbd = Arc::clone(&kbd_ctrl);
     let ipc_hotkey = Arc::clone(&hotkey_guard);
     let ipc_leases = Arc::clone(&lease_broker);
+    let ipc_epoch = boot_epoch.clone();
+    let ipc_snapshot = Arc::clone(&shell_snapshot);
+    let ipc_win_ops = Arc::clone(&win_ops_state);
+    let ipc_intent_catalog = Arc::clone(&intent_catalog);
     let daemon_is_elevated = nt_basis::is_process_elevated();
     rustwin_vram::ipc::spawn_ipc_server_with_caller(move |req, caller| {
         let cmd = rustwin_vram::ipc::ipc_get_str(req, "cmd").unwrap_or_default();
@@ -1386,6 +2100,33 @@ fn main() {
                 std::process::id(),
                 env!("CARGO_PKG_VERSION")
             ),
+            "os.hello" => format_os_hello_json(&ipc_epoch),
+            "os.snapshot" => match ipc_snapshot.lock() {
+                Ok(mut snap) => {
+                    snap.pins_count = ipc_win_ops.pinned_count();
+                    snap.to_json()
+                }
+                Err(_) => "{\"ok\":false,\"error\":\"snapshot lock poisoned\"}".into(),
+            },
+            "intent.resolve" => {
+                let query = rustwin_vram::ipc::ipc_get_str(req, "query").unwrap_or_default();
+                let max_items = rustwin_vram::ipc::ipc_get_u32(req, "max")
+                    .map_or(6usize, |m| (m as usize).min(6));
+                format_intent_resolve_json(&query, max_items, &ipc_intent_catalog)
+            }
+            "palette.snip" => {
+                let exe = rustwin_vram::paths::sibling_exe("rustwin-palette.exe");
+                let ok = nt_basis::spawn_medium_integrity(&exe, &["--snip"], false);
+                format!("{{\"ok\":{ok}}}")
+            }
+            "win.unpin_all" => {
+                let unpinned = ipc_win_ops.unpin_all();
+                if let Ok(mut snap) = ipc_snapshot.lock() {
+                    snap.pins_count = ipc_win_ops.pinned_count();
+                    snap.rev = snap.rev.saturating_add(1);
+                }
+                format!("{{\"ok\":true,\"unpinned\":{unpinned}}}")
+            }
             "desk.switch" => {
                 let d = rustwin_vram::ipc::ipc_get_u32(req, "desk").unwrap_or(1) as u8;
                 match vdesk::switch_desktop(d) {
@@ -1469,6 +2210,12 @@ fn main() {
                 ipc_hotkey.reload();
                 ipc_hotkey.status_json()
             }
+            "night.status" => {
+                let (en, st, k) = read_comfort_night_state();
+                let hdr = rustwin_vram::os_native::is_hdr_or_acm_active();
+                format_night_status_json(en, st, k, hdr)
+            }
+            "night.toggle" => handle_night_toggle_ipc(&ipc_osd),
             "basis.status" => {
                 let tr = nt_basis::query_timer_resolution().unwrap_or_default();
                 let mem = nt_basis::query_memory_lists();
@@ -1906,7 +2653,17 @@ fn main() {
     let cli_exe = rustwin_vram::paths::sibling_exe("rustwin.exe");
     let mut tick: u64 = 0;
     let mut cached_c = query_c_free_gb();
-    let mut cached_vram = collect_vram_snapshot();
+    let mut cached_vram = if startup_battery {
+        empty_vram_snapshot()
+    } else {
+        collect_vram_snapshot()
+    };
+    let mut last_vram_sampled_at = Instant::now();
+    let mut cached_gpu_therm = if startup_battery {
+        nvml::GpuThermals::default()
+    } else {
+        nvml::query_gpu_thermals()
+    };
     let mut last_saved_governed: Vec<(u32, u64, u32)> = Vec::new();
     #[cfg(feature = "ai-ecosystem")]
     let mut mei_arbiter = rustwin_vram::mei_bridge::MeiLifecycleArbiter::default();
@@ -1935,6 +2692,8 @@ fn main() {
         TIMER_ACTIVE.store(timer_guard.is_active(), Ordering::Release);
 
         // Opt-in emergency-only low-priority Standby List relief (OFF by default, paused under anti-cheat):
+        // Check lightweight `GlobalMemoryStatusEx` FIRST; only purge under true extreme OOM pressure
+        // (`load_pct >= 94 && avail_mib < 1536 && mem.lists_available && mem.standby_mib >= 512`).
         if cfg.auto_standby_purge
             && cfg.mode != "stock"
             && !last_anticheat
@@ -1944,19 +2703,24 @@ fn main() {
             && last_auto_standby_purge
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(600))
         {
-            let mem = nt_basis::query_memory_lists();
-            if mem.lists_available && mem.free_plus_zero_mib() < 512 && mem.standby_mib >= 4096
-                && let Ok(res) = nt_basis::purge_standby_list(true)
-            {
-                last_auto_standby_purge = Some(Instant::now());
-                STANDBY_PURGES_TOTAL.fetch_add(1, Ordering::Relaxed);
-                STANDBY_FREED_MIB_TOTAL.fetch_add(res.freed_mib, Ordering::Relaxed);
+            let (load_pct, avail_mib, _) = nt_basis::query_global_memory_status();
+            if is_extreme_oom_pressure(load_pct, avail_mib) {
+                let mem = nt_basis::query_memory_lists();
+                if should_purge_standby_now(load_pct, avail_mib, &mem)
+                    && let Ok(res) = nt_basis::purge_standby_list(true)
+                {
+                    last_auto_standby_purge = Some(Instant::now());
+                    STANDBY_PURGES_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    STANDBY_FREED_MIB_TOTAL.fetch_add(res.freed_mib, Ordering::Relaxed);
+                }
             }
         }
 
         // Skip periodic DXGI/NVML polling on laptop battery so Optimus dGPUs stay asleep in D3cold
         if !on_battery && tick > 0 && tick.is_multiple_of(3) {
             cached_vram = collect_vram_snapshot();
+            cached_gpu_therm = nvml::query_gpu_thermals();
+            last_vram_sampled_at = Instant::now();
         }
         // Phase 4 Bidirectional Mei Ecosystem Arbiter (`M-10` + anti-flap recovery — opt-in feature only):
         #[cfg(feature = "ai-ecosystem")]
@@ -2047,7 +2811,7 @@ fn main() {
             state.page_throttled.remove(&key);
         }
 
-        let (fg_pid, fg_exe, anticheat_active, fg_is_gpu_game) =
+        let (fg_pid, fg_exe, anticheat_active, fg_is_gpu_game, stage_b_rustyfiles_active) =
             run_governor_pass(&mut state, &cfg, &cached_vram, &topo);
         last_anticheat = anticheat_active;
         ANTICHEAT_ACTIVE_FLAG.store(anticheat_active, Ordering::Release);
@@ -2139,8 +2903,65 @@ fn main() {
                 clip.sync_sequence_without_capture();
             }
         } else {
+            if win_ops_state.pinned_count() > 0 {
+                let _ = win_ops_state.unpin_all();
+            }
             clip.sync_sequence_without_capture();
             supervise_top_bar(false, &mut bar_backoff);
+        }
+
+        // Update cached `rustwin-os/1` shell snapshot inside governor loop (ZERO DXGI/NVML wake in IPC!)
+        {
+            let (leases_active, yield_requested) = lease_broker
+                .0
+                .lock()
+                .map(|b| {
+                    let active = b.active_leases().len().min(u32::MAX as usize) as u32;
+                    let y = fg_is_gpu_game || b.active_leases().iter().any(|l| l.yield_requested);
+                    (active, y)
+                })
+                .unwrap_or((0, fg_is_gpu_game));
+            let live_pins = win_ops_state.prune_dead_pins();
+            let fullscreen = win_ops::is_foreground_fullscreen();
+            let used_mib = cached_vram.used_mib();
+            let total_mib = cached_vram.total_mib();
+            let free_mib = total_mib.saturating_sub(used_mib);
+            let temp_c = if on_battery {
+                None
+            } else {
+                cached_gpu_therm.temp_c.and_then(|t| i32::try_from(t).ok())
+            };
+            let power_w = if on_battery { None } else { cached_gpu_therm.power_w };
+            let power_limit_w = if on_battery { None } else { cached_gpu_therm.power_limit_w };
+            let gfx_mhz = if on_battery { None } else { cached_gpu_therm.gfx_mhz };
+            let mem_mhz = if on_battery { None } else { cached_gpu_therm.mem_mhz };
+            let pstate = if on_battery { None } else { cached_gpu_therm.pstate_label() };
+            let age_ms = last_vram_sampled_at
+                .elapsed()
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            if let Ok(mut snap) = shell_snapshot.lock() {
+                snap.rev = snap.rev.saturating_add(1);
+                snap.mode = cfg.mode.clone();
+                snap.gpu_used_mib = used_mib;
+                snap.gpu_total_mib = total_mib;
+                snap.gpu_free_mib = free_mib;
+                snap.gpu_temp_c = temp_c;
+                snap.gpu_power_w = power_w;
+                snap.gpu_power_limit_w = power_limit_w;
+                snap.gpu_gfx_mhz = gfx_mhz;
+                snap.gpu_mem_mhz = mem_mhz;
+                snap.gpu_pstate = pstate;
+                snap.sample_age_ms = age_ms;
+                snap.sampled_at = last_vram_sampled_at;
+                snap.gpu_available = cached_vram.adapter.is_some();
+                snap.leases_active = leases_active;
+                snap.yield_requested = yield_requested;
+                snap.anti_cheat = anticheat_active;
+                snap.fullscreen = fullscreen;
+                snap.battery = on_battery;
+                snap.pins_count = live_pins;
+            }
         }
 
         // Write telemetry every 15s (skip NVML thermal poll on battery to keep Optimus dGPU in D3cold)
@@ -2148,7 +2969,7 @@ fn main() {
             let gpu_therm = if on_battery {
                 nvml::GpuThermals::default()
             } else {
-                nvml::query_gpu_thermals()
+                cached_gpu_therm
             };
             let json = format_telemetry_json(
                 started.elapsed().as_secs(),
@@ -2163,7 +2984,8 @@ fn main() {
             write_telemetry_atomic(&state_dir, &json);
         }
 
-        if cfg.mode != "stock" {
+        // Single workarea authority: NEVER run workarea refit while Stage B `rustyfiles` shell is active.
+        if cfg.mode != "stock" && !stage_b_rustyfiles_active {
             let _ = nt_basis::enforce_maximized_workarea_bounds(&mut max_refit_attempts);
         }
 
@@ -2198,6 +3020,7 @@ fn main() {
             fg_hook.set_active(false);
             let _ = timer_guard.sync(false);
             TIMER_ACTIVE.store(false, Ordering::Release);
+            let _ = win_ops_state.unpin_all();
             state.restore_all(&topo);
             rustwin_vram::journal::save_governed_pids(&[]);
             let _ = vdesk::restore_all_desktop_windows();
@@ -2218,12 +3041,15 @@ mod tests {
     fn governor_protects_critical_and_compute_apps() {
         assert!(should_govern_when_background("brave.exe"));
         assert!(should_govern_when_background("Discord.exe"));
-        assert!(should_govern_when_background("Docker Desktop.exe"));
+        assert!(!should_govern_when_background("Docker Desktop.exe"));
+        assert!(!should_govern_when_background("com.docker.backend.exe"));
+        assert!(!should_govern_when_background("wsl.exe"));
         assert!(!should_govern_when_background("audiodg.exe"));
         assert!(!should_govern_when_background("UnrealEditor.exe"));
         assert!(!should_govern_when_background("python.exe"));
         assert!(!should_govern_when_background("llama-server.exe"));
         assert!(!should_govern_when_background("rustyfiles.exe"));
+        assert!(!should_govern_when_background("rustyfiles-shellguard.exe"));
         assert!(!should_govern_when_background("dwm.exe"));
         assert!(is_compute_app("llama-server.exe"));
         assert!(is_compute_app("UnrealEditor.exe"));
@@ -2324,9 +3150,137 @@ vram_threshold_pct = 50
     #[test]
     fn parse_manifest_reads_reap_legacy_xaml_flag() {
         let default_cfg = parse_manifest_str("mode = \"workstation\"\n");
-        assert!(default_cfg.reap_legacy_xaml);
+        assert!(!default_cfg.reap_legacy_xaml, "reap_legacy_xaml must default to false");
+        let enabled_cfg = parse_manifest_str("mode = \"workstation\"\nreap_legacy_xaml = true\n");
+        assert!(enabled_cfg.reap_legacy_xaml);
         let disabled_cfg = parse_manifest_str("mode = \"workstation\"\nreap_legacy_xaml = false\n");
         assert!(!disabled_cfg.reap_legacy_xaml);
+    }
+
+    #[test]
+    fn should_purge_standby_only_under_true_oom() {
+        let healthy_with_big_standby = nt_basis::MemoryListSnapshot {
+            total_phys_mib: 32768,
+            avail_phys_mib: 18432,
+            memory_load_pct: 44,
+            lists_available: true,
+            zero_mib: 128,
+            free_mib: 256,
+            standby_mib: 17920,
+            modified_mib: 512,
+        };
+        // Never purge when 15-22 GB is available in Standby!
+        assert!(!should_purge_standby_now(44, 18432, &healthy_with_big_standby));
+        // Below 94% load -> never purge
+        assert!(!should_purge_standby_now(93, 1024, &healthy_with_big_standby));
+        // >= 1536 MiB available -> never purge
+        assert!(!should_purge_standby_now(95, 1536, &healthy_with_big_standby));
+
+        let low_standby = nt_basis::MemoryListSnapshot {
+            lists_available: true,
+            standby_mib: 256,
+            ..nt_basis::MemoryListSnapshot::default()
+        };
+        assert!(!should_purge_standby_now(96, 1024, &low_standby));
+
+        let no_lists = nt_basis::MemoryListSnapshot {
+            lists_available: false,
+            standby_mib: 2048,
+            ..nt_basis::MemoryListSnapshot::default()
+        };
+        assert!(!should_purge_standby_now(96, 1024, &no_lists));
+
+        let true_oom = nt_basis::MemoryListSnapshot {
+            total_phys_mib: 32768,
+            avail_phys_mib: 1024,
+            memory_load_pct: 95,
+            lists_available: true,
+            zero_mib: 32,
+            free_mib: 64,
+            standby_mib: 1024,
+            modified_mib: 256,
+        };
+        assert!(should_purge_standby_now(94, 1535, &true_oom));
+        assert!(should_purge_standby_now(96, 512, &true_oom));
+    }
+
+    #[test]
+    fn restore_governed_key_clears_all_tracked_sets_and_backoff_expires() {
+        let mut st = GovernorState::default();
+        let topo = HybridTopology {
+            is_hybrid: false,
+            p_threads: 8,
+            e_threads: 0,
+            p_core_mask: 0xFF,
+            e_core_mask: 0xFF,
+            full_mask: 0xFF,
+        };
+        // Use PID 0 (rejected safely by audited_open_process) to verify state cleanup without mutating live PIDs
+        let key: ProcKey = (0, 12345);
+        st.eco_throttled.insert(key);
+        st.gpu_demoted.insert(key);
+        st.ecore_quarantined.insert(key);
+        st.io_throttled.insert(key);
+        st.page_throttled.insert(key);
+        assert!(st.has_governed_pid(0));
+        assert!(st.is_governed_key(&key));
+
+        st.restore_governed_key(key, &topo);
+        assert!(!st.has_governed_pid(0));
+        assert!(!st.is_governed_key(&key));
+
+        let now = Instant::now();
+        st.failed_govern.insert(key, now);
+        assert!(st.is_failed_backoff(&key, now));
+        const { assert!(WORKING_SET_TRIM_COOLDOWN_SECS >= 600); }
+    }
+
+    #[test]
+    fn pid_ctime_denied_resets_on_exe_change_and_verify_refreshes_pid_reuse() {
+        let mut st = GovernorState::default();
+        let now = Instant::now();
+
+        // 1. Access-denied PID is cached for the same exe within backoff TTL
+        assert_eq!(st.cached_creation_time_with(4242, "ppl_app.exe", now, |_| None), None);
+        let mut called_same_exe = false;
+        assert_eq!(
+            st.cached_creation_time_with(4242, "ppl_app.exe", now, |_| {
+                called_same_exe = true;
+                Some(999)
+            }),
+            None,
+            "same exe must remain backed off within 300s TTL"
+        );
+        assert!(!called_same_exe);
+
+        // 2. When the same PID is reused by a DIFFERENT exe, `pid_ctime_denied` MUST reset immediately
+        assert_eq!(
+            st.cached_creation_time_with(4242, "brave.exe", now, |_| Some(1001)),
+            Some(1001)
+        );
+        assert!(!st.pid_ctime_denied.contains_key(&4242));
+
+        // 3. Same-exe PID reuse within 5s: cached_creation_time returns old 1001, then
+        //    verify_fresh_key_with detects new ctime 2002, refreshes cache, and prunes stale tracking.
+        let stale_key: ProcKey = (4242, 1001);
+        st.eco_throttled.insert(stale_key);
+        st.gpu_demoted.insert(stale_key);
+        st.ecore_quarantined.insert(stale_key);
+        st.io_throttled.insert(stale_key);
+        st.page_throttled.insert(stale_key);
+        assert_eq!(
+            st.cached_creation_time_with(4242, "brave.exe", now, |_| unreachable!()),
+            Some(1001)
+        );
+
+        let fresh = st.verify_fresh_key_with(4242, "brave.exe", 1001, now, |_| Some(2002));
+        assert_eq!(fresh, Some((4242, 2002)));
+        assert!(!st.is_governed_key(&stale_key), "stale (pid, old_ctime) must be pruned on PID reuse");
+        assert_eq!(
+            st.cached_creation_time_with(4242, "brave.exe", now, |_| unreachable!()),
+            Some(2002),
+            "pid_ctime cache must now hold the fresh creation time"
+        );
     }
 
     #[test]
@@ -2347,14 +3301,19 @@ vram_threshold_pct = 50
         assert!(!def.auto_clean, "scheduled file cleanup must be opt-in OFF by default");
         assert!(!def.gpu_lease_auto_yield, "auto Ollama/ComfyUI unload must be opt-in OFF by default");
         assert!(!def.auto_minimize_occluded, "window auto-minimize must be opt-in OFF by default");
+        assert!(!def.auto_ws_trim, "working-set trim must be opt-in OFF by default");
+        assert!(!def.reap_legacy_xaml, "XAML host reaper must be opt-in OFF by default");
+        assert_eq!(def.renderer_policy, "auto");
 
         let opt_in = parse_manifest_str(
-            "mode = \"workstation\"\nclipboard_history = true\nwpn_toast_monitor = true\nhigh_res_timer = true\nauto_standby_purge = true\nauto_clean = true\n",
+            "mode = \"workstation\"\nrenderer_policy = \"Gpu\"\nclipboard_history = true\nwpn_toast_monitor = true\nhigh_res_timer = true\nauto_standby_purge = true\nauto_ws_trim = true\nauto_clean = true\n",
         );
+        assert_eq!(opt_in.renderer_policy, "gpu");
         assert!(opt_in.clipboard_history);
         assert!(opt_in.wpn_toast_monitor);
         assert!(opt_in.high_res_timer);
         assert!(opt_in.auto_standby_purge);
+        assert!(opt_in.auto_ws_trim);
         assert!(opt_in.auto_clean);
 
         let custom_lists = parse_manifest_str(
@@ -2363,5 +3322,133 @@ vram_threshold_pct = 50
         assert_eq!(custom_lists.extra_hogs, vec!["notion.exe", "obsidian.exe"]);
         assert_eq!(custom_lists.extra_compute, vec!["mytrainer.exe"]);
         assert_eq!(custom_lists.extra_protected, vec!["antigravity.exe"]);
+    }
+
+    #[test]
+    fn rustwin_os_v1_hello_and_snapshot_json_match_contract() {
+        let epoch = generate_boot_epoch();
+        assert_eq!(epoch.len(), 16);
+        assert!(epoch.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let hello = format_os_hello_json(&epoch);
+        assert_eq!(rustwin_vram::ipc::ipc_get_bool(&hello, "ok"), Some(true));
+        assert_eq!(rustwin_vram::ipc::ipc_get_u32(&hello, "v"), Some(1));
+        assert_eq!(
+            rustwin_vram::ipc::ipc_get_str(&hello, "protocol").as_deref(),
+            Some("rustwin-os/1")
+        );
+        assert_eq!(
+            rustwin_vram::ipc::ipc_get_str(&hello, "epoch").as_deref(),
+            Some(epoch.as_str())
+        );
+        assert_eq!(rustwin_vram::ipc::ipc_get_u32(&hello, "max_frame"), Some(16384));
+        assert!(hello.contains("\"os.snapshot\""));
+        assert!(hello.contains("\"intent.resolve\""));
+        assert!(hello.contains("\"win.unpin_all\""));
+        assert!(hello.contains("\"gpu.lease.yield\""));
+
+        let mut snap = CachedShellSnapshot::new(epoch.clone(), "workstation".into(), false);
+        snap.rev = 7;
+        snap.gpu_used_mib = 2048;
+        snap.gpu_total_mib = 16384;
+        snap.gpu_free_mib = 14336;
+        snap.gpu_temp_c = Some(54);
+        snap.gpu_power_w = Some(42.5);
+        snap.gpu_power_limit_w = Some(180.0);
+        snap.gpu_gfx_mhz = Some(2520);
+        snap.gpu_mem_mhz = Some(14001);
+        snap.gpu_pstate = Some("P0".into());
+        snap.gpu_available = true;
+        snap.leases_active = 2;
+        snap.yield_requested = true;
+        snap.anti_cheat = false;
+        snap.fullscreen = false;
+        snap.pins_count = 3;
+        let json = snap.to_json();
+        assert_eq!(rustwin_vram::ipc::ipc_get_bool(&json, "ok"), Some(true));
+        assert_eq!(rustwin_vram::ipc::ipc_get_u32(&json, "v"), Some(1));
+        assert_eq!(
+            rustwin_vram::ipc::ipc_get_str(&json, "protocol").as_deref(),
+            Some("rustwin-os/1")
+        );
+        assert_eq!(rustwin_vram::ipc::ipc_get_u64(&json, "rev"), Some(7));
+        assert_eq!(rustwin_vram::ipc::ipc_get_u64(&json, "gpu_used_mib"), Some(2048));
+        assert_eq!(rustwin_vram::ipc::ipc_get_u64(&json, "gpu_total_mib"), Some(16384));
+        assert_eq!(rustwin_vram::ipc::ipc_get_u64(&json, "gpu_free_mib"), Some(14336));
+        assert_eq!(rustwin_vram::ipc::ipc_get_u32(&json, "gpu_temp_c"), Some(54));
+        assert!(json.contains("\"gpu_power_w\":42.5"));
+        assert!(json.contains("\"gpu_power_limit_w\":180.0"));
+        assert_eq!(rustwin_vram::ipc::ipc_get_u32(&json, "gpu_gfx_mhz"), Some(2520));
+        assert_eq!(rustwin_vram::ipc::ipc_get_u32(&json, "gpu_mem_mhz"), Some(14001));
+        assert_eq!(
+            rustwin_vram::ipc::ipc_get_str(&json, "gpu_pstate").as_deref(),
+            Some("P0")
+        );
+        assert_eq!(rustwin_vram::ipc::ipc_get_bool(&json, "gpu_available"), Some(true));
+        assert_eq!(rustwin_vram::ipc::ipc_get_u32(&json, "leases_active"), Some(2));
+        assert_eq!(rustwin_vram::ipc::ipc_get_bool(&json, "yield_requested"), Some(true));
+        assert_eq!(rustwin_vram::ipc::ipc_get_bool(&json, "anti_cheat"), Some(false));
+        assert_eq!(rustwin_vram::ipc::ipc_get_bool(&json, "fullscreen"), Some(false));
+        assert_eq!(rustwin_vram::ipc::ipc_get_bool(&json, "battery"), Some(false));
+        assert_eq!(rustwin_vram::ipc::ipc_get_u32(&json, "pins_count"), Some(3));
+
+        // Null gpu_temp_c on battery / no NVML
+        snap.gpu_temp_c = None;
+        snap.battery = true;
+        assert!(snap.to_json().contains("\"gpu_temp_c\":null"));
+    }
+
+    #[test]
+    fn intent_resolve_t0_is_panic_free_and_respects_caps() {
+        // Multi-byte UTF-8 boundary truncation must never panic
+        let cyr = "громкость ".repeat(80); // > 512 bytes of 2-byte UTF-8
+        let truncated = truncate_utf8_bytes(&cyr, 512);
+        assert!(truncated.len() <= 512);
+        assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
+
+        let catalog = rustwin_vram::intent::build_catalog();
+        let resp = format_intent_resolve_json("volume", 99, &catalog);
+        assert_eq!(rustwin_vram::ipc::ipc_get_bool(&resp, "ok"), Some(true));
+        assert_eq!(rustwin_vram::ipc::ipc_get_u32(&resp, "v"), Some(1));
+        assert_eq!(
+            rustwin_vram::ipc::ipc_get_str(&resp, "protocol").as_deref(),
+            Some("rustwin-os/1")
+        );
+        assert!(resp.contains("\"id\":\"hw.volume\""));
+        assert!(resp.contains("\"target\":\"hw:volume\""));
+        // Even with max=99, strictly capped at <= 6 items
+        assert!(resp.matches("\"score\":").count() <= 6);
+
+        // Empty query returns empty items cleanly
+        let empty = format_intent_resolve_json("   ", 6, &catalog);
+        assert!(empty.contains("\"items\":[]"));
+    }
+
+    #[test]
+    fn comfort_night_parser_and_workstation_comm_media_exemption() {
+        let (en, st, k) = parse_comfort_night_toml("night_enabled = true\nnight_strength = 60\n");
+        assert!(en);
+        assert_eq!(st, 60);
+        assert_eq!(k, 4400);
+
+        let (off, st2, k2) = parse_comfort_night_toml("night_enabled = false\nnight_strength = 60\n");
+        assert!(!off);
+        assert_eq!(st2, 60);
+        assert_eq!(k2, 6500);
+
+        let j = format_night_status_json(true, 60, 4400, false);
+        let parsed = rustwin_vram::ipc::parse_night_status_response(&j).expect("parse night json");
+        assert!(parsed.enabled && parsed.strength == 60 && parsed.kelvin == 4400 && !parsed.hdr_active);
+
+        // Normal workstation mode does NOT throttle Discord/Telegram/Spotify/Teams
+        assert!(!should_govern_when_background_for_pressure("discord.exe", false));
+        assert!(!should_govern_when_background_for_pressure("telegram.exe", false));
+        assert!(!should_govern_when_background_for_pressure("ayugram.exe", false));
+        assert!(!should_govern_when_background_for_pressure("spotify.exe", false));
+        assert!(!should_govern_when_background_for_pressure("teams.exe", false));
+        assert!(!should_govern_when_background_for_pressure("ms-teams.exe", false));
+        // Heavy pressure (gaming / compute / VRAM pressure) governs them normally
+        assert!(should_govern_when_background_for_pressure("discord.exe", true));
+        assert!(should_govern_when_background_for_pressure("spotify.exe", true));
     }
 }

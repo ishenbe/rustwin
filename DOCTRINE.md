@@ -127,10 +127,10 @@ IPC = local SDDL-hardened named pipe (`\\.\pipe\rustwin-os`, [docs/GPU_LEASE_PRO
 |---|---|---|
 | **Own** | VRAM / GPU / CPU governor + modes (`rustwind`) | Crown jewel — beats stock Win11 and paid tools |
 | **Own** | Native Task Manager + WASAPI mixer + Startup + Settings (`rustwin-hub`) | Crown jewel — replaces TaskMgr + EarTrumpet + Autoruns-lite in ~659 KiB [release], 0 VRAM |
-| **Own** | Unified zero-VRAM launcher + switcher + secret-safe clip (`rustwin-palette`) | Single launcher (Law 1), must pass Laws 2 + 3 |
+| **Own** | Unified zero-VRAM launcher + switcher + secret-safe clip + transforms + capture overlay (OCR/Pin/Color) + `--note` scratchpad (`rustwin-palette`) | Single launcher (Law 1), must pass Laws 2 + 3 |
 | **Own** | Brightness (`\\.\LCD` / DDC/CI), Night Light, OSD (`rustwin-bar`) | Only controls stock Windows lacks |
-| **Own (frozen)** | `rustwin-pad`, `rustwind` tiler | Maintenance only; zero new features, no file-association takeover |
-| **Own** | `rustwin` CLI (`doctor/status/bench/vram/drift/restore`) + `rustwin-setup` | Zero-diff reversible tooling |
+| **Own (frozen)** | `rustwin-pad`, `rustwind` snap tiler | Maintenance only; zero new features in `rustwin-pad`, no file-association takeover |
+| **Own** | `rustwin` CLI (`doctor/status/bench/vram/drift/trim/restore`) + `rustwin-setup` | Zero-diff reversible tooling with Sacred Windows Guardrails (`trim` strictly HKCU-only) |
 | **Integrate** | `rustyfiles` (file manager, MFT index, opt-in Stage B), System Informer, Autoruns, Everything, Simplewall, ShareX / Snipping Tool | Detect & launch/query via clean local IPC; never bundle GPL-3 or re-implement |
 | **Drop / Retire** | `vdesk.rs` (`SW_HIDE` desktops), `tray_host.rs` standalone, Stage B `rustwin-bar` wings, `ai_pills` hardcoded paths *(already retired: `:8777` Web Control Center, `dashboard.html`, `notify.rs` panel)* | Remove remaining Stage B duplicates in focused PRs after parity checks |
 | **Quarantine** | Optional AI modules (`micro_ai`, `voice`, `semantic`, `ai_bridge`, `browser`) & local personal scripts | **Quarantined [code]:** gated behind opt-in `ai-ecosystem` Cargo feature (OFF by default in clean public Core); local scripts gitignored |

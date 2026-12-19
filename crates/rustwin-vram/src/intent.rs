@@ -722,8 +722,8 @@ fn curated_settings_and_actions() -> Vec<IntentItem> {
         "установленные программы приложения удалить программу деинсталяция installed apps uninstall winget",
         ParamKind::None,
         IntentRisk::Safe,
-        35,
-        IntentTarget::RustwinCmd(vec!["settings-ui".into()]),
+        30,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "apps".into()]),
     );
     push(
         "os.bt_status",
@@ -812,6 +812,95 @@ fn curated_settings_and_actions() -> Vec<IntentItem> {
         IntentRisk::Confirm,
         25,
         IntentTarget::RustwinCmd(vec!["power".into(), "shutdown".into()]),
+    );
+
+    push(
+        "hub.clean",
+        IntentKind::OsAction,
+        "Очистка кэша и мусора (RustWin Hub)",
+        "Безопасный визуальный очиститель %TEMP%, кэша шейдеров, браузеров и корзины",
+        "очистка кэша почистить мусор очистить диск кэш корзина временные файлы cache clean junk cleaner temp",
+        ParamKind::None,
+        IntentRisk::Safe,
+        36,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "system".into()]),
+    );
+    push(
+        "hub.apps",
+        IntentKind::Setting,
+        "Программы и компоненты — удаление программ (RustWin Hub)",
+        "Нативный список установленных программ, размер, поиск и безопасное удаление",
+        "программы и компоненты удаление программ удалить программу деинсталляция программы установленные программы programs and features uninstall appwiz",
+        ParamKind::None,
+        IntentRisk::Safe,
+        42,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "apps".into()]),
+    );
+    push(
+        "hub.settings",
+        IntentKind::Setting,
+        "Панель управления (RustWin Hub)",
+        "Нативная Панель управления: программы, уведомления, звук, дисплей, режимы и темы",
+        "панель управления классическая панель управления control panel control.exe",
+        ParamKind::None,
+        IntentRisk::Safe,
+        42,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "settings".into()]),
+    );
+    push(
+        "hub.notifications",
+        IntentKind::Setting,
+        "Уведомления и «Не беспокоить» (RustWin Hub)",
+        "Нативное управление баннерами, звуками и уведомлениями всех приложений",
+        "уведомления настройки уведомлений оповещения всплывающие сообщения пуши notifications notification settings alerts toasts",
+        ParamKind::None,
+        IntentRisk::Safe,
+        42,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "notifications".into()]),
+    );
+    push(
+        "setting.services",
+        IntentKind::Setting,
+        "Службы Windows (services.msc)",
+        "Управление и перезапуск системных служб Windows",
+        "службы сервисы службы windows перезапуск служб services services.msc",
+        ParamKind::None,
+        IntentRisk::Safe,
+        30,
+        IntentTarget::ControlPanel("services.msc".into()),
+    );
+    push(
+        "setting.diskmgmt",
+        IntentKind::Setting,
+        "Управление дисками (diskmgmt.msc)",
+        "Разделы, буквы томов, инициализация SSD и NVMe",
+        "управление дисками разделы дисков разметка диска тома disk management diskmgmt diskmgmt.msc",
+        ParamKind::None,
+        IntentRisk::Safe,
+        30,
+        IntentTarget::ControlPanel("diskmgmt.msc".into()),
+    );
+    push(
+        "setting.taskschd",
+        IntentKind::Setting,
+        "Планировщик заданий (taskschd.msc)",
+        "Расписание фоновых задач и триггеров Windows",
+        "планировщик заданий задачи по расписанию триггеры task scheduler taskschd taskschd.msc",
+        ParamKind::None,
+        IntentRisk::Safe,
+        30,
+        IntentTarget::ControlPanel("taskschd.msc".into()),
+    );
+    push(
+        "setting.nvidia",
+        IntentKind::Setting,
+        "Панель NVIDIA / Настройки GPU",
+        "Настройки видеокарты NVIDIA GeForce RTX, 3D-параметры и дисплей",
+        "нвидиа нвидия nvidia geforce rtx драйвер видеокарты панель nvidia gpu control panel",
+        ParamKind::None,
+        IntentRisk::Safe,
+        30,
+        IntentTarget::ControlPanel("nvcplui.exe".into()),
     );
 
     // --- Curated Windows 11 Settings (`ms-settings:` & Control Panel) ---
@@ -908,10 +997,10 @@ fn curated_settings_and_actions() -> Vec<IntentItem> {
             false,
         ),
         (
-            "setting.net_adapters",
-            "Сетевые адаптеры (ncpa.cpl)",
+            "setting.ncpa",
+            "Сетевые подключения и адаптеры (ncpa.cpl)",
             "ncpa.cpl",
-            "сетевые адаптеры подключения сетевая карта ncpa",
+            "сетевые подключения сетевые адаптеры подключения сетевая карта ethernet wifi network connections ncpa",
             true,
         ),
         (
@@ -1052,13 +1141,6 @@ fn curated_settings_and_actions() -> Vec<IntentItem> {
             "Установленные шрифты Windows",
             "ms-settings:fonts",
             "шрифты установить шрифт fonts typography",
-            false,
-        ),
-        (
-            "setting.notifications",
-            "Уведомления и действия Windows",
-            "ms-settings:notifications",
-            "уведомления оповещения всплывающие сообщения пуши notifications alerts toasts",
             false,
         ),
         (
@@ -2543,6 +2625,48 @@ mod tests {
         assert_eq!(vecs.len(), 1);
         assert!(dot_sim(&[1.0, 0.0], &[1.0]).is_none());
         assert_eq!(parse_relative_cue("don't turn off night light"), Some(RelAction::On));
+    }
+
+    #[test]
+    fn t0_resolves_russian_control_panel_and_cleaner_intents() {
+        let cat = test_catalog();
+        let check = |query: &str, expected_id: &str| {
+            let hits = resolve_t0(query, &cat, 5);
+            assert!(
+                !hits.is_empty() && hits[0].item.id == expected_id,
+                "query '{query}' expected top intent '{expected_id}', got {:?}",
+                hits.first().map(|h| (&h.item.id, h.score))
+            );
+        };
+        check("программы и компоненты", "hub.apps");
+        check("удаление программ", "hub.apps");
+        check("programs and features", "hub.apps");
+        check("панель управления", "hub.settings");
+        check("control panel", "hub.settings");
+        check("уведомления", "hub.notifications");
+        check("настройки уведомлений", "hub.notifications");
+        check("notifications", "hub.notifications");
+        assert_eq!(
+            resolve_t0("программы и компоненты", &cat, 1)[0].item.target,
+            IntentTarget::RustwinCmd(vec!["hub".into(), "apps".into()])
+        );
+        assert_eq!(
+            resolve_t0("панель управления", &cat, 1)[0].item.target,
+            IntentTarget::RustwinCmd(vec!["hub".into(), "settings".into()])
+        );
+        assert_eq!(
+            resolve_t0("уведомления", &cat, 1)[0].item.target,
+            IntentTarget::RustwinCmd(vec!["hub".into(), "notifications".into()])
+        );
+        check("службы", "setting.services");
+        check("управление дисками", "setting.diskmgmt");
+        check("планировщик заданий", "setting.taskschd");
+        check("диспетчер устройств", "setting.devmgmt");
+        check("сетевые подключения", "setting.ncpa");
+        check("нвидиа", "setting.nvidia");
+        check("nvidia", "setting.nvidia");
+        check("очистка кэша", "hub.clean");
+        check("почистить мусор", "hub.clean");
     }
 
     #[test]

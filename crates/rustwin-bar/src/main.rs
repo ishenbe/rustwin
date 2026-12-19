@@ -404,10 +404,22 @@ fn read_active_vdesk() -> u8 {
     rustwin_vram::vdesk::read_active_desktop()
 }
 
+fn should_skip_top_workarea_cleanup(tray_owner_exe: Option<&str>) -> bool {
+    tray_owner_exe.is_some_and(|exe| exe.eq_ignore_ascii_case("rustyfiles.exe"))
+}
+
+fn is_stage_b_rustyfiles_shell_active() -> bool {
+    let owner = rustwin_vram::tray_host::probe_shell_tray_owner();
+    should_skip_top_workarea_cleanup(owner.as_ref().map(|o| o.exe.as_str()))
+}
+
 /// Ensures NO top workarea strip remains reserved on ANY monitor, AND unconditionally re-fits
 /// any already-maximized window stuck with a stale top gap (`ext.top > rc_work.top + 4`) or
 /// bottom overflow (`ext.bottom > rc_work.bottom + 8`), e.g. Qt5 AyuGram or Electron windows.
 fn release_legacy_top_workarea() {
+    if is_stage_b_rustyfiles_shell_active() {
+        return;
+    }
     unsafe extern "system" fn mon_cb(
         hmon: isize,
         _hdc: isize,
@@ -1907,5 +1919,13 @@ mod tests {
         // Normal maximized window stopping at Work.bottom=2077 -> FALSE
         let max_work = Rect { left: 0, top: 0, right: 3840, bottom: 2077 };
         assert!(!is_window_fullscreen_rect(max_work, mon, WS_POPUP));
+    }
+
+    #[test]
+    fn skips_top_workarea_cleanup_when_stage_b_rustyfiles_owns_tray() {
+        assert!(should_skip_top_workarea_cleanup(Some("rustyfiles.exe")));
+        assert!(should_skip_top_workarea_cleanup(Some("RUSTYFILES.EXE")));
+        assert!(!should_skip_top_workarea_cleanup(Some("explorer.exe")));
+        assert!(!should_skip_top_workarea_cleanup(None));
     }
 }

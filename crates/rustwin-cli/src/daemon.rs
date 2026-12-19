@@ -79,9 +79,7 @@ pub fn start_daemon() -> i32 {
         return 1;
     }
     let _ = fs::remove_file(data_dir().join("rustwind.stop"));
-    let cfg = data_dir();
     match Command::new(&exe)
-        .env("RUSTYFILES_CONFIG_DIR", &cfg)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
     {

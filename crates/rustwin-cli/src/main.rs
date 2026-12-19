@@ -11,6 +11,7 @@ mod clip;
 mod crashes;
 mod daemon;
 mod display;
+mod doctor_guard;
 mod drift;
 mod fixes;
 mod hardware;
@@ -34,6 +35,7 @@ mod startup;
 mod sys;
 mod taskmgr;
 mod theme_os;
+mod trim;
 mod ui;
 #[cfg(feature = "ai-ecosystem")]
 mod voice;
@@ -50,8 +52,11 @@ const USAGE: &str = concat!(
 USAGE:
   rustwin status                         Show disks, GPU/VRAM split, IPC bus, hotkeys, journal, daemon & shell
   rustwin basis [--json|--export-script|--purge-standby|--timer <high|stock|auto>]
-                                         Audit & transform Windows NT Kernel Basis (IFEO taskmgr/notepad, 0.5ms timer, BBR2, Standby RAM)
-  rustwin doctor [--audit]               Fast OS health & invariant check (--audit prints Anti-Cheat Handle Ledger)
+                                         Audit & transform Windows NT Kernel Basis (safe opt-in IFEO resmon/sndvol, 0.5ms timer, CUBIC TCP, Standby RAM)
+  rustwin doctor [--audit|--heal]        OS health, 5-state Sacred Guardrails (--audit Handle Ledger, --heal HKCU repair)
+  rustwin trim [--dry-run [--json]|--apply|--undo [<tx-id>]|--status]
+                                         Zero-regret HKCU-only suggestions trim with fsynced transactional undo
+  rustwin win unpin-all                  Emergency IPC rescue: unpin all stuck windows via rustwind
   rustwin apply [--dry-run]              Declarative OS provisioning from rustwin-os.toml (idempotent + journaled)
   rustwin journal                        Inspect transactional append-only OS change journal (rustwin-journal.jsonl)
   rustwin power [status|lock|sleep|hibernate|signout|reboot|shutdown] [--confirm]
@@ -107,7 +112,7 @@ USAGE:
   rustwin audio [status|devices|output <idx>|mixer|vol <0..100>|mute|unmute|app <pid> ...] Native WASAPI audio
   rustwin brightness [status|set <0..100>] Hardware monitor brightness via DDC/CI (dxva2)
   rustwin night [status|on|off|auto on|off|<0..100>] Hardware LUT Night Light (6500K -> 3000K) across ALL monitors
-  rustwin style [solar-forge|nebula-glass|orbital-cockpit|luminous-studio|daylight-studio] [unbounded|exo2|manrope|geologica]
+  rustwin style [system|solar-forge|nebula-glass|orbital-cockpit|luminous-studio|daylight-studio] [unbounded|exo2|manrope|geologica]
                                          Switch RustWin visual theme & font pack across all surfaces
   rustwin ocr [snip|window|screen|region x,y,w,h|status] [--lang ru|en-US]
                                          Instant Native WinRT Screen OCR (<70 ms, 0 extra weights, 0 VRAM)
@@ -264,11 +269,7 @@ fn cmd_status() {
     println!("  Explorer SyncAds:  {sync_ads}");
 }
 
-fn read_hotkey_status_summary() -> (usize, usize, Vec<String>) {
-    let path = rustwin_vram::paths::data_dir().join("hotkey-status.tsv");
-    let Ok(raw) = fs::read_to_string(path) else {
-        return (0, 0, Vec::new());
-    };
+fn parse_hotkey_status_tsv(raw: &str) -> (usize, usize, Vec<String>) {
     let mut ok = 0usize;
     let mut fail = 0usize;
     let mut conflicts = Vec::new();
@@ -290,9 +291,24 @@ fn read_hotkey_status_summary() -> (usize, usize, Vec<String>) {
     (ok, fail, conflicts)
 }
 
+fn read_hotkey_status_summary() -> (usize, usize, Vec<String>) {
+    // Primary path: live daemon IPC `"hotkey.status"` (eliminates elevated vs non-elevated path split-brain!)
+    if let Some(live) = rustwin_vram::ipc::query_hotkey_status_via_ipc()
+        && live.registered + live.failed > 0
+    {
+        return (live.registered, live.failed, live.conflicts);
+    }
+    // Fallback: read newest `hotkey-status.tsv` from either `%ProgramData%\RustWin\elevated` or `data_dir()`
+    let Some(raw) = rustwin_vram::paths::read_daemon_state_file("hotkey-status.tsv") else {
+        return (0, 0, Vec::new());
+    };
+    parse_hotkey_status_tsv(&raw)
+}
+
 fn cmd_doctor() -> i32 {
     println!("=== RustWin OS v{} Doctor ===", env!("CARGO_PKG_VERSION"));
     let mut warns = 0u32;
+    let mut unknowns = 0u32;
     let check = |ok: bool, label: &str, detail: String, warns: &mut u32| {
         if ok {
             println!("  [PASS] {:<24} {}", label, detail);
@@ -310,7 +326,7 @@ fn cmd_doctor() -> i32 {
         check(
             true,
             "Primary Shell (Stage B)",
-            shell.unwrap_or_else(|| "rustyfiles".into()),
+            shell.as_deref().unwrap_or("rustyfiles").to_string(),
             &mut warns,
         );
     } else {
@@ -383,18 +399,13 @@ fn cmd_doctor() -> i32 {
     let free_vram = snap.total_mib().saturating_sub(snap.used_mib());
     let desktop_vram = snap.desktop_total_mib();
     let compute_vram = snap.compute_total_mib();
-    let vram_healthy = desktop_vram <= 1500.0 && (free_vram >= 2048 || compute_vram >= 2048.0);
-    let vram_detail = if compute_vram >= 128.0 {
-        format!(
-            "Desktop {desktop_vram:.1} MiB OK | Compute {compute_vram:.1} MiB active | Free {free_vram} / {} MiB",
-            snap.total_mib()
-        )
-    } else {
-        format!(
-            "{free_vram} / {} MiB free (Desktop {desktop_vram:.1} MiB)",
-            snap.total_mib()
-        )
-    };
+    let vram_pct = snap.vram_pct();
+    let vram_threshold = os_mode::read_vram_threshold_pct();
+    let vram_healthy = evaluate_vram_health(snap.total_mib(), free_vram, vram_pct, vram_threshold);
+    let vram_detail = format!(
+        "{free_vram} / {} MiB free ({vram_pct}% used, threshold {vram_threshold}% | Desktop {desktop_vram:.1} MiB | Compute {compute_vram:.1} MiB)",
+        snap.total_mib()
+    );
     let gpu_label = snap
         .adapter
         .as_ref()
@@ -412,6 +423,12 @@ fn cmd_doctor() -> i32 {
         &mut warns,
     );
 
+    let bin_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(rustwin_vram::paths::install_dir);
+    let install_root = rustwin_vram::paths::install_dir();
+    let same_bin_dir = paths_eq_win(&bin_dir, &install_root);
     let core_bins = [
         rustwin_vram::paths::sibling_exe("rustwin.exe"),
         rustwin_vram::paths::sibling_exe("rustwind.exe"),
@@ -421,10 +438,20 @@ fn cmd_doctor() -> i32 {
         rustwin_vram::paths::sibling_exe("rustwin-hub.exe"),
     ];
     let present = core_bins.iter().filter(|p| p.is_file()).count();
+    let bins_detail = if same_bin_dir {
+        format!("{present}/{} present in {}", core_bins.len(), bin_dir.display())
+    } else {
+        format!(
+            "{present}/{} present in {} (DIFFERS from install_dir {})",
+            core_bins.len(),
+            bin_dir.display(),
+            install_root.display()
+        )
+    };
     check(
-        present == core_bins.len(),
+        present == core_bins.len() && same_bin_dir,
         "Core Native Binaries",
-        format!("{present}/{} present in {}", core_bins.len(), rustwin_vram::paths::install_dir().display()),
+        bins_detail,
         &mut warns,
     );
 
@@ -440,21 +467,34 @@ fn cmd_doctor() -> i32 {
     let toast_j = notify::toast_interceptor_status_json();
     let toast_active = toast_j.contains("\"active\":true");
     let toast_db = toast_j.contains("\"db_found\":true");
-    let wpn_svcs_ok = rustwin_vram::nt_basis::wpn_services_enabled();
+    let wpn_state = rustwin_vram::nt_basis::wpn_services_state();
     let toast_cursor = rustwin_vram::ipc::ipc_get_u32(&toast_j, "last_wpn_id").unwrap_or(0);
     let toast_n = rustwin_vram::ipc::ipc_get_u32(&toast_j, "intercepted_total").unwrap_or(0);
-    check(
-        wpn_svcs_ok,
-        "WPN Toast Interceptor",
-        if !wpn_svcs_ok {
-            "BLOCKED: WpnService/WpnUserService Disabled (Start=4) — notifications will die after reboot!".into()
-        } else if toast_active && toast_db {
-            format!("ACTIVE (opt-in winsqlite3 read-only | WPN enabled | cursor #{toast_cursor} | {toast_n} intercepted)")
-        } else {
-            "STANDBY (opt-in OFF by default; WPN services healthy)".into()
-        },
-        &mut warns,
-    );
+    match wpn_state {
+        Some(true) => check(
+            true,
+            "WPN Toast Interceptor",
+            if toast_active && toast_db {
+                format!("ACTIVE (opt-in winsqlite3 read-only | WPN enabled | cursor #{toast_cursor} | {toast_n} intercepted)")
+            } else {
+                "STANDBY (opt-in OFF by default; WPN services healthy)".into()
+            },
+            &mut warns,
+        ),
+        Some(false) => check(
+            false,
+            "WPN Toast Interceptor",
+            "BLOCKED: WpnService/WpnUserService Disabled (Start=4) — notifications will die after reboot!".into(),
+            &mut warns,
+        ),
+        None => {
+            unknowns += 1;
+            println!(
+                "  [UNKNOWN] {:<23} WpnService/WpnUserService Start DWORD unreadable or absent",
+                "WPN Toast Interceptor"
+            );
+        }
+    }
 
     let tray_owner = rustwin_vram::tray_host::probe_shell_tray_owner();
     let tray_j = notify::tray_status_json();
@@ -484,7 +524,7 @@ fn cmd_doctor() -> i32 {
     check(
         tray_owner.is_some(),
         "System Tray (Shell_Tray)",
-        match tray_owner {
+        match tray_owner.as_ref() {
             Some(o) => format!(
                 "{tray_mode} -> {} (PID {}, HWND 0x{:X})",
                 if o.exe.is_empty() { "unknown" } else { &o.exe },
@@ -496,8 +536,639 @@ fn cmd_doctor() -> i32 {
         &mut warns,
     );
 
-    println!("\nSummary: {} warning(s).", warns);
-    if warns == 0 { 0 } else { 1 }
+    // === Daily-Driver Invariant Contract ===
+    // 1. Desktop Writable Guard
+    let env_cfg = sys::reg_query_value(r"HKCU\Environment", Some("RUSTYFILES_CONFIG_DIR"));
+    let env_cover = sys::reg_query_value(r"HKCU\Environment", Some("RUSTYFILES_COVER_REAL_DESKTOP"));
+    let env_desk = sys::reg_query_value(r"HKCU\Environment", Some("RUSTYFILES_DESKTOP_DIR"));
+    let desk_guard_ok = evaluate_desktop_guard(
+        env_cfg.as_deref(),
+        env_cover.as_deref(),
+        env_desk.as_deref(),
+    );
+    let desk_detail = if env_cfg.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        "OK (RUSTYFILES_CONFIG_DIR unset)".into()
+    } else if desk_guard_ok {
+        "OK (RUSTYFILES_CONFIG_DIR guarded by COVER_REAL_DESKTOP/DESKTOP_DIR)".into()
+    } else {
+        "RUSTYFILES_CONFIG_DIR set without RUSTYFILES_COVER_REAL_DESKTOP=1 or RUSTYFILES_DESKTOP_DIR (run `rustwin doctor --heal`)".into()
+    };
+    check(desk_guard_ok, "Desktop Writable Guard", desk_detail, &mut warns);
+
+    // 2. .txt / RustWin Pad / ShellNew / IFEO Integrity
+    let pad_cmd = sys::reg_query_value(pad_assoc::PROG_ID_CMD_KEY, None);
+    let app_cmd = sys::reg_query_value(pad_assoc::APP_CMD_KEY, None);
+    let shell_new_ok = sys::reg_key_exists(pad_assoc::TXT_SHELL_NEW_KEY)
+        || sys::reg_key_exists(r"HKLM\SOFTWARE\Classes\.txt\ShellNew");
+    let ifeo_np_key = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe";
+    let ifeo_dbg = sys::reg_query_value(ifeo_np_key, Some("Debugger"));
+    let ifeo_uf = sys::reg_query_value(ifeo_np_key, Some("UseFilter"));
+    let (pad_ifeo_ok, pad_ifeo_detail) = evaluate_pad_and_ifeo_integrity(
+        pad_cmd.as_deref(),
+        app_cmd.as_deref(),
+        shell_new_ok,
+        ifeo_dbg.as_deref(),
+        ifeo_uf.as_deref(),
+    );
+    check(pad_ifeo_ok, "Txt/Pad/ShellNew/IFEO", pad_ifeo_detail, &mut warns);
+
+    // 3. 4K GPU / WARP Sanity (mode-aware: Lean shell helpers allowed in Workstation/Gaming)
+    let active_mode = os_mode::read_active_mode();
+    let warp_entries = rustwin_vram::policy::list_warp_apps();
+    let managed_warp_total = warp_entries
+        .iter()
+        .filter(|e| e.rustwin_managed && e.behaviors.to_ascii_lowercase().contains("forcewarp=1"))
+        .count();
+    let unexpected_warp = unexpected_managed_warp_apps(active_mode, &warp_entries);
+    let rf_renderer = sys::reg_query_value(r"HKCU\Environment", Some("RUSTYFILES_RENDERER"));
+    let wv2_args = sys::reg_query_value(r"HKCU\Environment", Some("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"));
+    let (warp_ok, warp_issues) = evaluate_warp_sanity(
+        active_mode,
+        snap.total_mib(),
+        vram_pct,
+        &unexpected_warp,
+        rf_renderer.as_deref(),
+        wv2_args.as_deref(),
+    );
+    let warp_detail = if warp_ok {
+        format!(
+            "OK (mode={}, VRAM {vram_pct}%, managed ForceWARP={managed_warp_total}, unexpected=0)",
+            active_mode.as_str()
+        )
+    } else {
+        format!(
+            "Forced software rendering while VRAM is {vram_pct}% in {} mode: {} (run `rustwin doctor --heal`)",
+            active_mode.as_str(),
+            warp_issues.join("; ")
+        )
+    };
+    check(warp_ok, "4K GPU / WARP Sanity", warp_detail, &mut warns);
+
+    // 4. Modern Alt+Tab Check
+    let alt_tab_raw = sys::reg_query_value(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer",
+        Some("AltTabSettings"),
+    );
+    let alt_tab_classic = parse_reg_dword_str(alt_tab_raw.as_deref()) == Some(1);
+    check(
+        !alt_tab_classic,
+        "Modern Alt+Tab",
+        if alt_tab_classic {
+            "AltTabSettings=1 (classic XP Alt+Tab forced; run `rustwin doctor --heal`)".into()
+        } else {
+            "OK (modern Windows 11 Alt+Tab)".into()
+        },
+        &mut warns,
+    );
+
+    // 5. Stage B Shell Liveness / Orphan Check (resolves decoupled Winlogon\Shell path)
+    if is_stage_b {
+        let guard_exe = resolve_stage_b_guard_exe(
+            shell.as_deref(),
+            rustwin_vram::paths::sibling_exe("rustyfiles-shellguard.exe"),
+        );
+        let guard_file_ok = guard_exe.is_file();
+        let guard_name = guard_exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("rustyfiles-shellguard.exe");
+        let procs = rustwin_vram::telemetry::list_processes_with_parent();
+        let guard_running = procs.iter().any(|(_, _, name)| {
+            name.eq_ignore_ascii_case(guard_name)
+                || name.eq_ignore_ascii_case("rustyfiles-shellguard.exe")
+        });
+        let vis_pids = visible_window_pids();
+        let tray_rf_pid = tray_owner
+            .as_ref()
+            .filter(|o| o.exe.eq_ignore_ascii_case("rustyfiles.exe"))
+            .map(|o| o.pid);
+        let (rf_total, rf_orphans) =
+            find_headless_rustyfiles_orphans(&procs, &vis_pids, tray_rf_pid);
+        let (liveness_ok, detail) = evaluate_stage_b_liveness(
+            &guard_exe,
+            guard_file_ok,
+            guard_running,
+            rf_total,
+            &rf_orphans,
+        );
+        check(liveness_ok, "Stage B Shell Liveness", detail, &mut warns);
+    }
+
+    let guard_sum = doctor_guard::print_sacred_guards(&doctor_guard::collect_sacred_guards());
+    warns += guard_sum.warns;
+    let fails = guard_sum.fails;
+    unknowns += guard_sum.unknowns;
+
+    println!("\nSummary: {warns} warning(s), {fails} fail(s), {unknowns} unknown(s).");
+    if warns == 0 && fails == 0 && unknowns == 0 { 0 } else { 1 }
+}
+
+fn parse_reg_dword_str(raw: Option<&str>) -> Option<u32> {
+    let t = raw?.trim();
+    t.strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .and_then(|h| u32::from_str_radix(h, 16).ok())
+        .or_else(|| t.parse::<u32>().ok())
+}
+
+fn paths_eq_win(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+fn evaluate_vram_health(total_mib: u64, free_mib: u64, vram_pct: u32, threshold_pct: u32) -> bool {
+    total_mib > 0 && vram_pct < threshold_pct && free_mib >= 2048
+}
+
+fn evaluate_desktop_guard(
+    cfg_dir: Option<&str>,
+    cover_real: Option<&str>,
+    desktop_dir: Option<&str>,
+) -> bool {
+    match cfg_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(_) => {
+            cover_real.is_some_and(|v| v.trim() == "1")
+                || desktop_dir.is_some_and(|v| !v.trim().is_empty())
+        }
+    }
+}
+
+fn evaluate_pad_and_ifeo_integrity(
+    pad_cmd: Option<&str>,
+    app_cmd: Option<&str>,
+    shell_new_exists: bool,
+    ifeo_debugger: Option<&str>,
+    ifeo_use_filter: Option<&str>,
+) -> (bool, String) {
+    let mut issues = Vec::new();
+    let check_cmd = |label: &str, cmd: Option<&str>, issues: &mut Vec<String>| {
+        if let Some(raw) = cmd {
+            match pad_assoc::extract_exe_from_command(raw) {
+                Some(exe) if std::path::Path::new(&exe).is_file() => {}
+                Some(exe) => issues.push(format!("{label} target missing: {exe}")),
+                None => issues.push(format!("{label} command unparseable: {raw}")),
+            }
+        }
+    };
+    check_cmd("RustWinPad.File", pad_cmd, &mut issues);
+    check_cmd("Applications\\rustwin-pad.exe", app_cmd, &mut issues);
+    if pad_cmd.is_some() && app_cmd.is_none() {
+        issues.push("Applications\\rustwin-pad.exe open command missing".into());
+    } else if app_cmd.is_some() && pad_cmd.is_none() {
+        issues.push("RustWinPad.File open command missing".into());
+    }
+    if !shell_new_exists {
+        issues.push(".txt\\ShellNew missing in HKLM and HKCU".into());
+    }
+    if let Some(dbg) = ifeo_debugger.map(str::trim).filter(|s| !s.is_empty()) {
+        let uf = parse_reg_dword_str(ifeo_use_filter);
+        if uf.unwrap_or(0) == 0 {
+            issues.push(format!(
+                "HKLM IFEO\\notepad.exe Debugger='{dbg}' with UseFilter={} (UWP Notepad conflict; run Admin restore-os-basis.ps1)",
+                uf.map_or_else(|| "absent".into(), |v| v.to_string())
+            ));
+        }
+    }
+    if issues.is_empty() {
+        let status = if pad_cmd.is_some() {
+            "OK (RustWin Pad targets valid, .txt\\ShellNew present, no IFEO hijack)"
+        } else {
+            "OK (RustWin Pad not registered, .txt\\ShellNew present, no IFEO hijack)"
+        };
+        (true, status.into())
+    } else {
+        (false, issues.join("; "))
+    }
+}
+
+fn is_lean_warp_shell_app(exe: &str) -> bool {
+    let base = rustwin_vram::exe_basename_lower(exe);
+    rustwin_vram::LEAN_WARP_SHELL_APPS
+        .iter()
+        .any(|&a| rustwin_vram::exe_basename_lower(a) == base)
+}
+
+fn unexpected_managed_warp_apps(
+    mode: os_mode::OsMode,
+    entries: &[rustwin_vram::policy::WarpAppEntry],
+) -> Vec<String> {
+    if mode == os_mode::OsMode::Compute {
+        return Vec::new();
+    }
+    entries
+        .iter()
+        .filter(|e| e.rustwin_managed && e.behaviors.to_ascii_lowercase().contains("forcewarp=1"))
+        .filter(|e| mode == os_mode::OsMode::Stock || !is_lean_warp_shell_app(&e.exe))
+        .map(|e| e.exe.clone())
+        .collect()
+}
+
+fn desired_managed_warp_apps_for_mode(
+    mode: os_mode::OsMode,
+    entries: &[rustwin_vram::policy::WarpAppEntry],
+) -> Vec<String> {
+    if mode == os_mode::OsMode::Stock {
+        return Vec::new();
+    }
+    entries
+        .iter()
+        .filter(|e| {
+            e.rustwin_managed
+                && e.behaviors.to_ascii_lowercase().contains("forcewarp=1")
+                && (mode == os_mode::OsMode::Compute || is_lean_warp_shell_app(&e.exe))
+                && !rustwin_vram::is_warp_forbidden(&e.exe)
+        })
+        .map(|e| e.exe.clone())
+        .collect()
+}
+
+fn evaluate_warp_sanity(
+    mode: os_mode::OsMode,
+    total_mib: u64,
+    vram_pct: u32,
+    unexpected_warp_apps: &[String],
+    rf_renderer: Option<&str>,
+    wv2_args: Option<&str>,
+) -> (bool, Vec<String>) {
+    let mut issues = Vec::new();
+    if !unexpected_warp_apps.is_empty() {
+        issues.push(format!(
+            "{} unexpected managed ForceWARP=1 app(s): {}",
+            unexpected_warp_apps.len(),
+            unexpected_warp_apps.join(", ")
+        ));
+    }
+    if rf_renderer.is_some_and(|v| v.trim().eq_ignore_ascii_case("cpu")) {
+        issues.push("RUSTYFILES_RENDERER=cpu".into());
+    }
+    if wv2_args.is_some_and(|v| v.to_ascii_lowercase().contains("--use-angle=warp")) {
+        issues.push("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--use-angle=warp".into());
+    }
+    let ok = mode == os_mode::OsMode::Compute
+        || total_mib == 0
+        || vram_pct >= 35
+        || issues.is_empty();
+    (ok, issues)
+}
+
+fn resolve_stage_b_guard_exe(shell_cmd: Option<&str>, fallback_sibling: PathBuf) -> PathBuf {
+    if let Some(cmd) = shell_cmd
+        && let Some(exe) = pad_assoc::extract_exe_from_command(cmd)
+    {
+        let p = PathBuf::from(exe);
+        if p.is_absolute() {
+            return p;
+        }
+    }
+    fallback_sibling
+}
+
+fn evaluate_stage_b_liveness(
+    guard_exe: &std::path::Path,
+    guard_file_ok: bool,
+    guard_running: bool,
+    rf_total: usize,
+    rf_orphans: &[u32],
+) -> (bool, String) {
+    let mut issues = Vec::new();
+    if !guard_file_ok {
+        issues.push(format!("missing guard {}", guard_exe.display()));
+    }
+    if !guard_running {
+        issues.push("shellguard not running".into());
+    }
+    if rf_total == 0 {
+        issues.push("no rustyfiles.exe running (Stage B shell dead)".into());
+    } else if !rf_orphans.is_empty() {
+        issues.push(format!(
+            "{rf_total} rustyfiles.exe running with headless orphan PID(s) {:?}",
+            rf_orphans
+        ));
+    }
+    if issues.is_empty() {
+        (
+            true,
+            format!(
+                "shellguard running ({}) | rustyfiles.exe instances={rf_total} | headless orphans=0",
+                guard_exe.display()
+            ),
+        )
+    } else {
+        (false, issues.join("; "))
+    }
+}
+
+fn strip_warp_angle_flag(raw: &str) -> Option<String> {
+    let kept: Vec<&str> = raw
+        .split_whitespace()
+        .filter(|tok| !tok.eq_ignore_ascii_case("--use-angle=warp"))
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join(" "))
+    }
+}
+
+fn find_headless_rustyfiles_orphans(
+    procs: &[(u32, u32, String)],
+    visible_pids: &std::collections::HashSet<u32>,
+    tray_owner_pid: Option<u32>,
+) -> (usize, Vec<u32>) {
+    let rf_pids: Vec<u32> = procs
+        .iter()
+        .filter(|(_, _, name)| name.eq_ignore_ascii_case("rustyfiles.exe"))
+        .map(|(pid, _, _)| *pid)
+        .collect();
+    if rf_pids.len() <= 1 {
+        return (rf_pids.len(), Vec::new());
+    }
+    let mut orphans: Vec<u32> = rf_pids
+        .iter()
+        .copied()
+        .filter(|pid| !visible_pids.contains(pid) && Some(*pid) != tray_owner_pid)
+        .collect();
+    orphans.sort_unstable();
+    (rf_pids.len(), orphans)
+}
+
+fn visible_window_pids() -> std::collections::HashSet<u32> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(
+            lpEnumFunc: unsafe extern "system" fn(isize, isize) -> i32,
+            lParam: isize,
+        ) -> i32;
+        fn IsWindowVisible(hWnd: isize) -> i32;
+        fn GetWindowThreadProcessId(hWnd: isize, lpdwProcessId: *mut u32) -> u32;
+    }
+
+    unsafe extern "system" fn cb(hwnd: isize, lparam: isize) -> i32 {
+        unsafe {
+            if IsWindowVisible(hwnd) != 0 {
+                let mut pid = 0u32;
+                let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid != 0 {
+                    let set = &mut *(lparam as *mut std::collections::HashSet<u32>);
+                    set.insert(pid);
+                }
+            }
+        }
+        1
+    }
+
+    let mut set = std::collections::HashSet::new();
+    // SAFETY: `set` stays alive on the stack for the entire synchronous `EnumWindows` call.
+    unsafe {
+        let _ = EnumWindows(cb, (&raw mut set) as isize);
+    }
+    set
+}
+
+fn broadcast_env_change() {
+    use std::os::windows::ffi::OsStrExt;
+    const HWND_BROADCAST: isize = 0xFFFF;
+    const WM_SETTINGCHANGE: u32 = 0x001A;
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SendMessageTimeoutW(
+            hWnd: isize,
+            Msg: u32,
+            wParam: usize,
+            lParam: isize,
+            fuFlags: u32,
+            uTimeout: u32,
+            lpdwResult: *mut usize,
+        ) -> isize;
+    }
+    let env_w: Vec<u16> = std::ffi::OsStr::new("Environment")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut res = 0usize;
+    // SAFETY: Valid NUL-terminated UTF-16 string live across synchronous timeout call.
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            env_w.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            500,
+            &mut res,
+        );
+    }
+}
+
+fn cmd_doctor_heal() -> i32 {
+    println!("=== RustWin Doctor Safe HKCU Self-Repair ===");
+    let mut repaired = 0u32;
+    let mut failed = 0u32;
+    let mut env_changed = false;
+
+    // 1. Clear forced classic XP AltTabSettings=1
+    let explorer_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer";
+    let alt_tab = sys::reg_query_value(explorer_key, Some("AltTabSettings"));
+    if parse_reg_dword_str(alt_tab.as_deref()) == Some(1) {
+        let _ = rustwin_vram::journal::record_before_mutation(
+            "doctor_heal",
+            "clear_classic_alttab",
+            explorer_key,
+            "AltTabSettings",
+            "1",
+            "(absent)",
+        );
+        match sys::run_silent_result("reg.exe", &["delete", explorer_key, "/v", "AltTabSettings", "/f"]) {
+            Ok(_) => {
+                println!("  [HEAL] Removed HKCU AltTabSettings=1 (modern Windows 11 Alt+Tab restored)");
+                repaired += 1;
+            }
+            Err(e) => {
+                eprintln!("  [ERR] Failed removing AltTabSettings: {e}");
+                failed += 1;
+            }
+        }
+    }
+
+    // 2. Clear stale CPU/WARP env vars & unexpected managed ForceWARP entries outside compute mode
+    let active_mode = os_mode::read_active_mode();
+    if active_mode != os_mode::OsMode::Compute {
+        let warp_entries = rustwin_vram::policy::list_warp_apps();
+        let unexpected = unexpected_managed_warp_apps(active_mode, &warp_entries);
+        if !unexpected.is_empty() {
+            let kept = desired_managed_warp_apps_for_mode(active_mode, &warp_entries);
+            let kept_refs: Vec<&str> = kept.iter().map(String::as_str).collect();
+            let _ = rustwin_vram::journal::record_before_mutation(
+                "doctor_heal",
+                "reconcile_managed_warp_apps",
+                r"HKCU\Software\Microsoft\Direct3D",
+                "RustWinManaged",
+                &unexpected.join(","),
+                if kept.is_empty() { "(cleared)" } else { "lean-shell-only" },
+            );
+            match rustwin_vram::policy::sync_managed_warp_apps(&kept_refs) {
+                Ok(_) => {
+                    println!(
+                        "  [HEAL] Removed {} unexpected managed ForceWARP=1 app(s) in {} mode: {}",
+                        unexpected.len(),
+                        active_mode.as_str(),
+                        unexpected.join(", ")
+                    );
+                    repaired += 1;
+                }
+                Err(e) => {
+                    eprintln!("  [ERR] Failed reconciling managed ForceWARP apps: {e}");
+                    failed += 1;
+                }
+            }
+        }
+        if let Some(rf_ren) = sys::reg_query_value(r"HKCU\Environment", Some("RUSTYFILES_RENDERER"))
+            && rf_ren.trim().eq_ignore_ascii_case("cpu")
+        {
+            let _ = rustwin_vram::journal::record_before_mutation(
+                "doctor_heal",
+                "clear_rustyfiles_cpu",
+                r"HKCU\Environment",
+                "RUSTYFILES_RENDERER",
+                &rf_ren,
+                "(absent)",
+            );
+            match sys::run_silent_result("reg.exe", &["delete", r"HKCU\Environment", "/v", "RUSTYFILES_RENDERER", "/f"]) {
+                Ok(_) => {
+                    println!("  [HEAL] Removed stale HKCU\\Environment\\RUSTYFILES_RENDERER=cpu");
+                    repaired += 1;
+                    env_changed = true;
+                }
+                Err(e) => {
+                    eprintln!("  [ERR] Failed removing RUSTYFILES_RENDERER: {e}");
+                    failed += 1;
+                }
+            }
+        }
+        if let Some(wv2) = sys::reg_query_value(
+            r"HKCU\Environment",
+            Some("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"),
+        ) && wv2.to_ascii_lowercase().contains("--use-angle=warp")
+        {
+            let next = strip_warp_angle_flag(&wv2);
+            let _ = rustwin_vram::journal::record_before_mutation(
+                "doctor_heal",
+                "clear_wv2_warp",
+                r"HKCU\Environment",
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                &wv2,
+                next.as_deref().unwrap_or("(absent)"),
+            );
+            let res = match next.as_deref() {
+                None => sys::run_silent_result(
+                    "reg.exe",
+                    &["delete", r"HKCU\Environment", "/v", "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "/f"],
+                ),
+                Some(rem) => sys::run_silent_result(
+                    "reg.exe",
+                    &["add", r"HKCU\Environment", "/v", "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "/t", "REG_SZ", "/d", rem, "/f"],
+                ),
+            };
+            match res {
+                Ok(_) => {
+                    println!("  [HEAL] Cleared --use-angle=warp from HKCU\\Environment\\WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+                    repaired += 1;
+                    env_changed = true;
+                }
+                Err(e) => {
+                    eprintln!("  [ERR] Failed updating WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: {e}");
+                    failed += 1;
+                }
+            }
+        }
+    }
+
+    // 3. Repair stale RustWinPad.File / Applications\rustwin-pad.exe and missing .txt\ShellNew
+    let pad_cmd = sys::reg_query_value(pad_assoc::PROG_ID_CMD_KEY, None);
+    let app_cmd = sys::reg_query_value(pad_assoc::APP_CMD_KEY, None);
+    let shell_new_ok = sys::reg_key_exists(pad_assoc::TXT_SHELL_NEW_KEY)
+        || sys::reg_key_exists(r"HKLM\SOFTWARE\Classes\.txt\ShellNew");
+    let pad_cmd_stale = pad_cmd
+        .as_deref()
+        .is_some_and(|raw| !pad_assoc::extract_exe_from_command(raw).is_some_and(|p| std::path::Path::new(&p).is_file()));
+    let app_cmd_stale = app_cmd
+        .as_deref()
+        .is_some_and(|raw| !pad_assoc::extract_exe_from_command(raw).is_some_and(|p| std::path::Path::new(&p).is_file()));
+    let pad_companion_mismatch = pad_cmd.is_some() != app_cmd.is_some();
+
+    if pad_cmd_stale || app_cmd_stale || pad_companion_mismatch {
+        if rustwin_vram::paths::sibling_exe("rustwin-pad.exe").is_file() {
+            if pad_assoc::register_associations() == 0 {
+                println!("  [HEAL] Repaired RustWin Pad associations & .txt\\ShellNew");
+                repaired += 1;
+            } else {
+                failed += 1;
+            }
+        } else {
+            eprintln!("  [WARN] Cannot repair RustWin Pad associations: rustwin-pad.exe not found next to rustwin.exe");
+            failed += 1;
+        }
+    } else if !shell_new_ok {
+        match pad_assoc::ensure_txt_shell_new() {
+            Ok(()) => {
+                pad_assoc::notify_assoc_changed();
+                println!("  [HEAL] Created HKCU\\Software\\Classes\\.txt\\ShellNew (NullFile)");
+                repaired += 1;
+            }
+            Err(e) => {
+                eprintln!("  [ERR] Failed creating .txt\\ShellNew: {e}");
+                failed += 1;
+            }
+        }
+    }
+
+    // 4. Desktop writable guard: set RUSTYFILES_COVER_REAL_DESKTOP=1 when RUSTYFILES_CONFIG_DIR is set without guard
+    let env_cfg = sys::reg_query_value(r"HKCU\Environment", Some("RUSTYFILES_CONFIG_DIR"));
+    let env_cover = sys::reg_query_value(r"HKCU\Environment", Some("RUSTYFILES_COVER_REAL_DESKTOP"));
+    let env_desk = sys::reg_query_value(r"HKCU\Environment", Some("RUSTYFILES_DESKTOP_DIR"));
+    if !evaluate_desktop_guard(env_cfg.as_deref(), env_cover.as_deref(), env_desk.as_deref()) {
+        let _ = rustwin_vram::journal::record_before_mutation(
+            "doctor_heal",
+            "set_cover_real_desktop",
+            r"HKCU\Environment",
+            "RUSTYFILES_COVER_REAL_DESKTOP",
+            env_cover.as_deref().unwrap_or("(absent)"),
+            "1",
+        );
+        match sys::run_silent_result(
+            "reg.exe",
+            &["add", r"HKCU\Environment", "/v", "RUSTYFILES_COVER_REAL_DESKTOP", "/t", "REG_SZ", "/d", "1", "/f"],
+        ) {
+            Ok(_) => {
+                println!("  [HEAL] Set HKCU\\Environment\\RUSTYFILES_COVER_REAL_DESKTOP=1");
+                repaired += 1;
+                env_changed = true;
+            }
+            Err(e) => {
+                eprintln!("  [ERR] Failed setting RUSTYFILES_COVER_REAL_DESKTOP: {e}");
+                failed += 1;
+            }
+        }
+    }
+
+    if env_changed {
+        broadcast_env_change();
+    }
+    if repaired == 0 && failed == 0 {
+        println!("  [OK] No HKCU daily-driver drift needed repair.");
+    } else {
+        println!("  [INFO] Repaired: {repaired} | Failed: {failed}");
+    }
+    println!();
+    let doc_rc = cmd_doctor();
+    if failed > 0 { 1 } else { doc_rc }
 }
 
 fn cmd_doctor_audit() -> i32 {
@@ -505,28 +1176,29 @@ fn cmd_doctor_audit() -> i32 {
     println!("  Kernel Driver Loaded:        NO (pure user-mode Win32/NT)");
     println!("  DLL Injection APIs Linked:   NO (0 WriteProcessMemory / CreateRemoteThread calls)");
     println!("  Target Policy:               Explicit desktop/compute allowlist only (0 games, 0 anti-cheats)");
-    match rustwin_vram::ipc::send_request("{\"cmd\":\"audit.handles\"}", 250) {
+    let ledger_rc = match rustwin_vram::ipc::send_request("{\"cmd\":\"audit.handles\"}", 250) {
         Ok(resp) if resp.contains("\"ok\":true") => {
             let get = |k: &str| rustwin_vram::ipc::ipc_get_u32(&resp, k);
-            let Some(ac_opened) = get("anticheat_handles_opened") else {
+            if let Some(ac_opened) = get("anticheat_handles_opened") {
+                println!("  Daemon IPC Status:           ONLINE (\\\\.\\pipe\\rustwin-os)");
+                println!("  OpenProcess(SET_INFO):       {} allowlisted call(s)", get("open_set_info").unwrap_or(0));
+                println!("  OpenProcess(QUERY_LIMITED):  {} read-only call(s)", get("open_query_only").unwrap_or(0));
+                println!("  OpenProcess(TERMINATE):      {} Stage-B XAML reap call(s)", get("open_terminate").unwrap_or(0));
+                println!("  WDDM GPU Priority Writes:    {}", get("gpu_prio_writes").unwrap_or(0));
+                println!("  CPU EcoQoS Writes:           {}", get("eco_qos_writes").unwrap_or(0));
+                println!("  Working-Set Trims:           {}", get("working_set_trims").unwrap_or(0));
+                println!("  Blocked System PIDs (<=4):   {}", get("blocked_system_pids").unwrap_or(0));
+                println!("  Anti-Cheat Auto-Pauses:      {}", get("anticheat_pauses").unwrap_or(0));
+                println!("  Anti-Cheat Handles Blocked:  {}", get("anticheat_handles_blocked").unwrap_or(0));
+                println!(
+                    "  Anti-Cheat Handles Opened:   {ac_opened} (vgc / EAC / BattlEye / FACEIT / EA-AC / ACE)"
+                );
+                i32::from(ac_opened > 0)
+            } else {
                 println!("  Daemon IPC Status:           ONLINE (missing Handle Ledger schema -> UNVERIFIED)");
                 println!("  Anti-Cheat Handles Opened:   UNVERIFIED");
-                return 1;
-            };
-            println!("  Daemon IPC Status:           ONLINE (\\\\.\\pipe\\rustwin-os)");
-            println!("  OpenProcess(SET_INFO):       {} allowlisted call(s)", get("open_set_info").unwrap_or(0));
-            println!("  OpenProcess(QUERY_LIMITED):  {} read-only call(s)", get("open_query_only").unwrap_or(0));
-            println!("  OpenProcess(TERMINATE):      {} Stage-B XAML reap call(s)", get("open_terminate").unwrap_or(0));
-            println!("  WDDM GPU Priority Writes:    {}", get("gpu_prio_writes").unwrap_or(0));
-            println!("  CPU EcoQoS Writes:           {}", get("eco_qos_writes").unwrap_or(0));
-            println!("  Working-Set Trims:           {}", get("working_set_trims").unwrap_or(0));
-            println!("  Blocked System PIDs (<=4):   {}", get("blocked_system_pids").unwrap_or(0));
-            println!("  Anti-Cheat Auto-Pauses:      {}", get("anticheat_pauses").unwrap_or(0));
-            println!("  Anti-Cheat Handles Blocked:  {}", get("anticheat_handles_blocked").unwrap_or(0));
-            println!(
-                "  Anti-Cheat Handles Opened:   {ac_opened} (vgc / EAC / BattlEye / FACEIT / EA-AC / ACE)"
-            );
-            i32::from(ac_opened > 0)
+                1
+            }
         }
         Ok(_) => {
             println!("  Daemon IPC Status:           ONLINE (daemon predates Handle Ledger -> UNVERIFIED)");
@@ -537,6 +1209,48 @@ fn cmd_doctor_audit() -> i32 {
             println!("  Daemon IPC Status:           OFFLINE (start rustwind to inspect live session ledger)");
             println!("  Anti-Cheat Handles Opened:   UNVERIFIED (daemon offline)");
             1
+        }
+    };
+    let guard_sum = doctor_guard::print_sacred_guards(&doctor_guard::collect_sacred_guards());
+    println!(
+        "\nSacred Guardrails: {} warning(s), {} fail(s), {} unknown(s).",
+        guard_sum.warns, guard_sum.fails, guard_sum.unknowns
+    );
+    i32::from(ledger_rc != 0 || guard_sum.fails > 0 || guard_sum.unknowns > 0)
+}
+
+fn cmd_win(rest: &[String]) -> i32 {
+    match rest.first().map(String::as_str) {
+        Some("unpin-all") => {
+            match rustwin_vram::ipc::send_request("{\"cmd\":\"win.unpin_all\"}", 500) {
+                Ok(r) if r.contains("\"ok\":true") => {
+                    let count = rustwin_vram::ipc::ipc_get_u32(&r, "unpinned")
+                        .or_else(|| rustwin_vram::ipc::ipc_get_u32(&r, "count"))
+                        .or_else(|| rustwin_vram::ipc::ipc_get_u32(&r, "restored"));
+                    match count {
+                        Some(n) => println!("OK: Unpinned {n} window(s)"),
+                        None => {
+                            let msg = rustwin_vram::ipc::ipc_get_str(&r, "msg")
+                                .unwrap_or_else(|| "Unpin-all request accepted".into());
+                            println!("OK: {msg}");
+                        }
+                    }
+                    0
+                }
+                Ok(r) => {
+                    let err = rustwin_vram::ipc::ipc_get_str(&r, "error").unwrap_or(r);
+                    eprintln!("ERROR: {err}");
+                    1
+                }
+                Err(e) => {
+                    eprintln!("ERROR: rustwind IPC unavailable: {e}");
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!("Usage: rustwin win unpin-all");
+            2
         }
     }
 }
@@ -1336,6 +2050,7 @@ fn cmd_restore() -> i32 {
 }
 
 fn main() {
+    rustwin_vram::paths::migrate_legacy_rustyfiles_clipboard_if_present();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
         print!("{USAGE}");
@@ -1356,6 +2071,8 @@ fn main() {
         "doctor" => {
             if rest.iter().any(|a| a == "--audit" || a == "--handles") {
                 cmd_doctor_audit()
+            } else if rest.iter().any(|a| a == "--heal") {
+                cmd_doctor_heal()
             } else {
                 cmd_doctor()
             }
@@ -1530,6 +2247,8 @@ fn main() {
         }
         "hub" => {
             let tab = match rest.first().map(String::as_str).unwrap_or("processes") {
+                "apps" | "programs" | "uninstall" | "appwiz" => "apps",
+                "notifications" | "notifs" | "notif" => "notifications",
                 "audio" | "mixer" => "audio",
                 "settings" | "prefs" | "control" => "settings",
                 "startup" | "autostart" => "startup",
@@ -1776,6 +2495,8 @@ fn main() {
             }
         },
         "tray" => cmd_tray(rest),
+        "trim" => trim::run_trim_cmd(rest),
+        "win" => cmd_win(rest),
         "settings" => settings_os::run_settings_cmd(rest),
         "settings-ui" => ui::launch_settings_window(8777),
         "intent" => {
@@ -1837,6 +2558,10 @@ fn main() {
             }
         }
         "restore" => cmd_restore(),
+        "-V" | "--version" | "version" => {
+            println!("rustwin {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             0
@@ -1847,4 +2572,213 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn vram_health_uses_threshold_and_free_floor() {
+        assert!(evaluate_vram_health(16311, 11000, 32, 85));
+        assert!(!evaluate_vram_health(16311, 2000, 88, 85));
+        assert!(!evaluate_vram_health(16311, 1500, 80, 85));
+        assert!(!evaluate_vram_health(0, 0, 0, 85));
+    }
+
+    #[test]
+    fn desktop_writable_guard_requires_opt_in_when_config_dir_set() {
+        assert!(evaluate_desktop_guard(None, None, None));
+        assert!(evaluate_desktop_guard(Some(""), None, None));
+        assert!(!evaluate_desktop_guard(Some(r"C:\RustWin\data"), None, None));
+        assert!(!evaluate_desktop_guard(Some(r"C:\RustWin\data"), Some("0"), Some("  ")));
+        assert!(evaluate_desktop_guard(Some(r"C:\RustWin\data"), Some("1"), None));
+        assert!(evaluate_desktop_guard(Some(r"C:\RustWin\data"), None, Some(r"D:\Desktop")));
+    }
+
+    #[test]
+    fn pad_and_ifeo_integrity_detects_missing_shell_new_and_uwp_conflict() {
+        let existing_exe = std::env::current_exe().unwrap();
+        let cmd = pad_assoc::format_open_command(&existing_exe.to_string_lossy());
+        let (ok, _) = evaluate_pad_and_ifeo_integrity(Some(&cmd), Some(&cmd), true, None, None);
+        assert!(ok);
+
+        let (ok_missing, msg) = evaluate_pad_and_ifeo_integrity(
+            Some(r#""C:\__nonexistent_rustwin__\rustwin-pad.exe" "%1""#),
+            Some(&cmd),
+            false,
+            Some(r#""C:\Program Files\RustWin\rustwind.exe" --ifeo notepad"#),
+            Some("0x0"),
+        );
+        assert!(!ok_missing);
+        assert!(msg.contains("missing"));
+        assert!(msg.contains(".txt\\ShellNew"));
+        assert!(msg.contains("UseFilter=0"));
+
+        // UseFilter=1 does not trigger the UWP Notepad conflict warning
+        let (ok_uf1, _) = evaluate_pad_and_ifeo_integrity(
+            None,
+            None,
+            true,
+            Some("dummy.exe"),
+            Some("0x1"),
+        );
+        assert!(ok_uf1);
+    }
+
+    #[test]
+    fn warp_sanity_is_mode_aware_and_allows_lean_shell_apps() {
+        let mk = |exe: &str, managed: bool| rustwin_vram::policy::WarpAppEntry {
+            subkey: "Application0".into(),
+            exe: exe.into(),
+            behaviors: "ForceWARP=1".into(),
+            rustwin_managed: managed,
+        };
+        let entries = vec![
+            mk("SearchHost.exe", true),
+            mk("msedgewebview2.exe", true),
+            mk("brave.exe", true),
+            mk("user_custom.exe", false),
+        ];
+
+        // Workstation/Gaming: only interactive apps outside LEAN_WARP_SHELL_APPS are unexpected
+        let ws_unexp = unexpected_managed_warp_apps(os_mode::OsMode::Workstation, &entries);
+        assert_eq!(ws_unexp, vec!["brave.exe"]);
+        let ws_kept = desired_managed_warp_apps_for_mode(os_mode::OsMode::Workstation, &entries);
+        assert_eq!(ws_kept, vec!["SearchHost.exe", "msedgewebview2.exe"]);
+
+        let lean_only = vec![mk("SearchHost.exe", true), mk("msedgewebview2.exe", true)];
+        assert!(unexpected_managed_warp_apps(os_mode::OsMode::Workstation, &lean_only).is_empty());
+        assert!(unexpected_managed_warp_apps(os_mode::OsMode::Gaming, &lean_only).is_empty());
+
+        // Workstation with only Lean shell apps and clean env passes at VRAM < 35%
+        assert!(evaluate_warp_sanity(os_mode::OsMode::Workstation, 16311, 15, &[], None, None).0);
+
+        // Stock: ANY managed ForceWARP=1 entry is unexpected and cleared
+        let stock_unexp = unexpected_managed_warp_apps(os_mode::OsMode::Stock, &lean_only);
+        assert_eq!(stock_unexp, vec!["SearchHost.exe", "msedgewebview2.exe"]);
+        assert!(desired_managed_warp_apps_for_mode(os_mode::OsMode::Stock, &lean_only).is_empty());
+
+        let (ok, issues) = evaluate_warp_sanity(
+            os_mode::OsMode::Workstation,
+            16311,
+            20,
+            &ws_unexp,
+            Some("cpu"),
+            Some("--use-angle=warp"),
+        );
+        assert!(!ok);
+        assert_eq!(issues.len(), 3);
+        assert!(issues[0].contains("brave.exe"));
+
+        // Compute mode allows all ForceWARP entries & env overrides; high VRAM >= 35% passes
+        assert!(
+            evaluate_warp_sanity(
+                os_mode::OsMode::Compute,
+                16311,
+                20,
+                &ws_unexp,
+                Some("cpu"),
+                Some("--use-angle=warp"),
+            )
+            .0
+        );
+        assert!(
+            evaluate_warp_sanity(
+                os_mode::OsMode::Workstation,
+                16311,
+                50,
+                &ws_unexp,
+                Some("cpu"),
+                Some("--use-angle=warp"),
+            )
+            .0
+        );
+    }
+
+    #[test]
+    fn stage_b_liveness_resolves_decoupled_guard_and_fails_when_dead() {
+        let fallback = PathBuf::from(r"C:\Program Files\RustWin\rustyfiles-shellguard.exe");
+        let decoupled = resolve_stage_b_guard_exe(
+            Some(r#""D:\CustomShell\rustyfiles-shellguard.exe" --watch"#),
+            fallback.clone(),
+        );
+        assert_eq!(decoupled, PathBuf::from(r"D:\CustomShell\rustyfiles-shellguard.exe"));
+        assert_eq!(
+            resolve_stage_b_guard_exe(Some("rustyfiles-shellguard.exe"), fallback.clone()),
+            fallback
+        );
+
+        // Healthy Stage B
+        let (ok, _) = evaluate_stage_b_liveness(&decoupled, true, true, 1, &[]);
+        assert!(ok);
+
+        // Dead shell (0 rustyfiles.exe) must FAIL, not return OK
+        let (dead_ok, dead_msg) = evaluate_stage_b_liveness(&decoupled, true, true, 0, &[]);
+        assert!(!dead_ok);
+        assert!(dead_msg.contains("no rustyfiles.exe running"));
+
+        // Missing or stopped guard must FAIL
+        let (no_guard_ok, no_guard_msg) = evaluate_stage_b_liveness(&decoupled, false, false, 1, &[]);
+        assert!(!no_guard_ok);
+        assert!(no_guard_msg.contains("missing guard"));
+        assert!(no_guard_msg.contains("shellguard not running"));
+
+        // Headless orphan must FAIL
+        let (orphan_ok, orphan_msg) = evaluate_stage_b_liveness(&decoupled, true, true, 2, &[300]);
+        assert!(!orphan_ok);
+        assert!(orphan_msg.contains("300"));
+    }
+
+    #[test]
+    fn strip_warp_angle_flag_preserves_other_flags() {
+        assert_eq!(strip_warp_angle_flag("--use-angle=warp"), None);
+        assert_eq!(
+            strip_warp_angle_flag("--disable-gpu-vsync --use-angle=warp --lang=en").as_deref(),
+            Some("--disable-gpu-vsync --lang=en")
+        );
+    }
+
+    #[test]
+    fn headless_orphan_detector_flags_only_extra_headless_instances() {
+        let mut vis = HashSet::new();
+        vis.insert(100);
+        let one = vec![(100, 1, "rustyfiles.exe".to_string())];
+        assert_eq!(find_headless_rustyfiles_orphans(&one, &HashSet::new(), None), (1, vec![]));
+
+        let two_vis = vec![
+            (100, 1, "rustyfiles.exe".to_string()),
+            (200, 1, "rustyfiles.exe".to_string()),
+        ];
+        vis.insert(200);
+        assert_eq!(find_headless_rustyfiles_orphans(&two_vis, &vis, None), (2, vec![]));
+
+        let two_one_orphan = vec![
+            (100, 1, "rustyfiles.exe".to_string()),
+            (300, 1, "rustyfiles.exe".to_string()),
+        ];
+        assert_eq!(find_headless_rustyfiles_orphans(&two_one_orphan, &vis, Some(100)), (2, vec![300]));
+    }
+
+    #[test]
+    fn win_path_equality_ignores_case_slashes_and_trailing_slash() {
+        assert!(paths_eq_win(
+            std::path::Path::new(r"C:\Program Files\RustWin\"),
+            std::path::Path::new("c:/program files/rustwin")
+        ));
+        assert!(!paths_eq_win(
+            std::path::Path::new(r"C:\Program Files\RustWin"),
+            std::path::Path::new(r"C:\CustomTools\AltInstall\bin")
+        ));
+    }
+
+    #[test]
+    fn hotkey_status_tsv_parser_counts_ok_and_ignores_optional_comments() {
+        let raw = "# profile=safe\taltgr_detected=false\n# id\tlabel\tok\terr\n1\tCtrl+Alt+End (TaskMgr)\t1\t0\n40\tCtrl+Shift+S (Snip Editor)\t1\t0\n36\tWin+Alt+T (Pin Topmost)\t1\t0\n# optional_skipped=42\tPrintScreen (Snip Editor)\terr=1409\n9\tWin+Alt+Q (Quick Settings)\t0\t1409\n";
+        let (ok, fail, conflicts) = parse_hotkey_status_tsv(raw);
+        assert_eq!(ok, 3);
+        assert_eq!(fail, 1);
+        assert_eq!(conflicts, vec!["Win+Alt+Q (Quick Settings)"]);
+    }
 }

@@ -2,6 +2,25 @@
 
 All notable changes to **RustWin** are documented in this file.
 
+## [2.0.0] - 2026-12-21
+
+> **Status:** Major `Apache-2.0` Agent-Native OS Control Plane release (`0` external crates, `0.0 MiB` UI VRAM, `1` audited `OpenProcess` gateway, 8 Amazon Kani formal verification proofs in CI).
+
+### Added
+- **License Relicensed to `Apache-2.0`** across `Cargo.toml`, `LICENSE`, `THIRD_PARTY_LICENSES.md`, WinGet manifests, and `rustwin-hub` About.
+- **Zero-Crate Agent-Native MCP Server (`rustwin-mcp.exe`):** 15 typed JSON-RPC 2.0 tools (`rustwin_search_tools`, `rustwin_gpu_status`, `rustwin_gpu_lease`, `rustwin_gguf_fit`, `rustwin_drift_security`, `rustwin_profile`, `rustwin_autopilot`, `rustwin_policy_check`, `rustwin_circuit_breakers`, `rustwin_doctor`, `rustwin_display_control`, `rustwin_file_locksmith`, `rustwin_sandbox_run`, `rustwin_ai_undo`, `rustwin_radar_hung`), fail-closed Taint-Barrier, Immutable Control Plane Guard, uniform `dry_run: true` default, bounded stdin reader, and FIPS 180-4 SHA-256 `--print-manifest`.
+- **Native Win32 AppContainer Sandbox (`sandbox.rs`, `rustwin sandbox`):** Zero-capability `SECURITY_CAPABILITIES`, explicit `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, Job Object `KILL_ON_JOB_CLOSE`, strict local-path & reparse guards, plus `wsb.exe` zero-escape Honeypot XML generator.
+- **Broker-Issued Capability Leases (`cap-lease/1`, `lease.rs`):** HMAC-SHA256 authenticated short-lived leases with TTL, revocation, `OsEnforcedAppContainer` vs `Advisory` labeling, `TaintSource::Voice/Web/Document/ExternalMcp` CaMeL Red Line, and `IrreversibleExternal` human confirmation gate.
+- **OS-Level AI `Diff / Receipt / Undo` Journal (`ai-receipt/1`, `undo.rs`, `rustwin undo`):** Read-only diff preview, SHA-256 hash-chained append-only JSONL journal, and 1-click atomic byte-for-byte rollback.
+- **Real-Time Anomaly Radar & `<500 ms` Hung Window Killer (`radar.rs`, `rustwin radar`):** `0 OpenProcess` (`NtQuerySystemInformation(5)`), EWMA anomaly detection with `(pid, create_time)` isolation, `IsHungAppWindow`/`SendMessageTimeoutW` detection with `HWND_BROADCAST` & critical-system process guards.
+- **1-Click Windows 11 Self-Healing Doctor (`doctor.rs`, `Hub → Система → Доктор v2`, `rustwin fix`):** 6 reversible repair cards (MS Store/WinGet, Windows Update, Audio/BT/Spooler, Network/DNS/SMB, WSL2/Vmmem, Gaming Focus), Hardware Circuit-Breakers, `cfgmgr32.dll` Problem Devices badge, Win7 Sovereignty preset, Safe Live `PATH` Editor (4095-char guard + `REG_EXPAND_SZ`), and Classic `.cpl` launcher.
+- **Monitor Layout Lock + DDC/CI (`display.rs`, `rustwin display`) & Native File Locksmith (`locksmith.rs`, `rstrtmgr.dll`, `0 OpenProcess`, `rustwin locksmith`) + POSIX-semantics delete.**
+- **Out-of-the-Box AI Client Auto-Registration (`mcp_setup.rs`, `rustwin mcp-setup`)** + `rustwin-mcp.exe` bundled in `rustwin-setup.exe` with 0-diff `--uninstall`.
+- **Amazon Kani Formal Verification CI (`.github/workflows/formal-verify.yml`):** 8 bounded CBMC proofs across `rustwin-mcp/src/security.rs`, `rustwin-vram/src/lease.rs`, and `rustwin-vram/src/display.rs`.
+- **Doctrine 3.1 (`docs/DOCTRINE_V3_AGENT_OS.md`):** Unified 5-product `Apache-2.0`/permissive architecture.
+
+---
+
 ## [1.0.0] - 2026-12-20
 
 > **Status:** First stable `v1.0.0` release. All 8 native Zero-VRAM Hub modules, ShareX-grade Snip & Annotate editor (`Ctrl+Shift+S`), safe opt-in IFEO (`resmon` / `sndvol`), `gpu-lease/1` VRAM broker, 0-crate GGUF VRAM checker, and automated 1-file CI/CD Release + 0-diff Install/Uninstall E2E pipeline are verified and ready.

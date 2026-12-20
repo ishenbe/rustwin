@@ -48,8 +48,77 @@ static PAGE_THROTTLED_LIVE: AtomicU64 = AtomicU64::new(0);
 /// Shared coalescing guard ensuring at most ONE local AI runtime yield pass runs at a time
 /// across `gpu.lease.acquire`, `gpu.lease.yield`, and foreground-game auto-yield (Fable P0-1).
 static LEASE_YIELD_BUSY: AtomicBool = AtomicBool::new(false);
+static AUTOPILOT_YIELDS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static AUTOPILOT_NEXT_ELIGIBLE_MONO: AtomicU64 = AtomicU64::new(0);
+static AUTOPILOT_ACTIVE_RUNTIMES: AtomicU64 = AtomicU64::new(0);
+static AUTOPILOT_LAST_PROBE_MONO: AtomicU64 = AtomicU64::new(0);
+static AUTOPILOT_PROBE_BUSY: AtomicBool = AtomicBool::new(false);
+static AUTOPILOT_LAST_GAME: OnceLock<Mutex<String>> = OnceLock::new();
+const AUTOPILOT_COOLDOWN_SECS: u64 = 20;
+const AUTOPILOT_EMPTY_BACKOFF_SECS: u64 = 60;
+const AUTOPILOT_PROBE_TTL_SECS: u64 = 15;
 static ANTICHEAT_ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
 static GLOBAL_WIN_OPS: OnceLock<Arc<win_ops::WinOpsState>> = OnceLock::new();
+
+fn autopilot_last_game() -> String {
+    AUTOPILOT_LAST_GAME
+        .get_or_init(|| Mutex::new(String::new()))
+        .lock()
+        .map_or_else(|_| String::new(), |g| g.clone())
+}
+
+fn set_autopilot_last_game(game: &str) {
+    if let Ok(mut g) = AUTOPILOT_LAST_GAME
+        .get_or_init(|| Mutex::new(String::new()))
+        .lock()
+    {
+        *g = game.to_string();
+    }
+}
+
+/// Refreshes `AUTOPILOT_ACTIVE_RUNTIMES` asynchronously without ever blocking IPC handlers.
+fn refresh_autopilot_active_runtimes_async() {
+    let now_u = rustwin_vram::gpu_lease::LeaseBroker::now_mono();
+    let prev = AUTOPILOT_LAST_PROBE_MONO.load(Ordering::Acquire);
+    if prev != 0 && now_u.saturating_sub(prev) < AUTOPILOT_PROBE_TTL_SECS {
+        return;
+    }
+    if AUTOPILOT_PROBE_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    AUTOPILOT_LAST_PROBE_MONO.store(now_u, Ordering::Release);
+    let spawned = std::thread::Builder::new()
+        .name("rustwind-ai-probe".into())
+        .spawn(|| {
+            let _guard = AtomicFlagClearGuard(&AUTOPILOT_PROBE_BUSY);
+            let n = rustwin_vram::ai_adapters::discover_local_ai_runtimes()
+                .into_iter()
+                .filter(|r| r.online)
+                .count() as u64;
+            AUTOPILOT_ACTIVE_RUNTIMES.store(n, Ordering::Release);
+            AUTOPILOT_LAST_PROBE_MONO.store(
+                rustwin_vram::gpu_lease::LeaseBroker::now_mono(),
+                Ordering::Release,
+            );
+        });
+    if spawned.is_err() {
+        AUTOPILOT_PROBE_BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn format_autopilot_status_json(enabled: bool) -> String {
+    refresh_autopilot_active_runtimes_async();
+    let active_runtimes = AUTOPILOT_ACTIVE_RUNTIMES.load(Ordering::Acquire);
+    let yields_total = AUTOPILOT_YIELDS_TOTAL.load(Ordering::Relaxed);
+    let last_game = autopilot_last_game();
+    format!(
+        "{{\"ok\":true,\"enabled\":{enabled},\"yields_total\":{yields_total},\"last_game\":\"{}\",\"active_runtimes\":{active_runtimes}}}",
+        json_escape(&last_game),
+    )
+}
 
 fn unpin_all_global() {
     if let Some(ops) = GLOBAL_WIN_OPS.get() {
@@ -1700,7 +1769,7 @@ impl CachedShellSnapshot {
 
 fn format_os_hello_json(epoch: &str) -> String {
     format!(
-        "{{\"ok\":true,\"v\":1,\"protocol\":\"{}\",\"epoch\":\"{}\",\"caps\":[\"os.snapshot\",\"intent.resolve\",\"win.unpin_all\",\"gpu.lease.yield\",\"palette.snip\",\"hotkey.status\",\"night.status\",\"night.toggle\"],\"max_frame\":{}}}",
+        "{{\"ok\":true,\"v\":1,\"protocol\":\"{}\",\"epoch\":\"{}\",\"caps\":[\"os.snapshot\",\"intent.resolve\",\"win.unpin_all\",\"gpu.lease.yield\",\"palette.snip\",\"hotkey.status\",\"night.status\",\"night.toggle\",\"drift.status\",\"drift.save_baseline\",\"autopilot.status\",\"autopilot.set\",\"profile.status\",\"profile.apply\"],\"max_frame\":{}}}",
         rustwin_vram::ipc::OS_PROTOCOL,
         json_escape(epoch),
         rustwin_vram::ipc::MAX_IPC_MSG_BYTES,
@@ -2215,6 +2284,97 @@ fn main() {
                 format_night_status_json(en, st, k, hdr)
             }
             "night.toggle" => handle_night_toggle_ipc(&ipc_osd),
+            "drift.status" => rustwin_vram::drift::scan_drift().to_json(),
+            "drift.save_baseline" => match rustwin_vram::drift::save_persistence_baseline() {
+                Ok(n) => format!(
+                    "{{\"ok\":true,\"saved_entries\":{n},\"path\":\"{}\"}}",
+                    json_escape(
+                        &rustwin_vram::drift::persistence_baseline_path()
+                            .display()
+                            .to_string()
+                    )
+                ),
+                Err(e) => format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
+            },
+            "autopilot.status" => {
+                let enabled = read_manifest_config(&data_dir()).gpu_lease_auto_yield;
+                format_autopilot_status_json(enabled)
+            }
+            "autopilot.set" | "autopilot.on" | "autopilot.off" => {
+                let target = match cmd.as_str() {
+                    "autopilot.on" => Some(true),
+                    "autopilot.off" => Some(false),
+                    _ => rustwin_vram::ipc::ipc_get_bool(req, "enabled").or_else(|| {
+                        rustwin_vram::ipc::ipc_get_str(req, "state").and_then(|s| {
+                            match s.trim().to_ascii_lowercase().as_str() {
+                                "on" | "true" | "1" => Some(true),
+                                "off" | "false" | "0" => Some(false),
+                                _ => None,
+                            }
+                        })
+                    }),
+                };
+                let Some(enabled) = target else {
+                    return "{\"ok\":false,\"error\":\"missing enabled bool (true|false)\"}".into();
+                };
+                if let Err(e) = rustwin_vram::policy::set_vram_autopilot_enabled(enabled) {
+                    return format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e));
+                }
+                ipc_osd.push(rustwin_vram::ipc::OsdEvent {
+                    title: "VRAM AUTOPILOT".into(),
+                    value: if enabled {
+                        "ON (auto-yield AI runtimes for games)".into()
+                    } else {
+                        "OFF".into()
+                    },
+                    pct: if enabled { 100 } else { 0 },
+                    tone: if enabled { "green".into() } else { "amber".into() },
+                });
+                format_autopilot_status_json(enabled)
+            }
+            "profile.status" => {
+                let id = rustwin_vram::profiles::read_active_workspace_profile();
+                id.spec().to_json()
+            }
+            c if c == "profile.apply" || c.starts_with("profile.apply:") => {
+                let name_opt = c
+                    .strip_prefix("profile.apply:")
+                    .map(str::to_string)
+                    .or_else(|| rustwin_vram::ipc::ipc_get_str(req, "profile"))
+                    .or_else(|| rustwin_vram::ipc::ipc_get_str(req, "name"))
+                    .or_else(|| rustwin_vram::ipc::ipc_get_str(req, "id"));
+                let Some(name) = name_opt else {
+                    return "{\"ok\":false,\"error\":\"missing profile name (workstation|gaming|local-ai|focus)\"}".into();
+                };
+                let Some(id) = rustwin_vram::profiles::WorkspaceProfileId::parse(&name) else {
+                    return format!(
+                        "{{\"ok\":false,\"error\":\"unknown workspace profile: {}\"}}",
+                        json_escape(&name)
+                    );
+                };
+                match rustwin_vram::profiles::apply_workspace_profile(id) {
+                    Ok(detail) => {
+                        let spec = id.spec();
+                        ipc_osd.push(rustwin_vram::ipc::OsdEvent {
+                            title: "WORKSPACE PROFILE".into(),
+                            value: id.display_name(false).into(),
+                            pct: 100,
+                            tone: if spec.dnd { "amber".into() } else { "cyan".into() },
+                        });
+                        format!(
+                            "{{\"ok\":true,\"profile\":\"{}\",\"os_mode\":\"{}\",\"power_plan\":\"{}\",\"dnd\":{},\"vram_autopilot\":{},\"protect_comm_media\":{},\"detail\":\"{}\"}}",
+                            spec.id.as_str(),
+                            spec.os_mode,
+                            spec.power_plan,
+                            spec.dnd,
+                            spec.vram_autopilot,
+                            spec.protect_comm_media,
+                            json_escape(&detail),
+                        )
+                    }
+                    Err(e) => format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
+                }
+            }
             "basis.status" => {
                 let tr = nt_basis::query_timer_resolution().unwrap_or_default();
                 let mem = nt_basis::query_memory_lists();
@@ -2818,13 +2978,20 @@ fn main() {
         // Sync live foreground 3D game state into the open `gpu-lease/1` broker; trigger loopback
         // Ollama/ComfyUI cooperative VRAM yield ONLY when opt-in `gpu_lease_auto_yield = true`.
         {
+            if !on_battery && cfg.mode != "stock" && tick.is_multiple_of(12) {
+                refresh_autopilot_active_runtimes_async();
+            }
             let game_name = if fg_is_gpu_game { fg_exe.as_deref() } else { None };
             let now_u = rustwin_vram::gpu_lease::LeaseBroker::now_mono();
             let rising_yield = lease_broker
                 .0
                 .lock()
                 .is_ok_and(|mut b| b.sync_foreground_game(game_name, now_u, !last_anticheat));
-            if rising_yield
+            let elevated_vram_for_game =
+                fg_is_gpu_game && cached_vram.vram_pct() >= cfg.vram_threshold_pct;
+            let cooldown_ok = now_u >= AUTOPILOT_NEXT_ELIGIBLE_MONO.load(Ordering::Acquire);
+            if (rising_yield || elevated_vram_for_game)
+                && cooldown_ok
                 && cfg.gpu_lease_auto_yield
                 && cfg.mode != "stock"
                 && !on_battery
@@ -2833,6 +3000,8 @@ fn main() {
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
+                AUTOPILOT_NEXT_ELIGIBLE_MONO
+                    .store(now_u.saturating_add(AUTOPILOT_COOLDOWN_SECS), Ordering::Release);
                 let osd_ref = Arc::clone(&osd_queue);
                 let g_label = game_name.unwrap_or("3D Game").to_string();
                 let spawned = std::thread::Builder::new()
@@ -2841,13 +3010,26 @@ fn main() {
                         let _guard = AtomicFlagClearGuard(&LEASE_YIELD_BUSY);
                         let actions = rustwin_vram::ai_adapters::yield_local_ai_runtimes(false);
                         let unloaded = actions.iter().filter(|a| a.ok && a.detail.contains("unloaded")).count();
+                        let done_mono = rustwin_vram::gpu_lease::LeaseBroker::now_mono();
                         if unloaded > 0 {
+                            AUTOPILOT_NEXT_ELIGIBLE_MONO.store(
+                                done_mono.saturating_add(AUTOPILOT_COOLDOWN_SECS),
+                                Ordering::Release,
+                            );
+                            AUTOPILOT_YIELDS_TOTAL.fetch_add(1, Ordering::Relaxed);
+                            set_autopilot_last_game(&g_label);
                             osd_ref.push(rustwin_vram::ipc::OsdEvent {
-                                title: "GPU LEASE -> YIELD".into(),
-                                value: format!("{unloaded} AI runtime(s) yielded for {g_label}"),
+                                title: "VRAM AUTOPILOT".into(),
+                                value: format!("VRAM Autopilot: yielded AI runtimes for {g_label}"),
                                 pct: 100,
                                 tone: "amber".into(),
                             });
+                        } else {
+                            // No AI runtimes held VRAM -> back off to 60s to avoid pointless in-game retries.
+                            AUTOPILOT_NEXT_ELIGIBLE_MONO.store(
+                                done_mono.saturating_add(AUTOPILOT_EMPTY_BACKOFF_SECS),
+                                Ordering::Release,
+                            );
                         }
                     });
                 if spawned.is_err() {

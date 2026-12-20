@@ -10,3 +10,6 @@ default = []
 ai-ecosystem = []
 
 [dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -1,11 +1,11 @@
 # Third-Party Licenses & Notices — RustWin OS
 
-## 1. RustWin OS Core Binaries (MIT License)
+## 1. RustWin OS Core Binaries (Apache-2.0 License)
 All 7 native Windows binaries in the RustWin workspace (`rustwin.exe`, `rustwind.exe`,
 `rustwin-bar.exe`, `rustwin-hub.exe`, `rustwin-palette.exe`, `rustwin-pad.exe`, `rustwin-setup.exe`)
 and the shared library crate `rustwin-vram` are written in **100% pure Rust standard library +
 direct Windows System32/Win32/NT FFI** with **ZERO third-party Rust crates** (`Cargo.lock`
-external crate count = `0`). See [LICENSE](LICENSE) for the full MIT License text.
+external crate count = `0`). See [LICENSE](LICENSE) for the full Apache-2.0 License text.
 
 ---
 

@@ -1229,6 +1229,121 @@ pub fn toggle_night_via_ipc() -> Result<NightLightIpcStatus, String> {
     parse_night_status_response(&resp)
 }
 
+/// Live Zero-Config VRAM Autopilot status returned by `rustwind` over `"autopilot.status"` / `"autopilot.set"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutopilotIpcStatus {
+    pub enabled: bool,
+    pub yields_total: u64,
+    pub last_game: String,
+    pub active_runtimes: usize,
+}
+
+/// Parses an `"autopilot.status"` or `"autopilot.set"` JSON response from `rustwind`.
+pub fn parse_autopilot_status_response(resp: &str) -> Result<AutopilotIpcStatus, String> {
+    if ipc_get_bool(resp, "ok") != Some(true) {
+        let err = ipc_get_str(resp, "error").unwrap_or_else(|| "autopilot IPC failed".into());
+        return Err(err);
+    }
+    let enabled = ipc_get_bool(resp, "enabled").unwrap_or(false);
+    let yields_total = ipc_get_u64(resp, "yields_total").unwrap_or(0);
+    let last_game = ipc_get_str(resp, "last_game").unwrap_or_default();
+    let active_runtimes = ipc_get_u64(resp, "active_runtimes").unwrap_or(0) as usize;
+    Ok(AutopilotIpcStatus {
+        enabled,
+        yields_total,
+        last_game,
+        active_runtimes,
+    })
+}
+
+/// Queries live Zero-Config VRAM Autopilot status via `rustwind` IPC (`"autopilot.status"`).
+pub fn query_autopilot_status_via_ipc() -> Result<AutopilotIpcStatus, String> {
+    let resp = send_request("{\"cmd\":\"autopilot.status\"}", 1500)?;
+    parse_autopilot_status_response(&resp)
+}
+
+/// Toggles Zero-Config VRAM Autopilot in `rustwind` AND persists it to `rustwin-os.toml` (`"autopilot.set"`).
+pub fn set_autopilot_via_ipc(enabled: bool) -> Result<AutopilotIpcStatus, String> {
+    let req = format!("{{\"cmd\":\"autopilot.set\",\"enabled\":{enabled}}}");
+    let resp = send_request(&req, 1500)?;
+    parse_autopilot_status_response(&resp)
+}
+
+/// Queries live Declarative Drift & Persistence Guard JSON via `rustwind` IPC (`"drift.status"`).
+pub fn query_drift_status_via_ipc() -> Result<String, String> {
+    send_request("{\"cmd\":\"drift.status\"}", 1500)
+}
+
+/// Parses a `"drift.save_baseline"` JSON response from `rustwind`.
+pub fn parse_drift_save_baseline_response(resp: &str) -> Result<(usize, String), String> {
+    if ipc_get_bool(resp, "ok") != Some(true) {
+        let err = ipc_get_str(resp, "error").unwrap_or_else(|| "drift.save_baseline IPC failed".into());
+        return Err(err);
+    }
+    let saved = ipc_get_u64(resp, "saved_entries").unwrap_or(0) as usize;
+    let path = ipc_get_str(resp, "path").unwrap_or_default();
+    Ok((saved, path))
+}
+
+/// Atomically refreshes the persistence baseline in the resident `rustwind` daemon (`"drift.save_baseline"`).
+pub fn save_drift_baseline_via_ipc() -> Result<(usize, String), String> {
+    let resp = send_request("{\"cmd\":\"drift.save_baseline\"}", 1500)?;
+    parse_drift_save_baseline_response(&resp)
+}
+
+/// Live Contextual Workspace Profile status returned by `rustwind` over `"profile.status"` / `"profile.apply"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileIpcStatus {
+    pub profile: String,
+    pub os_mode: String,
+    pub power_plan: String,
+    pub dnd: bool,
+    pub vram_autopilot: bool,
+    pub protect_comm_media: bool,
+    pub detail: String,
+}
+
+/// Parses a `"profile.status"` or `"profile.apply"` JSON response from `rustwind`.
+pub fn parse_profile_status_response(resp: &str) -> Result<ProfileIpcStatus, String> {
+    if ipc_get_bool(resp, "ok") != Some(true) {
+        let err = ipc_get_str(resp, "error").unwrap_or_else(|| "profile IPC failed".into());
+        return Err(err);
+    }
+    let profile = ipc_get_str(resp, "profile").unwrap_or_else(|| "workstation".into());
+    let os_mode = ipc_get_str(resp, "os_mode").unwrap_or_else(|| "workstation".into());
+    let power_plan = ipc_get_str(resp, "power_plan").unwrap_or_else(|| "balanced".into());
+    let dnd = ipc_get_bool(resp, "dnd").unwrap_or(false);
+    let vram_autopilot = ipc_get_bool(resp, "vram_autopilot").unwrap_or(false);
+    let protect_comm_media = ipc_get_bool(resp, "protect_comm_media").unwrap_or(true);
+    let detail = ipc_get_str(resp, "detail").unwrap_or_default();
+    Ok(ProfileIpcStatus {
+        profile,
+        os_mode,
+        power_plan,
+        dnd,
+        vram_autopilot,
+        protect_comm_media,
+        detail,
+    })
+}
+
+/// Queries active Contextual Workspace Profile status via `rustwind` IPC (`"profile.status"`).
+pub fn query_profile_status_via_ipc() -> Result<ProfileIpcStatus, String> {
+    let resp = send_request("{\"cmd\":\"profile.status\"}", 1500)?;
+    parse_profile_status_response(&resp)
+}
+
+/// Applies a Contextual Workspace Profile via `rustwind` IPC (`"profile.apply:<name>"`).
+pub fn apply_profile_via_ipc(profile: &str) -> Result<ProfileIpcStatus, String> {
+    let req = format!(
+        "{{\"cmd\":\"profile.apply:{}\",\"profile\":\"{}\"}}",
+        json_escape(profile),
+        json_escape(profile),
+    );
+    let resp = send_request(&req, 3000)?;
+    parse_profile_status_response(&resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1468,6 +1583,49 @@ mod tests {
         assert_eq!(
             parse_night_status_response(night_err),
             Err("HDR or ACM active".to_string())
+        );
+    }
+
+    #[test]
+    fn autopilot_ipc_parser_extracts_status_and_errors() {
+        let ok = r#"{"ok":true,"enabled":true,"yields_total":3,"last_game":"dota2.exe","active_runtimes":2}"#;
+        let st = parse_autopilot_status_response(ok).expect("parse autopilot status");
+        assert!(st.enabled);
+        assert_eq!(st.yields_total, 3);
+        assert_eq!(st.last_game, "dota2.exe");
+        assert_eq!(st.active_runtimes, 2);
+
+        let err = r#"{"ok":false,"error":"persist failed"}"#;
+        assert_eq!(
+            parse_autopilot_status_response(err),
+            Err("persist failed".to_string())
+        );
+
+        let save_ok = r#"{"ok":true,"saved_entries":12,"path":"C:\\ProgramData\\RustWin\\persistence-baseline.tsv"}"#;
+        assert_eq!(
+            parse_drift_save_baseline_response(save_ok),
+            Ok((12, r"C:\ProgramData\RustWin\persistence-baseline.tsv".to_string()))
+        );
+        let save_err = r#"{"ok":false,"error":"reparse point"}"#;
+        assert_eq!(
+            parse_drift_save_baseline_response(save_err),
+            Err("reparse point".to_string())
+        );
+
+        let prof_ok = r#"{"ok":true,"profile":"gaming","os_mode":"gaming","power_plan":"ultimate","dnd":true,"vram_autopilot":true,"protect_comm_media":false,"detail":"Applied profile 'gaming'"}"#;
+        let ps = parse_profile_status_response(prof_ok).expect("parse profile status");
+        assert_eq!(ps.profile, "gaming");
+        assert_eq!(ps.os_mode, "gaming");
+        assert_eq!(ps.power_plan, "ultimate");
+        assert!(ps.dnd);
+        assert!(ps.vram_autopilot);
+        assert!(!ps.protect_comm_media);
+        assert_eq!(ps.detail, "Applied profile 'gaming'");
+
+        let prof_err = r#"{"ok":false,"error":"unknown profile"}"#;
+        assert_eq!(
+            parse_profile_status_response(prof_err),
+            Err("unknown profile".to_string())
         );
     }
 }

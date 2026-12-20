@@ -101,8 +101,8 @@ jobs:
           if ($h1 -ne $h2) { throw "GATE G2 REPRODUCIBILITY FAILED: $h1 != $h2" }
           Write-Host "Gate G2 PASSED: rustwind.exe bit-for-bit reproducible ($h1)."
 
-          # Gate G6: Verify 0 bytes of real --features ai-ecosystem strings, builder username, or local paths across ALL 7 clean Core EXEs
-          $allCoreBins = @('rustwin.exe','rustwind.exe','rustwin-bar.exe','rustwin-hub.exe','rustwin-palette.exe','rustwin-pad.exe','rustwin-setup.exe')
+          # Gate G6: Verify 0 bytes of real --features ai-ecosystem strings, builder username, or local paths across ALL 8 clean Core EXEs
+          $allCoreBins = @('rustwin.exe','rustwind.exe','rustwin-bar.exe','rustwin-hub.exe','rustwin-palette.exe','rustwin-pad.exe','rustwin-setup.exe','rustwin-mcp.exe')
           foreach ($bin in $allCoreBins) {
             $bytes = [System.IO.File]::ReadAllBytes((Join-Path $PWD "target\release\$bin"))
             $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
@@ -124,7 +124,7 @@ jobs:
           $stage = Join-Path $PWD 'dist\stage'
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path (Join-Path $stage 'themes\cosmic-carbon\fonts') | Out-Null
-          foreach ($b in @('rustwin.exe','rustwind.exe','rustwin-bar.exe','rustwin-hub.exe','rustwin-palette.exe','rustwin-pad.exe','rustwin-setup.exe')) {
+          foreach ($b in @('rustwin.exe','rustwind.exe','rustwin-bar.exe','rustwin-hub.exe','rustwin-palette.exe','rustwin-pad.exe','rustwin-setup.exe','rustwin-mcp.exe')) {
             Copy-Item (Join-Path $PWD "target\release\$b") $stage
           }
           # Copy only native Win32 assets (TTF fonts + OFL notice + OS .ico) — skip web .woff2

@@ -1180,6 +1180,199 @@ pub fn audit_vram_policy() -> VramPolicyAudit {
     }
 }
 
+/// Inserts or updates a root-level boolean key (`key = true|false`) in a TOML document,
+/// preserving comments, formatting, and any `[section]` blocks cleanly.
+fn upsert_toml_bool_key(raw: &str, key: &str, value: bool) -> String {
+    let val_str = if value { "true" } else { "false" };
+    let mut lines: Vec<String> = raw.lines().map(ToString::to_string).collect();
+    let mut first_section_idx: Option<usize> = None;
+    let mut replaced = false;
+
+    for (idx, line) in lines.iter_mut().enumerate() {
+        let code = line.split('#').next().unwrap_or("").trim();
+        if code.starts_with('[') && code.ends_with(']') {
+            first_section_idx = Some(idx);
+            break;
+        }
+        if let Some((k, _)) = code.split_once('=')
+            && k.trim() == key
+        {
+            *line = format!("{key} = {val_str}");
+            replaced = true;
+            break;
+        }
+    }
+
+    if !replaced {
+        let new_line = format!("{key} = {val_str}");
+        if let Some(sec_idx) = first_section_idx {
+            lines.insert(sec_idx, new_line);
+        } else {
+            lines.push(new_line);
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Inserts or updates a root-level string key (`key = "value"`) in a TOML document,
+/// preserving comments, formatting, and any `[section]` blocks cleanly.
+fn upsert_toml_str_key(raw: &str, key: &str, value: &str) -> String {
+    let mut lines: Vec<String> = raw.lines().map(ToString::to_string).collect();
+    let mut first_section_idx: Option<usize> = None;
+    let mut replaced = false;
+
+    for (idx, line) in lines.iter_mut().enumerate() {
+        let code = line.split('#').next().unwrap_or("").trim();
+        if code.starts_with('[') && code.ends_with(']') {
+            first_section_idx = Some(idx);
+            break;
+        }
+        if let Some((k, _)) = code.split_once('=')
+            && k.trim() == key
+        {
+            *line = format!("{key} = \"{value}\"");
+            replaced = true;
+            break;
+        }
+    }
+
+    if !replaced {
+        let new_line = format!("{key} = \"{value}\"");
+        if let Some(sec_idx) = first_section_idx {
+            lines.insert(sec_idx, new_line);
+        } else {
+            lines.push(new_line);
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Reads the root-level `mode` string from `data_dir()/rustwin-os.toml` (defaults to `"workstation"`).
+pub fn read_os_mode() -> String {
+    let path = data_dir().join("rustwin-os.toml");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return "workstation".into();
+    };
+    for line in raw.lines() {
+        let code = line.split('#').next().unwrap_or("").trim();
+        if code.starts_with('[') && code.ends_with(']') {
+            break;
+        }
+        if let Some((k, v)) = code.split_once('=')
+            && k.trim() == "mode"
+        {
+            let cleaned = v.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+            if matches!(cleaned.as_str(), "workstation" | "gaming" | "compute" | "stock") {
+                return cleaned;
+            }
+        }
+    }
+    "workstation".into()
+}
+
+/// Persists root-level `mode = "<mode>"` atomically to `data_dir()/rustwin-os.toml`,
+/// preserving comments/sections and recording the prior value in `rustwin-journal.jsonl`.
+/// Validates `mode` is one of `"workstation" | "gaming" | "compute" | "stock"`.
+pub fn set_os_mode(mode: &str) -> Result<(), String> {
+    let norm = mode.trim().to_ascii_lowercase();
+    if !matches!(norm.as_str(), "workstation" | "gaming" | "compute" | "stock") {
+        return Err(format!(
+            "invalid OS mode '{mode}' (expected workstation|gaming|compute|stock)"
+        ));
+    }
+    let path = data_dir().join("rustwin-os.toml");
+    if !crate::paths::has_no_reparse_in_chain(&path) {
+        return Err("refusing to write rustwin-os.toml through reparse point".into());
+    }
+    let prev = read_os_mode();
+    crate::journal::record_before_mutation(
+        "mode",
+        "set_toml_str",
+        "rustwin-os.toml:mode",
+        "STR",
+        &prev,
+        &norm,
+    )?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("create config dir {}: {e}", dir.display()))?;
+    }
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let updated = upsert_toml_str_key(&existing, "mode", &norm);
+    let tmp = path.with_extension(format!("toml.mode.{}.tmp", std::process::id()));
+    if !crate::paths::has_no_reparse_in_chain(&tmp) {
+        return Err("refusing to write rustwin-os.toml tmp through reparse point".into());
+    }
+    fs::write(&tmp, updated).map_err(|e| format!("write rustwin-os.toml tmp: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("commit rustwin-os.toml: {e}"));
+    }
+    Ok(())
+}
+
+/// Reads whether Zero-Config VRAM Autopilot (`gpu_lease_auto_yield`) is enabled in `rustwin-os.toml`.
+pub fn read_vram_autopilot_enabled() -> bool {
+    let path = data_dir().join("rustwin-os.toml");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    for line in raw.lines() {
+        let code = line.split('#').next().unwrap_or("").trim();
+        if code.starts_with('[') && code.ends_with(']') {
+            break;
+        }
+        if let Some((k, v)) = code.split_once('=')
+            && k.trim() == "gpu_lease_auto_yield"
+        {
+            return v.trim().trim_matches('"').eq_ignore_ascii_case("true");
+        }
+    }
+    false
+}
+
+/// Persists `gpu_lease_auto_yield = true|false` atomically to `data_dir()/rustwin-os.toml`,
+/// recording the prior value in `rustwin-journal.jsonl` before mutating.
+pub fn set_vram_autopilot_enabled(enabled: bool) -> Result<(), String> {
+    let path = data_dir().join("rustwin-os.toml");
+    if !crate::paths::has_no_reparse_in_chain(&path) {
+        return Err("refusing to write rustwin-os.toml through reparse point".into());
+    }
+    let prev = read_vram_autopilot_enabled();
+    crate::journal::record_before_mutation(
+        "autopilot",
+        "set_toml_bool",
+        "rustwin-os.toml:gpu_lease_auto_yield",
+        "BOOL",
+        if prev { "true" } else { "false" },
+        if enabled { "true" } else { "false" },
+    )?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("create config dir {}: {e}", dir.display()))?;
+    }
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let updated = upsert_toml_bool_key(&existing, "gpu_lease_auto_yield", enabled);
+    let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+    if !crate::paths::has_no_reparse_in_chain(&tmp) {
+        return Err("refusing to write rustwin-os.toml tmp through reparse point".into());
+    }
+    fs::write(&tmp, updated).map_err(|e| format!("write rustwin-os.toml tmp: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("commit rustwin-os.toml: {e}"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1379,5 +1572,29 @@ mod tests {
         );
         assert!(sync_managed_warp_apps(&["rustyfiles.exe"]).is_err());
         assert!(add_managed_warp_app("rustyfiles.exe").is_err());
+    }
+
+    #[test]
+    fn autopilot_toml_upsert_preserves_sections_and_comments() {
+        let base = "# RustWin OS config\nmode = \"workstation\"\n\n[comfort]\nnight_strength = 45\n";
+        let added = upsert_toml_bool_key(base, "gpu_lease_auto_yield", true);
+        let pos_key = added.find("gpu_lease_auto_yield = true").expect("key inserted");
+        let pos_sec = added.find("[comfort]").expect("section preserved");
+        assert!(pos_key < pos_sec, "root key must be inserted before [section]");
+        assert!(added.contains("night_strength = 45"));
+
+        let toggled = upsert_toml_bool_key(&added, "gpu_lease_auto_yield", false);
+        assert!(toggled.contains("gpu_lease_auto_yield = false"));
+        assert!(!toggled.contains("gpu_lease_auto_yield = true"));
+        assert!(toggled.contains("# RustWin OS config"));
+
+        let switched = upsert_toml_str_key(&toggled, "mode", "gaming");
+        assert!(switched.contains("mode = \"gaming\""));
+        assert!(!switched.contains("mode = \"workstation\""));
+        assert!(switched.contains("[comfort]"));
+        assert!(switched.contains("night_strength = 45"));
+
+        // Invalid OS modes must be rejected before touching disk
+        assert!(set_os_mode("invalid_mode").is_err());
     }
 }

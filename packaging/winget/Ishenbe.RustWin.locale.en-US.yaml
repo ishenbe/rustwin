@@ -1,11 +1,11 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
 PackageIdentifier: Ishenbe.RustWin
-PackageVersion: 1.0.0
+PackageVersion: 2.0.0
 PackageLocale: en-US
 Publisher: Ishenbe
 PublisherUrl: https://github.com/ishenbe/rustwin
 PackageName: RustWin
-License: MIT
+License: Apache-2.0
 LicenseUrl: https://github.com/ishenbe/rustwin/blob/main/LICENSE
 ShortDescription: Zero-VRAM, zero-dependency Windows 11 GPU workstation control plane — Task Manager with per-process VRAM, per-app WASAPI audio/mic mixer, WDDM GPU priority governor, and verifiable Anti-Cheat Handle Ledger.
 Tags:

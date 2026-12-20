@@ -1,30 +1,21 @@
-# RustWin
+# RustWin OS
 
-> Zero-VRAM, zero-dependency (`0` external Rust crates) native Win32 GPU workstation control plane for Windows 11 x64 (MIT).
+> Zero-VRAM, zero-dependency (`0` external Rust crates) agent-native Windows 11 workstation control plane (`Apache-2.0`).
 > Repository: https://github.com/ishenbe/rustwin
-> Current release: `v0.8.0-alpha.1` (Early Public Alpha, unsigned)
+> Current release: `v2.0.0` (`Apache-2.0`, 15-tool `rustwin-mcp`, native AppContainer sandbox, OS-level AI Undo, 8 Amazon Kani proofs in CI)
 
 ## Problems RustWin Solves
-- Check whether a GGUF v2/v3 LLM fits in live Windows 11 GPU VRAM right now without reading weights (`rustwin vram fit <model.gguf> --ctx 8192 --kv fp16|q8|q4 --json`).
-- Arbitrate a single Windows GPU between 3D games and local AI runtimes (Ollama `:11434`, ComfyUI `:8188`, LM Studio `:1234`, `llama-server :8080`) over a local SDDL named pipe (`\\.\pipe\rustwin-os`) with 20s anti-flap cooldown (`rustwin lease status|runtimes|yield --json`).
-- Run games, LLM servers, or training scripts inside an atomic Win32 `CREATE_SUSPENDED` Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) with live `gpu-lease/1` heartbeat and clean Ctrl+C release (`rustwin run --lease --priority game|compute -- <cmd>`).
-- Monitor per-process GPU VRAM, per-app WASAPI audio/mic mixing, Startup entries, monitor brightness (`\\.\LCD` + DDC/CI), and Night Light (`6500K–3000K`) with `0.0 MiB` UI VRAM, `0` kernel drivers, `0` DLL injection, and `0` telemetry.
-
-## Agent-Friendly CLI (`--json`)
-- `rustwin vram fit <model.gguf> [--ctx 8192] [--kv fp16|q8|q4] --json` — verdicts: `FITS_NOW`, `FITS_AFTER_RECLAIM`, `PARTIAL_OFFLOAD`, `DOES_NOT_FIT`, `NO_GPU`, `TELEMETRY_UNAVAILABLE`.
-- `rustwin lease status --json` — live GPU VRAM, active leases, `yield_active`, `clear_to_resume`.
-- `rustwin lease runtimes --json` — discover local loopback (`127.0.0.1`) Ollama, ComfyUI, LM Studio, `llama-server`.
-- `rustwin lease yield --dry-run --json` — preview cooperative VRAM eviction before live `rustwin lease yield`.
-- `rustwin run --lease [--priority background|compute|interactive|game] [--vram-mb N] [--ttl 60] [--yield-ai] -- <cmd> [args...]`
-- `rustwin doctor --audit` — verify anti-cheat Handle Ledger (`0` handles opened on anti-cheat processes).
-- `rustwin prove --process <exe> --json <out.json>` — paired ABAB proof harness.
+- **Agent-Native OS MCP Server (`rustwin-mcp.exe`):** 15 typed JSON-RPC 2.0 tools over stdio with progressive discovery (`rustwin_search_tools`), fail-closed Taint-Barrier, Immutable Control Plane Guard, uniform `dry_run: true` default, and SHA-256 manifest pinning (`--print-manifest`).
+- **Native Win32 AppContainer Sandbox (`rustwin sandbox run` / `rustwin_sandbox_run`):** Zero-capability OS-enforced sandbox (`CapabilityCount = 0`, explicit `HANDLE_LIST`, Job Object `KILL_ON_JOB_CLOSE`) + zero-escape `wsb.exe` Honeypot XML generator.
+- **OS-Level AI `Diff / Receipt / Undo` (`rustwin undo` / `rustwin_ai_undo`):** Read-only diff preview before commit, SHA-256 hash-chained append-only JSONL journal, and 1-click atomic byte-for-byte rollback.
+- **Broker-Issued Capability Leases (`cap-lease/1`):** HMAC-SHA256 authenticated short-lived leases with TTL, revocation, `TaintSource::Voice/Web/Document/ExternalMcp`, and `IrreversibleExternal` human confirmation gate.
+- **Open GPU Lease Broker (`gpu-lease/1`):** Arbitrate a single Windows GPU between games, live calls, and local AI runtimes over `\\.\pipe\rustwin-os` (`rustwin lease status|runtimes|yield --json`) + 0-crate GGUF v2/v3 live VRAM Fit Checker (`rustwin vram fit <model.gguf> --json`).
+- **1-Click Win11 Self-Healing Doctor & Hardware Superpowers:** `rustwin fix` (6 reversible repair cards), `rustwin display` (DDC/CI brightness/input + Monitor Layout Lock), `rustwin locksmith` (`rstrtmgr.dll`, `0 OpenProcess`, POSIX delete), `rustwin radar` (`0 OpenProcess` EWMA anomaly radar + `<500 ms` hung window detector), `rustwin sovereignty`, `rustwin path-audit`, `rustwin breakers`, `rustwin mcp-setup --apply`.
 
 ## Key Documentation
-- [README.md](README.md): Overview, quick install, binary table, build from source.
+- [README.md](README.md): Overview, quick install, binary table, formal verification scope, build from source.
+- [docs/DOCTRINE_V3_AGENT_OS.md](docs/DOCTRINE_V3_AGENT_OS.md): Unified `Apache-2.0` Doctrine 3.1 (`RustWin` + `RustyFiles` + `Mei v2` + `Helio` + `Ishenbe Browser`).
 - [docs/GPU_LEASE_PROTOCOL.md](docs/GPU_LEASE_PROTOCOL.md): Wire specification for `gpu-lease/1` over `\\.\pipe\rustwin-os`.
 - [docs/RECEIPTS_PROTOCOL.md](docs/RECEIPTS_PROTOCOL.md): Pre-registered paired ABAB benchmark protocol (`rustwin prove`).
 - [SECURITY.md](SECURITY.md): Threat model, privilege separation, anti-cheat Handle Ledger, DPAPI encryption.
-- [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md): Build provenance, CI gates, and SignPath Foundation policy.
-- [DOCTRINE.md](DOCTRINE.md): Architecture laws and compliance ledger.
-- [ROADMAP.md](ROADMAP.md): `v0.8.0-alpha.1` → `v1.0.0` milestones.
-- [CHANGELOG.md](CHANGELOG.md): Release notes.
+- [CHANGELOG.md](CHANGELOG.md): Full `v2.0.0` release notes.

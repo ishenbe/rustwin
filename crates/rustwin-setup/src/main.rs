@@ -38,6 +38,7 @@ const CORE_BINS: &[&str] = &[
     "rustwin-hub.exe",
     "rustwin-palette.exe",
     "rustwin-pad.exe",
+    "rustwin-mcp.exe",
 ];
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -586,6 +587,7 @@ fn stop_target_processes(target: &Path) {
                             | "rustwin-hub.exe"
                             | "rustwin-palette.exe"
                             | "rustwin-pad.exe"
+                            | "rustwin-mcp.exe"
                             | "rustwin-setup.exe"
                             | "rustyfiles.exe"
                             | "rustyfiles-shellguard.exe"
@@ -1263,7 +1265,7 @@ fn run_install(
             total_bytes += entry.bytes.len() as u64;
         }
     } else if let Some(src) = src_dir_opt {
-        // Atomic .prev backup + copy all 6 core binaries
+        // Atomic .prev backup + copy all core binaries
         for bin in CORE_BINS {
             let s = src.join(bin);
             let d = target.join(bin);
@@ -1420,6 +1422,7 @@ fn run_uninstall(scope: InstallScope) -> Result<(String, bool), String> {
     }
 
     stop_target_processes(&target);
+    let _ = rustwin_vram::mcp_setup::unregister_rustwin_mcp(false);
     restore_legacy_disabled_startup(scope, &target_data);
     set_autostart(scope, &target, false)?;
     remove_start_menu_shortcut(scope);

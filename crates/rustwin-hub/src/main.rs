@@ -13,16 +13,18 @@ mod about;
 mod apps;
 mod audio;
 mod data;
+mod dream_suite;
 mod gdi;
 mod i18n;
 mod icons;
+mod net_disk;
 mod notifs;
 mod onboarding;
 mod subsystems;
 mod theme;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt;
@@ -431,11 +433,38 @@ enum SliderKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppsSubTab {
+    Installed,
+    DreamSuite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SystemSubTab {
     Overview,
     Services,
     Tasks,
+    NetDisk,
     Crashes,
+    Doctor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClassicApplet {
+    Ncpa,
+    Mmsys,
+    PerfmonRel,
+    DevMgmt,
+    DevicesPrinters,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DoctorV2Snapshot {
+    breakers: Option<rustwin_vram::doctor::CircuitBreakerSnapshot>,
+    problem_devices: Vec<rustwin_vram::doctor::ProblemDevice>,
+    cards: Vec<rustwin_vram::doctor::DoctorTriage>,
+    monitors: Vec<rustwin_vram::display::PhysicalMonitorInfo>,
+    sovereignty: Option<rustwin_vram::doctor::SovereigntyStatus>,
+    path_audit: Option<rustwin_vram::doctor::PathAudit>,
 }
 
 #[derive(Debug, Clone)]
@@ -445,6 +474,10 @@ enum ConfirmAction {
     UninstallApp { name: String, cmd: String },
     MutateService { name: String, display_name: String, op: subsystems::ServiceOp },
     MutateTask { path: String, name: String, enable: bool },
+    ToggleFirewall { name: String, exe_path: String, block: bool },
+    DreamSuiteAction { id: &'static str, name: &'static str, install: bool },
+    RemediateHkcuDrift { count: usize },
+    PruneDrivers { infs: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -525,6 +558,25 @@ pub(crate) enum HitAction {
     RefreshEvents,
     SetPowerPlan(subsystems::PowerPlan),
     SetDnsPreset(subsystems::DnsPreset),
+    AppsSubTab(AppsSubTab),
+    SuiteCategory(Option<dream_suite::SuiteCategory>),
+    RequestSuiteAction(&'static str, bool),
+    SelectNetProc(u32),
+    SelectDrive(String),
+    RequestToggleFirewall,
+    RefreshNetDisk,
+    SaveDriftBaseline,
+    RequestRemediateHkcuDrift,
+    RequestPruneDrivers,
+    ToggleAutopilot,
+    RefreshDoctor,
+    RunDoctorRepair(rustwin_vram::doctor::DoctorCardId),
+    SetMonitorBrightness(usize, u32),
+    SaveWindowLayout,
+    RestoreWindowLayout,
+    ApplyWin7Clarity,
+    CleanUserPath,
+    LaunchClassicApplet(ClassicApplet),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -859,6 +911,12 @@ struct HubApp {
     apps_scroll: usize,
     last_apps_vis_rows: usize,
     apps_bg: Arc<Mutex<Option<Vec<apps::InstalledApp>>>>,
+    apps_subtab: AppsSubTab,
+    suite_cat: Option<dream_suite::SuiteCategory>,
+    suite_search: String,
+    suite_scroll: usize,
+    last_suite_vis_rows: usize,
+    suite_busy_id: Option<&'static str>,
     notifs: notifs::NotifState,
     notifs_loading: bool,
     notifs_loaded: bool,
@@ -893,10 +951,37 @@ struct HubApp {
     events_scroll: usize,
     last_events_vis_rows: usize,
     events_bg: Arc<Mutex<Option<Vec<subsystems::EventEntry>>>>,
+    handle_anomalies: Vec<net_disk::HandleAnomaly>,
+    handle_anomalies_bg: Arc<Mutex<Option<Vec<net_disk::HandleAnomaly>>>>,
+    net_disk: net_disk::NetDiskSnapshot,
+    net_disk_loading: bool,
+    net_disk_loaded: bool,
+    net_disk_search: String,
+    selected_net_pid: Option<u32>,
+    net_disk_scroll: usize,
+    last_net_disk_vis_rows: usize,
+    net_disk_bg: Arc<Mutex<Option<net_disk::NetDiskSnapshot>>>,
     hw_controls: subsystems::HardwareControlsSnapshot,
     hw_controls_loading: bool,
     hw_controls_bg: Arc<Mutex<Option<subsystems::HardwareControlsSnapshot>>>,
-    subsystem_mutation_result: Arc<Mutex<Option<(String, bool, usize)>>>,
+    drift_report: Option<rustwin_vram::drift::DriftReport>,
+    security_hygiene: Option<net_disk::SecurityHygieneSnapshot>,
+    drift_loading: bool,
+    drift_loaded: bool,
+    drift_bg: Arc<Mutex<Option<(rustwin_vram::drift::DriftReport, net_disk::SecurityHygieneSnapshot)>>>,
+    autopilot_enabled: bool,
+    autopilot_bg: Arc<Mutex<Option<bool>>>,
+    doctor_v2: DoctorV2Snapshot,
+    doctor_v2_loading: bool,
+    doctor_v2_loaded: bool,
+    doctor_v2_bg: Arc<Mutex<Option<DoctorV2Snapshot>>>,
+    doctor_busy_card: Option<rustwin_vram::doctor::DoctorCardId>,
+    doctor_last_repair: Option<rustwin_vram::doctor::DoctorRepairResult>,
+    doctor_repair_bg: Arc<Mutex<Option<rustwin_vram::doctor::DoctorRepairResult>>>,
+    doctor_monitors_bg: Arc<Mutex<Option<Vec<rustwin_vram::display::PhysicalMonitorInfo>>>>,
+    doctor_scroll: i32,
+    doctor_max_scroll: i32,
+    subsystem_mutation_result: Arc<Mutex<VecDeque<(String, bool, u8)>>>,
 }
 
 impl HubApp {
@@ -1128,18 +1213,89 @@ impl HubApp {
         }
         self.events_loading = true;
         let slot = Arc::clone(&self.events_bg);
+        let handles_slot = Arc::clone(&self.handle_anomalies_bg);
         let hwnd = self.hwnd;
         let _ = std::thread::Builder::new()
             .name("rustwin-hub-events-scan".into())
             .spawn(move || {
                 let list = subsystems::collect_crash_events();
+                let anomalies = net_disk::scan_handle_anomalies(3000);
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(list);
+                }
+                if let Ok(mut g) = handles_slot.lock() {
+                    *g = Some(anomalies);
                 }
                 unsafe {
                     let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 3, 0);
                 }
             });
+    }
+
+    fn start_net_disk_scan_bg(&mut self, drive: Option<String>) {
+        if self.net_disk_loading || self.hwnd == 0 {
+            return;
+        }
+        self.net_disk_loading = true;
+        let slot = Arc::clone(&self.net_disk_bg);
+        let hwnd = self.hwnd;
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-netdisk-scan".into())
+            .spawn(move || {
+                let snap = net_disk::collect_net_disk_snapshot(drive.as_deref());
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(snap);
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 5, 0);
+                }
+            });
+    }
+
+    fn filtered_net_procs_indices(&self) -> Vec<usize> {
+        let q = self.net_disk_search.trim().to_ascii_lowercase();
+        self.net_disk
+            .net_procs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, np)| {
+                if q.is_empty()
+                    || np.name.to_ascii_lowercase().contains(&q)
+                    || np.top_remote.to_ascii_lowercase().contains(&q)
+                    || np.pid.to_string().contains(&q)
+                {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn filtered_suite_indices(&self) -> Vec<usize> {
+        let q = self.suite_search.trim().to_ascii_lowercase();
+        dream_suite::DREAM_SUITE_CATALOG
+            .iter()
+            .enumerate()
+            .filter_map(|(i, app)| {
+                if let Some(cat) = self.suite_cat
+                    && app.category != cat
+                {
+                    return None;
+                }
+                if q.is_empty()
+                    || app.name.to_ascii_lowercase().contains(&q)
+                    || app.replaces.to_ascii_lowercase().contains(&q)
+                    || app.id.to_ascii_lowercase().contains(&q)
+                    || app.desc_ru.to_ascii_lowercase().contains(&q)
+                    || app.desc_en.to_ascii_lowercase().contains(&q)
+                {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     fn start_hw_controls_scan_bg(&mut self) {
@@ -1158,6 +1314,363 @@ impl HubApp {
                 }
                 unsafe {
                     let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 4, 0);
+                }
+            });
+    }
+
+    fn start_drift_scan_bg(&mut self) {
+        if self.drift_loading || self.hwnd == 0 {
+            return;
+        }
+        self.drift_loading = true;
+        let slot = Arc::clone(&self.drift_bg);
+        let hwnd = self.hwnd;
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-drift-scan".into())
+            .spawn(move || {
+                let report = rustwin_vram::drift::scan_drift();
+                let sec = net_disk::collect_security_hygiene();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some((report, sec));
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 6, 0);
+                }
+            });
+    }
+
+    fn start_autopilot_scan_bg(&mut self) {
+        if self.hwnd == 0 {
+            return;
+        }
+        let slot = Arc::clone(&self.autopilot_bg);
+        let hwnd = self.hwnd;
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-autopilot-scan".into())
+            .spawn(move || {
+                let enabled = rustwin_vram::ipc::query_autopilot_status_via_ipc()
+                    .map(|s| s.enabled)
+                    .unwrap_or_else(|_| rustwin_vram::policy::read_vram_autopilot_enabled());
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(enabled);
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 7, 0);
+                }
+            });
+    }
+
+    fn start_doctor_v2_scan_bg(&mut self) {
+        if self.doctor_v2_loading || self.hwnd == 0 {
+            return;
+        }
+        self.doctor_v2_loading = true;
+        let slot = Arc::clone(&self.doctor_v2_bg);
+        let hwnd = self.hwnd;
+        if std::thread::Builder::new()
+            .name("rustwin-hub-doctor-v2".into())
+            .spawn(move || {
+                let snap = DoctorV2Snapshot {
+                    breakers: Some(rustwin_vram::doctor::read_circuit_breakers()),
+                    problem_devices: rustwin_vram::doctor::scan_problem_devices(),
+                    cards: rustwin_vram::doctor::triage_all(),
+                    monitors: rustwin_vram::display::list_physical_monitors(),
+                    sovereignty: Some(rustwin_vram::doctor::read_sovereignty_status()),
+                    path_audit: Some(rustwin_vram::doctor::audit_user_path()),
+                };
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(snap);
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 8, 0);
+                }
+            })
+            .is_err()
+        {
+            self.doctor_v2_loading = false;
+        }
+    }
+
+    fn run_doctor_repair_bg(&mut self, id: rustwin_vram::doctor::DoctorCardId) {
+        if self.doctor_busy_card.is_some() || self.hwnd == 0 {
+            return;
+        }
+        self.doctor_busy_card = Some(id);
+        let slot = Arc::clone(&self.doctor_repair_bg);
+        let hwnd = self.hwnd;
+        if std::thread::Builder::new()
+            .name("rustwin-hub-doctor-repair".into())
+            .spawn(move || {
+                let res = rustwin_vram::doctor::repair_card(id, false);
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(res);
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 9, 0);
+                }
+            })
+            .is_err()
+        {
+            self.doctor_busy_card = None;
+            self.set_toast(
+                tr(self.lang, "Не удалось запустить поток ремонта", "Failed to spawn repair worker"),
+                true,
+            );
+            return;
+        }
+        self.set_toast(
+            tr(self.lang, "Выполнение ремонта Доктора v2...", "Running Doctor v2 repair..."),
+            false,
+        );
+    }
+
+    fn set_monitor_brightness_bg(&mut self, monitor_index: usize, percent: u32) {
+        if self.hwnd == 0 {
+            return;
+        }
+        let lang = self.lang;
+        let hwnd = self.hwnd;
+        let mut_slot = Arc::clone(&self.subsystem_mutation_result);
+        let mon_slot = Arc::clone(&self.doctor_monitors_bg);
+        let target = percent.min(100);
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-ddc-bright".into())
+            .spawn(move || {
+                let (msg, is_err) = match rustwin_vram::display::set_monitor_brightness(monitor_index, target) {
+                    Ok(actual) => (
+                        format!(
+                            "{} #{}: {}%",
+                            tr(lang, "Яркость монитора", "Monitor brightness"),
+                            monitor_index + 1,
+                            actual
+                        ),
+                        false,
+                    ),
+                    Err(e) => (e, true),
+                };
+                let refreshed = rustwin_vram::display::list_physical_monitors();
+                if let Ok(mut g) = mon_slot.lock() {
+                    *g = Some(refreshed);
+                }
+                if let Ok(mut g) = mut_slot.lock() {
+                    g.push_back((msg, is_err, 0));
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 10, 0);
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                }
+            });
+    }
+
+    fn save_window_layout_bg(&mut self) {
+        if self.hwnd == 0 {
+            return;
+        }
+        let lang = self.lang;
+        let hwnd = self.hwnd;
+        let slot = Arc::clone(&self.subsystem_mutation_result);
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-win-save".into())
+            .spawn(move || {
+                let (msg, is_err) = match rustwin_vram::display::save_window_layout_snapshot() {
+                    Ok(n) => (
+                        format!(
+                            "{}: {}",
+                            tr(lang, "Сохранена раскладка окон", "Saved window layout"),
+                            n
+                        ),
+                        false,
+                    ),
+                    Err(e) => (e, true),
+                };
+                if let Ok(mut g) = slot.lock() {
+                    g.push_back((msg, is_err, 0));
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                }
+            });
+    }
+
+    fn restore_window_layout_bg(&mut self) {
+        if self.hwnd == 0 {
+            return;
+        }
+        let lang = self.lang;
+        let hwnd = self.hwnd;
+        let slot = Arc::clone(&self.subsystem_mutation_result);
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-win-restore".into())
+            .spawn(move || {
+                let (msg, is_err) = match rustwin_vram::display::restore_window_layout_snapshot(false) {
+                    Ok((restored, skipped)) => (
+                        format!(
+                            "{}: {} ({}: {})",
+                            tr(lang, "Восстановлено окон", "Restored windows"),
+                            restored,
+                            tr(lang, "пропущено", "skipped"),
+                            skipped
+                        ),
+                        false,
+                    ),
+                    Err(e) => (e, true),
+                };
+                if let Ok(mut g) = slot.lock() {
+                    g.push_back((msg, is_err, 0));
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                }
+            });
+    }
+
+    fn apply_win7_clarity_bg(&mut self) {
+        if self.hwnd == 0 {
+            return;
+        }
+        let lang = self.lang;
+        let hwnd = self.hwnd;
+        let slot = Arc::clone(&self.subsystem_mutation_result);
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-win7-clarity".into())
+            .spawn(move || {
+                let (msg, is_err) = match rustwin_vram::doctor::apply_sovereignty_hkcu(true) {
+                    Ok(actions) => (
+                        format!(
+                            "{}: {}",
+                            tr(lang, "Чёткость Win7 применена", "Win7 Clarity applied"),
+                            actions.join(", ")
+                        ),
+                        false,
+                    ),
+                    Err(e) => (e, true),
+                };
+                if let Ok(mut g) = slot.lock() {
+                    g.push_back((msg, is_err, 8));
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                }
+            });
+    }
+
+    fn clean_user_path_bg(&mut self) {
+        if self.hwnd == 0 {
+            return;
+        }
+        let lang = self.lang;
+        let hwnd = self.hwnd;
+        let slot = Arc::clone(&self.subsystem_mutation_result);
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-path-clean".into())
+            .spawn(move || {
+                let (msg, is_err) = match rustwin_vram::doctor::clean_user_path(false) {
+                    Ok((audit, bak)) => {
+                        let bak_s = bak
+                            .map(|p| format!(" · backup: {p}"))
+                            .unwrap_or_default();
+                        (
+                            format!(
+                                "{}: {} ({} -> {}){}",
+                                tr(lang, "PATH очищен", "PATH cleaned"),
+                                audit.entries.len(),
+                                audit.raw_len,
+                                audit.expanded_len,
+                                bak_s
+                            ),
+                            false,
+                        )
+                    }
+                    Err(e) => (e, true),
+                };
+                if let Ok(mut g) = slot.lock() {
+                    g.push_back((msg, is_err, 8));
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                }
+            });
+    }
+
+    fn launch_classic_applet_bg(&mut self, applet: ClassicApplet) {
+        let lang = self.lang;
+        let hwnd = self.hwnd;
+        let slot = Arc::clone(&self.subsystem_mutation_result);
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-classic-cpl".into())
+            .spawn(move || {
+                let res = launch_classic_applet(applet);
+                if let Err(e) = res {
+                    if let Ok(mut g) = slot.lock() {
+                        g.push_back((
+                            format!("{}: {e}", tr(lang, "Ошибка запуска апплета", "Applet launch failed")),
+                            true,
+                            0,
+                        ));
+                    }
+                    if hwnd != 0 {
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                        }
+                    }
+                }
+            });
+    }
+
+    fn apply_power_plan_bg(&mut self, plan: subsystems::PowerPlan) {
+        let lang = self.lang;
+        let hwnd = self.hwnd;
+        let slot = Arc::clone(&self.subsystem_mutation_result);
+        self.hw_controls.power_plan = plan;
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-power".into())
+            .spawn(move || {
+                let (msg, is_err) = match subsystems::set_power_plan(plan, lang) {
+                    Ok(m) => (m, false),
+                    Err(e) => (e, true),
+                };
+                if let Ok(mut g) = slot.lock() {
+                    g.push_back((msg, is_err, 4));
+                }
+                if hwnd != 0 {
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                    }
+                }
+            });
+    }
+
+    fn set_autopilot_bg(&mut self, enabled: bool, show_toast: bool) {
+        self.autopilot_enabled = enabled;
+        let lang = self.lang;
+        let hwnd = self.hwnd;
+        let slot = Arc::clone(&self.subsystem_mutation_result);
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-autopilot".into())
+            .spawn(move || {
+                let res = rustwin_vram::ipc::set_autopilot_via_ipc(enabled)
+                    .map(|_| ())
+                    .or_else(|_| rustwin_vram::policy::set_vram_autopilot_enabled(enabled));
+                let (msg, is_err) = match res {
+                    Ok(()) => (
+                        if enabled {
+                            tr(lang, "Автопилот VRAM: ВКЛ", "VRAM Autopilot: ON").to_string()
+                        } else {
+                            tr(lang, "Автопилот VRAM: ВЫКЛ", "VRAM Autopilot: OFF").to_string()
+                        },
+                        false,
+                    ),
+                    Err(e) => (e, true),
+                };
+                if show_toast || is_err {
+                    if let Ok(mut g) = slot.lock() {
+                        g.push_back((msg, is_err, 0));
+                    }
+                    if hwnd != 0 {
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                        }
+                    }
                 }
             });
     }
@@ -1218,8 +1731,7 @@ impl HubApp {
             .collect()
     }
 
-    fn toggle_unified_dnd(&mut self) {
-        let next_dnd = !self.settings.dnd_on;
+    fn set_unified_dnd(&mut self, next_dnd: bool, show_toast: bool) {
         self.settings.dnd_on = next_dnd;
         self.notifs.banners_enabled = !next_dnd;
         if let Ok(mut g) = self.shared.lock() {
@@ -1227,14 +1739,21 @@ impl HubApp {
         }
         self.notif_queue
             .enqueue(notifs::NotifJobKind::SetUnifiedDnd(next_dnd));
-        self.set_toast(
-            if next_dnd {
-                tr(self.lang, "Не беспокоить (DND) ВКЛ", "Do Not Disturb (DND) ON")
-            } else {
-                tr(self.lang, "Не беспокоить (DND) ВЫКЛ", "Do Not Disturb (DND) OFF")
-            },
-            false,
-        );
+        if show_toast {
+            self.set_toast(
+                if next_dnd {
+                    tr(self.lang, "Не беспокоить (DND) ВКЛ", "Do Not Disturb (DND) ON")
+                } else {
+                    tr(self.lang, "Не беспокоить (DND) ВЫКЛ", "Do Not Disturb (DND) OFF")
+                },
+                false,
+            );
+        }
+    }
+
+    fn toggle_unified_dnd(&mut self) {
+        let next_dnd = !self.settings.dnd_on;
+        self.set_unified_dnd(next_dnd, true);
     }
 
     fn selected_app_row(&self) -> Option<&apps::InstalledApp> {
@@ -1733,7 +2252,7 @@ impl HubApp {
                             Err(e) => (e, true),
                         };
                         if let Ok(mut g) = slot.lock() {
-                            *g = Some((msg, is_err, 1));
+                            g.push_back((msg, is_err, 1));
                         }
                         if hwnd != 0 {
                             unsafe {
@@ -1755,7 +2274,7 @@ impl HubApp {
                             Err(e) => (e, true),
                         };
                         if let Ok(mut g) = slot.lock() {
-                            *g = Some((msg, is_err, 2));
+                            g.push_back((msg, is_err, 2));
                         }
                         if hwnd != 0 {
                             unsafe {
@@ -1764,6 +2283,132 @@ impl HubApp {
                         }
                     });
                 self.set_toast(tr(self.lang, "Изменение задачи планировщика...", "Updating scheduled task..."), false);
+            }
+            ConfirmAction::ToggleFirewall { name, exe_path, block } => {
+                let lang = self.lang;
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-fw-op".into())
+                    .spawn(move || {
+                        let (msg, is_err) = match net_disk::toggle_firewall_block(&name, &exe_path, block, lang) {
+                            Ok(m) => (m, false),
+                            Err(e) => (e, true),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 5));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+                self.set_toast(
+                    tr(
+                        self.lang,
+                        "Применение правила брандмауэра Windows...",
+                        "Applying Windows Firewall rule...",
+                    ),
+                    false,
+                );
+            }
+            ConfirmAction::DreamSuiteAction { id, name, install } => {
+                let lang = self.lang;
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                self.suite_busy_id = Some(id);
+                let spawn_res = std::thread::Builder::new()
+                    .name("rustwin-hub-winget".into())
+                    .spawn(move || {
+                        let (msg, is_err) = match dream_suite::run_winget_action(id, install, lang) {
+                            Ok(m) => (m, false),
+                            Err(e) => (e, true),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 6));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+                if let Err(e) = spawn_res {
+                    self.suite_busy_id = None;
+                    self.set_toast(format!("WinGet worker: {e}"), true);
+                    return;
+                }
+                self.set_toast(
+                    format!(
+                        "{}: {name} (WinGet)...",
+                        if install {
+                            tr(self.lang, "Установка", "Installing")
+                        } else {
+                            tr(self.lang, "Удаление", "Uninstalling")
+                        }
+                    ),
+                    false,
+                );
+            }
+            ConfirmAction::RemediateHkcuDrift { .. } => {
+                let lang = self.lang;
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-drift-fix".into())
+                    .spawn(move || {
+                        let (msg, is_err) = match rustwin_vram::drift::remediate_hkcu_drift() {
+                            Ok(n) => (
+                                format!(
+                                    "{}: {n}",
+                                    tr(lang, "Исправлено HKCU-политик", "HKCU policies remediated")
+                                ),
+                                false,
+                            ),
+                            Err(e) => (e, true),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 7));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+                self.set_toast(
+                    tr(self.lang, "Исправление дрейфа HKCU...", "Remediating HKCU drift..."),
+                    false,
+                );
+            }
+            ConfirmAction::PruneDrivers { infs } => {
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-driver-prune".into())
+                    .spawn(move || {
+                        let (msg, is_err) = match net_disk::prune_superseded_oem_drivers(&infs) {
+                            Ok(m) => (m, false),
+                            Err(e) => (e, true),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 5));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+                self.set_toast(
+                    tr(
+                        self.lang,
+                        "Очистка устаревших OEM-драйверов (pnputil)...",
+                        "Pruning superseded OEM drivers (pnputil)...",
+                    ),
+                    false,
+                );
             }
         }
     }
@@ -1793,8 +2438,11 @@ impl HubApp {
                 if t == HubTab::Notifications && !self.notifs_loaded && !self.notifs_loading {
                     self.start_notifs_scan_bg();
                 }
-                if t == HubTab::Settings && !self.hw_controls.loaded && !self.hw_controls_loading {
-                    self.start_hw_controls_scan_bg();
+                if t == HubTab::Settings {
+                    self.start_autopilot_scan_bg();
+                    if !self.hw_controls.loaded && !self.hw_controls_loading {
+                        self.start_hw_controls_scan_bg();
+                    }
                 }
                 if t == HubTab::System {
                     let need_scan = self
@@ -1805,7 +2453,9 @@ impl HubApp {
                         self.start_cache_scan_bg();
                     }
                     match self.system_subtab {
-                        SystemSubTab::Overview => {}
+                        SystemSubTab::Overview if !self.drift_loaded && !self.drift_loading => {
+                            self.start_drift_scan_bg();
+                        }
                         SystemSubTab::Services if !self.services_loaded && !self.services_loading => {
                             self.start_services_scan_bg();
                         }
@@ -1814,6 +2464,9 @@ impl HubApp {
                         }
                         SystemSubTab::Crashes if !self.events_loaded && !self.events_loading => {
                             self.start_events_scan_bg();
+                        }
+                        SystemSubTab::Doctor if !self.doctor_v2_loaded && !self.doctor_v2_loading => {
+                            self.start_doctor_v2_scan_bg();
                         }
                         _ => {}
                     }
@@ -2083,8 +2736,29 @@ impl HubApp {
             HitAction::SetMode(m) => {
                 self.settings.os_mode = m.into();
                 run_cli_bg(vec!["mode".into(), m.into()]);
+                match m {
+                    "gaming" => {
+                        self.apply_power_plan_bg(subsystems::PowerPlan::UltimatePerformance);
+                        self.set_unified_dnd(true, false);
+                        self.set_autopilot_bg(true, false);
+                    }
+                    "workstation" => {
+                        self.apply_power_plan_bg(subsystems::PowerPlan::Balanced);
+                        self.set_unified_dnd(false, false);
+                    }
+                    "compute" => {
+                        self.apply_power_plan_bg(subsystems::PowerPlan::HighPerformance);
+                        self.set_autopilot_bg(false, false);
+                    }
+                    "stock" => {
+                        self.apply_power_plan_bg(subsystems::PowerPlan::Balanced);
+                        self.set_unified_dnd(false, false);
+                        self.set_autopilot_bg(false, false);
+                    }
+                    _ => {}
+                }
                 self.set_toast(
-                    format!("{} → {}", tr(self.lang, "Режим ОС", "OS Mode"), m.to_uppercase()),
+                    format!("{} → {}", tr(self.lang, "Профиль ОС", "Workspace Profile"), m.to_uppercase()),
                     false,
                 );
             }
@@ -2527,12 +3201,25 @@ impl HubApp {
                     self.start_notifs_scan_bg();
                 } else if self.tab == HubTab::Settings {
                     self.start_hw_controls_scan_bg();
+                    self.start_autopilot_scan_bg();
                 } else if self.tab == HubTab::System {
                     match self.system_subtab {
-                        SystemSubTab::Overview => self.start_cache_scan_bg(),
+                        SystemSubTab::Overview => {
+                            self.start_cache_scan_bg();
+                            self.start_drift_scan_bg();
+                        }
                         SystemSubTab::Services => self.start_services_scan_bg(),
                         SystemSubTab::Tasks => self.start_tasks_scan_bg(),
+                        SystemSubTab::NetDisk => {
+                            let drv = if self.net_disk.selected_drive.is_empty() {
+                                None
+                            } else {
+                                Some(self.net_disk.selected_drive.clone())
+                            };
+                            self.start_net_disk_scan_bg(drv);
+                        }
                         SystemSubTab::Crashes => self.start_events_scan_bg(),
+                        SystemSubTab::Doctor => self.start_doctor_v2_scan_bg(),
                     }
                 }
                 if let Ok(g) = self.shared.lock() {
@@ -2544,15 +3231,23 @@ impl HubApp {
                 self.system_subtab = sub;
                 self.confirm = None;
                 match sub {
-                    SystemSubTab::Overview => {}
+                    SystemSubTab::Overview if !self.drift_loaded && !self.drift_loading => {
+                        self.start_drift_scan_bg();
+                    }
                     SystemSubTab::Services if !self.services_loaded && !self.services_loading => {
                         self.start_services_scan_bg();
                     }
                     SystemSubTab::Tasks if !self.tasks_loaded && !self.tasks_loading => {
                         self.start_tasks_scan_bg();
                     }
+                    SystemSubTab::NetDisk if !self.net_disk_loaded && !self.net_disk_loading => {
+                        self.start_net_disk_scan_bg(None);
+                    }
                     SystemSubTab::Crashes if !self.events_loaded && !self.events_loading => {
                         self.start_events_scan_bg();
+                    }
+                    SystemSubTab::Doctor if !self.doctor_v2_loaded && !self.doctor_v2_loading => {
+                        self.start_doctor_v2_scan_bg();
                     }
                     _ => {}
                 }
@@ -2594,7 +3289,7 @@ impl HubApp {
                                     Err(e) => (e, true),
                                 };
                                 if let Ok(mut g) = slot.lock() {
-                                    *g = Some((msg, is_err, 1));
+                                    g.push_back((msg, is_err, 1));
                                 }
                                 if hwnd != 0 {
                                     unsafe {
@@ -2672,26 +3367,7 @@ impl HubApp {
                 self.set_toast(tr(self.lang, "Обновление журнала сбоев...", "Refreshing crash events..."), false);
             }
             HitAction::SetPowerPlan(plan) => {
-                let lang = self.lang;
-                let hwnd = self.hwnd;
-                let slot = Arc::clone(&self.subsystem_mutation_result);
-                self.hw_controls.power_plan = plan;
-                let _ = std::thread::Builder::new()
-                    .name("rustwin-hub-power".into())
-                    .spawn(move || {
-                        let (msg, is_err) = match subsystems::set_power_plan(plan, lang) {
-                            Ok(m) => (m, false),
-                            Err(e) => (e, true),
-                        };
-                        if let Ok(mut g) = slot.lock() {
-                            *g = Some((msg, is_err, 4));
-                        }
-                        if hwnd != 0 {
-                            unsafe {
-                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
-                            }
-                        }
-                    });
+                self.apply_power_plan_bg(plan);
             }
             HitAction::SetDnsPreset(preset) => {
                 let adapter = self.hw_controls.network.adapter_name.clone();
@@ -2713,7 +3389,7 @@ impl HubApp {
                             Err(e) => (e, true),
                         };
                         if let Ok(mut g) = slot.lock() {
-                            *g = Some((msg, is_err, 4));
+                            g.push_back((msg, is_err, 4));
                         }
                         if hwnd != 0 {
                             unsafe {
@@ -2725,6 +3401,173 @@ impl HubApp {
                     format!("{} → {}...", tr(self.lang, "Применение DNS", "Applying DNS"), preset.label()),
                     false,
                 );
+            }
+            HitAction::AppsSubTab(sub) => {
+                self.apps_subtab = sub;
+                self.confirm = None;
+            }
+            HitAction::SuiteCategory(cat) => {
+                self.suite_cat = cat;
+                self.suite_scroll = 0;
+            }
+            HitAction::RequestSuiteAction(id, install) => {
+                if self.suite_busy_id.is_some() {
+                    self.set_toast(
+                        tr(self.lang, "Дождитесь завершения текущей операции WinGet", "Wait for active WinGet operation to finish"),
+                        true,
+                    );
+                    return;
+                }
+                if let Some(app) = dream_suite::validate_catalog_id(id) {
+                    self.confirm = Some(ConfirmAction::DreamSuiteAction {
+                        id: app.id,
+                        name: app.name,
+                        install,
+                    });
+                }
+            }
+            HitAction::SelectNetProc(pid) => {
+                self.selected_net_pid = Some(pid);
+                self.confirm = None;
+            }
+            HitAction::SelectDrive(drive) => {
+                self.net_disk.selected_drive = drive.clone();
+                self.start_net_disk_scan_bg(Some(drive));
+            }
+            HitAction::RequestToggleFirewall => {
+                let Some(pid) = self.selected_net_pid else {
+                    self.set_toast(tr(self.lang, "Выберите процесс в списке", "Select a network process first"), true);
+                    return;
+                };
+                let Some(np) = self.net_disk.net_procs.iter().find(|p| p.pid == pid).cloned() else {
+                    return;
+                };
+                if net_disk::is_protected_firewall_process(&np.name, &np.exe_path) {
+                    self.set_toast(
+                        format!(
+                            "{}: {}",
+                            tr(self.lang, "Защищённый системный процесс", "Protected core process"),
+                            np.name
+                        ),
+                        true,
+                    );
+                    return;
+                }
+                if let Err(e) = net_disk::validate_firewall_exe_path(&np.exe_path) {
+                    self.set_toast(
+                        format!(
+                            "{}: {e}",
+                            tr(self.lang, "Путь к EXE недоступен", "Executable path unavailable")
+                        ),
+                        true,
+                    );
+                    return;
+                }
+                self.confirm = Some(ConfirmAction::ToggleFirewall {
+                    name: np.name,
+                    exe_path: np.exe_path,
+                    block: !np.firewall_blocked,
+                });
+            }
+            HitAction::RefreshNetDisk => {
+                let drv = if self.net_disk.selected_drive.is_empty() {
+                    None
+                } else {
+                    Some(self.net_disk.selected_drive.clone())
+                };
+                self.start_net_disk_scan_bg(drv);
+                self.set_toast(tr(self.lang, "Обновление сети и дисков...", "Refreshing network & disks..."), false);
+            }
+            HitAction::SaveDriftBaseline => {
+                let lang = self.lang;
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-drift-base".into())
+                    .spawn(move || {
+                        let local_res = rustwin_vram::drift::save_persistence_baseline();
+                        let ipc_res = rustwin_vram::ipc::save_drift_baseline_via_ipc();
+                        let (msg, is_err) = match (local_res, ipc_res) {
+                            (Ok(n), _) => (
+                                format!(
+                                    "{}: {n}",
+                                    tr(lang, "Эталон автозагрузки сохранён", "Persistence baseline saved")
+                                ),
+                                false,
+                            ),
+                            (Err(_), Ok((n, _))) => (
+                                format!(
+                                    "{}: {n}",
+                                    tr(lang, "Эталон автозагрузки сохранён (IPC)", "Persistence baseline saved (IPC)")
+                                ),
+                                false,
+                            ),
+                            (Err(e), Err(_)) => (e, true),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 7));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+                self.set_toast(
+                    tr(self.lang, "Сохранение эталона автозагрузки...", "Saving persistence baseline..."),
+                    false,
+                );
+            }
+            HitAction::RequestRemediateHkcuDrift => {
+                let count = self.drift_report.as_ref().map_or(0, |r| r.hkcu_drifted);
+                if count == 0 {
+                    self.set_toast(
+                        tr(self.lang, "Дрейф HKCU отсутствует — исправление не требуется", "No HKCU drift detected"),
+                        false,
+                    );
+                    return;
+                }
+                self.confirm = Some(ConfirmAction::RemediateHkcuDrift { count });
+            }
+            HitAction::RequestPruneDrivers => {
+                let infs = self.net_disk.driverstore.superseded_infs.clone();
+                if infs.is_empty() {
+                    self.set_toast(
+                        tr(self.lang, "Устаревшие OEM-драйверы не найдены", "No superseded OEM drivers found"),
+                        false,
+                    );
+                    return;
+                }
+                self.confirm = Some(ConfirmAction::PruneDrivers { infs });
+            }
+            HitAction::ToggleAutopilot => {
+                let next = !self.autopilot_enabled;
+                self.set_autopilot_bg(next, true);
+            }
+            HitAction::RefreshDoctor => {
+                self.start_doctor_v2_scan_bg();
+                self.set_toast(tr(self.lang, "Сканирование Доктора v2...", "Scanning Doctor v2..."), false);
+            }
+            HitAction::RunDoctorRepair(id) => {
+                self.run_doctor_repair_bg(id);
+            }
+            HitAction::SetMonitorBrightness(idx, pct) => {
+                self.set_monitor_brightness_bg(idx, pct);
+            }
+            HitAction::SaveWindowLayout => {
+                self.save_window_layout_bg();
+            }
+            HitAction::RestoreWindowLayout => {
+                self.restore_window_layout_bg();
+            }
+            HitAction::ApplyWin7Clarity => {
+                self.apply_win7_clarity_bg();
+            }
+            HitAction::CleanUserPath => {
+                self.clean_user_path_bg();
+            }
+            HitAction::LaunchClassicApplet(applet) => {
+                self.launch_classic_applet_bg(applet);
             }
         }
     }
@@ -4080,6 +4923,46 @@ impl HubApp {
         f_mono_s: isize,
     ) {
         let lang = self.lang;
+        // ---- Top 2-button segmented sub-bar: Installed | Dream Suite (FOSS) ----
+        let bar_h = self.dip(36);
+        let bar_rc = Rect::new(area.left, area.top, area.width(), bar_h);
+        draw_round_box(hdc, bar_rc, p.surface, p.border, self.dip(10));
+        draw_top_specular(hdc, bar_rc, p.specular, self.dip(10));
+
+        let sub_tabs = [
+            (AppsSubTab::Installed, tr(lang, "Установленные", "Installed")),
+            (AppsSubTab::DreamSuite, "Dream Suite (FOSS)"),
+        ];
+        let pad = self.dip(5);
+        let seg_gap = self.dip(6);
+        let seg_w = (bar_rc.width() - pad * 2 - seg_gap) / 2;
+        for (i, (st, lbl)) in sub_tabs.iter().enumerate() {
+            let s_rc = Rect::new(
+                bar_rc.left + pad + i as i32 * (seg_w + seg_gap),
+                bar_rc.top + pad,
+                seg_w,
+                bar_h - pad * 2,
+            );
+            let active = self.apps_subtab == *st;
+            self.draw_btn(
+                hdc,
+                f_sub,
+                p,
+                s_rc,
+                lbl,
+                if active { p.accent } else { p.pill_bg },
+                if active { contrasting_ink(p.accent) } else { p.text },
+                HitAction::AppsSubTab(*st),
+            );
+        }
+
+        let body_top = bar_rc.bottom + self.dip(8);
+        let area = Rect::new(area.left, body_top, area.width(), (area.bottom - body_top).max(160));
+        if self.apps_subtab == AppsSubTab::DreamSuite {
+            self.paint_apps_dream_suite(hdc, area, p, f_title, f_sub, f_body, f_small, f_mono, f_mono_s);
+            return;
+        }
+
         let gap = self.dip(10);
 
         // 1. Summary Header + Sort Pills + Refresh
@@ -4441,6 +5324,354 @@ impl HubApp {
                 p.muted,
                 HitAction::OpenWindowsAppwiz,
             );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_apps_dream_suite(
+        &mut self,
+        hdc: isize,
+        area: Rect,
+        p: &Palette,
+        _f_title: isize,
+        f_sub: isize,
+        f_body: isize,
+        f_small: isize,
+        _f_mono: isize,
+        f_mono_s: isize,
+    ) {
+        let lang = self.lang;
+        let gap = self.dip(8);
+
+        // 1. Category Filter Pills + Search Row
+        let cat_h = self.dip(32);
+        let cats: [(Option<dream_suite::SuiteCategory>, &str); 5] = [
+            (None, tr(lang, "Все", "All")),
+            (
+                Some(dream_suite::SuiteCategory::Creative),
+                dream_suite::SuiteCategory::Creative.label(lang),
+            ),
+            (
+                Some(dream_suite::SuiteCategory::Office),
+                dream_suite::SuiteCategory::Office.label(lang),
+            ),
+            (
+                Some(dream_suite::SuiteCategory::Essentials),
+                dream_suite::SuiteCategory::Essentials.label(lang),
+            ),
+            (
+                Some(dream_suite::SuiteCategory::System),
+                dream_suite::SuiteCategory::System.label(lang),
+            ),
+        ];
+        let mut cx = area.left;
+        for (cat, lbl) in cats {
+            let active = self.suite_cat == cat;
+            let pw = (measure_text_width(hdc, f_small, lbl) + self.dip(22)).max(self.dip(72));
+            let rc = Rect::new(cx, area.top, pw, cat_h);
+            self.draw_btn(
+                hdc,
+                f_small,
+                p,
+                rc,
+                lbl,
+                if active { p.selected } else { p.pill_bg },
+                if active { p.accent } else { p.text },
+                HitAction::SuiteCategory(cat),
+            );
+            cx += pw + self.dip(6);
+        }
+
+        let badge_w = (area.right - cx - self.dip(8)).max(120);
+        draw_text(
+            hdc,
+            f_mono_s,
+            p.muted,
+            tr(
+                lang,
+                "Официальный WinGet · 0 телеметрии · 0 бандлов",
+                "Official WinGet · 0 Telemetry · 0 Bundling",
+            ),
+            Rect::new(cx + self.dip(8), area.top, badge_w, cat_h),
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let tb_y = area.top + cat_h + self.dip(6);
+        let tb_h = self.dip(32);
+        let search_w = self.dip(380).min((area.width() * 55) / 100);
+        let search_rc = Rect::new(area.left, tb_y, search_w, tb_h);
+        draw_round_box(hdc, search_rc, p.track, p.accent, self.dip(8));
+        let placeholder = if self.suite_search.is_empty() {
+            tr(
+                lang,
+                "Поиск FOSS-приложений (Photoshop, Office, WinRAR, PDF)...",
+                "Filter FOSS apps (Photoshop, Office, WinRAR, PDF)...",
+            )
+            .to_string()
+        } else {
+            format!("{}|", self.suite_search)
+        };
+        draw_text(
+            hdc,
+            f_body,
+            if self.suite_search.is_empty() { p.muted } else { p.text },
+            &placeholder,
+            Rect::new(
+                search_rc.left + self.dip(10),
+                search_rc.top,
+                search_rc.width() - self.dip(16),
+                tb_h,
+            ),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        self.hits.push(HitZone {
+            rect: search_rc,
+            action: HitAction::FocusSearch,
+        });
+
+        let filtered = self.filtered_suite_indices();
+        let installed_cnt = dream_suite::DREAM_SUITE_CATALOG
+            .iter()
+            .filter(|a| dream_suite::is_suite_app_installed(a, &self.apps))
+            .count();
+        let shown_lbl = format!(
+            "{}: {} / {} · {}: {}",
+            tr(lang, "Каталог", "Catalog"),
+            filtered.len(),
+            dream_suite::DREAM_SUITE_CATALOG.len(),
+            tr(lang, "Установлено", "Installed"),
+            installed_cnt
+        );
+        draw_text(
+            hdc,
+            f_small,
+            p.muted,
+            &shown_lbl,
+            Rect::new(
+                search_rc.right + self.dip(12),
+                tb_y,
+                (area.right - search_rc.right - self.dip(12)).max(100),
+                tb_h,
+            ),
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        // 2. Scrollable Dream Suite Table
+        let has_confirm = matches!(self.confirm, Some(ConfirmAction::DreamSuiteAction { .. }));
+        let foot_h = if has_confirm { self.dip(44) } else { 0 };
+        let tbl_top = tb_y + tb_h + gap;
+        let tbl_h = (area.bottom - tbl_top - foot_h - if has_confirm { gap } else { 0 }).max(140);
+        let tbl_rc = Rect::new(area.left, tbl_top, area.width(), tbl_h);
+        draw_round_box(hdc, tbl_rc, p.surface, p.border, self.dip(10));
+
+        let th_h = self.dip(28);
+        draw_clipped_table_header(hdc, tbl_rc, th_h, self.dip(10), p.surface_alt, p.border);
+
+        let sb_gutter = self.dip(14);
+        let inner_w = tbl_rc.width() - sb_gutter;
+        let w_act = self.dip(114);
+        let w_lic = self.dip(84);
+        let w_mat = self.dip(64);
+        let w_rep = self.dip(156);
+        let x_act = tbl_rc.left + inner_w - w_act - self.dip(6);
+        let x_lic = x_act - w_lic - self.dip(8);
+        let x_mat = x_lic - w_mat - self.dip(8);
+        let x_rep = x_mat - w_rep - self.dip(8);
+        let w_name = (x_rep - tbl_rc.left - self.dip(20)).max(self.dip(160));
+
+        draw_text(
+            hdc,
+            f_small,
+            p.muted,
+            tr(lang, "Приложение и описание", "Application & Description"),
+            Rect::new(tbl_rc.left + self.dip(14), tbl_rc.top, w_name, th_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_text(
+            hdc,
+            f_small,
+            p.muted,
+            tr(lang, "Заменяет", "Replaces"),
+            Rect::new(x_rep, tbl_rc.top, w_rep, th_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_text(
+            hdc,
+            f_small,
+            p.muted,
+            tr(lang, "Статус", "Stage"),
+            Rect::new(x_mat, tbl_rc.top, w_mat, th_h),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_text(
+            hdc,
+            f_small,
+            p.muted,
+            tr(lang, "Лицензия", "License"),
+            Rect::new(x_lic, tbl_rc.top, w_lic, th_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_text(
+            hdc,
+            f_small,
+            p.muted,
+            tr(lang, "Действие", "Action"),
+            Rect::new(x_act, tbl_rc.top, w_act, th_h),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let row_h = self.dip(48);
+        let vis = ((tbl_h - th_h - self.dip(4)) / row_h).max(1) as usize;
+        self.last_suite_vis_rows = vis;
+        let max_sc = filtered.len().saturating_sub(vis);
+        if self.suite_scroll > max_sc {
+            self.suite_scroll = max_sc;
+        }
+
+        if filtered.is_empty() {
+            draw_text(
+                hdc,
+                f_body,
+                p.muted,
+                tr(lang, "Ничего не найдено в каталоге Dream Suite", "No matching Dream Suite apps"),
+                Rect::new(tbl_rc.left + self.dip(16), tbl_rc.top + th_h + self.dip(16), inner_w, self.dip(24)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        } else {
+            for (vr, &idx) in filtered.iter().skip(self.suite_scroll).take(vis).enumerate() {
+                let app = &dream_suite::DREAM_SUITE_CATALOG[idx];
+                let ry = tbl_rc.top + th_h + self.dip(2) + vr as i32 * row_h;
+                let rrc = Rect::new(tbl_rc.left + self.dip(4), ry, inner_w - self.dip(6), row_h - 1);
+                let hov = rrc.contains(self.hover_pt.0, self.hover_pt.1);
+                if hov {
+                    draw_round_box(hdc, rrc, p.hover, p.hover, self.dip(6));
+                } else if vr % 2 == 1 {
+                    fill_solid(hdc, rrc, p.surface_alt);
+                }
+
+                let installed = dream_suite::is_suite_app_installed(app, &self.apps);
+                let busy = self.suite_busy_id == Some(app.id);
+
+                // Name + Installed indicator on top line, description on bottom line
+                let title_line = if installed {
+                    format!("{}  ● {}", app.name, tr(lang, "Установлено", "Installed"))
+                } else {
+                    app.name.to_string()
+                };
+                draw_text(
+                    hdc,
+                    f_body,
+                    if installed { p.green } else { p.text },
+                    &title_line,
+                    Rect::new(tbl_rc.left + self.dip(14), ry + self.dip(4), w_name, self.dip(20)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                let desc = if lang == Lang::Ru { app.desc_ru } else { app.desc_en };
+                draw_text(
+                    hdc,
+                    f_small,
+                    p.muted,
+                    desc,
+                    Rect::new(tbl_rc.left + self.dip(14), ry + self.dip(25), w_name, self.dip(18)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+
+                // Replaces column
+                draw_text(
+                    hdc,
+                    f_small,
+                    p.cyan,
+                    &format!("→ {}", app.replaces),
+                    Rect::new(x_rep, ry, w_rep, row_h),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+
+                // Maturity badge ([PROD] / [BETA] / [ALPHA])
+                let mat_col = match app.maturity {
+                    dream_suite::Maturity::Prod => p.green,
+                    dream_suite::Maturity::Beta => p.warm,
+                    dream_suite::Maturity::Alpha => p.coral,
+                };
+                let mat_rc = Rect::new(
+                    x_mat + self.dip(4),
+                    ry + (row_h - self.dip(20)) / 2,
+                    w_mat - self.dip(8),
+                    self.dip(20),
+                );
+                draw_round_box(hdc, mat_rc, p.track, mat_col, self.dip(5));
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    mat_col,
+                    app.maturity.badge(),
+                    mat_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+
+                // License
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    p.muted,
+                    app.license,
+                    Rect::new(x_lic, ry, w_lic, row_h),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+
+                // 1-Click Install / Uninstall button
+                let btn_rc = Rect::new(
+                    x_act,
+                    ry + (row_h - self.dip(28)) / 2,
+                    w_act,
+                    self.dip(28),
+                );
+                let (btn_lbl, btn_bg, btn_fg) = if busy {
+                    ("WinGet...", p.track, p.muted)
+                } else if installed {
+                    (tr(lang, "Удалить", "Uninstall"), p.pill_bg, p.coral)
+                } else {
+                    (tr(lang, "Установить", "Install"), p.accent, contrasting_ink(p.accent))
+                };
+                self.draw_btn(
+                    hdc,
+                    f_small,
+                    p,
+                    btn_rc,
+                    btn_lbl,
+                    btn_bg,
+                    btn_fg,
+                    HitAction::RequestSuiteAction(app.id, !installed),
+                );
+            }
+        }
+
+        let sb_track = Rect::new(
+            tbl_rc.right - self.dip(10),
+            tbl_rc.top + th_h + self.dip(6),
+            self.dip(5),
+            (tbl_h - th_h - self.dip(12)).max(24),
+        );
+        draw_scrollbar(
+            hdc,
+            sb_track,
+            self.suite_scroll,
+            vis,
+            filtered.len(),
+            p.track,
+            p.border,
+        );
+
+        if let Some(ConfirmAction::DreamSuiteAction { id, name, install }) = self.confirm.clone() {
+            let prompt = format!(
+                "{} {name} ({id})?",
+                if install {
+                    tr(lang, "Установить через WinGet:", "Install via WinGet:")
+                } else {
+                    tr(lang, "Удалить через WinGet:", "Uninstall via WinGet:")
+                }
+            );
+            let act_y = area.bottom - foot_h;
+            self.paint_confirm_bar(hdc, p, f_sub, f_small, area, act_y, &prompt);
         }
     }
 
@@ -5339,36 +6570,62 @@ impl HubApp {
         draw_round_box(hdc, card_r, p.surface, p.border, self.dip(12));
         draw_top_specular(hdc, card_r, p.specular, self.dip(12));
         let mut ry = card_r.top + self.dip(12);
+        let ap_w = self.dip(198).min((col_w - ip * 2) / 2);
+        let ap_rc = Rect::new(
+            right_x + col_w - ip - ap_w,
+            ry,
+            ap_w,
+            self.dip(26),
+        );
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            ap_rc,
+            if self.autopilot_enabled {
+                tr(lang, "Автопилот VRAM: ВКЛ", "VRAM Autopilot: ON")
+            } else {
+                tr(lang, "Автопилот VRAM: ВЫКЛ", "VRAM Autopilot: OFF")
+            },
+            if self.autopilot_enabled { p.green } else { p.pill_bg },
+            if self.autopilot_enabled { contrasting_ink(p.green) } else { p.muted },
+            HitAction::ToggleAutopilot,
+        );
         draw_text(
             hdc,
             f_title,
             p.text,
-            tr(lang, "Режим RustWin OS", "RustWin OS Profile"),
-            Rect::new(right_x + ip, ry, col_w - ip * 2, self.dip(26)),
-            DT_LEFT | DT_SINGLELINE,
+            tr(lang, "Профиль RustWin OS", "Workspace Profile"),
+            Rect::new(
+                right_x + ip,
+                ry,
+                (ap_rc.left - right_x - ip - self.dip(8)).max(100),
+                self.dip(26),
+            ),
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
-        ry += self.dip(28);
+        ry += self.dip(30);
 
         let modes = [
             (
                 "workstation",
                 "WORKSTATION",
-                tr(lang, "Плавный GPU-рендер + защита VRAM", "Smooth GPU + VRAM protection"),
+                tr(lang, "Плавный GPU · Сбалансир. · DND ВЫКЛ", "Smooth GPU · Balanced · DND OFF"),
             ),
             (
                 "compute",
-                "COMPUTE (0 VRAM)",
-                tr(lang, "Минимум VRAM под LLM / 3D", "Zero shell VRAM for LLM / 3D"),
+                "COMPUTE (Local AI)",
+                tr(lang, "0 VRAM оболочки · Автопилот ВЫКЛ", "0 shell VRAM · Autopilot OFF"),
             ),
             (
                 "gaming",
                 "GAMING",
-                tr(lang, "Максимум FPS · античит-безопасно", "Max FPS · Anti-cheat safe"),
+                tr(lang, "Макс. FPS · DND ВКЛ · Автопилот ВКЛ", "Max FPS · DND ON · Autopilot ON"),
             ),
             (
                 "stock",
                 "STOCK",
-                tr(lang, "Стандартное поведение Windows", "Standard Windows behavior"),
+                tr(lang, "Стандарт Windows · Сбалансир. · ВЫКЛ", "Standard Windows · Balanced · OFF"),
             ),
         ];
         let bw = (col_w - ip * 2 - self.dip(10)) / 2;
@@ -6428,21 +7685,24 @@ impl HubApp {
         f_mono_s: isize,
     ) {
         let lang = self.lang;
-        // ---- Top 4-button segmented sub-bar ----
+        // ---- Top 6-button segmented sub-bar ----
         let bar_h = self.dip(38);
         let bar_rc = Rect::new(area.left, area.top, area.width(), bar_h);
         draw_round_box(hdc, bar_rc, p.surface, p.border, self.dip(10));
         draw_top_specular(hdc, bar_rc, p.specular, self.dip(10));
 
         let sub_tabs = [
-            (SystemSubTab::Overview, tr(lang, "Обзор и Кэш", "Overview & Cache")),
+            (SystemSubTab::Overview, tr(lang, "Обзор", "Overview")),
             (SystemSubTab::Services, tr(lang, "Службы", "Services")),
-            (SystemSubTab::Tasks, tr(lang, "Планировщик", "Tasks")),
+            (SystemSubTab::Tasks, tr(lang, "Задачи", "Tasks")),
+            (SystemSubTab::NetDisk, tr(lang, "Сеть/Диск", "Net/Disk")),
             (SystemSubTab::Crashes, tr(lang, "Сбои", "Crashes")),
+            (SystemSubTab::Doctor, tr(lang, "Доктор v2", "Doctor v2")),
         ];
         let pad = self.dip(5);
-        let seg_gap = self.dip(6);
-        let seg_w = (bar_rc.width() - pad * 2 - seg_gap * 3) / 4;
+        let seg_gap = self.dip(5);
+        let seg_count = sub_tabs.len() as i32;
+        let seg_w = (bar_rc.width() - pad * 2 - seg_gap * (seg_count - 1)) / seg_count;
         for (i, (st, lbl)) in sub_tabs.iter().enumerate() {
             let s_rc = Rect::new(
                 bar_rc.left + pad + i as i32 * (seg_w + seg_gap),
@@ -6476,9 +7736,746 @@ impl HubApp {
             SystemSubTab::Tasks => {
                 self.paint_system_tasks(hdc, body_area, p, f_sub, f_body, f_small, f_mono_s);
             }
+            SystemSubTab::NetDisk => {
+                self.paint_system_net_disk(hdc, body_area, p, f_sub, f_body, f_small, f_mono_s);
+            }
             SystemSubTab::Crashes => {
                 self.paint_system_crashes(hdc, body_area, p, f_sub, f_body, f_small, f_mono_s);
             }
+            SystemSubTab::Doctor => {
+                self.paint_system_doctor(hdc, body_area, p, f_sub, f_body, f_small, f_mono_s);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_system_doctor(
+        &mut self,
+        hdc: isize,
+        area: Rect,
+        p: &Palette,
+        f_sub: isize,
+        _f_body: isize,
+        f_small: isize,
+        f_mono_s: isize,
+    ) {
+        let lang = self.lang;
+        let gap = self.dip(10);
+        let pad = self.dip(12);
+
+        let breakers = self.doctor_v2.breakers.clone();
+        let problem_devices = self.doctor_v2.problem_devices.clone();
+        let cards = self.doctor_v2.cards.clone();
+        let monitors = self.doctor_v2.monitors.clone();
+        let sovereignty = self.doctor_v2.sovereignty.clone();
+        let path_audit = self.doctor_v2.path_audit.clone();
+        let last_repair = self.doctor_last_repair.clone();
+        let busy_card = self.doctor_busy_card;
+        let loading = self.doctor_v2_loading;
+
+        let strip_h = self.dip(72);
+        let banner_h = if last_repair.is_some() { self.dip(48) } else { 0 };
+        let card_h = self.dip(84);
+        let grid_h = card_h * 3 + gap * 2;
+        let mon_row_h = self.dip(34);
+        let mon_h = self.dip(48) + (monitors.len().max(1) as i32) * mon_row_h + self.dip(8);
+        let sov_h = self.dip(146);
+
+        let total_nat_h = strip_h
+            + if banner_h > 0 { gap + banner_h } else { 0 }
+            + gap
+            + grid_h
+            + gap
+            + mon_h
+            + gap
+            + sov_h
+            + self.dip(4);
+
+        let max_scroll = (total_nat_h - area.height()).max(0);
+        self.doctor_max_scroll = max_scroll;
+        self.doctor_scroll = self.doctor_scroll.clamp(0, max_scroll);
+
+        let sb_gutter = if max_scroll > 0 { self.dip(10) } else { 0 };
+        let clip_rc = Rect::new(area.left, area.top, (area.width() - sb_gutter).max(200), area.height());
+        let clip_rgn = unsafe { CreateRectRgn(clip_rc.left, clip_rc.top, clip_rc.right, clip_rc.bottom) };
+        if clip_rgn != 0 {
+            unsafe {
+                let _ = SelectClipRgn(hdc, clip_rgn);
+            }
+        }
+        let hits_start = self.hits.len();
+        let mut cur_y = area.top - self.doctor_scroll;
+
+        // ---- 1. Top Strip: Hardware Circuit-Breakers & Problem Devices (cfgmgr32) ----
+        let strip_rc = Rect::new(clip_rc.left, cur_y, clip_rc.width(), strip_h);
+        let any_pressure = breakers
+            .as_ref()
+            .is_some_and(|b| b.vram_tripped || b.commit_tripped || b.disk_tripped)
+            || !problem_devices.is_empty();
+        draw_round_box(
+            hdc,
+            strip_rc,
+            p.surface,
+            if any_pressure { p.warm } else { p.border },
+            self.dip(10),
+        );
+        draw_top_specular(hdc, strip_rc, p.specular, self.dip(10));
+
+        let ref_w = self.dip(98);
+        let ref_rc = Rect::new(
+            strip_rc.right - pad - ref_w,
+            strip_rc.top + self.dip(8),
+            ref_w,
+            self.dip(26),
+        );
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            ref_rc,
+            if loading {
+                tr(lang, "Скан...", "Scanning...")
+            } else {
+                tr(lang, "Обновить", "Refresh")
+            },
+            p.pill_bg,
+            p.text,
+            HitAction::RefreshDoctor,
+        );
+
+        let strip_title = tr(
+            lang,
+            "Аппаратные предохранители и устройства (cfgmgr32)",
+            "Hardware Circuit-Breakers & Problem Devices (cfgmgr32)",
+        );
+        let pill_w = self.dip(84);
+        let title_max_w = (ref_rc.left - strip_rc.left - pad * 2 - pill_w - self.dip(10)).max(120);
+        let title_w = (measure_text_width(hdc, f_sub, strip_title) + self.dip(6)).min(title_max_w);
+        draw_text(
+            hdc,
+            f_sub,
+            p.text,
+            strip_title,
+            Rect::new(strip_rc.left + pad, strip_rc.top + self.dip(9), title_w, self.dip(22)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let (status_lbl, status_bg) = if breakers.is_none() {
+            (tr(lang, "СКАН", "SCAN"), p.pill_bg)
+        } else if any_pressure {
+            ("PRESSURE", p.warm)
+        } else {
+            ("OK", p.green)
+        };
+        let status_fg = if breakers.is_none() {
+            p.muted
+        } else {
+            contrasting_ink(status_bg)
+        };
+        let pill_rc = Rect::new(
+            strip_rc.left + pad + title_w + self.dip(8),
+            strip_rc.top + self.dip(10),
+            pill_w,
+            self.dip(20),
+        );
+        draw_round_box(hdc, pill_rc, status_bg, status_bg, self.dip(6));
+        draw_text(
+            hdc,
+            f_mono_s,
+            status_fg,
+            status_lbl,
+            pill_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let metric_y = strip_rc.top + self.dip(40);
+        let metric_h = self.dip(22);
+        let metric_w = (strip_rc.width() - pad * 2 - gap * 3) / 4;
+        let sys_drive = rustwin_vram::paths::system_drive_letter();
+        let (vram_txt, vram_col, commit_txt, commit_col, disk_txt, disk_col) =
+            if let Some(ref b) = breakers {
+                (
+                    format!("VRAM: {:.1}%", b.vram_pct),
+                    if b.vram_tripped { p.coral } else { p.green },
+                    format!("Commit: {:.1}%", b.commit_pct),
+                    if b.commit_tripped { p.coral } else { p.green },
+                    format!(
+                        "{} {}: {:.1} {}",
+                        tr(lang, "Диск", "Drive"),
+                        sys_drive,
+                        b.system_drive_free_gb,
+                        tr(lang, "ГБ", "GB")
+                    ),
+                    if b.disk_tripped { p.coral } else { p.green },
+                )
+            } else {
+                (
+                    "VRAM: ...".to_string(),
+                    p.muted,
+                    "Commit: ...".to_string(),
+                    p.muted,
+                    format!("{} {}: ...", tr(lang, "Диск", "Drive"), sys_drive),
+                    p.muted,
+                )
+            };
+        let prob_cnt = problem_devices.len();
+        let prob_txt = format!(
+            "{}: {}",
+            tr(lang, "Проблемные устр.", "Problem devices"),
+            prob_cnt
+        );
+        let prob_col = if prob_cnt > 0 { p.warm } else { p.green };
+        let metrics = [
+            (vram_txt, vram_col),
+            (commit_txt, commit_col),
+            (disk_txt, disk_col),
+            (prob_txt, prob_col),
+        ];
+        for (i, (txt, col)) in metrics.iter().enumerate() {
+            let m_rc = Rect::new(
+                strip_rc.left + pad + i as i32 * (metric_w + gap),
+                metric_y,
+                metric_w,
+                metric_h,
+            );
+            draw_round_box(hdc, m_rc, p.surface_alt, p.border, self.dip(6));
+            draw_text(
+                hdc,
+                f_mono_s,
+                *col,
+                txt,
+                Rect::new(m_rc.left + self.dip(8), m_rc.top, (m_rc.width() - self.dip(16)).max(20), m_rc.height()),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+        cur_y += strip_h + gap;
+
+        // ---- Optional Repair Result Banner ----
+        if let Some(ref res) = last_repair {
+            let b_rc = Rect::new(clip_rc.left, cur_y, clip_rc.width(), banner_h);
+            let b_col = if res.ok { p.green } else { p.coral };
+            draw_round_box(hdc, b_rc, p.surface_alt, b_col, self.dip(8));
+            let line1 = format!(
+                "[{}] {}: {}",
+                if res.ok { "OK" } else { "ERR" },
+                res.card_id,
+                res.message
+            );
+            draw_text(
+                hdc,
+                f_small,
+                p.text,
+                &line1,
+                Rect::new(b_rc.left + pad, b_rc.top + self.dip(5), b_rc.width() - pad * 2, self.dip(18)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            let line2 = if !res.backup_paths.is_empty() {
+                format!("Backup: {}", res.backup_paths.join(" | "))
+            } else if !res.actions_taken.is_empty() {
+                res.actions_taken.join(" · ")
+            } else {
+                tr(lang, "Изменения записаны в журнал восстановления.", "Recorded in recovery journal.").to_string()
+            };
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.muted,
+                &line2,
+                Rect::new(b_rc.left + pad, b_rc.top + self.dip(25), b_rc.width() - pad * 2, self.dip(18)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            cur_y += banner_h + gap;
+        }
+
+        // ---- 2. 6 Cards: 1-Click Windows 11 Self-Healing Doctor (2-col grid) ----
+        let col_w = (clip_rc.width() - gap) / 2;
+        let all_ids = rustwin_vram::doctor::DoctorCardId::all();
+        let fallback_titles_ru = [
+            "Store / WinGet",
+            "Windows Update",
+            "Звук / BT / Принтер",
+            "Сеть / DNS / SMB",
+            "WSL2 / Docker",
+            "Игры / MPO / Кэш",
+        ];
+        let fallback_titles_en = [
+            "Store / WinGet",
+            "Windows Update",
+            "Audio / BT / Spooler",
+            "Network / DNS / SMB",
+            "WSL2 / Docker",
+            "Gaming / MPO / Cache",
+        ];
+
+        for (idx, &card_id) in all_ids.iter().enumerate() {
+            let row = (idx / 2) as i32;
+            let col = (idx % 2) as i32;
+            let cx = clip_rc.left + col * (col_w + gap);
+            let cy = cur_y + row * (card_h + gap);
+            let c_rc = Rect::new(cx, cy, col_w, card_h);
+
+            let triage = cards.iter().find(|c| c.id == card_id);
+            let (title, status_str, summary, req_admin) = if let Some(t) = triage {
+                (
+                    if lang == Lang::Ru {
+                        t.title_ru.as_str()
+                    } else {
+                        t.title_en.as_str()
+                    },
+                    t.status.as_str(),
+                    t.summary.as_str(),
+                    t.requires_admin,
+                )
+            } else {
+                (
+                    if lang == Lang::Ru {
+                        fallback_titles_ru[idx]
+                    } else {
+                        fallback_titles_en[idx]
+                    },
+                    "scan",
+                    tr(lang, "Выполняется диагностика...", "Running triage..."),
+                    false,
+                )
+            };
+
+            let (pill_txt, pill_bg, card_border) = match status_str {
+                "ok" => ("OK", p.green, p.border),
+                "warn" => ("WARN", p.warm, p.warm),
+                "error" => ("ERR", p.coral, p.coral),
+                _ => ("...", p.pill_bg, p.border),
+            };
+            draw_round_box(hdc, c_rc, p.surface, card_border, self.dip(10));
+            draw_top_specular(hdc, c_rc, p.specular, self.dip(10));
+
+            let btn_w = self.dip(92);
+            let btn_h = self.dip(26);
+            let btn_rc = Rect::new(
+                c_rc.right - pad - btn_w,
+                c_rc.top + self.dip(10),
+                btn_w,
+                btn_h,
+            );
+            let is_busy = busy_card == Some(card_id);
+            let btn_bg = if is_busy {
+                p.track
+            } else if status_str == "error" || status_str == "warn" {
+                p.accent
+            } else {
+                p.pill_bg
+            };
+            let btn_fg = if is_busy {
+                p.muted
+            } else if status_str == "error" || status_str == "warn" {
+                contrasting_ink(p.accent)
+            } else {
+                p.text
+            };
+            self.draw_btn(
+                hdc,
+                f_small,
+                p,
+                btn_rc,
+                if is_busy {
+                    "..."
+                } else {
+                    tr(lang, "Починить", "Repair")
+                },
+                btn_bg,
+                btn_fg,
+                HitAction::RunDoctorRepair(card_id),
+            );
+
+            let st_w = self.dip(48);
+            let st_rc = Rect::new(
+                btn_rc.left - self.dip(6) - st_w,
+                c_rc.top + self.dip(13),
+                st_w,
+                self.dip(20),
+            );
+            draw_round_box(hdc, st_rc, pill_bg, pill_bg, self.dip(6));
+            draw_text(
+                hdc,
+                f_mono_s,
+                if status_str == "scan" {
+                    p.muted
+                } else {
+                    contrasting_ink(pill_bg)
+                },
+                pill_txt,
+                st_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            let title_rc = Rect::new(
+                c_rc.left + pad,
+                c_rc.top + self.dip(11),
+                (st_rc.left - c_rc.left - pad - self.dip(6)).max(40),
+                self.dip(22),
+            );
+            draw_text(
+                hdc,
+                f_sub,
+                p.text,
+                title,
+                title_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+
+            let sum_rc = Rect::new(
+                c_rc.left + pad,
+                c_rc.top + self.dip(40),
+                (c_rc.width() - pad * 2).max(40),
+                self.dip(18),
+            );
+            draw_text(
+                hdc,
+                f_small,
+                p.muted,
+                summary,
+                sum_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+
+            let hint = if req_admin {
+                tr(lang, "Требуются права администратора для полного ремонта", "Admin privileges required for full repair")
+            } else {
+                tr(lang, "Безопасный обратимый ремонт с резервной копией", "Safe reversible repair with backup")
+            };
+            draw_text(
+                hdc,
+                f_mono_s,
+                if req_admin { p.warm } else { p.muted },
+                hint,
+                Rect::new(c_rc.left + pad, c_rc.top + self.dip(60), (c_rc.width() - pad * 2).max(40), self.dip(16)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+        cur_y += grid_h + gap;
+
+        // ---- 3. Monitor Control (DDC/CI) + Window Layout Lock Card ----
+        let mon_rc = Rect::new(clip_rc.left, cur_y, clip_rc.width(), mon_h);
+        draw_round_box(hdc, mon_rc, p.surface, p.border, self.dip(10));
+        draw_top_specular(hdc, mon_rc, p.specular, self.dip(10));
+
+        let restore_w = self.dip(156);
+        let save_w = self.dip(140);
+        let restore_rc = Rect::new(
+            mon_rc.right - pad - restore_w,
+            mon_rc.top + self.dip(9),
+            restore_w,
+            self.dip(26),
+        );
+        let save_rc = Rect::new(
+            restore_rc.left - self.dip(8) - save_w,
+            mon_rc.top + self.dip(9),
+            save_w,
+            self.dip(26),
+        );
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            save_rc,
+            tr(lang, "Сохранить окна", "Save Windows"),
+            p.pill_bg,
+            p.cyan,
+            HitAction::SaveWindowLayout,
+        );
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            restore_rc,
+            tr(lang, "Восстановить окна", "Restore Windows"),
+            p.pill_bg,
+            p.text,
+            HitAction::RestoreWindowLayout,
+        );
+
+        draw_text(
+            hdc,
+            f_sub,
+            p.text,
+            tr(
+                lang,
+                "Мониторы (DDC/CI) и фиксация раскладки окон",
+                "Monitor Control (DDC/CI) & Window Layout Lock",
+            ),
+            Rect::new(
+                mon_rc.left + pad,
+                mon_rc.top + self.dip(10),
+                (save_rc.left - mon_rc.left - pad - self.dip(8)).max(80),
+                self.dip(24),
+            ),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let mut my = mon_rc.top + self.dip(44);
+        if monitors.is_empty() {
+            draw_text(
+                hdc,
+                f_small,
+                p.muted,
+                if loading {
+                    tr(lang, "Поиск физических мониторов DDC/CI...", "Scanning physical DDC/CI monitors...")
+                } else {
+                    tr(lang, "Физические мониторы DDC/CI не обнаружены (возможно, ноутбук или HDR-блокировка).", "No physical DDC/CI monitors detected.")
+                },
+                Rect::new(mon_rc.left + pad, my, mon_rc.width() - pad * 2, self.dip(24)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        } else {
+            for m in &monitors {
+                let row_rc = Rect::new(mon_rc.left + pad, my, mon_rc.width() - pad * 2, self.dip(28));
+                draw_round_box(hdc, row_rc, p.surface_alt, p.border, self.dip(6));
+
+                let step_w = self.dip(58);
+                let plus_rc = Rect::new(row_rc.right - self.dip(6) - step_w, row_rc.top + self.dip(2), step_w, self.dip(24));
+                let minus_rc = Rect::new(plus_rc.left - self.dip(6) - step_w, row_rc.top + self.dip(2), step_w, self.dip(24));
+                let val_w = self.dip(76);
+                let val_rc = Rect::new(minus_rc.left - self.dip(8) - val_w, row_rc.top, val_w, row_rc.height());
+
+                let cur_pct = match (m.brightness, m.max_brightness) {
+                    (Some(cur), Some(max)) if max > 0 => {
+                        let cur_u64 = u64::from(cur);
+                        let max_u64 = u64::from(max);
+                        ((cur_u64.saturating_mul(100).saturating_add(max_u64 / 2)) / max_u64)
+                            .min(100) as u32
+                    }
+                    (Some(cur), _) => cur.min(100),
+                    _ => 50,
+                };
+                if m.ddc_supported {
+                    self.draw_btn(
+                        hdc,
+                        f_mono_s,
+                        p,
+                        minus_rc,
+                        "-10%",
+                        p.pill_bg,
+                        p.text,
+                        HitAction::SetMonitorBrightness(m.index, cur_pct.saturating_sub(10)),
+                    );
+                    self.draw_btn(
+                        hdc,
+                        f_mono_s,
+                        p,
+                        plus_rc,
+                        "+10%",
+                        p.pill_bg,
+                        p.text,
+                        HitAction::SetMonitorBrightness(m.index, (cur_pct + 10).min(100)),
+                    );
+                }
+
+                let val_txt = if m.ddc_supported && m.brightness.is_some() {
+                    format!("{cur_pct}%")
+                } else {
+                    "N/A".to_string()
+                };
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    if m.ddc_supported { p.cyan } else { p.muted },
+                    &val_txt,
+                    val_rc,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                );
+
+                let name = if m.description.trim().is_empty() {
+                    format!("#{} {}", m.index + 1, m.device_name)
+                } else {
+                    format!("#{} {} ({})", m.index + 1, m.description, m.device_name)
+                };
+                draw_text(
+                    hdc,
+                    f_small,
+                    p.text,
+                    &name,
+                    Rect::new(
+                        row_rc.left + self.dip(8),
+                        row_rc.top,
+                        (val_rc.left - row_rc.left - self.dip(12)).max(40),
+                        row_rc.height(),
+                    ),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                my += mon_row_h;
+            }
+        }
+        cur_y += mon_h + gap;
+
+        // ---- 4. Win7 Sovereignty, Safe PATH & Classic .cpl (1-click) ----
+        let sov_rc = Rect::new(clip_rc.left, cur_y, clip_rc.width(), sov_h);
+        draw_round_box(hdc, sov_rc, p.surface, p.border, self.dip(10));
+        draw_top_specular(hdc, sov_rc, p.specular, self.dip(10));
+
+        let act_w = self.dip(136);
+        let clarity_rc = Rect::new(
+            sov_rc.right - pad - act_w,
+            sov_rc.top + self.dip(10),
+            act_w,
+            self.dip(28),
+        );
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            clarity_rc,
+            tr(lang, "Чёткость Win7", "Win7 Clarity"),
+            p.pill_bg,
+            p.cyan,
+            HitAction::ApplyWin7Clarity,
+        );
+
+        let sov_summary = if let Some(ref s) = sovereignty {
+            let yn = |b: bool| if b { "ON" } else { "off" };
+            format!(
+                "{}: Scrollbars={} · InstantAnim={} · AccentBars={} · WU-NoDrv={} · OneDrive-KFM={}",
+                tr(lang, "Win7 Суверенитет", "Win7 Sovereignty"),
+                yn(s.always_show_scrollbars),
+                yn(s.instant_animations),
+                yn(s.accent_titlebars),
+                yn(s.wu_drivers_blocked),
+                yn(s.onedrive_kfm_blocked),
+            )
+        } else {
+            format!("{}: ...", tr(lang, "Win7 Суверенитет", "Win7 Sovereignty"))
+        };
+        draw_text(
+            hdc,
+            f_small,
+            p.text,
+            &sov_summary,
+            Rect::new(
+                sov_rc.left + pad,
+                sov_rc.top + self.dip(12),
+                (clarity_rc.left - sov_rc.left - pad - self.dip(8)).max(60),
+                self.dip(24),
+            ),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let path_btn_rc = Rect::new(
+            sov_rc.right - pad - act_w,
+            sov_rc.top + self.dip(48),
+            act_w,
+            self.dip(28),
+        );
+        let path_has_issues = path_audit.as_ref().is_some_and(|a| {
+            !a.dead_entries.is_empty() || !a.duplicate_entries.is_empty() || a.over_2047_warn
+        });
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            path_btn_rc,
+            tr(lang, "Очистить PATH", "Clean PATH"),
+            if path_has_issues { p.warm } else { p.pill_bg },
+            if path_has_issues { contrasting_ink(p.warm) } else { p.text },
+            HitAction::CleanUserPath,
+        );
+
+        let (path_summary, path_col) = if let Some(ref a) = path_audit {
+            let col = if a.over_4095_danger {
+                p.coral
+            } else if a.over_2047_warn || !a.dead_entries.is_empty() || !a.duplicate_entries.is_empty() {
+                p.warm
+            } else {
+                p.green
+            };
+            (
+                format!(
+                    "User PATH: raw {} / exp {} · {} {} · {} {}",
+                    a.raw_len,
+                    a.expanded_len,
+                    tr(lang, "битых:", "dead:"),
+                    a.dead_entries.len(),
+                    tr(lang, "дублей:", "dupes:"),
+                    a.duplicate_entries.len(),
+                ),
+                col,
+            )
+        } else {
+            ("User PATH: ...".to_string(), p.muted)
+        };
+        draw_text(
+            hdc,
+            f_mono_s,
+            path_col,
+            &path_summary,
+            Rect::new(
+                sov_rc.left + pad,
+                sov_rc.top + self.dip(50),
+                (path_btn_rc.left - sov_rc.left - pad - self.dip(8)).max(60),
+                self.dip(24),
+            ),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        // Classic Win32 .cpl / .msc launcher strip
+        draw_text(
+            hdc,
+            f_small,
+            p.muted,
+            tr(lang, "Классические апплеты Win32 (System32):", "Classic Win32 Applets (System32):"),
+            Rect::new(sov_rc.left + pad, sov_rc.top + self.dip(84), sov_rc.width() - pad * 2, self.dip(18)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let applets = [
+            (ClassicApplet::Ncpa, "ncpa.cpl"),
+            (ClassicApplet::Mmsys, "mmsys.cpl"),
+            (ClassicApplet::PerfmonRel, "perfmon /rel"),
+            (ClassicApplet::DevMgmt, "devmgmt.msc"),
+            (
+                ClassicApplet::DevicesPrinters,
+                tr(lang, "Устройства и принтеры", "Devices & Printers"),
+            ),
+        ];
+        let app_gap = self.dip(6);
+        let app_n = applets.len() as i32;
+        let app_w = (sov_rc.width() - pad * 2 - app_gap * (app_n - 1)) / app_n;
+        let app_y = sov_rc.top + self.dip(106);
+        let app_h = self.dip(28);
+        for (i, (kind, lbl)) in applets.iter().enumerate() {
+            let a_rc = Rect::new(
+                sov_rc.left + pad + i as i32 * (app_w + app_gap),
+                app_y,
+                app_w,
+                app_h,
+            );
+            self.draw_btn(
+                hdc,
+                f_small,
+                p,
+                a_rc,
+                lbl,
+                p.pill_bg,
+                p.text,
+                HitAction::LaunchClassicApplet(*kind),
+            );
+        }
+
+        clip_hits_to_rect(&mut self.hits, hits_start, clip_rc);
+        if clip_rgn != 0 {
+            unsafe {
+                let _ = SelectClipRgn(hdc, 0);
+                let _ = DeleteObject(clip_rgn);
+            }
+        }
+        if max_scroll > 0 {
+            let sb_x = area.right - self.dip(6);
+            draw_scrollbar(
+                hdc,
+                Rect::new(sb_x, area.top, self.dip(4), area.height()),
+                self.doctor_scroll as usize,
+                area.height() as usize,
+                total_nat_h as usize,
+                p.track,
+                p.border,
+            );
         }
     }
 
@@ -7099,6 +9096,518 @@ impl HubApp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn paint_system_net_disk(
+        &mut self,
+        hdc: isize,
+        area: Rect,
+        p: &Palette,
+        f_sub: isize,
+        f_body: isize,
+        f_small: isize,
+        f_mono_s: isize,
+    ) {
+        let lang = self.lang;
+        let ip = self.dip(12);
+        let gap = self.dip(8);
+
+        // ---- 1. Top Drives + WHQL DriverStore + Top Folders Card ----
+        let top_h = self.dip(98);
+        let top_rc = Rect::new(area.left, area.top, area.width(), top_h);
+        draw_round_box(hdc, top_rc, p.surface, p.border, self.dip(10));
+        draw_top_specular(hdc, top_rc, p.specular, self.dip(10));
+
+        let drv_w = self.dip(250).min((top_rc.width() * 30) / 100);
+        let drv_rc = Rect::new(
+            top_rc.right - ip - drv_w,
+            top_rc.top + self.dip(8),
+            drv_w,
+            self.dip(54),
+        );
+        draw_round_box(hdc, drv_rc, p.surface_alt, p.border, self.dip(8));
+        let ds = &self.net_disk.driverstore;
+        draw_text(
+            hdc,
+            f_mono_s,
+            p.cyan,
+            &format!(
+                "WHQL DriverStore · OEM: {}",
+                ds.total_oem_packages
+            ),
+            Rect::new(drv_rc.left + self.dip(10), drv_rc.top + self.dip(6), drv_rc.width() - self.dip(16), self.dip(18)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        let dup_txt = if ds.duplicate_providers > 0 {
+            format!(
+                "{}: {} ({} ×{})",
+                tr(lang, "Дубли поставщиков", "Dup providers"),
+                ds.duplicate_providers,
+                ds.top_duplicate_provider,
+                ds.top_duplicate_count
+            )
+        } else {
+            tr(lang, "Дубликатов драйверов не найдено", "No duplicate OEM providers").to_string()
+        };
+        draw_text(
+            hdc,
+            f_small,
+            if ds.duplicate_providers > 0 { p.warm } else { p.green },
+            &dup_txt,
+            Rect::new(drv_rc.left + self.dip(10), drv_rc.top + self.dip(28), drv_rc.width() - self.dip(16), self.dip(18)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        // Fixed local drive mini-cards
+        let drives_avail_w = (drv_rc.left - top_rc.left - ip - self.dip(10)).max(160);
+        let drives = self.net_disk.drives.clone();
+        if drives.is_empty() {
+            draw_text(
+                hdc,
+                f_body,
+                p.muted,
+                if self.net_disk_loading {
+                    tr(lang, "Сканирование дисков и DriverStore...", "Scanning drives & DriverStore...")
+                } else {
+                    tr(lang, "Нет данных о локальных дисках", "No fixed local drives detected")
+                },
+                Rect::new(top_rc.left + ip, top_rc.top + self.dip(16), drives_avail_w, self.dip(24)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        } else {
+            let show_n = drives.len().min(4);
+            let card_gap = self.dip(8);
+            let card_w = ((drives_avail_w - card_gap * (show_n as i32 - 1)) / show_n as i32).max(self.dip(110));
+            for (i, d) in drives.iter().take(show_n).enumerate() {
+                let d_rc = Rect::new(
+                    top_rc.left + ip + i as i32 * (card_w + card_gap),
+                    top_rc.top + self.dip(8),
+                    card_w,
+                    self.dip(54),
+                );
+                let sel = self.net_disk.selected_drive.eq_ignore_ascii_case(&d.letter);
+                draw_round_box(
+                    hdc,
+                    d_rc,
+                    if sel { p.selected } else { p.surface_alt },
+                    if sel { p.accent } else { p.border },
+                    self.dip(8),
+                );
+                let pct_col = if d.used_pct >= 90.0 {
+                    p.coral
+                } else if d.used_pct >= 75.0 {
+                    p.warm
+                } else {
+                    p.green
+                };
+                draw_text(
+                    hdc,
+                    f_sub,
+                    p.text,
+                    &d.letter,
+                    Rect::new(d_rc.left + self.dip(8), d_rc.top + self.dip(4), self.dip(36), self.dip(20)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    pct_col,
+                    &format!("{:.0}%", d.used_pct),
+                    Rect::new(d_rc.right - self.dip(46), d_rc.top + self.dip(4), self.dip(38), self.dip(20)),
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                );
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    p.muted,
+                    &format!("{:.0}/{:.0} GB ({:.0} free)", d.used_gb, d.total_gb, d.free_gb),
+                    Rect::new(d_rc.left + self.dip(8), d_rc.top + self.dip(23), d_rc.width() - self.dip(14), self.dip(16)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                let bar_w = (d_rc.width() - self.dip(16)).max(20);
+                let bar_rc = Rect::new(d_rc.left + self.dip(8), d_rc.bottom - self.dip(10), bar_w, self.dip(5));
+                draw_round_box(hdc, bar_rc, p.track, p.track, self.dip(3));
+                let fill_w = ((bar_w as f64 * (d.used_pct / 100.0)) as i32).clamp(2, bar_w);
+                draw_round_box(
+                    hdc,
+                    Rect::new(bar_rc.left, bar_rc.top, fill_w, bar_rc.height()),
+                    pct_col,
+                    pct_col,
+                    self.dip(3),
+                );
+                self.hits.push(HitZone {
+                    rect: d_rc,
+                    action: HitAction::SelectDrive(d.letter.clone()),
+                });
+            }
+        }
+
+        // Top-level folder breakdown inline strip + optional Safe DriverStore Prune button
+        let fold_y = top_rc.top + self.dip(68);
+        let sup_count = self.net_disk.driverstore.superseded_infs.len();
+        let prune_btn_w = if sup_count > 0 { self.dip(216) } else { 0 };
+        if sup_count > 0 {
+            let prune_rc = Rect::new(
+                top_rc.right - ip - prune_btn_w,
+                fold_y - self.dip(1),
+                prune_btn_w,
+                self.dip(24),
+            );
+            let prune_lbl = format!(
+                "{} ({sup_count})",
+                tr(lang, "Удалить старые драйверы", "Prune Old Drivers")
+            );
+            self.draw_btn(
+                hdc,
+                f_small,
+                p,
+                prune_rc,
+                &prune_lbl,
+                p.pill_bg,
+                p.warm,
+                HitAction::RequestPruneDrivers,
+            );
+        }
+        let fold_txt = if self.net_disk.top_folders.is_empty() {
+            format!(
+                "{} {}: —",
+                tr(lang, "Крупные папки", "Top folders"),
+                self.net_disk.selected_drive
+            )
+        } else {
+            let parts: Vec<String> = self
+                .net_disk
+                .top_folders
+                .iter()
+                .take(5)
+                .map(|f| format!("{} ({})", f.name, format_size_bilingual(f.size_bytes, lang)))
+                .collect();
+            format!(
+                "{} {}: {}",
+                tr(lang, "Топ папок", "Top folders"),
+                self.net_disk.selected_drive,
+                parts.join(" · ")
+            )
+        };
+        let fold_w = (top_rc.width() - ip * 2 - if sup_count > 0 { prune_btn_w + self.dip(10) } else { 0 }).max(120);
+        draw_text(
+            hdc,
+            f_mono_s,
+            p.muted,
+            &fold_txt,
+            Rect::new(top_rc.left + ip, fold_y, fold_w, self.dip(22)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        // ---- 2. Main Table Card: Live Per-Process Network Connections & 1-Click Firewall ----
+        let card_top = top_rc.bottom + gap;
+        let card = Rect::new(area.left, card_top, area.width(), (area.bottom - card_top).max(160));
+        draw_round_box(hdc, card, p.surface, p.border, self.dip(10));
+        draw_top_specular(hdc, card, p.specular, self.dip(10));
+
+        let filtered = self.filtered_net_procs_indices();
+        let total_estab: u32 = self.net_disk.net_procs.iter().map(|n| n.tcp_established).sum();
+        let total_blocked: usize = self.net_disk.net_procs.iter().filter(|n| n.firewall_blocked).count();
+
+        let tb_y = card.top + self.dip(8);
+        let tb_h = self.dip(30);
+        let ref_w = self.dip(92);
+        let ref_rc = Rect::new(card.right - ip - ref_w, tb_y, ref_w, tb_h);
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            ref_rc,
+            if self.net_disk_loading {
+                tr(lang, "Скан...", "Scanning...")
+            } else {
+                tr(lang, "Обновить", "Refresh")
+            },
+            p.pill_bg,
+            p.cyan,
+            HitAction::RefreshNetDisk,
+        );
+
+        let search_w = self.dip(240).min((card.width() * 34) / 100);
+        let search_rc = Rect::new(card.left + ip, tb_y, search_w, tb_h);
+        draw_round_box(hdc, search_rc, p.track, p.border, self.dip(7));
+        let search_txt = if self.net_disk_search.is_empty() {
+            tr(lang, "Фильтр сети (процесс, IP, PID)...", "Filter network (process, IP, PID)...").to_string()
+        } else {
+            format!("{}|", self.net_disk_search)
+        };
+        draw_text(
+            hdc,
+            f_small,
+            if self.net_disk_search.is_empty() { p.muted } else { p.text },
+            &search_txt,
+            Rect::new(search_rc.left + self.dip(10), search_rc.top, search_rc.width() - self.dip(16), tb_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let stat_x = search_rc.right + self.dip(12);
+        let stat_w = (ref_rc.left - stat_x - self.dip(8)).max(120);
+        let stat_txt = format!(
+            "iphlpapi.dll · {}: {} · TCP ESTAB: {} · {}: {}",
+            tr(lang, "Процессов", "Procs"),
+            filtered.len(),
+            total_estab,
+            tr(lang, "Блок", "Blocked"),
+            total_blocked
+        );
+        draw_text(
+            hdc,
+            f_mono_s,
+            if total_blocked > 0 { p.warm } else { p.muted },
+            &stat_txt,
+            Rect::new(stat_x, tb_y, stat_w, tb_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let hdr_y = tb_y + tb_h + self.dip(6);
+        let hdr_h = self.dip(24);
+        let list_left = card.left + self.dip(8);
+        let list_w = card.width() - self.dip(24);
+        let col_status_w = self.dip(98);
+        let col_remote_w = self.dip(178);
+        let col_udp_w = self.dip(62);
+        let col_tcp_w = self.dip(92);
+        let col_proc_w = (list_w - col_status_w - col_remote_w - col_udp_w - col_tcp_w - self.dip(24)).max(140);
+
+        fill_solid(hdc, Rect::new(list_left, hdr_y, list_w, hdr_h), p.surface_alt);
+        draw_text(
+            hdc,
+            f_mono_s,
+            p.muted,
+            tr(lang, "ПРОЦЕСС (PID)", "PROCESS (PID)"),
+            Rect::new(list_left + self.dip(8), hdr_y, col_proc_w, hdr_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        let x_tcp = list_left + col_proc_w + self.dip(10);
+        let x_udp = x_tcp + col_tcp_w + self.dip(4);
+        let x_rem = x_udp + col_udp_w + self.dip(8);
+        let x_st = x_rem + col_remote_w + self.dip(6);
+        draw_text(hdc, f_mono_s, p.muted, "TCP E/L", Rect::new(x_tcp, hdr_y, col_tcp_w, hdr_h), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        draw_text(hdc, f_mono_s, p.muted, "UDP", Rect::new(x_udp, hdr_y, col_udp_w, hdr_h), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        draw_text(
+            hdc,
+            f_mono_s,
+            p.muted,
+            tr(lang, "УДАЛЁННЫЙ АДРЕС", "REMOTE ENDPOINT"),
+            Rect::new(x_rem, hdr_y, col_remote_w, hdr_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_text(
+            hdc,
+            f_mono_s,
+            p.muted,
+            tr(lang, "СТАТУС", "STATUS"),
+            Rect::new(x_st, hdr_y, col_status_w, hdr_h),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let foot_h = self.dip(44);
+        let foot_y = card.bottom - foot_h - self.dip(6);
+        let list_top = hdr_y + hdr_h + self.dip(2);
+        let list_h = (foot_y - list_top - self.dip(6)).max(60);
+        let row_h = self.dip(30);
+        let vis_rows = (list_h / row_h).max(1) as usize;
+        self.last_net_disk_vis_rows = vis_rows;
+        let max_sc = filtered.len().saturating_sub(vis_rows);
+        if self.net_disk_scroll > max_sc {
+            self.net_disk_scroll = max_sc;
+        }
+
+        if self.net_disk_loading && self.net_disk.net_procs.is_empty() {
+            draw_text(
+                hdc,
+                f_body,
+                p.muted,
+                tr(lang, "Опрос TCP/UDP-таблиц (iphlpapi.dll)...", "Querying TCP/UDP tables (iphlpapi.dll)..."),
+                Rect::new(list_left + self.dip(12), list_top + self.dip(14), list_w, self.dip(24)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        } else if filtered.is_empty() {
+            draw_text(
+                hdc,
+                f_body,
+                p.muted,
+                tr(lang, "Активных сетевых процессов не найдено", "No active network processes found"),
+                Rect::new(list_left + self.dip(12), list_top + self.dip(14), list_w, self.dip(24)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        } else {
+            for vr in 0..vis_rows {
+                let Some(&idx) = filtered.get(self.net_disk_scroll + vr) else {
+                    break;
+                };
+                let np = &self.net_disk.net_procs[idx];
+                let ry = list_top + vr as i32 * row_h;
+                let rrc = Rect::new(list_left, ry, list_w, row_h - 1);
+                let sel = self.selected_net_pid == Some(np.pid);
+                let hov = rrc.contains(self.hover_pt.0, self.hover_pt.1);
+                if sel {
+                    draw_round_box(hdc, rrc, p.selected, p.accent, self.dip(5));
+                } else if hov {
+                    draw_round_box(hdc, rrc, p.hover, p.hover, self.dip(5));
+                } else if vr % 2 == 1 {
+                    fill_solid(hdc, rrc, p.surface_alt);
+                }
+
+                let proc_lbl = format!("{} ({})", np.name, np.pid);
+                draw_text(
+                    hdc,
+                    f_small,
+                    p.text,
+                    &proc_lbl,
+                    Rect::new(list_left + self.dip(8), ry, col_proc_w, row_h),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    if np.tcp_established > 0 { p.cyan } else { p.muted },
+                    &format!("{}/{}", np.tcp_established, np.tcp_listen),
+                    Rect::new(x_tcp, ry, col_tcp_w, row_h),
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                );
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    if np.udp_endpoints > 0 { p.text } else { p.muted },
+                    &np.udp_endpoints.to_string(),
+                    Rect::new(x_udp, ry, col_udp_w, row_h),
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                );
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    p.text,
+                    &np.top_remote,
+                    Rect::new(x_rem, ry, col_remote_w, row_h),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+
+                let prot = net_disk::is_protected_firewall_process(&np.name, &np.exe_path);
+                let (st_lbl, st_col) = if np.firewall_blocked {
+                    (tr(lang, "ЗАБЛОК.", "BLOCKED"), p.coral)
+                } else if prot {
+                    (tr(lang, "ЯДРО", "CORE"), p.muted)
+                } else {
+                    (tr(lang, "АКТИВЕН", "ACTIVE"), p.green)
+                };
+                let st_rc = Rect::new(
+                    x_st + self.dip(4),
+                    ry + (row_h - self.dip(18)) / 2,
+                    col_status_w - self.dip(8),
+                    self.dip(18),
+                );
+                draw_round_box(hdc, st_rc, p.track, st_col, self.dip(4));
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    st_col,
+                    st_lbl,
+                    st_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+
+                self.hits.push(HitZone {
+                    rect: rrc,
+                    action: HitAction::SelectNetProc(np.pid),
+                });
+            }
+        }
+
+        let sb_rc = Rect::new(card.right - self.dip(12), list_top, self.dip(5), list_h);
+        draw_scrollbar(hdc, sb_rc, self.net_disk_scroll, vis_rows, filtered.len(), p.track, p.border);
+
+        // Footer: selected EXE path + 1-click Block / Unblock Network (with inline confirmation!)
+        if let Some(ConfirmAction::ToggleFirewall { name, block, .. }) = self.confirm.clone() {
+            let prompt = format!(
+                "{} «{name}»?",
+                if block {
+                    tr(lang, "Заблокировать исходящую сеть в брандмауэре для", "Block outbound network in Windows Firewall for")
+                } else {
+                    tr(lang, "Разблокировать исходящую сеть для", "Unblock outbound network for")
+                }
+            );
+            self.paint_confirm_bar(hdc, p, f_sub, f_small, card, foot_y, &prompt);
+        } else if let Some(ConfirmAction::PruneDrivers { infs }) = self.confirm.clone() {
+            let prompt = format!(
+                "{} ({})? {}",
+                tr(lang, "Удалить устаревшие OEM-драйверы через pnputil", "Prune superseded OEM drivers via pnputil"),
+                infs.len(),
+                tr(lang, "(активные драйверы защищены)", "(active drivers are protected)")
+            );
+            self.paint_confirm_bar(hdc, p, f_sub, f_small, card, foot_y, &prompt);
+        } else {
+            let foot_rc = Rect::new(list_left, foot_y + self.dip(4), list_w + self.dip(8), foot_h - self.dip(4));
+            draw_round_box(hdc, foot_rc, p.surface_alt, p.border, self.dip(7));
+            let sel_np = self
+                .selected_net_pid
+                .and_then(|pid| self.net_disk.net_procs.iter().find(|n| n.pid == pid))
+                .cloned();
+            let can_toggle = sel_np.as_ref().is_some_and(|n| {
+                !net_disk::is_protected_firewall_process(&n.name, &n.exe_path)
+                    && !n.exe_path.is_empty()
+            });
+            let is_blocked = sel_np.as_ref().is_some_and(|n| n.firewall_blocked);
+            let btn_w = self.dip(178);
+            let btn_rc = Rect::new(
+                foot_rc.right - self.dip(6) - btn_w,
+                foot_rc.top + self.dip(5),
+                btn_w,
+                foot_rc.height() - self.dip(10),
+            );
+            let (btn_lbl, btn_bg, btn_fg) = if !can_toggle {
+                (tr(lang, "Блокировать сеть", "Block Network"), p.track, p.muted)
+            } else if is_blocked {
+                (tr(lang, "Разблокировать", "Unblock Network"), p.green, contrasting_ink(p.green))
+            } else {
+                (tr(lang, "Блокировать сеть", "Block Network"), p.coral, contrasting_ink(p.coral))
+            };
+            self.draw_btn(
+                hdc,
+                f_small,
+                p,
+                btn_rc,
+                btn_lbl,
+                btn_bg,
+                btn_fg,
+                HitAction::RequestToggleFirewall,
+            );
+            let detail = sel_np
+                .map(|n| {
+                    if n.exe_path.is_empty() {
+                        format!("{} (PID {}) — {}", n.name, n.pid, tr(lang, "путь EXE недоступен", "EXE path unavailable"))
+                    } else {
+                        format!("{} — {}", n.name, n.exe_path)
+                    }
+                })
+                .unwrap_or_else(|| {
+                    tr(
+                        lang,
+                        "Выберите процесс для 1-клик блокировки в брандмауэре Windows",
+                        "Select a process for 1-click Windows Firewall outbound blocking",
+                    )
+                    .to_string()
+                });
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.text,
+                &detail,
+                Rect::new(
+                    foot_rc.left + self.dip(10),
+                    foot_rc.top,
+                    (btn_rc.left - foot_rc.left - self.dip(16)).max(120),
+                    foot_rc.height(),
+                ),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn paint_system_crashes(
         &mut self,
         hdc: isize,
@@ -7155,7 +9664,9 @@ impl HubApp {
         );
 
         let stat_x = search_rc.right + self.dip(12);
-        let stat_w = (ref_rc.left - stat_x - self.dip(8)).max(120);
+        let has_leak = !self.handle_anomalies.is_empty();
+        let leak_w = if has_leak { self.dip(250).min((card.width() * 32) / 100) } else { 0 };
+        let stat_w = (ref_rc.left - stat_x - leak_w - self.dip(12)).max(100);
         let stat_txt = format!(
             "wevtapi.dll · {}: {} · CRIT: {}",
             tr(lang, "Событий", "Events"),
@@ -7170,6 +9681,24 @@ impl HubApp {
             Rect::new(stat_x, tb_y, stat_w, tb_h),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
+        if let Some(top_leak) = self.handle_anomalies.first() {
+            let leak_rc = Rect::new(ref_rc.left - self.dip(8) - leak_w, tb_y + self.dip(2), leak_w, tb_h - self.dip(4));
+            draw_round_box(hdc, leak_rc, p.track, p.warm, self.dip(6));
+            let leak_lbl = format!(
+                "⚠ {}: {} ({})",
+                tr(lang, "Хендлы", "Handles"),
+                top_leak.name,
+                top_leak.handles
+            );
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.warm,
+                &leak_lbl,
+                Rect::new(leak_rc.left + self.dip(6), leak_rc.top, leak_rc.width() - self.dip(12), leak_rc.height()),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
 
         let hdr_y = tb_y + tb_h + self.dip(6);
         let hdr_h = self.dip(24);
@@ -7228,7 +9757,11 @@ impl HubApp {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
-        let foot_h = self.dip(44);
+        let sel_verdict = self
+            .selected_event_idx
+            .and_then(|i| self.events.get(i))
+            .and_then(|e| net_disk::explain_crash_event(&e.channel, e.event_id, &e.provider, lang == Lang::Ru));
+        let foot_h = if sel_verdict.is_some() { self.dip(70) } else { self.dip(44) };
         let foot_y = card.bottom - foot_h - self.dip(6);
         let list_top = hdr_y + hdr_h + self.dip(2);
         let list_h = (foot_y - list_top - self.dip(6)).max(60);
@@ -7348,11 +9881,23 @@ impl HubApp {
         let sb_rc = Rect::new(card.right - self.dip(12), list_top, self.dip(5), list_h);
         draw_scrollbar(hdc, sb_rc, self.events_scroll, vis_rows, filtered.len(), p.track, p.border);
 
-        // Footer: selected event detail + Copy button
+        // Footer: Smart Forensics Verdict banner + selected event detail + Copy button
         let foot_rc = Rect::new(list_left, foot_y + self.dip(4), list_w + self.dip(8), foot_h - self.dip(4));
-        draw_round_box(hdc, foot_rc, p.surface_alt, p.border, self.dip(7));
+        draw_round_box(
+            hdc,
+            foot_rc,
+            p.surface_alt,
+            if sel_verdict.is_some() { p.accent } else { p.border },
+            self.dip(7),
+        );
         let cp_w = self.dip(112);
-        let cp_rc = Rect::new(foot_rc.right - self.dip(6) - cp_w, foot_rc.top + self.dip(5), cp_w, foot_rc.height() - self.dip(10));
+        let cp_h = self.dip(28);
+        let cp_rc = Rect::new(
+            foot_rc.right - self.dip(8) - cp_w,
+            foot_rc.top + (foot_rc.height() - cp_h) / 2,
+            cp_w,
+            cp_h,
+        );
         self.draw_btn(
             hdc,
             f_small,
@@ -7375,19 +9920,35 @@ impl HubApp {
                 )
                 .to_string()
             });
-        draw_text(
-            hdc,
-            f_mono_s,
-            p.text,
-            &detail,
-            Rect::new(
-                foot_rc.left + self.dip(10),
-                foot_rc.top,
-                (cp_rc.left - foot_rc.left - self.dip(16)).max(120),
-                foot_rc.height(),
-            ),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
+        let text_w = (cp_rc.left - foot_rc.left - self.dip(16)).max(120);
+        if let Some(verdict) = sel_verdict {
+            let v_txt = format!("✦ {}: {verdict}", tr(lang, "Вердикт", "Verdict"));
+            draw_text(
+                hdc,
+                f_small,
+                p.accent,
+                &v_txt,
+                Rect::new(foot_rc.left + self.dip(10), foot_rc.top + self.dip(6), text_w, self.dip(24)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.muted,
+                &detail,
+                Rect::new(foot_rc.left + self.dip(10), foot_rc.top + self.dip(34), text_w, self.dip(24)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        } else {
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.text,
+                &detail,
+                Rect::new(foot_rc.left + self.dip(10), foot_rc.top, text_w, foot_rc.height()),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7426,12 +9987,14 @@ impl HubApp {
         let cat_row_h = self.dip(36);
         let chk_row_h = self.dip(36);
         let foot_summary_h = self.dip(26);
+        let has_drift_confirm = matches!(self.confirm, Some(ConfirmAction::RemediateHkcuDrift { .. }));
+        let drift_h = if has_drift_confirm { self.dip(120) } else { self.dip(78) };
         let chk_count = self.snap.as_ref().map_or(0, |s| s.basis.checks.len());
         let left_nat_h = self.dip(46) + (cats.len().max(1) as i32) * cat_row_h + foot_summary_h + self.dip(8);
         let right_nat_h = self.dip(46) + (chk_count.max(1) as i32) * chk_row_h + self.dip(12);
-        let min_box_h = (area.height() - disk_h - gap).max(self.dip(160));
+        let min_box_h = (area.height() - disk_h - gap - drift_h - gap).max(self.dip(160));
         let box_h = left_nat_h.max(right_nat_h).max(min_box_h);
-        let total_nat_h = disk_h + gap + box_h;
+        let total_nat_h = disk_h + gap + drift_h + gap + box_h;
         let max_scroll = total_nat_h.saturating_sub(area.height());
         self.system_max_scroll = max_scroll;
         self.system_scroll = self.system_scroll.clamp(0, max_scroll);
@@ -7503,7 +10066,172 @@ impl HubApp {
             }
         }
 
-        let box_top = top_y + disk_h + gap;
+        // ---- DECLARATIVE DRIFT GUARD & HONEST SECURITY HYGIENE CARD ----
+        let drift_top = top_y + disk_h + gap;
+        let drift_rc = Rect::new(clip_rc.left, drift_top, clip_rc.width(), drift_h);
+        let drift_clean = self.drift_report.as_ref().is_some_and(|r| {
+            r.policy_drifted == 0 && r.new_persistence.is_empty() && r.baseline_error.is_none()
+        });
+        let drift_border = if self.drift_report.is_none() || drift_clean {
+            p.border
+        } else {
+            p.warm
+        };
+        draw_round_box(hdc, drift_rc, p.surface, drift_border, self.dip(10));
+        draw_top_specular(hdc, drift_rc, p.specular, self.dip(10));
+
+        let dip_pad = self.dip(14);
+        let fix_w = self.dip(132);
+        let base_w = self.dip(174);
+        let fix_rc = Rect::new(
+            drift_rc.right - dip_pad - fix_w,
+            drift_rc.top + self.dip(10),
+            fix_w,
+            self.dip(28),
+        );
+        let base_rc = Rect::new(
+            fix_rc.left - self.dip(8) - base_w,
+            drift_rc.top + self.dip(10),
+            base_w,
+            self.dip(28),
+        );
+        let hkcu_drifted = self.drift_report.as_ref().map_or(0, |r| r.hkcu_drifted);
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            base_rc,
+            tr(lang, "Зафиксировать эталон", "Save Baseline"),
+            p.pill_bg,
+            p.cyan,
+            HitAction::SaveDriftBaseline,
+        );
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            fix_rc,
+            tr(lang, "Исправить HKCU", "Fix HKCU Drift"),
+            if hkcu_drifted > 0 { p.warm } else { p.track },
+            if hkcu_drifted > 0 { contrasting_ink(p.warm) } else { p.muted },
+            HitAction::RequestRemediateHkcuDrift,
+        );
+
+        let drift_title = tr(lang, "Контроль дрейфа и безопасность", "Declarative Drift & Security Hygiene");
+        let title_w = (measure_text_width(hdc, f_sub, drift_title) + self.dip(10))
+            .min((base_rc.left - drift_rc.left - dip_pad - self.dip(12)).max(120));
+        draw_text(
+            hdc,
+            f_sub,
+            p.text,
+            drift_title,
+            Rect::new(drift_rc.left + dip_pad, drift_rc.top + self.dip(12), title_w, self.dip(24)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let (pill_txt, pill_col) = match &self.drift_report {
+            None => (
+                if self.drift_loading {
+                    tr(lang, "Сканирование...", "Scanning...").to_string()
+                } else {
+                    tr(lang, "Ожидание проверки...", "Pending scan...").to_string()
+                },
+                p.muted,
+            ),
+            Some(rep) if rep.baseline_error.is_some() => (
+                format!(
+                    "{}: {}",
+                    tr(lang, "Ошибка эталона", "Baseline error"),
+                    rep.baseline_error.as_deref().unwrap_or("")
+                ),
+                p.coral,
+            ),
+            Some(rep) if rep.policy_drifted == 0 && rep.new_persistence.is_empty() => (
+                tr(lang, "0 дрейфа · Эталон чист", "0 drift · Baseline clean").to_string(),
+                p.green,
+            ),
+            Some(rep) => (
+                format!(
+                    "{}: {} · {}: {}",
+                    tr(lang, "Дрейф", "Drift"),
+                    rep.policy_drifted,
+                    tr(lang, "Новых записей", "New entries"),
+                    rep.new_persistence.len()
+                ),
+                if rep.policy_drifted > 0 { p.coral } else { p.warm },
+            ),
+        };
+        let pill_x = drift_rc.left + dip_pad + title_w + self.dip(8);
+        let pill_max_w = (base_rc.left - pill_x - self.dip(10)).max(0);
+        if pill_max_w >= self.dip(80) {
+            let pill_w = (measure_text_width(hdc, f_mono_s, &pill_txt) + self.dip(18)).min(pill_max_w);
+            let pill_rc = Rect::new(pill_x, drift_rc.top + self.dip(13), pill_w, self.dip(22));
+            draw_round_box(hdc, pill_rc, p.track, pill_col, self.dip(6));
+            draw_text(
+                hdc,
+                f_mono_s,
+                pill_col,
+                &pill_txt,
+                pill_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+
+        let sec_line = if let Some(ref sec) = self.security_hygiene {
+            let persist_part = self.drift_report.as_ref().map_or_else(String::new, |r| {
+                format!(
+                    "  |  {}: {} ({}/{} OK)",
+                    tr(lang, "Автозагрузка/IFEO", "Run/IFEO"),
+                    r.persistence_total,
+                    r.policy_passed,
+                    r.policy_total
+                )
+            });
+            format!(
+                "Firewall: {} · Defender: {} · SmartScreen: {} · ASR: {} {}{}",
+                if sec.firewall_on { "ON" } else { "OFF" },
+                sec.defender.label(),
+                if sec.smartscreen_on { "ON" } else { "OFF" },
+                sec.asr_rules_count,
+                tr(lang, "правил", "rules"),
+                persist_part,
+            )
+        } else {
+            tr(
+                lang,
+                "Гигиена безопасности Windows (только чтение): сканирование...",
+                "Windows Security Hygiene (read-only): scanning...",
+            )
+            .to_string()
+        };
+        let sec_col = self
+            .security_hygiene
+            .as_ref()
+            .map_or(p.muted, |s| if s.firewall_on { p.cyan } else { p.warm });
+        draw_text(
+            hdc,
+            f_mono_s,
+            sec_col,
+            &sec_line,
+            Rect::new(
+                drift_rc.left + dip_pad,
+                drift_rc.top + self.dip(46),
+                drift_rc.width() - dip_pad * 2,
+                self.dip(20),
+            ),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        if let Some(ConfirmAction::RemediateHkcuDrift { count }) = self.confirm.clone() {
+            let prompt = format!(
+                "{} ({count})? {}",
+                tr(lang, "Исправить HKCU-политики ОС", "Remediate drifted HKCU policies"),
+                tr(lang, "(запись в журнал отката)", "(recorded in rollback journal)")
+            );
+            self.paint_confirm_bar(hdc, p, f_sub, f_small, drift_rc, drift_rc.top + self.dip(74), &prompt);
+        }
+
+        let box_top = drift_rc.bottom + gap;
         let split_gap = self.dip(12);
         let clean_w = ((clip_rc.width() - split_gap) * 53) / 100;
         let basis_w = clip_rc.width() - split_gap - clean_w;
@@ -7887,6 +10615,34 @@ impl HubApp {
         );
         self.hits.push(HitZone { rect: rc, action });
     }
+}
+
+fn classic_applet_command_spec(applet: ClassicApplet) -> (std::path::PathBuf, Vec<String>) {
+    match applet {
+        ClassicApplet::Ncpa => (subsystems::system32_exe("control.exe"), vec!["ncpa.cpl".into()]),
+        ClassicApplet::Mmsys => (subsystems::system32_exe("control.exe"), vec!["mmsys.cpl".into()]),
+        ClassicApplet::PerfmonRel => (subsystems::system32_exe("perfmon.exe"), vec!["/rel".into()]),
+        ClassicApplet::DevMgmt => (
+            subsystems::system32_exe("mmc.exe"),
+            vec![subsystems::system32_exe("devmgmt.msc").to_string_lossy().into_owned()],
+        ),
+        ClassicApplet::DevicesPrinters => (
+            subsystems::system32_exe("control.exe"),
+            vec!["/name".into(), "Microsoft.DevicesAndPrinters".into()],
+        ),
+    }
+}
+
+fn launch_classic_applet(applet: ClassicApplet) -> Result<(), String> {
+    let (exe, args) = classic_applet_command_spec(applet);
+    Command::new(&exe)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("{}: {e}", exe.display()))
 }
 
 fn extract_cmd_exe_path(cmd: &str) -> String {
@@ -8425,6 +11181,9 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             app.events = fresh;
                             app.events_loaded = true;
                         }
+                        if let Some(anoms) = app.handle_anomalies_bg.lock().ok().and_then(|mut g| g.take()) {
+                            app.handle_anomalies = anoms;
+                        }
                         app.events_loading = false;
                     }
                     4 => {
@@ -8432,6 +11191,54 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             app.hw_controls = fresh;
                         }
                         app.hw_controls_loading = false;
+                    }
+                    5 => {
+                        if let Some(fresh) = app.net_disk_bg.lock().ok().and_then(|mut g| g.take()) {
+                            if app.selected_net_pid.is_none() {
+                                app.selected_net_pid = fresh.net_procs.first().map(|n| n.pid);
+                            }
+                            app.net_disk = fresh;
+                            app.net_disk_loaded = true;
+                        }
+                        app.net_disk_loading = false;
+                    }
+                    6 => {
+                        if let Some((rep, sec)) = app.drift_bg.lock().ok().and_then(|mut g| g.take()) {
+                            app.drift_report = Some(rep);
+                            app.security_hygiene = Some(sec);
+                            app.drift_loaded = true;
+                        }
+                        app.drift_loading = false;
+                    }
+                    7 => {
+                        if let Some(enabled) = app.autopilot_bg.lock().ok().and_then(|mut g| g.take()) {
+                            app.autopilot_enabled = enabled;
+                        }
+                    }
+                    8 => {
+                        if let Some(fresh) = app.doctor_v2_bg.lock().ok().and_then(|mut g| g.take()) {
+                            app.doctor_v2 = fresh;
+                            app.doctor_v2_loaded = true;
+                        }
+                        app.doctor_v2_loading = false;
+                    }
+                    9 => {
+                        if let Some(res) = app.doctor_repair_bg.lock().ok().and_then(|mut g| g.take()) {
+                            let is_err = !res.ok;
+                            let mut toast = format!("{}: {}", res.card_id, res.message);
+                            if let Some(bak) = res.backup_paths.first() {
+                                toast.push_str(&format!(" · backup: {bak}"));
+                            }
+                            app.set_toast(toast, is_err);
+                            app.doctor_last_repair = Some(res);
+                        }
+                        app.doctor_busy_card = None;
+                        app.start_doctor_v2_scan_bg();
+                    }
+                    10 => {
+                        if let Some(mons) = app.doctor_monitors_bg.lock().ok().and_then(|mut g| g.take()) {
+                            app.doctor_v2.monitors = mons;
+                        }
                     }
                     _ => {}
                 }
@@ -8442,19 +11249,35 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             0
         }
         WM_APP_SUBSYSTEM_MUTATION_DONE => {
-            if let Ok(mut app) = cell.try_borrow_mut()
-                && let Some((msg, is_err, refresh_kind)) = app
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                let drained: Vec<(String, bool, u8)> = app
                     .subsystem_mutation_result
                     .lock()
                     .ok()
-                    .and_then(|mut g| g.take())
-            {
-                app.set_toast(msg, is_err);
-                match refresh_kind {
-                    1 => app.start_services_scan_bg(),
-                    2 => app.start_tasks_scan_bg(),
-                    4 => app.start_hw_controls_scan_bg(),
-                    _ => {}
+                    .map(|mut g| g.drain(..).collect())
+                    .unwrap_or_default();
+                for (msg, is_err, refresh_kind) in drained {
+                    app.set_toast(msg, is_err);
+                    match refresh_kind {
+                        1 => app.start_services_scan_bg(),
+                        2 => app.start_tasks_scan_bg(),
+                        4 => app.start_hw_controls_scan_bg(),
+                        5 => {
+                            let drv = if app.net_disk.selected_drive.is_empty() {
+                                None
+                            } else {
+                                Some(app.net_disk.selected_drive.clone())
+                            };
+                            app.start_net_disk_scan_bg(drv);
+                        }
+                        6 => {
+                            app.suite_busy_id = None;
+                            app.start_apps_scan_bg();
+                        }
+                        7 => app.start_drift_scan_bg(),
+                        8 => app.start_doctor_v2_scan_bg(),
+                        _ => {}
+                    }
                 }
             }
             unsafe {
@@ -8862,9 +11685,14 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         HubTab::Processes => {
                             app.proc_scroll = app.proc_scroll.saturating_add_signed(step);
                         }
-                        HubTab::Apps => {
-                            app.apps_scroll = app.apps_scroll.saturating_add_signed(step);
-                        }
+                        HubTab::Apps => match app.apps_subtab {
+                            AppsSubTab::Installed => {
+                                app.apps_scroll = app.apps_scroll.saturating_add_signed(step);
+                            }
+                            AppsSubTab::DreamSuite => {
+                                app.suite_scroll = app.suite_scroll.saturating_add_signed(step);
+                            }
+                        },
                         HubTab::Notifications => {
                             app.notifs_scroll = app.notifs_scroll.saturating_add_signed(step);
                         }
@@ -8889,8 +11717,15 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             SystemSubTab::Tasks => {
                                 app.tasks_scroll = app.tasks_scroll.saturating_add_signed(step);
                             }
+                            SystemSubTab::NetDisk => {
+                                app.net_disk_scroll = app.net_disk_scroll.saturating_add_signed(step);
+                            }
                             SystemSubTab::Crashes => {
                                 app.events_scroll = app.events_scroll.saturating_add_signed(step);
+                            }
+                            SystemSubTab::Doctor => {
+                                app.doctor_scroll =
+                                    (app.doctor_scroll + px_step).clamp(0, app.doctor_max_scroll);
                             }
                         },
                         HubTab::About => {
@@ -9035,6 +11870,20 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         VK_NEXT => app.proc_scroll = app.proc_scroll.saturating_add(10),
                         _ => {}
                     }
+                } else if app.tab == HubTab::Apps && app.apps_subtab == AppsSubTab::DreamSuite {
+                    match wp {
+                        VK_ESCAPE => {
+                            app.suite_search.clear();
+                            app.suite_scroll = 0;
+                        }
+                        VK_BACK => {
+                            app.suite_search.pop();
+                            app.suite_scroll = 0;
+                        }
+                        VK_PRIOR => app.suite_scroll = app.suite_scroll.saturating_sub(6),
+                        VK_NEXT => app.suite_scroll = app.suite_scroll.saturating_add(6),
+                        _ => {}
+                    }
                 } else if app.tab == HubTab::Apps {
                     let ids = app.filtered_apps_indices();
                     let vis = app.last_apps_vis_rows.max(1);
@@ -9152,6 +12001,18 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                                 _ => {}
                             }
                         }
+                        SystemSubTab::Doctor => {
+                            let page = app.dip(180);
+                            match wp {
+                                VK_PRIOR => {
+                                    app.doctor_scroll = (app.doctor_scroll - page).clamp(0, app.doctor_max_scroll);
+                                }
+                                VK_NEXT => {
+                                    app.doctor_scroll = (app.doctor_scroll + page).clamp(0, app.doctor_max_scroll);
+                                }
+                                _ => {}
+                            }
+                        }
                         SystemSubTab::Services => {
                             let ids = app.filtered_services_indices();
                             let vis = app.last_services_vis_rows.max(1);
@@ -9226,6 +12087,43 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                                 _ => {}
                             }
                         }
+                        SystemSubTab::NetDisk => {
+                            let ids = app.filtered_net_procs_indices();
+                            let vis = app.last_net_disk_vis_rows.max(1);
+                            match wp {
+                                VK_ESCAPE => {
+                                    app.net_disk_search.clear();
+                                    app.net_disk_scroll = 0;
+                                }
+                                VK_BACK => {
+                                    app.net_disk_search.pop();
+                                    app.net_disk_scroll = 0;
+                                }
+                                VK_UP if !ids.is_empty() => {
+                                    let cur = app.selected_net_pid.and_then(|sel| {
+                                        ids.iter().position(|&x| app.net_disk.net_procs[x].pid == sel)
+                                    });
+                                    let next = cur.map_or(0, |p| p.saturating_sub(1));
+                                    app.selected_net_pid = Some(app.net_disk.net_procs[ids[next]].pid);
+                                    if next < app.net_disk_scroll {
+                                        app.net_disk_scroll = next;
+                                    }
+                                }
+                                VK_DOWN if !ids.is_empty() => {
+                                    let cur = app.selected_net_pid.and_then(|sel| {
+                                        ids.iter().position(|&x| app.net_disk.net_procs[x].pid == sel)
+                                    });
+                                    let next = cur.map_or(0, |p| (p + 1).min(ids.len() - 1));
+                                    app.selected_net_pid = Some(app.net_disk.net_procs[ids[next]].pid);
+                                    if next >= app.net_disk_scroll + vis {
+                                        app.net_disk_scroll = next + 1 - vis;
+                                    }
+                                }
+                                VK_PRIOR => app.net_disk_scroll = app.net_disk_scroll.saturating_sub(10),
+                                VK_NEXT => app.net_disk_scroll = app.net_disk_scroll.saturating_add(10),
+                                _ => {}
+                            }
+                        }
                         SystemSubTab::Crashes => {
                             let ids = app.filtered_events_indices();
                             let vis = app.last_events_vis_rows.max(1);
@@ -9291,6 +12189,10 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             app.proc_scroll = 0;
                         }
                         return true;
+                    } else if app.tab == HubTab::Apps && app.apps_subtab == AppsSubTab::DreamSuite && app.suite_search.len() < 48 {
+                        app.suite_search.push(ch);
+                        app.suite_scroll = 0;
+                        return true;
                     } else if app.tab == HubTab::Apps && app.apps_search.len() < 48 {
                         app.apps_search.push(ch);
                         app.apps_scroll = 0;
@@ -9316,6 +12218,11 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             SystemSubTab::Tasks if app.tasks_search.len() < 48 => {
                                 app.tasks_search.push(ch);
                                 app.tasks_scroll = 0;
+                                return true;
+                            }
+                            SystemSubTab::NetDisk if app.net_disk_search.len() < 48 => {
+                                app.net_disk_search.push(ch);
+                                app.net_disk_scroll = 0;
                                 return true;
                             }
                             SystemSubTab::Crashes if app.events_search.len() < 48 => {
@@ -9503,16 +12410,20 @@ fn maybe_run_diagnostic_cli() -> bool {
         "--test-render" => {
             attach_parent_console_if_needed();
             if args.len() < 3 {
-                eprintln!("Usage: rustwin-hub --test-render <apps|notifications|settings|processes|system|system-services|system-tasks|system-crashes|onboarding|about|audio|startup> <out.png> [--dpi <96|216>] [--lang <ru|en>] [--theme <name>] [--width <dip>] [--height <dip>]");
+                eprintln!("Usage: rustwin-hub --test-render <apps|apps-suite|notifications|settings|processes|system|system-overview|system-services|system-tasks|system-netdisk|system-crashes|onboarding|about|audio|startup> <out.png> [--dpi <96|216>] [--lang <ru|en>] [--theme <name>] [--width <dip>] [--height <dip>]");
                 std::process::exit(2);
             }
             let tab_arg = args[1].trim().to_ascii_lowercase();
             let onboarding_active = matches!(tab_arg.as_str(), "onboarding" | "wizard");
-            let (tab, system_subtab) = match tab_arg.as_str() {
-                "system-services" => (HubTab::System, SystemSubTab::Services),
-                "system-tasks" => (HubTab::System, SystemSubTab::Tasks),
-                "system-crashes" => (HubTab::System, SystemSubTab::Crashes),
-                _ => (HubTab::parse(&args[1]), SystemSubTab::Overview),
+            let (tab, apps_subtab, system_subtab) = match tab_arg.as_str() {
+                "apps-suite" => (HubTab::Apps, AppsSubTab::DreamSuite, SystemSubTab::Overview),
+                "system-overview" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::Overview),
+                "system-services" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::Services),
+                "system-tasks" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::Tasks),
+                "system-netdisk" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::NetDisk),
+                "system-crashes" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::Crashes),
+                "system-doctor" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::Doctor),
+                _ => (HubTab::parse(&args[1]), AppsSubTab::Installed, SystemSubTab::Overview),
             };
             let out_path = std::path::PathBuf::from(&args[2]);
             let mut dpi: u32 = 96;
@@ -9627,10 +12538,44 @@ fn maybe_run_diagnostic_cli() -> bool {
             } else {
                 Vec::new()
             };
+            let live_handle_anomalies = if tab == HubTab::System && system_subtab == SystemSubTab::Crashes {
+                net_disk::scan_handle_anomalies(3000)
+            } else {
+                Vec::new()
+            };
+            let live_net_disk = if tab == HubTab::System && system_subtab == SystemSubTab::NetDisk {
+                net_disk::collect_net_disk_snapshot(None)
+            } else {
+                net_disk::NetDiskSnapshot::default()
+            };
             let live_hw = if tab == HubTab::Settings {
                 subsystems::collect_hardware_controls()
             } else {
                 subsystems::HardwareControlsSnapshot::default()
+            };
+            let (live_drift, live_sec_hygiene) =
+                if tab == HubTab::System && system_subtab == SystemSubTab::Overview {
+                    (
+                        Some(rustwin_vram::drift::scan_drift()),
+                        Some(net_disk::collect_security_hygiene()),
+                    )
+                } else {
+                    (None, None)
+                };
+            let live_autopilot = rustwin_vram::ipc::query_autopilot_status_via_ipc()
+                .map(|s| s.enabled)
+                .unwrap_or_else(|_| rustwin_vram::policy::read_vram_autopilot_enabled());
+            let live_doctor_v2 = if tab == HubTab::System && system_subtab == SystemSubTab::Doctor {
+                DoctorV2Snapshot {
+                    breakers: Some(rustwin_vram::doctor::read_circuit_breakers()),
+                    problem_devices: rustwin_vram::doctor::scan_problem_devices(),
+                    cards: rustwin_vram::doctor::triage_all(),
+                    monitors: rustwin_vram::display::list_physical_monitors(),
+                    sovereignty: Some(rustwin_vram::doctor::read_sovereignty_status()),
+                    path_audit: Some(rustwin_vram::doctor::audit_user_path()),
+                }
+            } else {
+                DoctorV2Snapshot::default()
             };
 
             let shared = Arc::new(Mutex::new(SharedWorkerData {
@@ -9719,6 +12664,12 @@ fn maybe_run_diagnostic_cli() -> bool {
                 apps_scroll: 0,
                 last_apps_vis_rows: 12,
                 apps_bg: Arc::new(Mutex::new(None)),
+                apps_subtab,
+                suite_cat: None,
+                suite_search: String::new(),
+                suite_scroll: 0,
+                last_suite_vis_rows: 10,
+                suite_busy_id: None,
                 notifs: live_notifs,
                 notifs_loading: false,
                 notifs_loaded: true,
@@ -9753,10 +12704,37 @@ fn maybe_run_diagnostic_cli() -> bool {
                 events_scroll: 0,
                 last_events_vis_rows: 12,
                 events_bg: Arc::new(Mutex::new(None)),
+                handle_anomalies: live_handle_anomalies,
+                handle_anomalies_bg: Arc::new(Mutex::new(None)),
+                selected_net_pid: live_net_disk.net_procs.first().map(|n| n.pid),
+                net_disk_loaded: !live_net_disk.drives.is_empty() || !live_net_disk.net_procs.is_empty(),
+                net_disk: live_net_disk,
+                net_disk_loading: false,
+                net_disk_search: String::new(),
+                net_disk_scroll: 0,
+                last_net_disk_vis_rows: 10,
+                net_disk_bg: Arc::new(Mutex::new(None)),
                 hw_controls: live_hw,
                 hw_controls_loading: false,
                 hw_controls_bg: Arc::new(Mutex::new(None)),
-                subsystem_mutation_result: Arc::new(Mutex::new(None)),
+                drift_loaded: live_drift.is_some(),
+                drift_report: live_drift,
+                security_hygiene: live_sec_hygiene,
+                drift_loading: false,
+                drift_bg: Arc::new(Mutex::new(None)),
+                autopilot_enabled: live_autopilot,
+                autopilot_bg: Arc::new(Mutex::new(None)),
+                doctor_v2_loaded: live_doctor_v2.breakers.is_some(),
+                doctor_v2: live_doctor_v2,
+                doctor_v2_loading: false,
+                doctor_v2_bg: Arc::new(Mutex::new(None)),
+                doctor_busy_card: None,
+                doctor_last_repair: None,
+                doctor_repair_bg: Arc::new(Mutex::new(None)),
+                doctor_monitors_bg: Arc::new(Mutex::new(None)),
+                doctor_scroll: 0,
+                doctor_max_scroll: 0,
+                subsystem_mutation_result: Arc::new(Mutex::new(VecDeque::new())),
             };
 
             app.paint_offscreen();
@@ -9991,6 +12969,12 @@ fn main() {
         apps_scroll: 0,
         last_apps_vis_rows: 12,
         apps_bg: Arc::new(Mutex::new(None)),
+        apps_subtab: AppsSubTab::Installed,
+        suite_cat: None,
+        suite_search: String::new(),
+        suite_scroll: 0,
+        last_suite_vis_rows: 10,
+        suite_busy_id: None,
         notifs: notifs::NotifState::default(),
         notifs_loading: false,
         notifs_loaded: false,
@@ -10027,20 +13011,49 @@ fn main() {
         events_scroll: 0,
         last_events_vis_rows: 12,
         events_bg: Arc::new(Mutex::new(None)),
+        handle_anomalies: Vec::new(),
+        handle_anomalies_bg: Arc::new(Mutex::new(None)),
+        net_disk: net_disk::NetDiskSnapshot::default(),
+        net_disk_loading: false,
+        net_disk_loaded: false,
+        net_disk_search: String::new(),
+        selected_net_pid: None,
+        net_disk_scroll: 0,
+        last_net_disk_vis_rows: 10,
+        net_disk_bg: Arc::new(Mutex::new(None)),
         hw_controls: subsystems::HardwareControlsSnapshot::default(),
         hw_controls_loading: false,
         hw_controls_bg: Arc::new(Mutex::new(None)),
-        subsystem_mutation_result: Arc::new(Mutex::new(None)),
+        drift_report: None,
+        security_hygiene: None,
+        drift_loading: false,
+        drift_loaded: false,
+        drift_bg: Arc::new(Mutex::new(None)),
+        autopilot_enabled: false,
+        autopilot_bg: Arc::new(Mutex::new(None)),
+        doctor_v2: DoctorV2Snapshot::default(),
+        doctor_v2_loading: false,
+        doctor_v2_loaded: false,
+        doctor_v2_bg: Arc::new(Mutex::new(None)),
+        doctor_busy_card: None,
+        doctor_last_repair: None,
+        doctor_repair_bg: Arc::new(Mutex::new(None)),
+        doctor_monitors_bg: Arc::new(Mutex::new(None)),
+        doctor_scroll: 0,
+        doctor_max_scroll: 0,
+        subsystem_mutation_result: Arc::new(Mutex::new(VecDeque::new())),
     }));
     app.borrow_mut().apply_dwm_chrome();
     if opts.tab == HubTab::System {
         app.borrow().start_cache_scan_bg();
+        app.borrow_mut().start_drift_scan_bg();
     } else if opts.tab == HubTab::Apps {
         app.borrow_mut().start_apps_scan_bg();
     } else if opts.tab == HubTab::Notifications {
         app.borrow_mut().start_notifs_scan_bg();
     } else if opts.tab == HubTab::Settings {
         app.borrow_mut().start_hw_controls_scan_bg();
+        app.borrow_mut().start_autopilot_scan_bg();
     }
 
     let app_ptr: *const RefCell<HubApp> = &*app;
@@ -10266,5 +13279,29 @@ mod tests {
         assert_eq!(hits[1].action, HitAction::ToggleDnd);
         assert_eq!(hits[1].rect.top, 100);
         assert_eq!(hits[1].rect.bottom, 130);
+    }
+
+    #[test]
+    fn classic_applets_resolve_strictly_inside_system32() {
+        let all = [
+            ClassicApplet::Ncpa,
+            ClassicApplet::Mmsys,
+            ClassicApplet::PerfmonRel,
+            ClassicApplet::DevMgmt,
+            ClassicApplet::DevicesPrinters,
+        ];
+        for app in all {
+            let (exe, args) = classic_applet_command_spec(app);
+            assert!(exe.is_absolute(), "exe must be absolute: {}", exe.display());
+            let low = exe.to_string_lossy().to_ascii_lowercase();
+            assert!(
+                low.contains(r"\system32\"),
+                "exe must resolve inside System32: {low}"
+            );
+            assert!(!args.is_empty());
+        }
+        let (mmc, args) = classic_applet_command_spec(ClassicApplet::DevMgmt);
+        assert!(mmc.to_string_lossy().to_ascii_lowercase().ends_with(r"\system32\mmc.exe"));
+        assert!(args[0].to_ascii_lowercase().ends_with(r"\system32\devmgmt.msc"));
     }
 }

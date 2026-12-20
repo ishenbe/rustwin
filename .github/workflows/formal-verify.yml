@@ -1,0 +1,63 @@
+name: Formal Verification (Amazon Kani)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-mcp-firewalls:
+    name: Kani — MCP Constitutional Firewalls (rustwin-mcp)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enforce Zero External Crates in Cargo.lock
+        run: |
+          if grep -Eq '^\s*source\s*=' Cargo.lock; then
+            echo "ERROR: external crate detected in Cargo.lock"
+            exit 1
+          fi
+
+      - name: Run Kani Symbolic Proofs (Taint-Barrier, Read-Only Mode, Control-Plane Guard)
+        uses: model-checking/kani-github-action@v1
+        with:
+          command: kani
+          args: crates/rustwin-mcp/kani_verify.rs --output-format=terse
+        env:
+          RUSTFLAGS: --edition=2024
+
+  verify-ddc-scaling:
+    name: Kani — DDC/CI Brightness Scaling (rustwin-vram)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Kani Symbolic Proof (DDC/CI u32->u64 Scaling Bounds & Overflow-Freedom)
+        uses: model-checking/kani-github-action@v1
+        with:
+          command: kani
+          args: crates/rustwin-vram/src/display.rs --output-format=terse
+        env:
+          RUSTFLAGS: --edition=2024
+
+  verify-capability-leases:
+    name: Kani — Broker Capability Leases (cap-lease/1)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Kani Symbolic Proofs (TTL, Revocation, Voice/Web Taint, Irreversible Gate)
+        uses: model-checking/kani-github-action@v1
+        with:
+          command: kani
+          args: crates/rustwin-vram/src/lease.rs --output-format=terse
+        env:
+          RUSTFLAGS: --edition=2024

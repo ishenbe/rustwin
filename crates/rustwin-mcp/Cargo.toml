@@ -1,0 +1,12 @@
+[package]
+name = "rustwin-mcp"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustwin-vram = { path = "../rustwin-vram" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -255,7 +255,7 @@ pub(crate) fn paint_about(ctx: &mut AboutCtx<'_>) {
     let info_rows = [
         (
             tr(lang, "Лицензия и стек:", "License & Stack:"),
-            "MIT + SIL OFL 1.1 · Pure Rust + Win32 (0 external crates, 0 telemetry, 0.0 MiB VRAM)".to_string(),
+            "Apache-2.0 + SIL OFL 1.1 · Pure Rust + Win32 (0 external crates, 0 telemetry, 0.0 MiB VRAM)".to_string(),
         ),
         (
             tr(lang, "Статус демона и прав:", "Daemon & Privilege:"),
@@ -279,8 +279,8 @@ pub(crate) fn paint_about(ctx: &mut AboutCtx<'_>) {
             tr(lang, "Нативные модули ОС:", "Native OS Modules:"),
             tr(
                 lang,
-                "Службы (SCM) · Планировщик · Сбои (EventLog) · Питание/DNS/BT · IFEO (resmon/SndVol)",
-                "Services (SCM) · Tasks · Crashes (EventLog) · Power/DNS/BT · IFEO (resmon/SndVol)",
+                "Службы · Задачи · Сеть/Брандмауэр · DriverStore · Контроль дрейфа · Профили + Автопилот VRAM",
+                "Services · Tasks · Net/Firewall · DriverStore · Drift Guard · Workspace Profiles + VRAM Autopilot",
             )
             .to_string(),
         ),

@@ -1372,7 +1372,7 @@ unsafe fn try_spawn_with_primary_token(
     args: &[&str],
     hide_window: bool,
     inherit_cwd: bool,
-    wait_exit: bool,
+    wait_timeout_ms: Option<u32>,
 ) -> bool {
     let mut cmdline = quote_win32_arg(&exe.to_string_lossy());
     for a in args {
@@ -1403,9 +1403,11 @@ unsafe fn try_spawn_with_primary_token(
             &mut pi,
         ) != 0
     };
-    if ok && wait_exit && pi.h_process != 0 {
+    if ok && pi.h_process != 0
+        && let Some(timeout_ms) = wait_timeout_ms
+    {
         unsafe {
-            let _ = WaitForSingleObject(pi.h_process, INFINITE);
+            let _ = WaitForSingleObject(pi.h_process, timeout_ms);
         }
     }
     unsafe {
@@ -1434,6 +1436,32 @@ pub fn spawn_medium_integrity_opts(
     hide_window: bool,
     inherit_cwd: bool,
     wait_exit: bool,
+) -> bool {
+    spawn_medium_integrity_inner(
+        exe,
+        args,
+        hide_window,
+        inherit_cwd,
+        wait_exit.then_some(INFINITE),
+    )
+}
+
+/// Medium-IL launcher with a bounded wait timeout (prevents IPC handlers from hanging indefinitely).
+pub fn spawn_medium_integrity_wait_timeout(
+    exe: &Path,
+    args: &[&str],
+    hide_window: bool,
+    timeout_ms: u32,
+) -> bool {
+    spawn_medium_integrity_inner(exe, args, hide_window, false, Some(timeout_ms))
+}
+
+fn spawn_medium_integrity_inner(
+    exe: &Path,
+    args: &[&str],
+    hide_window: bool,
+    inherit_cwd: bool,
+    wait_timeout_ms: Option<u32>,
 ) -> bool {
     if !exe.is_file() {
         return false;
@@ -1483,7 +1511,7 @@ pub fn spawn_medium_integrity_opts(
                             args,
                             hide_window,
                             inherit_cwd,
-                            wait_exit,
+                            wait_timeout_ms,
                         );
                     let _ = CloseHandle(primary);
                     if spawned {
@@ -1506,7 +1534,7 @@ pub fn spawn_medium_integrity_opts(
                         args,
                         hide_window,
                         inherit_cwd,
-                        wait_exit,
+                        wait_timeout_ms,
                     );
                     let _ = CloseHandle(p);
                     if spawned {
@@ -1530,7 +1558,7 @@ pub fn spawn_medium_integrity_opts(
                         args,
                         hide_window,
                         inherit_cwd,
-                        wait_exit,
+                        wait_timeout_ms,
                     );
                     let _ = CloseHandle(p);
                     if spawned {
@@ -1601,7 +1629,7 @@ pub fn spawn_medium_integrity_opts(
                             args,
                             hide_window,
                             inherit_cwd,
-                            wait_exit,
+                            wait_timeout_ms,
                         );
                     let _ = CloseHandle(primary);
                     let _ = CloseHandle(self_tok);
@@ -1627,8 +1655,20 @@ pub fn spawn_medium_integrity_opts(
     }
     match cmd.spawn() {
         Ok(mut child) => {
-            if wait_exit {
-                let _ = child.wait();
+            if let Some(timeout_ms) = wait_timeout_ms {
+                if timeout_ms == INFINITE {
+                    let _ = child.wait();
+                } else {
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_millis(u64::from(timeout_ms));
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) | Err(_) => break,
+                            Ok(None) if std::time::Instant::now() >= deadline => break,
+                            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(15)),
+                        }
+                    }
+                }
             }
             true
         }

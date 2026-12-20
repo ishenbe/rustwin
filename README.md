@@ -1,6 +1,11 @@
-# RustWin OS — Zero-VRAM Windows 11 Workstation Control Plane & Native Subsystem Replacement (`v0.9.0`)
+# RustWin OS — Zero-VRAM Windows 11 Workstation Control Plane & Native Subsystem Replacement (`v1.0.0`)
 
-> **Public Release `v0.9.0` · 0.0 MiB UI VRAM · 0 external Rust crates · Pure Win32/GDI/COM · 1-file offline LZMS + SHA-256 installer (`/Brepro` reproducible) · 0 kernel drivers · 0 telemetry · 0-diff Rollback.**
+> **Public Release `v1.0.0` · 0.0 MiB UI VRAM · 0 external Rust crates · Pure Win32/GDI/COM · 1-file offline LZMS + SHA-256 installer (`/Brepro` reproducible) · 0 kernel drivers · 0 telemetry · 0-diff Rollback.**
+
+<p align="center">
+  <img src="assets/screenshots/hub-settings.png" alt="RustWin OS 0-VRAM Native Control Panel" width="49%" />
+  <img src="assets/screenshots/snip-editor.png" alt="RustWin OS ShareX-Grade Native Rust Snip Editor" width="49%" />
+</p>
 
 **RustWin OS is NOT a thin tweak script.** It is a pure-Win32, zero-dependency, **0.0 MiB UI VRAM** Windows 11 Workstation Control Plane & Native Subsystem Replacement that runs cleanly alongside Windows Explorer in Stage A (zero Administrator rights required by default) and replaces slow WebView2/XAML/Electron desktop utilities with instant, auditable native Rust binaries:
 
@@ -22,8 +27,8 @@
 
 ## Quick Install (Windows 11 x64)
 
-1. **Recommended — 1-File Standalone Installer:** Download `RustWin-Setup-v0.9.0-win64.exe` from [Releases](https://github.com/ishenbe/rustwin/releases) and double-click it (no ZIP extraction, no Admin required for `%LOCALAPPDATA%\RustWin`, Authenticode-compatible LZMS + SHA-256 payload, built-in 0-diff uninstaller).
-2. **Portable Archive:** Extract `RustWin-Core-v0.9.0-win64.zip` (**Right-click → Extract All**), then run `rustwin-setup.exe` or use the binaries directly.
+1. **Recommended — 1-File Standalone Installer:** Download `RustWin-Setup-v1.0.0-win64.exe` from [Releases](https://github.com/ishenbe/rustwin/releases) and double-click it (no ZIP extraction, no Admin required for `%LOCALAPPDATA%\RustWin`, Authenticode-compatible LZMS + SHA-256 payload, built-in 0-diff uninstaller).
+2. **Portable Archive:** Extract `RustWin-Core-v1.0.0-win64.zip` (**Right-click → Extract All**), then run `rustwin-setup.exe` or use the binaries directly.
 3. **Verify Integrity:** Compare against `SHA256SUMS.txt` or run `rustwin update --verify <file> <sha256>`.
 
 > **Code Signing Note:** Community builds are currently unsigned while open-source Authenticode signing is being provisioned (see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)). Windows SmartScreen may show *"Unknown publisher"* on unsigned downloads. Verify hashes in `SHA256SUMS.txt` or build directly from source in ~30 s with **0 external crates**. See [SECURITY.md](SECURITY.md).

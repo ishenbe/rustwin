@@ -1773,12 +1773,11 @@ fn handle_night_toggle_ipc(osd_queue: &rustwin_vram::ipc::OsdRingQueue) -> Strin
     let hdr_active = rustwin_vram::os_native::is_hdr_or_acm_active();
 
     if cli_exe.is_file() {
-        let launched = nt_basis::spawn_medium_integrity_opts(
+        let launched = nt_basis::spawn_medium_integrity_wait_timeout(
             &cli_exe,
             &["night", "toggle"],
             true,
-            false,
-            true,
+            10_000,
         );
         let (after_enabled, after_strength, after_kelvin) = read_comfort_night_state();
         if launched && after_enabled != before_enabled {

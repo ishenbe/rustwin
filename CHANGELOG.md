@@ -2,6 +2,15 @@
 
 All notable changes to **RustWin** are documented in this file.
 
+## [1.0.0] - 2026-12-20
+
+> **Status:** First stable `v1.0.0` release. All 8 native Zero-VRAM Hub modules, ShareX-grade Snip & Annotate editor (`Ctrl+Shift+S`), safe opt-in IFEO (`resmon` / `sndvol`), `gpu-lease/1` VRAM broker, 0-crate GGUF VRAM checker, and automated 1-file CI/CD Release + 0-diff Install/Uninstall E2E pipeline are verified and ready.
+
+### Added & Polished
+- **Bounded IPC Wait Timeout (`10 s`):** Added `spawn_medium_integrity_wait_timeout` in `rustwin-vram/src/nt_basis.rs` and switched `rustwind`'s `night.toggle` IPC handler from `INFINITE` to a strict `10_000 ms` deadline so daemon IPC cannot stall indefinitely.
+- **Visual Showcase in `README.md`:** Added crisp, losslessly compressed (`46 KB` & `70 KB`) 0-VRAM English renders of the Native Control Panel and ShareX-grade Snip Editor (`assets/screenshots/`).
+- **Release Packaging Sync:** Bumped workspace and `packaging/winget/*.yaml` manifests to `1.0.0`; `ci.yml` automatically builds `/Brepro` reproducible binaries, verifies Gate G1/G2/G6 + 0-diff Install/Uninstall E2E, and attaches `RustWin-Setup-v1.0.0-win64.exe`, `RustWin-Core-v1.0.0-win64.zip`, and `SHA256SUMS.txt` upon GitHub Release publication.
+
 ## [0.9.0] - 2026-12-19
 
 > **Status:** Major workstation release (`0.9.0`). Expands RustWin from a GPU/VRAM control plane into a complete **0.0 MiB UI VRAM, 0-external-crate Windows 11 Workstation Control Plane & Native Subsystem Replacement** with an 8-tab Native Hub, ShareX-grade Snip & Annotate editor, safe opt-in IFEO redirects, and unified native settings routing.

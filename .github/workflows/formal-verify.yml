@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 jobs:
-  verify-mcp-firewalls:
-    name: Kani — MCP Constitutional Firewalls (rustwin-mcp)
+  kani-proofs:
+    name: Amazon Kani — 8 Symbolic Proofs (MCP, Capability Leases, DDC/CI)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -24,40 +24,19 @@ jobs:
             exit 1
           fi
 
-      - name: Run Kani Symbolic Proofs (Taint-Barrier, Read-Only Mode, Control-Plane Guard)
-        uses: model-checking/kani-github-action@v1
-        with:
-          command: kani
-          args: crates/rustwin-mcp/kani_verify.rs --output-format=terse
-        env:
-          RUSTFLAGS: --edition=2024
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-  verify-ddc-scaling:
-    name: Kani — DDC/CI Brightness Scaling (rustwin-vram)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Install Amazon Kani (clean environment, no RUSTFLAGS pollution)
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
 
-      - name: Run Kani Symbolic Proof (DDC/CI u32->u64 Scaling Bounds & Overflow-Freedom)
-        uses: model-checking/kani-github-action@v1
-        with:
-          command: kani
-          args: crates/rustwin-vram/src/display.rs --output-format=terse
-        env:
-          RUSTFLAGS: --edition=2024
+      - name: Proof Suite 1 — MCP Constitutional Firewalls (Taint-Barrier, Read-Only, Control-Plane Guard)
+        run: RUSTFLAGS="--edition=2024" kani crates/rustwin-mcp/kani_verify.rs --output-format=terse
 
-  verify-capability-leases:
-    name: Kani — Broker Capability Leases (cap-lease/1)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Proof Suite 2 — Broker Capability Leases cap-lease/1 (TTL, Revocation, Voice/Web Taint, Irreversible Gate)
+        run: RUSTFLAGS="--edition=2024" kani crates/rustwin-vram/src/lease.rs --output-format=terse
 
-      - name: Run Kani Symbolic Proofs (TTL, Revocation, Voice/Web Taint, Irreversible Gate)
-        uses: model-checking/kani-github-action@v1
-        with:
-          command: kani
-          args: crates/rustwin-vram/src/lease.rs --output-format=terse
-        env:
-          RUSTFLAGS: --edition=2024
+      - name: Proof Suite 3 — DDC/CI Brightness Scaling (u32->u64 Overflow-Freedom & Bounds)
+        run: RUSTFLAGS="--edition=2024" kani crates/rustwin-vram/src/display.rs --output-format=terse

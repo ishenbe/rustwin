@@ -2940,7 +2940,18 @@ where
                 "Starting and verifying RustWin background service...",
             );
             let expected_ver = is_upgrade.then_some(VERSION);
-            let _reply = start_and_verify_daemon(req.scope, &target, expected_ver)?;
+            if let Err(err) = start_and_verify_daemon(req.scope, &target, expected_ver) {
+                if is_upgrade {
+                    return Err(err);
+                }
+                // On a fresh install (ARP/PATH already registered), treat a slow first ping as a
+                // non-fatal warning rather than rolling back a cleanly installed system.
+                on_progress(
+                    95,
+                    "Служба запускается в фоне...",
+                    "Background service is still starting...",
+                );
+            }
         }
         if start_bar {
             let bar = target.join("rustwin-bar.exe");

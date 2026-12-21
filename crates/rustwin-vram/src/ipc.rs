@@ -1288,10 +1288,17 @@ pub fn query_autopilot_status_via_ipc() -> Result<AutopilotIpcStatus, String> {
 }
 
 /// Toggles Zero-Config VRAM Autopilot in `rustwind` AND persists it to `rustwin-os.toml` (`"autopilot.set"`).
+/// When called from an unprivileged Medium-IL client (Hub / CLI / MCP), also mirrors the new value
+/// into the user's `%LOCALAPPDATA%\RustWin\data\rustwin-os.toml` so elevated `rustwind`'s per-user
+/// allowlist overlay never reverts it on the next reload.
 pub fn set_autopilot_via_ipc(enabled: bool) -> Result<AutopilotIpcStatus, String> {
     let req = format!("{{\"cmd\":\"autopilot.set\",\"enabled\":{enabled}}}");
     let resp = send_request(&req, 1500)?;
-    parse_autopilot_status_response(&resp)
+    let st = parse_autopilot_status_response(&resp)?;
+    if crate::nt_basis::is_confirmed_unprivileged() {
+        let _ = crate::policy::set_vram_autopilot_enabled(st.enabled);
+    }
+    Ok(st)
 }
 
 /// Queries live Declarative Drift & Persistence Guard JSON via `rustwind` IPC (`"drift.status"`).
@@ -1359,6 +1366,9 @@ pub fn query_profile_status_via_ipc() -> Result<ProfileIpcStatus, String> {
 }
 
 /// Applies a Contextual Workspace Profile via `rustwind` IPC (`"profile.apply:<name>"`).
+/// When called from an unprivileged Medium-IL client, mirrors `os_mode` and `vram_autopilot` into
+/// the user's `%LOCALAPPDATA%\RustWin\data\rustwin-os.toml` so elevated `rustwind`'s per-user
+/// allowlist overlay reflects the newly applied profile cleanly.
 pub fn apply_profile_via_ipc(profile: &str) -> Result<ProfileIpcStatus, String> {
     let req = format!(
         "{{\"cmd\":\"profile.apply:{}\",\"profile\":\"{}\"}}",
@@ -1366,7 +1376,12 @@ pub fn apply_profile_via_ipc(profile: &str) -> Result<ProfileIpcStatus, String> 
         json_escape(profile),
     );
     let resp = send_request(&req, 3000)?;
-    parse_profile_status_response(&resp)
+    let st = parse_profile_status_response(&resp)?;
+    if crate::nt_basis::is_confirmed_unprivileged() {
+        let _ = crate::policy::set_os_mode(&st.os_mode);
+        let _ = crate::policy::set_vram_autopilot_enabled(st.vram_autopilot);
+    }
+    Ok(st)
 }
 
 #[cfg(test)]

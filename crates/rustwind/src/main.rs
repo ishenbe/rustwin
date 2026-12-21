@@ -861,7 +861,10 @@ fn acquire_single_instance_mutex() -> Option<SingleInstanceMutex> {
             owns_lock: true,
         }
     };
-    let action = decide_single_instance_action(false, marker_probe, true);
+    // Re-probe the elevated session marker AFTER acquiring the Medium mutex to close any
+    // startup race where an elevated daemon initialized between the initial probe and CreateMutexW.
+    let post_probe = probe_named_mutex(ELEVATED_SESSION_MARKER_MUTEX);
+    let action = decide_single_instance_action(false, post_probe, true);
     if action != SingleInstanceAction::RunMedium {
         return None;
     }
@@ -1691,9 +1694,16 @@ fn trigger_panic_classic_rescue(osd_queue: &rustwin_vram::ipc::OsdRingQueue) {
     let dir = data_dir();
     let _ = apply_classic_look_to_manifest(&dir);
     MANIFEST_RELOAD_REQUESTED.store(true, Ordering::Release);
-    if os_theme_snapshot_present(&dir) {
-        let cli_exe = rustwin_vram::paths::sibling_exe("rustwin.exe");
-        if cli_exe.is_file() {
+    let cli_exe = rustwin_vram::paths::sibling_exe("rustwin.exe");
+    if cli_exe.is_file() {
+        // Also persist `look_mode = "classic"` into the user's `%LOCALAPPDATA%` manifest via
+        // Medium-IL `rustwin look classic --no-theme` so per-user overlay never reverts Panic Rescue.
+        let _ = nt_basis::spawn_medium_integrity(
+            &cli_exe,
+            &["look", "classic", "--no-theme"],
+            true,
+        );
+        if os_theme_snapshot_present(&dir) {
             let _ = nt_basis::spawn_medium_integrity(&cli_exe, &["theme", "--rollback"], true);
         }
     }

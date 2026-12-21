@@ -50,7 +50,7 @@ const FW_SEMIBOLD: i32 = 600;
 const FW_BOLD: i32 = 700;
 const PS_SOLID: i32 = 0;
 
-const BASE_W: i32 = 360;
+const BASE_W: i32 = 400;
 const BASE_H: i32 = 72;
 const OSD_CLASS: &str = "RustWinCosmicOsdClass";
 
@@ -552,10 +552,23 @@ impl FloatingOsd {
         let Ok(pal) = (unsafe { (*self.inner).try_borrow().map(|i| i.pal) }) else {
             return;
         };
+        let ru = rustwin_vram::paths::is_ui_russian();
         if muted {
-            self.show_toast("ЗВУК ВЫКЛЮЧЕН", "MUTE", Some(0), pal.coral, 1500);
+            self.show_toast(
+                if ru { "ЗВУК ВЫКЛЮЧЕН" } else { "SOUND MUTED" },
+                "MUTE",
+                Some(0),
+                pal.coral,
+                1500,
+            );
         } else {
-            self.show_toast("ГРОМКОСТЬ", &format!("{pct}%"), Some(pct), pal.secondary, 1500);
+            self.show_toast(
+                if ru { "ГРОМКОСТЬ" } else { "VOLUME" },
+                &format!("{pct}%"),
+                Some(pct),
+                pal.secondary,
+                1500,
+            );
         }
     }
 
@@ -564,9 +577,16 @@ impl FloatingOsd {
         let Ok(pal) = (unsafe { (*self.inner).try_borrow().map(|i| i.pal) }) else {
             return;
         };
+        let ru = rustwin_vram::paths::is_ui_russian();
         let up = mode.to_ascii_uppercase();
         let col = if mode.eq_ignore_ascii_case("compute") { pal.secondary } else { pal.accent };
-        self.show_toast("РЕЖИМ RUSTWIN OS", &up, Some(100), col, 1800);
+        self.show_toast(
+            if ru { "РЕЖИМ RUSTWIN OS" } else { "RUSTWIN OS MODE" },
+            &up,
+            Some(100),
+            col,
+            1800,
+        );
     }
 
     /// Enqueues an intercepted Windows Toast into the FIFO OSD ring so rapid bursts never drop events.
@@ -617,7 +637,7 @@ impl FloatingOsd {
             return;
         }
         let (base_w, base_h, eff_dur) = match detail_level {
-            "compact" => (320, 62, 1800u64),
+            "compact" => (360, 64, 1800u64),
             "expanded" => (490, 74, 4000u64),
             _ => (420, 68, 2800u64),
         };
@@ -681,11 +701,7 @@ impl FloatingOsd {
         if self.blocked_by_fullscreen() || (suppressed && duration_ms >= 1800) {
             return;
         }
-        let (base_w, base_h, eff_dur, show_pct) = match detail_level {
-            "compact" => (280, 54, duration_ms.min(1400), None),
-            "expanded" => (430, 84, duration_ms.max(3600), pct),
-            _ => (BASE_W, BASE_H, duration_ms, pct),
-        };
+        let (base_w, base_h, eff_dur, show_pct) = osd_toast_dimensions(detail_level, duration_ms, pct);
         let Ok((w, h, bottom_gap)) = (unsafe {
             (*self.inner).try_borrow_mut().map(|mut inner| {
                 inner.title.clear();
@@ -879,5 +895,35 @@ fn append_os_notification(severity: &str, source: &str, title: &str, detail: &st
     let tmp = dir.join(format!("notifications.{}.{seq}.tmp", std::process::id()));
     if fs::write(&tmp, body).is_ok() && fs::rename(&tmp, &path).is_err() {
         let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn osd_toast_dimensions(
+    detail_level: &str,
+    duration_ms: u64,
+    pct: Option<u32>,
+) -> (i32, i32, u64, Option<u32>) {
+    match detail_level {
+        "compact" => (400, 64, duration_ms.min(1400), None),
+        "expanded" => (460, 84, duration_ms.max(3600), pct),
+        _ => (BASE_W, BASE_H, duration_ms, pct),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osd_compact_and_normal_dimensions_prevent_russian_clipping() {
+        let (cw, ch, _, cpct) = osd_toast_dimensions("compact", 2400, Some(50));
+        assert_eq!(cw, 400);
+        assert_eq!(ch, 64);
+        assert_eq!(cpct, None);
+
+        let (nw, nh, _, npct) = osd_toast_dimensions("normal", 1800, Some(80));
+        assert_eq!(nw, 400);
+        assert_eq!(nh, 72);
+        assert_eq!(npct, Some(80));
     }
 }

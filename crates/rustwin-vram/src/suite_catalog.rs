@@ -22,8 +22,9 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::mem::zeroed;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
@@ -291,6 +292,59 @@ impl SuiteApp {
     /// Returns optional localized honest warning badge text.
     pub const fn warn(&self, russian: bool) -> Option<&'static str> {
         if russian { self.warn_ru } else { self.warn_en }
+    }
+
+    /// Returns localized `"replaces"` label (`ru == true` produces natural Russian without
+    /// half-Russian/half-English phrases; `ru == false` returns the canonical English `replaces`).
+    pub fn replaces_localized(&self, ru: bool) -> &'static str {
+        if !ru {
+            return self.replaces;
+        }
+        match self.replaces {
+            "Manual backups / SVN" => "Ручные бэкапы / SVN",
+            "Browser PR & release workflow" => "PR и релизы через браузер",
+            "Legacy conhost / cmd" => "Старый conhost / cmd",
+            "Paid IDEs / Sublime Text" => "Платные IDE / Sublime Text",
+            "VS Code (Microsoft build)" => "VS Code (сборка Microsoft)",
+            "Heavy Electron editors" => "Тяжёлые Electron-редакторы",
+            "Manual Rust toolchain setup" => "Ручная настройка Rust",
+            "Manual JS runtime install" => "Ручная установка Node.js",
+            "Online JSON / JWT / Base64 sites" => "Онлайн-сервисы JSON / JWT / Base64",
+            "Windows Notepad" => "Блокнот Windows",
+            "Full Visual Studio IDE (for CLI builds)" => "Полная Visual Studio IDE (для CLI-сборок)",
+            "Manual JetBrains IDE installs" => "Ручная установка IDE JetBrains",
+            "Hand-maintained solution files" => "Ручные файлы проектов (.sln)",
+            "Slow Make / MSBuild passes" => "Медленные сборки Make / MSBuild",
+            "Proprietary C/C++ toolchains" => "Проприетарные C/C++ компиляторы",
+            "Legacy .NET Framework SDK" => "Устаревший .NET Framework SDK",
+            "Manual VM container setups" => "Ручная настройка ВМ-контейнеров",
+            "Acrobat Pro (page organizer)" => "Acrobat Pro (работа со страницами)",
+            "OneNote / PDF Markup" => "OneNote / разметка PDF",
+            "Windows Search Indexing" => "Индексация поиска Windows",
+            "Paid desktop translators" => "Платные десктоп-переводчики",
+            "MS Paint / Photoshop Lite" => "MS Paint / лёгкий Photoshop",
+            "Re-encoding video trimmers" => "Обрезка видео с перекодированием",
+            "Commercial media CLI converters" => "Платные CLI-конвертеры медиа",
+            "Windows Media Player" => "Проигрыватель Windows Media",
+            "Windows Photos" => "Фотографии Windows",
+            "Scattered PC game clients" => "Разрозненные игровые клиенты",
+            "Epic Games / GOG Galaxy bloat" => "Тяжёлые Epic Games / GOG Galaxy",
+            "Multiple store launchers" => "Несколько игровых лаунчеров",
+            "Official Discord client" => "Официальный клиент Discord",
+            "Vendor GPU control suites" => "Тяжёлые утилиты вендоров GPU",
+            "Driver FPS limiters & overlays" => "Оверлеи и лимитеры FPS драйверов",
+            "AIDA64 / Vendor diagnostics" => "AIDA64 / утилиты вендоров",
+            "NVIDIA GameStream / Parsec host" => "Хост NVIDIA GameStream / Parsec",
+            "Parsec / Steam Link client" => "Клиент Parsec / Steam Link",
+            "Single-ISO USB formatters" => "Однообразные USB-форматтеры",
+            "AirDrop / Cloud file links" => "AirDrop / облачные ссылки",
+            "BitLocker / Cloud-escrowed keys" => "BitLocker / ключи в облаке",
+            "Legacy OpenVPN clients" => "Старые клиенты OpenVPN",
+            "Ad-funded VPN clients" => "VPN-клиенты с рекламой",
+            "CCleaner Duplicate Finder" => "Поиск дубликатов CCleaner",
+            "Cloud Dictation" => "Облачная диктовка",
+            other => other,
+        }
     }
 }
 
@@ -2029,6 +2083,202 @@ pub fn matches_installed_entry(app: &SuiteApp, display_name: &str, key_name: &st
     })
 }
 
+/// Known CLI / MSIX executable filenames for curated `SUITE_CATALOG` apps that often lack
+/// traditional Win32 Uninstall registry entries (portable CLI tools, Cargo/uv binaries, MSIX apps).
+const CATALOG_CLI_BINARIES: &[(&str, &[&str])] = &[
+    ("windows_terminal", &["wt.exe"]),
+    ("uv", &["uv.exe"]),
+    ("ripgrep", &["rg.exe"]),
+    ("fd", &["fd.exe"]),
+    ("typst", &["typst.exe"]),
+    ("ffmpeg", &["ffmpeg.exe"]),
+    ("rustup", &["rustup.exe"]),
+    ("git", &["git.exe"]),
+    ("gh", &["gh.exe"]),
+    ("pwsh", &["pwsh.exe"]),
+    ("nanazip", &["NanaZip.exe", "NanaZipC.exe"]),
+    ("everything", &["Everything.exe"]),
+    ("nodejs_lts", &["node.exe"]),
+    ("fnm", &["fnm.exe"]),
+    ("cmake", &["cmake.exe"]),
+    ("ninja", &["ninja.exe"]),
+    ("llvm", &["clang.exe"]),
+    ("docker_desktop", &["docker.exe"]),
+    ("podman_desktop", &["podman.exe"]),
+    ("vscode", &["code.cmd", "Code.exe"]),
+    ("vscodium", &["codium.cmd", "VSCodium.exe"]),
+    ("zed", &["zed.exe"]),
+    ("sevenzip", &["7z.exe"]),
+    ("mpv", &["mpv.exe"]),
+    ("vlc", &["vlc.exe"]),
+    ("devtoys", &["DevToys.exe", "DevToys.CLI.exe"]),
+    ("notepadpp", &["notepad++.exe"]),
+    ("sumatrapdf", &["SumatraPDF.exe"]),
+    ("blender", &["blender.exe"]),
+    ("inkscape", &["inkscape.exe"]),
+    ("handbrake", &["HandBrake.exe", "HandBrakeCLI.exe"]),
+    ("keepassxc", &["KeePassXC.exe", "keepassxc-cli.exe"]),
+    ("wireguard", &["wireguard.exe"]),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinaryDirKind {
+    Standard,
+    WindowsApps,
+    WingetLinks,
+}
+
+fn is_local_drive_dir(p: &Path) -> bool {
+    if !p.is_absolute() {
+        return false;
+    }
+    let Some(Component::Prefix(pref)) = p.components().next() else {
+        return false;
+    };
+    !matches!(
+        pref.kind(),
+        Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)
+    )
+}
+
+fn is_regular_non_reparse_file(p: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(p) else {
+        return false;
+    };
+    meta.is_file()
+        && !meta.file_type().is_symlink()
+        && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+}
+
+fn is_valid_winget_package_link(cand: &Path, packages_root: Option<&Path>) -> bool {
+    if is_regular_non_reparse_file(cand) {
+        return true;
+    }
+    let Some(pkg_root) = packages_root else {
+        return false;
+    };
+    let Ok(canon_cand) = fs::canonicalize(cand) else {
+        return false;
+    };
+    let Ok(canon_root) = fs::canonicalize(pkg_root) else {
+        return false;
+    };
+    let cand_s = canon_cand
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_ascii_lowercase();
+    let mut root_s = canon_root
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    root_s.push('\\');
+    cand_s.starts_with(&root_s) && canon_cand.is_file()
+}
+
+fn collect_safe_cli_search_dirs() -> (Vec<(PathBuf, BinaryDirKind)>, Option<PathBuf>) {
+    let mut out: Vec<(PathBuf, BinaryDirKind)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut push_dir = |dir: PathBuf, kind: BinaryDirKind| {
+        if !is_local_drive_dir(&dir) || !dir.is_dir() || !has_no_reparse_in_chain(&dir) {
+            return;
+        }
+        let key = dir
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push((dir, kind));
+        }
+    };
+
+    let mut winget_packages_root = None;
+    if let Some(local) = known_folder_path(&FOLDERID_LOCAL_APP_DATA) {
+        push_dir(
+            local.join("Microsoft").join("WindowsApps"),
+            BinaryDirKind::WindowsApps,
+        );
+        push_dir(
+            local.join("Microsoft").join("WinGet").join("Links"),
+            BinaryDirKind::WingetLinks,
+        );
+        let pkgs = local.join("Microsoft").join("WinGet").join("Packages");
+        if pkgs.is_dir() && has_no_reparse_in_chain(&pkgs) {
+            winget_packages_root = Some(pkgs);
+        }
+    }
+
+    let profile = crate::paths::user_profile_dir();
+    push_dir(profile.join(".cargo").join("bin"), BinaryDirKind::Standard);
+    push_dir(profile.join(".local").join("bin"), BinaryDirKind::Standard);
+
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            if !dir.as_os_str().is_empty() {
+                push_dir(dir, BinaryDirKind::Standard);
+            }
+        }
+    }
+
+    (out, winget_packages_root)
+}
+
+fn detect_installed_catalog_ids_in_dirs(
+    registry_entries: &[(String, String)],
+    search_dirs: &[(PathBuf, BinaryDirKind)],
+    winget_packages_root: Option<&Path>,
+) -> HashSet<&'static str> {
+    let mut installed: HashSet<&'static str> = HashSet::new();
+
+    // 1. Registry Uninstall DisplayName / KeyName matching.
+    for app in SUITE_CATALOG {
+        if registry_entries
+            .iter()
+            .any(|(disp, key)| matches_installed_entry(app, disp, key))
+        {
+            installed.insert(app.id);
+        }
+    }
+
+    // 2. Single-pass non-reparse CLI / MSIX binary verification for remaining catalog apps.
+    for &(app_id, bins) in CATALOG_CLI_BINARIES {
+        if installed.contains(app_id) {
+            continue;
+        }
+        let found = search_dirs.iter().any(|(dir, kind)| {
+            bins.iter().any(|bin| {
+                let cand = dir.join(bin);
+                match kind {
+                    BinaryDirKind::Standard => is_regular_non_reparse_file(&cand),
+                    BinaryDirKind::WindowsApps => {
+                        is_valid_app_exec_link(&cand) || is_regular_non_reparse_file(&cand)
+                    }
+                    BinaryDirKind::WingetLinks => {
+                        is_valid_winget_package_link(&cand, winget_packages_root)
+                    }
+                }
+            })
+        });
+        if found {
+            installed.insert(app_id);
+        }
+    }
+
+    installed
+}
+
+/// Detects installed `SUITE_CATALOG` app IDs by combining Windows Uninstall registry entries
+/// (`(display_name, key_name)`) with a single fast non-reparse scan of standard CLI/MSIX binary
+/// locations (`%LOCALAPPDATA%\Microsoft\WindowsApps`, `%LOCALAPPDATA%\Microsoft\WinGet\Links`,
+/// `%USERPROFILE%\.cargo\bin`, `%USERPROFILE%\.local\bin`, and local `PATH` directories).
+pub fn detect_installed_catalog_ids(
+    registry_entries: &[(String, String)],
+) -> HashSet<&'static str> {
+    let (dirs, winget_pkgs) = collect_safe_cli_search_dirs();
+    detect_installed_catalog_ids_in_dirs(registry_entries, &dirs, winget_pkgs.as_deref())
+}
+
 // ---------------------------------------------------------------------------
 // Pending Packs Queue (`<data_dir>\pending-packs.txt`) — Fail-Closed
 // ---------------------------------------------------------------------------
@@ -2839,5 +3089,74 @@ mod tests {
         let nanazip = find_app_by_id("nanazip").unwrap();
         assert!(nanazip.desc_en.contains("Windows 10/11"));
         assert!(nanazip.desc_ru.contains("Windows 10/11"));
+    }
+
+    #[test]
+    fn detect_installed_catalog_ids_combines_registry_and_cli_binaries_safely() {
+        // Every CLI mapping entry must reference a real catalog ID.
+        for &(app_id, bins) in CATALOG_CLI_BINARIES {
+            assert!(
+                find_app_by_id(app_id).is_some(),
+                "CATALOG_CLI_BINARIES references unknown app id '{app_id}'"
+            );
+            assert!(!bins.is_empty(), "empty binaries list for '{app_id}'");
+        }
+
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rustwin-suite-cli-detect-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp cli dir");
+
+        for name in ["uv.exe", "rg.exe", "fd.exe", "typst.exe", "wt.exe"] {
+            fs::write(dir.join(name), b"MZ").expect("write stub bin");
+        }
+
+        let reg = vec![("Mozilla Firefox (x64)".to_string(), "Mozilla Firefox".to_string())];
+        let detected = detect_installed_catalog_ids_in_dirs(
+            &reg,
+            &[(dir.clone(), BinaryDirKind::Standard)],
+            None,
+        );
+        assert!(detected.contains("firefox"));
+        assert!(detected.contains("uv"));
+        assert!(detected.contains("ripgrep"));
+        assert!(detected.contains("fd"));
+        assert!(detected.contains("typst"));
+        assert!(detected.contains("windows_terminal"));
+        assert!(!detected.contains("blender"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replaces_localized_translates_descriptive_english_labels_to_russian() {
+        for app in SUITE_CATALOG {
+            assert_eq!(app.replaces_localized(false), app.replaces);
+            assert!(
+                !app.replaces_localized(true).is_empty(),
+                "empty Russian replaces label for {}",
+                app.id
+            );
+        }
+
+        let git = find_app_by_id("git").unwrap();
+        assert_eq!(git.replaces_localized(false), "Manual backups / SVN");
+        assert_eq!(git.replaces_localized(true), "Ручные бэкапы / SVN");
+
+        let zed = find_app_by_id("zed").unwrap();
+        assert_eq!(zed.replaces_localized(true), "Тяжёлые Electron-редакторы");
+
+        let handy = find_app_by_id("handy").unwrap();
+        assert_eq!(handy.replaces_localized(true), "Облачная диктовка");
+
+        let everything = find_app_by_id("everything").unwrap();
+        assert_eq!(everything.replaces_localized(true), "Индексация поиска Windows");
+
+        // Brand proper names stay clean in both locales.
+        let gimp = find_app_by_id("gimp3").unwrap();
+        assert_eq!(gimp.replaces_localized(true), "Adobe Photoshop");
     }
 }

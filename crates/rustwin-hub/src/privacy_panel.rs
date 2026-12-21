@@ -6,14 +6,16 @@
 //! 2. Windows Explorer / Filesystem Privacy Traces Audit & Cleanup (all 8 HKCU + User categories)
 //! 3. Disks & Removable USB Security Guard (UASP USB SSD/HDD badge, AutoRun, WriteProtect, Clean, NTFS Scrub, Eject)
 
-use rustwin_vram::fs_privacy::DiskSecurityEntry;
+use rustwin_vram::fs_privacy::{DiskSecurityEntry, TraceCategory};
 
 use crate::gdi::{
-    Rect, draw_round_box, draw_scrollbar, draw_text, draw_top_specular, measure_text_width,
+    PixelCanvas, Rect, draw_round_box, draw_scrollbar, draw_text, draw_top_specular,
+    measure_text_width,
 };
 use crate::i18n::{Lang, format_size_bilingual, tr};
 use crate::theme::{Palette, contrasting_ink};
-use crate::tools_panel::{ToolsAction, ToolsState, dip, draw_action_btn};
+use crate::tools_panel::{ToolsAction, ToolsState, dip, draw_action_btn, draw_heading_with_tip};
+use crate::tooltips::{TipKey, TipZone, clip_tips_to_rect};
 use crate::{
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HitZone, clip_hits_to_rect,
 };
@@ -61,11 +63,88 @@ fn select_display_drives(drives: &[DiskSecurityEntry]) -> Vec<&DiskSecurityEntry
     out
 }
 
+fn extract_uints(s: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut cur: Option<usize> = None;
+    for b in s.bytes() {
+        if b.is_ascii_digit() {
+            let d = (b - b'0') as usize;
+            cur = Some(cur.unwrap_or(0).saturating_mul(10).saturating_add(d));
+        } else if let Some(n) = cur.take() {
+            out.push(n);
+        }
+    }
+    if let Some(n) = cur {
+        out.push(n);
+    }
+    out
+}
+
+/// Formats `TraceCategory::detail` cleanly in Russian when `lang == Lang::Ru`, preserving every exact count.
+pub(crate) fn localize_trace_detail(cat: &TraceCategory, lang: Lang) -> String {
+    if lang == Lang::En {
+        return cat.detail.clone();
+    }
+    let nums = extract_uints(&cat.detail);
+    match cat.id {
+        "recent_links" | "recent" => format!("{} ярлыков .lnk в папке Recent", cat.item_count),
+        "jump_lists" => {
+            let a = nums.first().copied().unwrap_or(0);
+            let c = nums.get(1).copied().unwrap_or(0);
+            format!("Авто-списки: {a}, пользовательские: {c}")
+        }
+        "thumb_cache" => format!("{} файлов кэша эскизов (thumbcache)", cat.item_count),
+        "explorer_mru" => {
+            format!(
+                "{} записей истории поиска, путей и диалогов (MRU)",
+                cat.item_count
+            )
+        }
+        "downloads_motw" => {
+            format!(
+                "{} файлов с меткой загрузки из сети (Zone.Identifier)",
+                cat.item_count
+            )
+        }
+        "shellbags" => {
+            if nums.len() >= 4 {
+                format!(
+                    "BagMRU: {} разд. / {} знач., Bags: {} разд. / {} знач.",
+                    nums[0], nums[1], nums[2], nums[3]
+                )
+            } else {
+                format!("{} записей истории папок ShellBags", cat.item_count)
+            }
+        }
+        "mount_points" => {
+            format!(
+                "{} записей подключённых дисков и USB (MountPoints2)",
+                cat.item_count
+            )
+        }
+        "recent_docs_mru" | "recent_docs" => {
+            if nums.len() >= 2 {
+                format!("RecentDocs: {} подразделов / {} значений", nums[0], nums[1])
+            } else {
+                format!("{} записей недавних документов (RecentDocs)", cat.item_count)
+            }
+        }
+        _ => cat
+            .detail
+            .replace("files", "файлов")
+            .replace("entries", "записей")
+            .replace("subkeys", "подразделов")
+            .replace("keys", "разделов")
+            .replace("values", "значений"),
+    }
+}
+
 /// Renders the scrollable `Файлы и USB` / `Files & USB` section inside `cards_area` at 0.0 MiB VRAM.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint(
     state: &mut ToolsState,
     hdc: isize,
+    canvas: PixelCanvas,
     area: Rect,
     p: &Palette,
     f_sub: isize,
@@ -76,6 +155,7 @@ pub(crate) fn paint(
     lang: Lang,
     hover_pt: (i32, i32),
     hits: &mut Vec<HitZone>,
+    tips: &mut Vec<TipZone>,
 ) {
     let gap = dip(dpi, 8);
     let pad = dip(dpi, 12);
@@ -143,6 +223,7 @@ pub(crate) fn paint(
         }
     }
     let hits_start = hits.len();
+    let tips_start = tips.len();
     let mut cur_y = area.top - state.scroll;
     let inner_w = clip_rc.width() - pad * 2;
 
@@ -153,8 +234,8 @@ pub(crate) fn paint(
 
     let c1_hint = tr(
         lang,
-        "EXIF / GPS / PNG / ADS · PDF/Office/MP4 · BCryptGenRandom",
-        "EXIF / GPS / PNG / ADS · PDF/Office/MP4 · BCryptGenRandom",
+        "EXIF / GPS / PNG / ADS · PDF/Office/MP4",
+        "EXIF / GPS / PNG / ADS · PDF/Office/MP4",
     );
     let c1_hint_w = (measure_text_width(hdc, f_mono_s, c1_hint) + dip(dpi, 10))
         .min((c1_rc.width() * 44) / 100);
@@ -171,22 +252,20 @@ pub(crate) fn paint(
         ),
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
-    draw_text(
+    draw_heading_with_tip(
         hdc,
+        canvas,
         f_sub,
-        p.text,
-        tr(
-            lang,
-            "Очистка метаданных и Шредер файлов",
-            "Metadata Stripper & Honest File Shredder",
-        ),
-        Rect::new(
-            c1_rc.left + pad,
-            c1_rc.top + dip(dpi, 8),
-            (c1_rc.width() - pad * 2 - c1_hint_w - dip(dpi, 10)).max(120),
-            dip(dpi, 20),
-        ),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        p,
+        dpi,
+        hover_pt,
+        c1_rc.left + pad,
+        c1_rc.top + dip(dpi, 8),
+        (c1_rc.width() - pad * 2 - c1_hint_w - dip(dpi, 10)).max(120),
+        dip(dpi, 20),
+        tr(lang, "Очистка метаданных и Шредер файлов", "Metadata Stripper & File Shredder"),
+        TipKey::MetadataStrip,
+        tips,
     );
 
     let row1_y = c1_rc.top + dip(dpi, 32);
@@ -307,6 +386,8 @@ pub(crate) fn paint(
         },
         hits,
     );
+    tips.push(TipZone { rect: strip_rc, key: TipKey::MetadataStrip, is_icon: false });
+    tips.push(TipZone { rect: shred_rc, key: TipKey::FileShredder, is_icon: false });
 
     let res_y = c1_rc.top + dip(dpi, 68);
     if let Some((ref msg, is_err)) = state.fs_last_result {
@@ -404,22 +485,20 @@ pub(crate) fn paint(
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
-    draw_text(
+    draw_heading_with_tip(
         hdc,
+        canvas,
         f_sub,
-        p.text,
-        tr(
-            lang,
-            "Следы Windows в ФС (8 категорий: Recent, ShellBags, MountPoints2, RecentDocs, MOTW)",
-            "Windows FS Traces (8 categories: Recent, ShellBags, MountPoints2, RecentDocs, MOTW)",
-        ),
-        Rect::new(
-            c2_rc.left + pad,
-            c2_rc.top + dip(dpi, 10),
-            (sum_rc.left - c2_rc.left - pad - dip(dpi, 10)).max(120),
-            dip(dpi, 22),
-        ),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        p,
+        dpi,
+        hover_pt,
+        c2_rc.left + pad,
+        c2_rc.top + dip(dpi, 10),
+        (sum_rc.left - c2_rc.left - pad - dip(dpi, 10)).max(120),
+        dip(dpi, 22),
+        tr(lang, "Следы Windows в файловой системе", "Windows Filesystem Traces"),
+        TipKey::FsTraces,
+        tips,
     );
 
     let trace_y = c2_rc.top + dip(dpi, 40);
@@ -490,11 +569,12 @@ pub(crate) fn paint(
             );
 
             let detail_x = stat_rc.right + dip(dpi, 10);
+            let detail_localized = localize_trace_detail(cat, lang);
             draw_text(
                 hdc,
                 f_mono_s,
                 p.muted,
-                &cat.detail,
+                &detail_localized,
                 Rect::new(
                     detail_x,
                     rrc.top,
@@ -564,32 +644,48 @@ pub(crate) fn paint(
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
-    draw_text(
+    draw_heading_with_tip(
         hdc,
+        canvas,
         f_sub,
-        p.text,
-        tr(
-            lang,
-            "Безопасность дисков и съёмных USB",
-            "Disks & Removable USB Security Guard",
-        ),
-        Rect::new(
-            c3_rc.left + pad,
-            c3_rc.top + dip(dpi, 9),
-            (usbstor_rc.left - c3_rc.left - pad - dip(dpi, 10)).max(120),
-            dip(dpi, 20),
-        ),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        p,
+        dpi,
+        hover_pt,
+        c3_rc.left + pad,
+        c3_rc.top + dip(dpi, 9),
+        (usbstor_rc.left - c3_rc.left - pad - dip(dpi, 10)).max(120),
+        dip(dpi, 20),
+        tr(lang, "Безопасность дисков и USB", "Disks & Removable USB Guard"),
+        TipKey::UsbAutorun,
+        tips,
     );
 
-    // Controls bar: AutoRun USB toggle + USB Read-Only toggle
+    // Controls bar: AutoRun USB toggle (honest HKLM policy state) + USB Read-Only toggle
     let ctrl_y = c3_rc.top + dip(dpi, 36);
     let ctrl_h = dip(dpi, 26);
+    let ar_policy_locked = ar_hklm && !ar_hkcu;
     let ar_blocked = ar_hkcu || ar_hklm;
-    let ar_lbl = if ar_blocked {
-        tr(lang, "AutoRun USB: БЛОК", "USB AutoRun: BLOCK")
+    let (ar_lbl, ar_bg, ar_fg, ar_act) = if ar_policy_locked {
+        (
+            tr(lang, "AutoRun USB: Блок (политика ПК)", "USB AutoRun: Blocked (PC policy)"),
+            p.safety_green_bg,
+            p.safety_green_fg,
+            None,
+        )
+    } else if ar_blocked {
+        (
+            tr(lang, "AutoRun USB: БЛОК", "USB AutoRun: BLOCK"),
+            p.safety_green_bg,
+            p.safety_green_fg,
+            Some(ToolsAction::ToggleUsbAutorun),
+        )
     } else {
-        tr(lang, "AutoRun USB: РАЗР", "USB AutoRun: ALLOW")
+        (
+            tr(lang, "AutoRun USB: РАЗР", "USB AutoRun: ALLOW"),
+            p.warm,
+            contrasting_ink(p.warm),
+            Some(ToolsAction::ToggleUsbAutorun),
+        )
     };
     let wp_lbl = if wp_on {
         tr(lang, "USB Только чтение: ВКЛ", "USB Read-Only: ON")
@@ -609,9 +705,9 @@ pub(crate) fn paint(
         hover_pt,
         ar_rc,
         ar_lbl,
-        if ar_blocked { p.green } else { p.warm },
-        contrasting_ink(if ar_blocked { p.green } else { p.warm }),
-        Some(ToolsAction::ToggleUsbAutorun),
+        ar_bg,
+        ar_fg,
+        ar_act,
         hits,
     );
     draw_action_btn(
@@ -627,6 +723,8 @@ pub(crate) fn paint(
         Some(ToolsAction::RequestToggleUsbWriteProtect),
         hits,
     );
+    tips.push(TipZone { rect: ar_rc, key: TipKey::UsbAutorun, is_icon: false });
+    tips.push(TipZone { rect: wp_rc, key: TipKey::UsbReadOnly, is_icon: false });
 
     let note_x = wp_rc.right + dip(dpi, 10);
     if c3_rc.right - pad - note_x >= dip(dpi, 120) {
@@ -661,12 +759,12 @@ pub(crate) fn paint(
         );
     } else {
         let clean_usb_lbl = tr(lang, "Почистить USB", "Clean USB");
-        let scrub_ntfs_lbl = tr(lang, "Санитация NTFS", "NTFS Scrub");
+        let scrub_ntfs_lbl = tr(lang, "Очистить журнал NTFS", "Scrub NTFS Journal");
         let eject_lbl = tr(lang, "Извлечь", "Eject");
         let clean_usb_w =
             (measure_text_width(hdc, f_small, clean_usb_lbl) + dip(dpi, 18)).max(dip(dpi, 96));
         let scrub_ntfs_w =
-            (measure_text_width(hdc, f_small, scrub_ntfs_lbl) + dip(dpi, 18)).max(dip(dpi, 100));
+            (measure_text_width(hdc, f_small, scrub_ntfs_lbl) + dip(dpi, 18)).max(dip(dpi, 134));
         let eject_w =
             (measure_text_width(hdc, f_small, eject_lbl) + dip(dpi, 18)).max(dip(dpi, 74));
         let letter_w = dip(dpi, 34);
@@ -778,6 +876,7 @@ pub(crate) fn paint(
                     (!busy).then_some(ToolsAction::RequestSanitizeVolume(letter_ch)),
                     hits,
                 );
+                tips.push(TipZone { rect: scrub_rc, key: TipKey::NtfsScrub, is_icon: false });
                 draw_action_btn(
                     hdc,
                     f_small,
@@ -859,8 +958,9 @@ pub(crate) fn paint(
         }
     }
 
-    // Restore clip region and clip scrolled hit zones strictly to viewport
+    // Restore clip region and clip scrolled hit & tip zones strictly to viewport
     clip_hits_to_rect(hits, hits_start, clip_rc);
+    clip_tips_to_rect(tips, tips_start, clip_rc);
     if clip_rgn != 0 {
         unsafe {
             let _ = SelectClipRgn(hdc, 0);
@@ -884,6 +984,47 @@ pub(crate) fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn localize_trace_detail_translates_all_eight_categories_to_russian() {
+        let sample = |id: &'static str, count: usize, detail: &str| TraceCategory {
+            id,
+            title_ru: "",
+            title_en: "",
+            item_count: count,
+            total_bytes: 0,
+            detail: detail.into(),
+        };
+        assert_eq!(
+            localize_trace_detail(&sample("recent", 12, "12 .lnk shortcuts in Recent"), Lang::Ru),
+            "12 ярлыков .lnk в папке Recent"
+        );
+        assert_eq!(
+            localize_trace_detail(
+                &sample("jump_lists", 7, "AutomaticDestinations: 5, CustomDestinations: 2"),
+                Lang::Ru
+            ),
+            "Авто-списки: 5, пользовательские: 2"
+        );
+        assert_eq!(
+            localize_trace_detail(
+                &sample("shellbags", 15, "BagMRU: 4 keys / 6 values, Bags: 2 keys / 3 values"),
+                Lang::Ru
+            ),
+            "BagMRU: 4 разд. / 6 знач., Bags: 2 разд. / 3 знач."
+        );
+        assert_eq!(
+            localize_trace_detail(
+                &sample("recent_docs", 9, "RecentDocs: 3 subkeys / 6 values"),
+                Lang::Ru
+            ),
+            "RecentDocs: 3 подразделов / 6 значений"
+        );
+        assert_eq!(
+            localize_trace_detail(&sample("recent", 12, "12 .lnk shortcuts in Recent"), Lang::En),
+            "12 .lnk shortcuts in Recent"
+        );
+    }
 
     fn mk_drive(letter: &str, drive_kind: &str, is_removable: bool) -> DiskSecurityEntry {
         DiskSecurityEntry {

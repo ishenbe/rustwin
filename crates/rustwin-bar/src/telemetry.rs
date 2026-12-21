@@ -618,35 +618,84 @@ pub fn parse_smart_temp(report: &str) -> Option<i32> {
     None
 }
 
-pub fn format_clock_ru() -> String {
+pub fn format_clock_parts(
+    hour: u16,
+    minute: u16,
+    day: u16,
+    day_of_week: u16,
+    month: u16,
+    ru: bool,
+) -> String {
+    let dow = if ru {
+        match day_of_week {
+            0 => "Вс",
+            1 => "Пн",
+            2 => "Вт",
+            3 => "Ср",
+            4 => "Чт",
+            5 => "Пт",
+            6 => "Сб",
+            _ => "",
+        }
+    } else {
+        match day_of_week {
+            0 => "Sun",
+            1 => "Mon",
+            2 => "Tue",
+            3 => "Wed",
+            4 => "Thu",
+            5 => "Fri",
+            6 => "Sat",
+            _ => "",
+        }
+    };
+    let mon = if ru {
+        match month {
+            1 => "янв",
+            2 => "фев",
+            3 => "мар",
+            4 => "апр",
+            5 => "май",
+            6 => "июн",
+            7 => "июл",
+            8 => "авг",
+            9 => "сен",
+            10 => "окт",
+            11 => "ноя",
+            12 => "дек",
+            _ => "",
+        }
+    } else {
+        match month {
+            1 => "Jan",
+            2 => "Feb",
+            3 => "Mar",
+            4 => "Apr",
+            5 => "May",
+            6 => "Jun",
+            7 => "Jul",
+            8 => "Aug",
+            9 => "Sep",
+            10 => "Oct",
+            11 => "Nov",
+            12 => "Dec",
+            _ => "",
+        }
+    };
+    format!("{hour:02}:{minute:02} · {dow} {day} {mon}")
+}
+
+pub fn format_clock() -> String {
     let mut st: SystemTimeWin = unsafe { zeroed() };
     unsafe { GetLocalTime(&mut st) };
-    let dow = match st.day_of_week {
-        0 => "Вс",
-        1 => "Пн",
-        2 => "Вт",
-        3 => "Ср",
-        4 => "Чт",
-        5 => "Пт",
-        6 => "Сб",
-        _ => "",
-    };
-    let mon = match st.month {
-        1 => "янв",
-        2 => "фев",
-        3 => "мар",
-        4 => "апр",
-        5 => "май",
-        6 => "июн",
-        7 => "июл",
-        8 => "авг",
-        9 => "сен",
-        10 => "окт",
-        11 => "ноя",
-        12 => "дек",
-        _ => "",
-    };
-    format!("{:02}:{:02} · {dow} {} {mon}", st.hour, st.minute, st.day)
+    format_clock_parts(
+        st.hour,
+        st.minute,
+        st.day,
+        st.day_of_week,
+        st.month,
+        rustwin_vram::paths::is_ui_russian(),
+    )
 }
 
 fn query_ram_gb() -> (f64, f64, u32) {
@@ -756,7 +805,7 @@ pub fn refresh_telemetry(prev: &mut BarTelemetry, own_hwnd: isize, ai_online: u8
     if !title.is_empty() {
         prev.active_title = title;
     }
-    prev.clock_label = format_clock_ru();
+    prev.clock_label = format_clock();
     prev.ai_online = ai_online;
 }
 
@@ -824,6 +873,14 @@ mod tests {
     fn win32_struct_sizes_match_win64() {
         assert_eq!(size_of::<MemoryStatusEx>(), 64);
         assert_eq!(size_of::<SystemTimeWin>(), 16);
+    }
+
+    #[test]
+    fn format_clock_respects_ru_and_en_locale() {
+        assert_eq!(format_clock_parts(9, 5, 21, 1, 12, true), "09:05 · Пн 21 дек");
+        assert_eq!(format_clock_parts(9, 5, 21, 1, 12, false), "09:05 · Mon 21 Dec");
+        assert_eq!(format_clock_parts(23, 59, 4, 0, 7, false), "23:59 · Sun 4 Jul");
+        assert_eq!(format_clock_parts(23, 59, 4, 6, 1, true), "23:59 · Сб 4 янв");
     }
 
     #[test]

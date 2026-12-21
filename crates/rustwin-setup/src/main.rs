@@ -45,7 +45,11 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MANIFEST_FILE: &str = "installed-manifest.txt";
 const SUPERVISOR_TASK_NAME: &str = "RustWin OS Core Supervisor";
 const MB_OK: u32 = 0x0000_0000;
+const MB_YESNO: u32 = 0x0000_0004;
 const MB_ICONERROR: u32 = 0x0000_0010;
+const MB_ICONWARNING: u32 = 0x0000_0030;
+const MB_DEFBUTTON2: u32 = 0x0000_0100;
+const IDYES: i32 = 6;
 
 const CORE_BINS: &[&str] = &[
     "rustwin.exe",
@@ -85,15 +89,21 @@ const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_SETCURSOR: u32 = 0x0020;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_SETICON: u32 = 0x0080;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_APP_SETUP_PROGRESS: u32 = 0x8010;
 const WM_APP_SETUP_DONE: u32 = 0x8011;
+
+const HTCLIENT: isize = 1;
+const MK_LBUTTON: usize = 0x0001;
 
 const VK_RETURN: usize = 0x0D;
 const VK_ESCAPE: usize = 0x1B;
@@ -120,6 +130,7 @@ const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 const CS_HREDRAW: u32 = 0x0002;
 const CS_VREDRAW: u32 = 0x0001;
 const IDC_ARROW: usize = 32512;
+const IDC_HAND: usize = 32649;
 const IMAGE_ICON: u32 = 1;
 const LR_LOADFROMFILE: u32 = 0x0010;
 const LR_DEFAULTSIZE: u32 = 0x0040;
@@ -314,6 +325,11 @@ unsafe extern "system" {
     ) -> i32;
     fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, winini: u32) -> i32;
     fn LoadCursorW(hinst: isize, name: *const u16) -> isize;
+    fn SetCursor(hcursor: isize) -> isize;
+    fn SetCapture(hwnd: isize) -> isize;
+    fn ReleaseCapture() -> i32;
+    fn GetCursorPos(pt: *mut Point) -> i32;
+    fn ScreenToClient(hwnd: isize, pt: *mut Point) -> i32;
     fn LoadImageW(hinst: isize, name: *const u16, ty: u32, cx: i32, cy: i32, fl: u32) -> isize;
     fn SendMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
     fn PostMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i32;
@@ -422,6 +438,42 @@ fn show_error_messagebox(hwnd: isize, ru: bool, msg: &str) {
     unsafe {
         let _ = MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
     }
+}
+
+/// Native confirmation dialog (`MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2`) before destructive GUI actions.
+/// Caller MUST NOT hold any `RefCell<SetupApp>` borrow while invoking this modal dialog.
+fn confirm_destructive_action(hwnd: isize, ru: bool, kind: AsyncJobKind) -> bool {
+    let (title_s, body_s) = match (kind, ru) {
+        (AsyncJobKind::Uninstall, true) => (
+            "Подтверждение удаления RustWin OS",
+            "Полностью удалить RustWin OS и вернуть стандартные настройки Windows?\n\nВаши личные файлы и установленные программы не будут затронуты.",
+        ),
+        (AsyncJobKind::Uninstall, false) => (
+            "Confirm RustWin OS Uninstall",
+            "Completely uninstall RustWin OS and restore standard Windows settings?\n\nYour personal files and applications will not be touched.",
+        ),
+        (AsyncJobKind::RestoreWindows, true) => (
+            "Восстановление стандартного вида Windows",
+            "Вернуть стандартный режим и внешний вид Windows?\n\nRustWin OS останется установленным — его можно снова включить в любой момент.",
+        ),
+        (AsyncJobKind::RestoreWindows, false) => (
+            "Restore Standard Windows Look",
+            "Restore standard Windows mode and visual look?\n\nRustWin OS will remain installed and can be re-enabled anytime.",
+        ),
+        (AsyncJobKind::Install, _) => return true,
+    };
+    let title = to_wide_nul(title_s);
+    let body = to_wide_nul(body_s);
+    // SAFETY: `title` and `body` are NUL-terminated UTF-16 buffers valid for the call.
+    let rc = unsafe {
+        MessageBoxW(
+            hwnd,
+            body.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    rc == IDYES
 }
 
 /// Single-read in-memory snapshot of `current_exe()` used for optional `--expect-sha256`
@@ -1123,19 +1175,149 @@ fn delete_supervisor_task_best_effort() {
         .status();
 }
 
-fn launch_daemon_for_scope(scope: InstallScope, target: &Path) {
-    if scope == InstallScope::Machine && supervisor_task_exists() && start_supervisor_task() {
-        return;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DaemonPingReply {
+    pid: u32,
+    version: String,
+}
+
+fn parse_daemon_ping_reply(resp: &str) -> Option<DaemonPingReply> {
+    if rustwin_vram::ipc::ipc_get_bool(resp, "ok") != Some(true) {
+        return None;
     }
-    let daemon = target.join("rustwind.exe");
-    if daemon.is_file() && is_safe_non_reparse_path(&daemon) {
-        let _ = rustwin_vram::nt_basis::spawn_medium_integrity(&daemon, &[], true);
+    let pid = rustwin_vram::ipc::ipc_get_u32(resp, "pid").filter(|&p| p > 0)?;
+    let version = rustwin_vram::ipc::ipc_get_str(resp, "version").unwrap_or_default();
+    Some(DaemonPingReply { pid, version })
+}
+
+fn ping_matches_expectation(reply: &DaemonPingReply, expected_version: Option<&str>) -> bool {
+    if reply.pid == 0 {
+        return false;
+    }
+    match expected_version {
+        Some(ver) => reply.version == ver,
+        None => true,
+    }
+}
+
+fn probe_daemon_ping(expected_version: Option<&str>) -> Option<DaemonPingReply> {
+    let resp = rustwin_vram::ipc::send_request("{\"cmd\":\"ping\"}", 250).ok()?;
+    let reply = parse_daemon_ping_reply(&resp)?;
+    ping_matches_expectation(&reply, expected_version).then_some(reply)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonLaunchStrategy {
+    /// Machine scope with `RustWin OS Core Supervisor`: strictly start via `schtasks /Run`
+    /// under `IgnoreNew` retry loop; NEVER fall back to spawning a duplicate Medium-IL daemon.
+    SupervisorTask,
+    /// User scope while Machine Supervisor task already exists on the PC: refuse spawning a
+    /// conflicting second Medium-IL daemon.
+    RefuseDuplicateWithSupervisor,
+    /// Direct Medium-IL launch (`rustwind.exe`) when no Supervisor task exists.
+    DirectMediumIl,
+}
+
+fn select_daemon_launch_strategy(
+    scope: InstallScope,
+    has_supervisor_task: bool,
+) -> DaemonLaunchStrategy {
+    if has_supervisor_task {
+        if scope == InstallScope::Machine {
+            DaemonLaunchStrategy::SupervisorTask
+        } else {
+            DaemonLaunchStrategy::RefuseDuplicateWithSupervisor
+        }
+    } else {
+        DaemonLaunchStrategy::DirectMediumIl
+    }
+}
+
+/// Starts `rustwind.exe` using the scope-appropriate launch strategy and actively verifies over
+/// named-pipe IPC (`{"cmd":"ping"}`) that a live daemon (`"ok":true`, `pid > 0`, and matching
+/// `expected_version` on upgrade) came online.
+///
+/// Hard invariant (Opus N1): NEVER spawns a Medium-IL daemon when `RustWin OS Core Supervisor`
+/// task exists, and NEVER changes Task Scheduler `IgnoreNew` to `StopExisting`.
+fn start_and_verify_daemon(
+    scope: InstallScope,
+    target: &Path,
+    expected_version: Option<&str>,
+) -> Result<DaemonPingReply, String> {
+    let has_supervisor = supervisor_task_exists();
+    match select_daemon_launch_strategy(scope, has_supervisor) {
+        DaemonLaunchStrategy::SupervisorTask => {
+            // Keep Task Scheduler `IgnoreNew`: retry `schtasks /Run` periodically while polling
+            // `ping` every ~400ms up to 20s so Task Scheduler teardown lag never leaves daemon down.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut last_run_kick = Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now);
+            loop {
+                if let Some(reply) = probe_daemon_ping(expected_version) {
+                    return Ok(reply);
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                if last_run_kick.elapsed() >= Duration::from_millis(800) {
+                    let _ = start_supervisor_task();
+                    last_run_kick = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            Err(match expected_version {
+                Some(ver) => format!(
+                    "Scheduled task '{SUPERVISOR_TASK_NAME}' did not bring rustwind v{ver} online within 20s"
+                ),
+                None => format!(
+                    "Scheduled task '{SUPERVISOR_TASK_NAME}' did not respond to IPC ping within 20s"
+                ),
+            })
+        }
+        DaemonLaunchStrategy::RefuseDuplicateWithSupervisor => {
+            if let Some(reply) = probe_daemon_ping(None) {
+                return Ok(reply);
+            }
+            Err(format!(
+                "Refusing to spawn a second Medium-IL rustwind.exe while '{SUPERVISOR_TASK_NAME}' scheduled task exists"
+            ))
+        }
+        DaemonLaunchStrategy::DirectMediumIl => {
+            if let Some(reply) = probe_daemon_ping(expected_version) {
+                return Ok(reply);
+            }
+            let daemon = target.join("rustwind.exe");
+            if !daemon.is_file() || !is_safe_non_reparse_path(&daemon) {
+                return Err(format!(
+                    "Missing or unsafe rustwind.exe at {}",
+                    daemon.display()
+                ));
+            }
+            let _ = rustwin_vram::nt_basis::spawn_medium_integrity(&daemon, &[], true);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(reply) = probe_daemon_ping(expected_version) {
+                    return Ok(reply);
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            Err(match expected_version {
+                Some(ver) => format!("rustwind.exe v{ver} did not respond to IPC ping within 10s"),
+                None => "rustwind.exe did not respond to IPC ping within 10s".into(),
+            })
+        }
     }
 }
 
 fn relaunch_running_snapshot(scope: InstallScope, target: &Path, snap: RunningSnapshot) {
     if snap.daemon {
-        launch_daemon_for_scope(scope, target);
+        // Rollback recovery: accept any live `"ok":true` ping (`expected_version = None`) so the
+        // restored previous daemon version is verified back online cleanly.
+        let _ = start_and_verify_daemon(scope, target, None);
     }
     if snap.bar {
         let bar = target.join("rustwin-bar.exe");
@@ -2149,10 +2331,17 @@ fn sync_env_path(scope: InstallScope, target_dir: &Path, add: bool) -> Result<()
 }
 
 /// Builds validated launch arguments for `rustwin-hub.exe`:
-/// - Non-empty allowlisted `selected_apps` -> `["--apply-packs", "--packs", "id1,id2,..."]`
-/// - Empty `selected_apps` & `launch_onboarding` -> `["--onboarding"]`
-/// - Otherwise `[]`.
-pub fn build_hub_launch_args(selected_apps: &[String], launch_onboarding: bool) -> Vec<String> {
+/// - On upgrade (`is_upgrade == true`): ALWAYS passes `--updated` (and NEVER `--onboarding`),
+///   combined with `--apply-packs --packs id1,id2,...` if allowlisted apps were selected.
+/// - On fresh install (`is_upgrade == false`):
+///   - Non-empty allowlisted `selected_apps` -> `["--apply-packs", "--packs", "id1,id2,..."]`
+///   - Empty `selected_apps` & `launch_onboarding` -> `["--onboarding"]`
+///   - Otherwise `[]`.
+pub fn build_hub_launch_args(
+    selected_apps: &[String],
+    launch_onboarding: bool,
+    is_upgrade: bool,
+) -> Vec<String> {
     let mut dedup: Vec<&'static str> = Vec::with_capacity(selected_apps.len());
     for raw in selected_apps {
         if let Some(app) = suite_catalog::find_app_by_id(raw.trim())
@@ -2161,17 +2350,20 @@ pub fn build_hub_launch_args(selected_apps: &[String], launch_onboarding: bool) 
             dedup.push(app.id);
         }
     }
+    let mut args = Vec::new();
     if !dedup.is_empty() {
-        vec![
-            "--apply-packs".to_string(),
-            "--packs".to_string(),
-            dedup.join(","),
-        ]
+        args.push("--apply-packs".to_string());
+        args.push("--packs".to_string());
+        args.push(dedup.join(","));
+        if is_upgrade {
+            args.push("--updated".to_string());
+        }
+    } else if is_upgrade {
+        args.push("--updated".to_string());
     } else if launch_onboarding {
-        vec!["--onboarding".to_string()]
-    } else {
-        Vec::new()
+        args.push("--onboarding".to_string());
     }
+    args
 }
 
 /// Parses `--packs id1,id2` supporting both `SuitePack` slugs and individual `SuiteApp::id` slugs.
@@ -2494,8 +2686,8 @@ where
     // P0-3 + P1-1: Stop `rustwind.exe` FIRST via IPC (up to 8s wait), then stop remaining processes.
     on_progress(
         18,
-        "Мягкая остановка движка rustwind и процессов RustWin...",
-        "Gracefully stopping rustwind engine and RustWin processes...",
+        "Мягкая остановка фоновой службы и окон RustWin...",
+        "Gracefully stopping RustWin background service and windows...",
     );
     let mut backed_up_bins: Vec<String> = Vec::new();
     let res = (|| -> Result<InstallReport, String> {
@@ -2729,7 +2921,8 @@ where
         }
 
         // P0-2 + P1-2: Restart every previously-running component on upgrade (even under `--quiet`),
-        // start elevated supervisor task on Machine scope when present, and NEVER pass `--onboarding` on upgrade.
+        // start elevated supervisor task on Machine scope when present (verified via IPC ping),
+        // and pass `--updated` (NEVER `--onboarding`) when relaunching Hub after an upgrade.
         let (start_daemon, start_bar, launch_hub, effective_onboarding) =
             resolve_post_install_launches(
                 is_upgrade,
@@ -2740,9 +2933,14 @@ where
                 running_before,
             );
 
-        on_progress(92, "Запуск фонового движка rustwind...", "Starting rustwind engine...");
         if start_daemon {
-            launch_daemon_for_scope(req.scope, &target);
+            on_progress(
+                92,
+                "Запуск и проверка фоновой службы RustWin...",
+                "Starting and verifying RustWin background service...",
+            );
+            let expected_ver = is_upgrade.then_some(VERSION);
+            let _reply = start_and_verify_daemon(req.scope, &target, expected_ver)?;
         }
         if start_bar {
             let bar = target.join("rustwin-bar.exe");
@@ -2753,7 +2951,8 @@ where
         if launch_hub {
             let hub = target.join("rustwin-hub.exe");
             if hub.is_file() && is_safe_non_reparse_path(&hub) {
-                let hub_args_owned = build_hub_launch_args(&req.selected_apps, effective_onboarding);
+                let hub_args_owned =
+                    build_hub_launch_args(&req.selected_apps, effective_onboarding, is_upgrade);
                 let hub_args_ref: Vec<&str> = hub_args_owned.iter().map(String::as_str).collect();
                 let _ = rustwin_vram::nt_basis::spawn_medium_integrity(&hub, &hub_args_ref, false);
             }
@@ -2778,6 +2977,9 @@ where
     })();
 
     if res.is_err() {
+        // Stop any newly-spawned process holding locks before restoring `.prev` backups,
+        // then relaunch the previous working daemon with verified IPC ping recovery.
+        let _ = stop_non_pad_processes(&target, req.ru);
         rollback_core_backups(&target, &backed_up_bins);
         if running_before.any_running() {
             relaunch_running_snapshot(req.scope, &target, running_before);
@@ -3116,6 +3318,10 @@ pub(crate) struct SetupApp {
     pub status: String,
     pub status_err: bool,
     pub hover: (i32, i32),
+    pub pressed_act: Option<BtnAction>,
+    pub dragging_scrollbar: bool,
+    pub scrollbar_drag_offset: i32,
+    pub scrollbar_thumb_rc: Rect,
     pub hits: Vec<Hit>,
     look_user_changed: bool,
     autostart_user_changed: bool,
@@ -3133,11 +3339,11 @@ enum ClickEffect {
         selected_apps: Vec<String>,
     },
     StartInstall(InstallRequest),
-    StartUninstall {
+    ConfirmUninstall {
         scope: InstallScope,
         ru: bool,
     },
-    StartRestore {
+    ConfirmRestore {
         scope: InstallScope,
         source_dir: Option<PathBuf>,
         ru: bool,
@@ -3146,6 +3352,7 @@ enum ClickEffect {
         target_dir: PathBuf,
         selected_apps: Vec<String>,
         launch_onboarding: bool,
+        is_upgrade: bool,
     },
     CloseWindow,
 }
@@ -3198,6 +3405,10 @@ impl SetupApp {
             status: String::new(),
             status_err: false,
             hover: (-1, -1),
+            pressed_act: None,
+            dragging_scrollbar: false,
+            scrollbar_drag_offset: 0,
+            scrollbar_thumb_rc: Rect::default(),
             hits: Vec::with_capacity(64),
             look_user_changed,
             autostart_user_changed,
@@ -3207,6 +3418,20 @@ impl SetupApp {
 
     pub(crate) fn t<'a>(&self, ru: &'a str, en: &'a str) -> &'a str {
         if self.ru { ru } else { en }
+    }
+
+    fn scroll_to_thumb_y(&mut self, desired_thumb_top: i32) {
+        let (_, sb) = compute_packs_viewport(self.w, self.h, self.dpi);
+        if sb.height() <= 0 || self.pack_max_scroll <= 0 {
+            return;
+        }
+        let thumb_h = self
+            .scrollbar_thumb_rc
+            .height()
+            .clamp(dip(self.dpi, 26), sb.height());
+        let travel = (sb.height() - thumb_h).max(1);
+        let frac = ((desired_thumb_top - sb.top) as f64 / travel as f64).clamp(0.0, 1.0);
+        self.pack_scroll_y = (frac * self.pack_max_scroll as f64).round() as i32;
     }
 
     fn click(&mut self, act: BtnAction, click_y: i32) -> ClickEffect {
@@ -3222,8 +3447,8 @@ impl SetupApp {
                 if self.elevated {
                     self.status = self
                         .t(
-                            "Для %LOCALAPPDATA% запустите без прав Администратора (защита от LPE)",
-                            "Run unelevated for %LOCALAPPDATA% User install (LPE protection)",
+                            "Для установки «Только для меня» запустите без прав Администратора",
+                            "Run setup without Administrator rights for 'Only for me' install",
                         )
                         .into();
                     self.status_err = true;
@@ -3259,6 +3484,7 @@ impl SetupApp {
             BtnAction::BackToMain => {
                 if !self.busy {
                     self.screen = SetupScreen::Main;
+                    self.dragging_scrollbar = false;
                 }
             }
             BtnAction::TogglePack(pack) => {
@@ -3278,11 +3504,8 @@ impl SetupApp {
                 self.selected_apps.clear();
             }
             BtnAction::ScrollTrackClick => {
-                let (_, sb) = compute_packs_viewport(self.w, self.h, self.dpi);
-                if sb.height() > 0 && self.pack_max_scroll > 0 {
-                    let frac = ((click_y - sb.top) as f64 / sb.height() as f64).clamp(0.0, 1.0);
-                    self.pack_scroll_y = (frac * self.pack_max_scroll as f64).round() as i32;
-                }
+                let half = self.scrollbar_thumb_rc.height() / 2;
+                self.scroll_to_thumb_y(click_y - half);
             }
             BtnAction::DoInstall => {
                 if self.busy {
@@ -3312,12 +3535,7 @@ impl SetupApp {
                 if self.busy {
                     return ClickEffect::None;
                 }
-                self.begin_async_job(
-                    AsyncJobKind::RestoreWindows,
-                    "Восстановление Windows...",
-                    "Restoring Windows state...",
-                );
-                return ClickEffect::StartRestore {
+                return ClickEffect::ConfirmRestore {
                     scope: self.scope,
                     source_dir: self.source_dir.clone(),
                     ru: self.ru,
@@ -3327,12 +3545,7 @@ impl SetupApp {
                 if self.busy {
                     return ClickEffect::None;
                 }
-                self.begin_async_job(
-                    AsyncJobKind::Uninstall,
-                    "Подготовка удаления (0-diff)...",
-                    "Preparing 0-diff uninstall...",
-                );
-                return ClickEffect::StartUninstall {
+                return ClickEffect::ConfirmUninstall {
                     scope: self.scope,
                     ru: self.ru,
                 };
@@ -3354,6 +3567,7 @@ impl SetupApp {
                     target_dir,
                     selected_apps,
                     launch_onboarding: self.launch_onboarding && !is_upgrade,
+                    is_upgrade,
                 };
             }
             BtnAction::CloseSetup => {
@@ -3420,10 +3634,11 @@ fn handle_click_effect(hwnd: isize, cell: &RefCell<SetupApp>, eff: ClickEffect) 
             target_dir,
             selected_apps,
             launch_onboarding,
+            is_upgrade,
         } => {
             let hub = target_dir.join("rustwin-hub.exe");
             if hub.is_file() && is_safe_non_reparse_path(&hub) {
-                let owned = build_hub_launch_args(&selected_apps, launch_onboarding);
+                let owned = build_hub_launch_args(&selected_apps, launch_onboarding, is_upgrade);
                 let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
                 let _ = rustwin_vram::nt_basis::spawn_medium_integrity(&hub, &refs, false);
             }
@@ -3438,19 +3653,61 @@ fn handle_click_effect(hwnd: isize, cell: &RefCell<SetupApp>, eff: ClickEffect) 
                 Err(e) => JobOutcome::Failed(e),
             });
         }
-        ClickEffect::StartUninstall { scope, ru } => {
-            let shared = cell.borrow().shared_progress.clone();
-            spawn_worker_thread(hwnd, shared, move |prog| match run_uninstall(scope, ru, false, prog) {
-                Ok((msg, self_inside)) => JobOutcome::Uninstalled { msg, self_inside },
-                Err(e) => JobOutcome::Failed(e),
+        ClickEffect::ConfirmUninstall { scope, ru } => {
+            // SAFETY: `RefCell<SetupApp>` is NOT borrowed while modal `MessageBoxW` runs.
+            if !confirm_destructive_action(hwnd, ru, AsyncJobKind::Uninstall) {
+                return;
+            }
+            let shared = {
+                let Ok(mut app) = cell.try_borrow_mut() else {
+                    return;
+                };
+                if app.busy {
+                    return;
+                }
+                app.begin_async_job(
+                    AsyncJobKind::Uninstall,
+                    "Подготовка полного удаления...",
+                    "Preparing full uninstall...",
+                );
+                app.shared_progress.clone()
+            };
+            unsafe {
+                let _ = InvalidateRect(hwnd, null(), 0);
+            }
+            spawn_worker_thread(hwnd, shared, move |prog| {
+                match run_uninstall(scope, ru, false, prog) {
+                    Ok((msg, self_inside)) => JobOutcome::Uninstalled { msg, self_inside },
+                    Err(e) => JobOutcome::Failed(e),
+                }
             });
         }
-        ClickEffect::StartRestore {
+        ClickEffect::ConfirmRestore {
             scope,
             source_dir,
             ru,
         } => {
-            let shared = cell.borrow().shared_progress.clone();
+            // SAFETY: `RefCell<SetupApp>` is NOT borrowed while modal `MessageBoxW` runs.
+            if !confirm_destructive_action(hwnd, ru, AsyncJobKind::RestoreWindows) {
+                return;
+            }
+            let shared = {
+                let Ok(mut app) = cell.try_borrow_mut() else {
+                    return;
+                };
+                if app.busy {
+                    return;
+                }
+                app.begin_async_job(
+                    AsyncJobKind::RestoreWindows,
+                    "Восстановление стандартного вида Windows...",
+                    "Restoring standard Windows state...",
+                );
+                app.shared_progress.clone()
+            };
+            unsafe {
+                let _ = InvalidateRect(hwnd, null(), 0);
+            }
             spawn_worker_thread(hwnd, shared, move |prog| {
                 match run_restore_windows(scope, source_dir.as_deref(), ru, prog) {
                     Ok(msg) => JobOutcome::Restored(msg),
@@ -3514,8 +3771,8 @@ fn handle_click_effect(hwnd: isize, cell: &RefCell<SetupApp>, eff: ClickEffect) 
             } else if let Ok(mut app) = cell.try_borrow_mut() {
                 app.status = app
                     .t(
-                        "Для %ProgramFiles% подтвердите UAC или запустите от Администратора",
-                        "Approve UAC prompt or run setup as Administrator for %ProgramFiles%",
+                        "Для установки для всех пользователей подтвердите запрос Администратора (UAC)",
+                        "Approve the Administrator (UAC) prompt to install for all users",
                     )
                     .into();
                 app.status_err = true;
@@ -3544,9 +3801,47 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             }
             0
         }
+        WM_SETCURSOR => {
+            let hit_test = (lp & 0xFFFF) as i16 as isize;
+            if hit_test == HTCLIENT {
+                let mut pt = Point::default();
+                let over_interactive =
+                    unsafe { GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 }
+                        && cell.try_borrow().is_ok_and(|app| {
+                            app.dragging_scrollbar
+                                || app.hits.iter().any(|h| h.rc.contains(pt.x, pt.y))
+                        });
+                let cur_id = if over_interactive { IDC_HAND } else { IDC_ARROW };
+                unsafe {
+                    let hcur = LoadCursorW(0, cur_id as *const u16);
+                    if hcur != 0 {
+                        let _ = SetCursor(hcur);
+                    }
+                }
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
         WM_MOUSEMOVE => {
+            let x = (lp & 0xFFFF) as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let mut need_release = false;
             if let Ok(mut app) = cell.try_borrow_mut() {
-                app.hover = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+                app.hover = (x, y);
+                if app.dragging_scrollbar {
+                    if (wp & MK_LBUTTON) == 0 {
+                        app.dragging_scrollbar = false;
+                        need_release = true;
+                    } else {
+                        let offset = app.scrollbar_drag_offset;
+                        app.scroll_to_thumb_y(y - offset);
+                    }
+                }
+            }
+            if need_release {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
             }
             unsafe {
                 let _ = InvalidateRect(hwnd, null(), 0);
@@ -3571,21 +3866,101 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
         WM_LBUTTONDOWN => {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
-            let effect = if let Ok(mut app) = cell.try_borrow_mut() {
-                app.hits
+            let mut want_capture = false;
+            let mut repaint = false;
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                app.hover = (x, y);
+                let hit_opt = app
+                    .hits
                     .iter()
                     .rev()
                     .find(|h| h.rc.contains(x, y))
-                    .map(|h| h.act)
-                    .map(|act| app.click(act, y))
-            } else {
-                None
-            };
-            if let Some(eff) = effect {
-                handle_click_effect(hwnd, cell, eff);
+                    .map(|h| h.act);
+                if hit_opt == Some(BtnAction::ScrollTrackClick)
+                    && app.screen == SetupScreen::Packs
+                    && app.pack_max_scroll > 0
+                {
+                    app.dragging_scrollbar = true;
+                    app.pressed_act = None;
+                    let thumb = app.scrollbar_thumb_rc;
+                    if thumb.height() > 0 && y >= thumb.top && y < thumb.bottom {
+                        app.scrollbar_drag_offset = y - thumb.top;
+                    } else {
+                        let half = thumb.height() / 2;
+                        app.scrollbar_drag_offset = half;
+                        app.scroll_to_thumb_y(y - half);
+                    }
+                    want_capture = true;
+                    repaint = true;
+                } else if let Some(act) = hit_opt {
+                    app.pressed_act = Some(act);
+                    want_capture = true;
+                    repaint = true;
+                } else {
+                    app.pressed_act = None;
+                }
+            }
+            if want_capture {
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                }
+            }
+            if repaint {
                 unsafe {
                     let _ = InvalidateRect(hwnd, null(), 0);
                 }
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let x = (lp & 0xFFFF) as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let mut had_capture = false;
+            let effect = if let Ok(mut app) = cell.try_borrow_mut() {
+                app.hover = (x, y);
+                if app.dragging_scrollbar {
+                    app.dragging_scrollbar = false;
+                    had_capture = true;
+                    None
+                } else if let Some(pressed) = app.pressed_act.take() {
+                    had_capture = true;
+                    let still_inside = app
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|h| h.rc.contains(x, y))
+                        .is_some_and(|h| h.act == pressed);
+                    if still_inside {
+                        Some(app.click(pressed, y))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if had_capture {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            if let Some(eff) = effect {
+                handle_click_effect(hwnd, cell, eff);
+            }
+            unsafe {
+                let _ = InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                app.dragging_scrollbar = false;
+                app.pressed_act = None;
+            }
+            unsafe {
+                let _ = InvalidateRect(hwnd, null(), 0);
             }
             0
         }
@@ -3675,6 +4050,8 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                     if on_packs {
                         if let Ok(mut app) = cell.try_borrow_mut() {
                             app.screen = SetupScreen::Main;
+                            app.pressed_act = None;
+                            app.dragging_scrollbar = false;
                         }
                         unsafe {
                             let _ = InvalidateRect(hwnd, null(), 0);
@@ -3687,7 +4064,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                 }
             } else if wp == VK_RETURN {
                 let eff = if let Ok(mut app) = cell.try_borrow_mut() {
-                    if !app.busy && app.screen == SetupScreen::Main {
+                    if !app.busy && matches!(app.screen, SetupScreen::Main | SetupScreen::Packs) {
                         Some(app.click(BtnAction::DoInstall, 0))
                     } else {
                         None
@@ -4403,8 +4780,8 @@ mod tests {
     }
 
     #[test]
-    fn build_hub_launch_args_handles_packs_csv_onboarding_and_unknown_ids() {
-        // Packs selected -> --apply-packs --packs <csv> (deduplicated & allowlisted)
+    fn build_hub_launch_args_handles_packs_csv_onboarding_updated_and_unknown_ids() {
+        // Fresh install: packs selected -> --apply-packs --packs <csv> (deduplicated & allowlisted)
         let args = build_hub_launch_args(
             &[
                 "git".into(),
@@ -4413,20 +4790,30 @@ mod tests {
                 "evil_injected_pkg && calc".into(),
             ],
             true,
+            false,
         );
         assert_eq!(args, vec!["--apply-packs", "--packs", "git,vs2022_bt"]);
 
-        // Empty packs + launch_onboarding = true -> --onboarding
-        let args_ob = build_hub_launch_args(&[], true);
+        // Fresh install: empty packs + launch_onboarding = true -> --onboarding
+        let args_ob = build_hub_launch_args(&[], true, false);
         assert_eq!(args_ob, vec!["--onboarding"]);
 
-        // Only unknown IDs + launch_onboarding = true -> falls back safely to --onboarding
-        let args_unknown = build_hub_launch_args(&["bogus_pkg".into()], true);
+        // Fresh install: only unknown IDs + launch_onboarding = true -> falls back safely to --onboarding
+        let args_unknown = build_hub_launch_args(&["bogus_pkg".into()], true, false);
         assert_eq!(args_unknown, vec!["--onboarding"]);
 
-        // Empty packs + launch_onboarding = false -> empty args
-        let args_none = build_hub_launch_args(&[], false);
+        // Fresh install: empty packs + launch_onboarding = false -> empty args
+        let args_none = build_hub_launch_args(&[], false, false);
         assert!(args_none.is_empty());
+
+        // Upgrade: ALWAYS passes --updated and NEVER --onboarding (even if launch_onboarding=true!)
+        let args_upd = build_hub_launch_args(&[], true, true);
+        assert_eq!(args_upd, vec!["--updated"]);
+        assert!(!args_upd.iter().any(|a| a == "--onboarding"));
+
+        // Upgrade + packs: passes --apply-packs --packs ... --updated (NEVER --onboarding)
+        let args_upd_packs = build_hub_launch_args(&["git".into()], true, true);
+        assert_eq!(args_upd_packs, vec!["--apply-packs", "--packs", "git", "--updated"]);
 
         // CLI --packs parser supports both pack slugs and app IDs, enforcing radio groups
         let parsed = parse_packs_csv("coding_lite,vs2022_bt,vs2022_community").unwrap();
@@ -4434,6 +4821,41 @@ mod tests {
         assert!(parsed.contains("vs2022_community"));
         assert!(!parsed.contains("vs2022_bt"));
         assert!(parse_packs_csv("git,not_in_catalog").is_err());
+    }
+
+    #[test]
+    fn daemon_ping_parser_and_supervisor_launch_strategy_enforce_invariants() {
+        // Valid ping reply
+        let rep = parse_daemon_ping_reply(r#"{"ok":true,"pong":true,"pid":4242,"version":"2.2.0"}"#)
+            .expect("valid ping");
+        assert_eq!(rep.pid, 4242);
+        assert_eq!(rep.version, "2.2.0");
+        assert!(ping_matches_expectation(&rep, Some("2.2.0")));
+        assert!(!ping_matches_expectation(&rep, Some("2.1.1")));
+        assert!(ping_matches_expectation(&rep, None));
+
+        // Invalid/error/zero-pid ping replies rejected fail-closed
+        assert!(parse_daemon_ping_reply(r#"{"ok":false,"pid":4242,"version":"2.2.0"}"#).is_none());
+        assert!(parse_daemon_ping_reply(r#"{"ok":true,"pid":0,"version":"2.2.0"}"#).is_none());
+        assert!(parse_daemon_ping_reply("not json").is_none());
+
+        // Opus N1: NEVER spawn Medium-IL daemon when Supervisor task exists
+        assert_eq!(
+            select_daemon_launch_strategy(InstallScope::Machine, true),
+            DaemonLaunchStrategy::SupervisorTask
+        );
+        assert_eq!(
+            select_daemon_launch_strategy(InstallScope::User, true),
+            DaemonLaunchStrategy::RefuseDuplicateWithSupervisor
+        );
+        assert_eq!(
+            select_daemon_launch_strategy(InstallScope::User, false),
+            DaemonLaunchStrategy::DirectMediumIl
+        );
+        assert_eq!(
+            select_daemon_launch_strategy(InstallScope::Machine, false),
+            DaemonLaunchStrategy::DirectMediumIl
+        );
     }
 
     #[test]
@@ -4536,11 +4958,17 @@ mod tests {
                             assert_eq!(app.look, SetupLook::Classic, "Classic look must be default");
                         }
                         "screen2" => {
-                            assert!(app.hits.iter().any(|h| h.act == BtnAction::BackToMain));
+                            let back_count = app
+                                .hits
+                                .iter()
+                                .filter(|h| h.act == BtnAction::BackToMain)
+                                .count();
+                            assert_eq!(back_count, 1, "Screen 2 must have exactly one Back button");
                             assert!(app.hits.iter().any(|h| h.act == BtnAction::ClearPacks));
                             assert!(app.hits.iter().any(|h| h.act == BtnAction::DoInstall));
                             assert!(app.hits.iter().any(|h| h.act == BtnAction::ToggleApp("vs2022_bt")));
                             assert!(app.pack_max_scroll > 0);
+                            assert!(app.scrollbar_thumb_rc.height() > 0);
                         }
                         "screen3" => {
                             assert!(app.hits.iter().any(|h| h.act == BtnAction::LaunchHubAndClose));
@@ -4579,6 +5007,29 @@ mod tests {
         assert!(app.selected_apps.is_empty());
         app.click(BtnAction::BackToMain, 0);
         assert_eq!(app.screen, SetupScreen::Main);
+
+        // Destructive actions return confirmation effects before starting background jobs
+        assert!(matches!(
+            app.click(BtnAction::DoUninstall, 0),
+            ClickEffect::ConfirmUninstall { .. }
+        ));
+        assert!(!app.busy, "DoUninstall must wait for confirmation before entering busy state");
+        assert!(matches!(
+            app.click(BtnAction::DoRestoreWindows, 0),
+            ClickEffect::ConfirmRestore { .. }
+        ));
+        assert!(!app.busy, "DoRestoreWindows must wait for confirmation before entering busy state");
+
+        // Scrollbar thumb dragging updates scroll offset smoothly and clamps cleanly
+        let mut s2 = build_test_render_app("screen2", 96, true).unwrap();
+        let dib = render::OffscreenDib::new(0, s2.w, s2.h).expect("dib");
+        render::paint_app_into_dc(&mut s2, dib.hdc());
+        assert!(s2.pack_max_scroll > 0);
+        let (_, sb) = compute_packs_viewport(s2.w, s2.h, s2.dpi);
+        s2.scroll_to_thumb_y(sb.bottom);
+        assert_eq!(s2.pack_scroll_y, s2.pack_max_scroll);
+        s2.scroll_to_thumb_y(sb.top - 50);
+        assert_eq!(s2.pack_scroll_y, 0);
 
         // Busy guard blocks double-click DoInstall / DoUninstall / DoRestoreWindows
         app.busy = true;

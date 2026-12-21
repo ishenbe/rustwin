@@ -1309,9 +1309,11 @@ unsafe fn toggle_qs_panel(cell: &RefCell<BarState>) {
             let qs = state.qs.take()?;
             let free_g =
                 state.tel.vram_total_mib.saturating_sub(state.tel.vram_used_mib) as f64 / 1024.0;
+            let ru = rustwin_vram::paths::is_ui_russian();
+            let free_lbl = if ru { "своб." } else { "free" };
             let gpu_sum = match state.tel.gpu_temp_c {
-                Some(t) if t > 0 => format!("GPU {t}°C · {free_g:.1}G free"),
-                _ => format!("VRAM {free_g:.1}G free"),
+                Some(t) if t > 0 => format!("GPU {t}°C · {free_g:.1}G {free_lbl}"),
+                _ => format!("VRAM {free_g:.1}G {free_lbl}"),
             };
             let anchor_x = state.right_rect.map_or(0, |r| r.right);
             Some((
@@ -1463,12 +1465,25 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                                         state.cached_comfort = cfg;
                                         let warm = state.pal.warm;
                                         if let Some(ref mut osd) = state.osd {
+                                            let ru = rustwin_vram::paths::is_ui_russian();
                                             let label = if in_win {
-                                                format!("{}K АВТО", comfort::strength_to_kelvin(strength))
-                                            } else {
+                                                format!(
+                                                    "{}K {}",
+                                                    comfort::strength_to_kelvin(strength),
+                                                    if ru { "АВТО" } else { "AUTO" }
+                                                )
+                                            } else if ru {
                                                 "6500K ДЕНЬ".into()
+                                            } else {
+                                                "6500K DAY".into()
                                             };
-                                            osd.show_toast("НОЧНОЙ СВЕТ", &label, Some(if in_win { strength } else { 0 }), warm, 2400);
+                                            osd.show_toast(
+                                                if ru { "НОЧНОЙ СВЕТ" } else { "NIGHT LIGHT" },
+                                                &label,
+                                                Some(if in_win { strength } else { 0 }),
+                                                warm,
+                                                2400,
+                                            );
                                         }
                                     }
                                 }
@@ -1491,11 +1506,18 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                                 let gpu_temp = state.tel.gpu_temp_c;
                                 let coral = state.pal.coral;
                                 if let Some(ref mut osd) = state.osd {
+                                    let ru = rustwin_vram::paths::is_ui_russian();
                                     let val = match gpu_temp {
                                         Some(tc) => format!("{tc}°C · {vram_pct}%"),
                                         None => format!("{vram_pct}%"),
                                     };
-                                    osd.enqueue_banner("ТЕМПЕРАТУРА / VRAM", &val, Some(vram_pct), coral, 3200);
+                                    osd.enqueue_banner(
+                                        if ru { "ТЕМПЕРАТУРА / VRAM" } else { "GPU TEMP / VRAM" },
+                                        &val,
+                                        Some(vram_pct),
+                                        coral,
+                                        3200,
+                                    );
                                 }
                             }
                         } else {
@@ -1603,7 +1625,14 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                         if let Some(dev_name) = state.hw.take_cycle_toast() {
                             let sec = state.pal.secondary;
                             if let Some(ref mut osd) = state.osd {
-                                osd.show_toast("ВЫВОД ЗВУКА", &dev_name, Some(100), sec, 2000);
+                                let ru = rustwin_vram::paths::is_ui_russian();
+                                osd.show_toast(
+                                    if ru { "ВЫВОД ЗВУКА" } else { "AUDIO OUTPUT" },
+                                    &dev_name,
+                                    Some(100),
+                                    sec,
+                                    2000,
+                                );
                             }
                             let hw_snap = state.hw.snapshot();
                             if let Some(ref mut qs) = state.qs {

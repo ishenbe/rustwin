@@ -11,7 +11,7 @@
 use std::ffi::{OsStr, c_void};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::thread::JoinHandle;
@@ -65,7 +65,12 @@ const CMD_MODE_COMPUTE: usize = 1011;
 const CMD_MODE_GAMING: usize = 1012;
 const CMD_MODE_STOCK: usize = 1013;
 const CMD_TOGGLE_AUDIO: usize = 1014;
+const CMD_CHECK_UPDATES: usize = 1015;
 const CMD_EXIT: usize = 1099;
+
+const MSGFLT_ALLOW: u32 = 1;
+
+static ACTIVE_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -131,7 +136,6 @@ struct NotifyIconDataW {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> isize;
-    fn GetUserDefaultUILanguage() -> u16;
 }
 
 #[link(name = "user32")]
@@ -181,6 +185,12 @@ unsafe extern "system" {
     fn SetTimer(hwnd: isize, id: usize, elapse: u32, func: *const c_void) -> usize;
     fn KillTimer(hwnd: isize, id: usize) -> i32;
     fn GetSystemMetrics(n_index: i32) -> i32;
+    fn ChangeWindowMessageFilterEx(
+        hwnd: isize,
+        message: u32,
+        action: u32,
+        p_change_filter_struct: *mut c_void,
+    ) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -195,18 +205,7 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
 }
 
 fn is_ru_locale() -> bool {
-    let lang_file = rustwin_vram::data_dir().join("hub-lang.txt");
-    if let Ok(t) = std::fs::read_to_string(&lang_file) {
-        let low = t.trim().to_ascii_lowercase();
-        if low == "en" {
-            return false;
-        }
-        if low == "ru" {
-            return true;
-        }
-    }
-    let lid = unsafe { GetUserDefaultUILanguage() } & 0x03FF;
-    matches!(lid, 0x19 | 0x22 | 0x23 | 0x3F | 0x40)
+    rustwin_vram::paths::is_ui_russian()
 }
 
 fn spawn_sibling_medium(exe_name: &str, args: &[&str], hidden: bool) {
@@ -217,40 +216,23 @@ fn spawn_sibling_medium(exe_name: &str, args: &[&str], hidden: bool) {
 }
 
 fn read_active_mode() -> String {
-    let path = rustwin_vram::data_dir().join("rustwin-os.toml");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return "workstation".into();
-    };
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once('=')
-            && k.trim() == "mode"
-        {
-            let val = v.split('#').next().unwrap_or(v).trim().trim_matches('"');
-            if !val.is_empty() {
-                return val.to_ascii_lowercase();
-            }
-        }
-    }
-    "workstation".into()
+    crate::read_effective_manifest_config(&rustwin_vram::data_dir()).mode
 }
 
 fn read_night_enabled() -> bool {
-    let path = rustwin_vram::data_dir().join("display-comfort.toml");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    for line in text.lines() {
-        if let Some((k, v)) = line.trim().split_once('=')
-            && k.trim() == "night_enabled"
-        {
-            return v.trim().eq_ignore_ascii_case("true");
+    crate::read_comfort_night_state().0
+}
+
+/// Immediately posts `WM_CLOSE` to the active tray window so `NIM_DELETE` removes the tray icon
+/// without waiting for the main governor loop cleanup.
+pub fn close_active_tray_window() {
+    let h = ACTIVE_TRAY_HWND.load(Ordering::SeqCst);
+    if h != 0 {
+        // SAFETY: Valid tray HWND owned by this process; asynchronous `WM_CLOSE` triggers `NIM_DELETE`.
+        unsafe {
+            let _ = PostMessageW(h, WM_CLOSE, 0, 0);
         }
     }
-    false
 }
 
 struct TrayState {
@@ -327,6 +309,11 @@ impl TrayState {
             add(CMD_OPEN_AUDIO, tr("Аудио-микшер (WASAPI)", "Audio Mixer (WASAPI)"), false);
             add(CMD_OPEN_SETTINGS, tr("Настройки и Система", "Settings & System"), false);
             add(CMD_OPEN_ABOUT, tr("Хоткеи и О программе", "Hotkeys & About"), false);
+            add(
+                CMD_CHECK_UPDATES,
+                tr("Проверить обновления...", "Check for Updates..."),
+                false,
+            );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
             add(CMD_TOGGLE_NIGHT, tr("Ночной свет (Вкл/Выкл)", "Night Light (Toggle)"), night_on);
             add(CMD_TOGGLE_MIC, tr("Микрофон (Мьют/Вкл)", "Microphone (Mute/Unmute)"), false);
@@ -386,11 +373,22 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: is
     }
     let st = unsafe { &*ptr };
     if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
+        if st.shutdown_flag.load(Ordering::SeqCst) {
+            st.delete_icon();
+            let _ = unsafe { DestroyWindow(hwnd) };
+            return 0;
+        }
+        st.delete_icon();
         st.ensure_icon_with_retry();
         return 0;
     }
     match msg {
         WM_TIMER if wp == TIMER_TRAY_RETRY => {
+            if st.shutdown_flag.load(Ordering::SeqCst) {
+                st.delete_icon();
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return 0;
+            }
             if st.add_icon() || st.retry_left.fetch_sub(1, Ordering::AcqRel) <= 1 {
                 st.retry_left.store(0, Ordering::Release);
                 unsafe {
@@ -419,6 +417,9 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: is
                 CMD_OPEN_AUDIO => spawn_sibling_medium("rustwin-hub.exe", &["--audio"], false),
                 CMD_OPEN_SETTINGS => spawn_sibling_medium("rustwin-hub.exe", &["--settings"], false),
                 CMD_OPEN_ABOUT => spawn_sibling_medium("rustwin-hub.exe", &["--about"], false),
+                CMD_CHECK_UPDATES => {
+                    spawn_sibling_medium("rustwin-hub.exe", &["--about", "--check-updates"], false)
+                }
                 CMD_TOGGLE_NIGHT => spawn_sibling_medium("rustwin.exe", &["night", "toggle"], true),
                 CMD_TOGGLE_MIC => spawn_sibling_medium("rustwin.exe", &["audio", "mic", "toggle"], true),
                 CMD_TOGGLE_AUDIO => spawn_sibling_medium("rustwin.exe", &["audio", "toggle"], true),
@@ -428,6 +429,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: is
                 CMD_MODE_STOCK => spawn_sibling_medium("rustwin.exe", &["mode", "stock"], true),
                 CMD_EXIT => {
                     request_tray_shutdown(st.shutdown_flag);
+                    st.delete_icon();
                     let _ = unsafe { DestroyWindow(hwnd) };
                 }
                 _ => {}
@@ -443,6 +445,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: is
         }
         WM_CLOSE => {
             request_tray_shutdown(st.shutdown_flag);
+            st.delete_icon();
             unsafe {
                 if DestroyWindow(hwnd) == 0 {
                     PostQuitMessage(0);
@@ -454,6 +457,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: is
             unsafe {
                 let _ = KillTimer(hwnd, TIMER_TRAY_RETRY);
             }
+            let _ = ACTIVE_TRAY_HWND.compare_exchange(hwnd, 0, Ordering::SeqCst, Ordering::SeqCst);
             st.hwnd_cell.store(0, Ordering::SeqCst);
             st.delete_icon();
             if st.owned_icon && st.hicon != 0 {
@@ -529,6 +533,7 @@ impl TrayIconGuard {
                     return;
                 }
                 hwnd_bg.store(hwnd, Ordering::SeqCst);
+                ACTIVE_TRAY_HWND.store(hwnd, Ordering::SeqCst);
 
                 let (hicon, owned_icon) = if let Some(ico) =
                     rustwin_vram::window_identity::resolve_os_icon_path()
@@ -557,6 +562,13 @@ impl TrayIconGuard {
 
                 let tbc_w = to_wide_nul("TaskbarCreated");
                 let tbc = unsafe { RegisterWindowMessageW(tbc_w.as_ptr()) };
+                if tbc != 0 {
+                    // Allow Explorer (Medium-IL) to deliver `TaskbarCreated` across UIPI when
+                    // `rustwind` runs elevated. Strictly ONLY `TaskbarCreated` — NEVER `WM_CLOSE`/`WM_COMMAND`.
+                    unsafe {
+                        let _ = ChangeWindowMessageFilterEx(hwnd, tbc, MSGFLT_ALLOW, null_mut());
+                    }
+                }
 
                 let state = Box::new(TrayState {
                     hwnd,
@@ -570,11 +582,17 @@ impl TrayIconGuard {
                 let ptr: *mut TrayState = Box::into_raw(state);
                 unsafe {
                     let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-                    (*ptr).ensure_icon_with_retry();
+                    if stop_bg.load(Ordering::SeqCst) || shutdown_flag.load(Ordering::SeqCst) {
+                        (*ptr).delete_icon();
+                        let _ = DestroyWindow(hwnd);
+                    } else {
+                        (*ptr).ensure_icon_with_retry();
+                    }
                 }
 
-                if stop_bg.load(Ordering::SeqCst) {
+                if stop_bg.load(Ordering::SeqCst) || shutdown_flag.load(Ordering::SeqCst) {
                     unsafe {
+                        (*ptr).delete_icon();
                         let _ = DestroyWindow(hwnd);
                     }
                 }
@@ -588,6 +606,7 @@ impl TrayIconGuard {
                     let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     drop(Box::from_raw(ptr));
                 }
+                let _ = ACTIVE_TRAY_HWND.compare_exchange(hwnd, 0, Ordering::SeqCst, Ordering::SeqCst);
                 hwnd_bg.store(0, Ordering::SeqCst);
             })
             .ok();
@@ -699,5 +718,35 @@ mod tests {
             "WM_CLOSE on tray window must set SHUTDOWN_REQUESTED"
         );
         assert_eq!(hwnd_cell.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn tray_check_updates_cmd_unique_and_taskbar_created_uipi_filter_valid() {
+        assert_eq!(MSGFLT_ALLOW, 1);
+        let cmds = [
+            CMD_OPEN_PALETTE,
+            CMD_OPEN_HUB,
+            CMD_OPEN_AUDIO,
+            CMD_OPEN_SETTINGS,
+            CMD_OPEN_ABOUT,
+            CMD_OPEN_QS,
+            CMD_OPEN_CLIP,
+            CMD_OPEN_PAD,
+            CMD_TOGGLE_NIGHT,
+            CMD_TOGGLE_MIC,
+            CMD_MODE_WORKSTATION,
+            CMD_MODE_COMPUTE,
+            CMD_MODE_GAMING,
+            CMD_MODE_STOCK,
+            CMD_TOGGLE_AUDIO,
+            CMD_CHECK_UPDATES,
+            CMD_EXIT,
+        ];
+        let unique: std::collections::HashSet<usize> = cmds.into_iter().collect();
+        assert_eq!(unique.len(), cmds.len(), "tray menu command IDs must be unique");
+
+        let tbc_w = to_wide_nul("TaskbarCreated");
+        let tbc = unsafe { RegisterWindowMessageW(tbc_w.as_ptr()) };
+        assert_ne!(tbc, 0, "RegisterWindowMessageW(\"TaskbarCreated\") must return non-zero");
     }
 }

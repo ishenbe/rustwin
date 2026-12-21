@@ -42,6 +42,11 @@ const WS_EX_TOPMOST: u32 = 0x0000_0008;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 const SW_SHOW: i32 = 5;
 const IDC_ARROW: usize = 32512;
+const IDC_HAND: usize = 32649;
+const TME_LEAVE: u32 = 0x0000_0002;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWA_BORDER_COLOR: u32 = 34;
@@ -52,12 +57,14 @@ const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_ACTIVATE: u32 = 0x0006;
+const WM_SETCURSOR: u32 = 0x0020;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_CHAR: u32 = 0x0102;
 const WM_TIMER: u32 = 0x0113;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_AI_INTENT: u32 = 0x8011;
 const TIMER_AI_DEBOUNCE: usize = 9;
 const WA_INACTIVE: usize = 0;
@@ -307,6 +314,14 @@ struct MonitorInfo {
 }
 
 #[repr(C)]
+struct TrackMouseEvent {
+    cb_size: u32,
+    dw_flags: u32,
+    hwnd_track: isize,
+    dw_hover_time: u32,
+}
+
+#[repr(C)]
 struct WndClassExW {
     cb_size: u32,
     style: u32,
@@ -381,6 +396,17 @@ unsafe extern "system" {
     fn BeginPaint(hWnd: isize, lpPaint: *mut PaintStruct) -> isize;
     fn EndPaint(hWnd: isize, lpPaint: *const PaintStruct) -> i32;
     fn LoadCursorW(hInstance: isize, lpCursorName: *const u16) -> isize;
+    fn SetCursor(hCursor: isize) -> isize;
+    fn TrackMouseEvent(lpEventTrack: *mut TrackMouseEvent) -> i32;
+    fn SetWindowPos(
+        hWnd: isize,
+        hWndInsertAfter: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        uFlags: u32,
+    ) -> i32;
     fn GetCursorPos(lpPoint: *mut Point) -> i32;
     fn MonitorFromPoint(pt: Point, dwFlags: u32) -> isize;
     fn GetMonitorInfoW(hMonitor: isize, lpmi: *mut MonitorInfo) -> i32;
@@ -508,6 +534,8 @@ struct AppState {
     selected: usize,
     scroll: usize,
     hover: Option<usize>,
+    hover_preview: bool,
+    tracking_mouse: bool,
     opened_at: Instant,
     dpi: i32,
     font_input: isize,
@@ -1028,9 +1056,13 @@ fn paint_palette(hwnd: isize, state: &AppState) {
                 mem_dc,
                 state.font_title,
                 p.muted,
-                "Ничего не найдено — попробуйте другой запрос или =2+2",
+                if ru {
+                    "Ничего не найдено — попробуйте другой запрос или =2+2"
+                } else {
+                    "Nothing found — try another query or =2+2"
+                },
                 Rect { left: pad_x, top: hdr_h + state.scale(24), right: list_w - pad_x, bottom: list_bottom },
-                DT_CENTER | DT_SINGLELINE,
+                DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         } else {
             for slot in 0..MAX_VISIBLE_ROWS {
@@ -1127,7 +1159,11 @@ fn paint_palette(hwnd: isize, state: &AppState) {
                         mem_dc,
                         state.font_sub,
                         p.muted,
-                        "Превью недоступно (свёрнутое или системное окно)",
+                        if ru {
+                            "Превью недоступно (свёрнутое или системное окно)"
+                        } else {
+                            "Preview unavailable (minimized or system window)"
+                        },
                         outer,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     );
@@ -1160,27 +1196,28 @@ fn paint_palette(hwnd: isize, state: &AppState) {
 
         let left_hint = if state.transform_mode {
             if ru {
-                "Enter Копировать · Shift+Enter Вставить · Tab / Esc Назад к буферу"
+                "Enter Копировать · Shift+Enter Вставить · Esc Назад"
             } else {
-                "Enter Copy · Shift+Enter Paste · Tab / Esc Back to clipboard"
+                "Enter Copy · Shift+Enter Paste · Esc Back"
             }
         } else {
             match (state.mode, ru) {
-                (PaletteMode::Clipboard, true) => "Enter Вставить · Tab Трансформ · Ctrl+P Закрепить · Del Удалить",
+                (PaletteMode::Clipboard, true) => "Enter Вставить · Tab Трансформ · Ctrl+P Закреп · Del Удал.",
                 (PaletteMode::Clipboard, false) => "Enter Paste · Tab Transform · Ctrl+P Pin · Del Delete",
-                (PaletteMode::Ai, true) => "↑↓ Выбор · Enter Запустить · Esc Выход",
+                (PaletteMode::Ai, true) => "↑↓ Выбор · Enter Запустить · Esc Закрыть",
                 (PaletteMode::Ai, false) => "↑↓ Select · Enter Launch · Esc Close",
-                (PaletteMode::Windows, true) => "↑↓ Выбор · Enter Перейти · Shift+Del Закрыть окно · Esc Выход",
-                (PaletteMode::Windows, false) => "↑↓ Select · Enter Focus · Shift+Del Close Window · Esc Close",
-                (PaletteMode::Unified, true) => "Enter Открыть · Ctrl+Enter Папка · Ctrl+Shift+Enter Админ · Esc Выход",
-                (PaletteMode::Unified, false) => "Enter Open · Ctrl+Enter Folder · Ctrl+Shift+Enter Admin · Esc Close",
+                (PaletteMode::Windows, true) => "↑↓ Выбор · Enter Перейти · Shift+Del Закрыть · Esc",
+                (PaletteMode::Windows, false) => "↑↓ Select · Enter Focus · Shift+Del Close · Esc",
+                (PaletteMode::Unified, true) => "Enter Открыть · Ctrl+Enter Папка · Ctrl+Shift Админ · Esc",
+                (PaletteMode::Unified, false) => "Enter Open · Ctrl+Enter Folder · Ctrl+Shift Admin · Esc",
             }
         };
         let right_hint = if state.ai_thinking {
             format!(
-                "{}/{} · AI ищет (0 VRAM)...",
+                "{}/{} · {} (0 VRAM)...",
                 if state.filtered.is_empty() { 0 } else { state.selected + 1 },
-                state.filtered.len()
+                state.filtered.len(),
+                if ru { "AI ищет" } else { "AI search" }
             )
         } else if !state.ai_engine_tag.is_empty() {
             format!(
@@ -1196,12 +1233,17 @@ fn paint_palette(hwnd: isize, state: &AppState) {
                 state.filtered.len()
             )
         };
+        let right_reserve = if state.ai_thinking || !state.ai_engine_tag.is_empty() {
+            state.scale(220)
+        } else {
+            state.scale(156)
+        };
         draw_text(
             mem_dc,
             state.font_sub,
             p.muted,
             left_hint,
-            Rect { left: pad_x, top: list_bottom, right: w - state.scale(260), bottom: h },
+            Rect { left: pad_x, top: list_bottom, right: w - right_reserve, bottom: h },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         draw_text(
@@ -1209,7 +1251,7 @@ fn paint_palette(hwnd: isize, state: &AppState) {
             state.font_badge,
             p.accent,
             &right_hint,
-            Rect { left: w - state.scale(260), top: list_bottom, right: w - pad_x, bottom: h },
+            Rect { left: w - right_reserve, top: list_bottom, right: w - pad_x, bottom: h },
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
 
@@ -1483,15 +1525,66 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                 }
                 0
             }
+            WM_SETCURSOR => {
+                if wparam as isize == hwnd && (lparam & 0xFFFF) == 1 {
+                    let interactive = cell
+                        .try_borrow()
+                        .is_ok_and(|s| s.hover.is_some() || s.hover_preview);
+                    let cur = if interactive { IDC_HAND } else { IDC_ARROW };
+                    let _ = SetCursor(LoadCursorW(0, cur as *const u16));
+                    return 1;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_MOUSEMOVE => {
-                if let Ok(mut state) = cell.try_borrow_mut() {
-                    let x = (lparam & 0xFFFF) as i16 as i32;
-                    let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                    let hov = state.row_at_point(x, y);
-                    if hov != state.hover {
-                        state.hover = hov;
-                        let _ = InvalidateRect(hwnd, null(), 0);
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let (need_track, need_paint) = if let Ok(mut state) = cell.try_borrow_mut() {
+                    let track = !state.tracking_mouse;
+                    if track {
+                        state.tracking_mouse = true;
                     }
+                    let hov = state.row_at_point(x, y);
+                    let hov_prev = state.mode == PaletteMode::Windows
+                        && !state.filtered.is_empty()
+                        && {
+                            let outer = state.preview_outer_rect();
+                            x >= outer.left && x <= outer.right && y >= outer.top && y <= outer.bottom
+                        };
+                    let changed = hov != state.hover || hov_prev != state.hover_preview;
+                    if changed {
+                        state.hover = hov;
+                        state.hover_preview = hov_prev;
+                    }
+                    (track, changed)
+                } else {
+                    (false, false)
+                };
+                if need_track {
+                    let mut tme = TrackMouseEvent {
+                        cb_size: size_of::<TrackMouseEvent>() as u32,
+                        dw_flags: TME_LEAVE,
+                        hwnd_track: hwnd,
+                        dw_hover_time: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                if need_paint {
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_MOUSELEAVE => {
+                let need_paint = if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.tracking_mouse = false;
+                    let had = state.hover.take().is_some() || state.hover_preview;
+                    state.hover_preview = false;
+                    had
+                } else {
+                    false
+                };
+                if need_paint {
+                    let _ = InvalidateRect(hwnd, null(), 0);
                 }
                 0
             }
@@ -1538,11 +1631,42 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
             }
             0x02E0 /* WM_DPICHANGED */ => {
                 let new_dpi = ((wparam & 0xFFFF) as i32).max(96);
-                if let Ok(mut state) = cell.try_borrow_mut()
+                let resized = if let Ok(mut state) = cell.try_borrow_mut()
                     && new_dpi != state.dpi
                 {
                     state.rebuild_fonts(new_dpi);
-                    state.sync_thumbnail(hwnd);
+                    let w = state.scale(state.base_width());
+                    let h = state.scale(BASE_HEADER_H + BASE_ROW_H * MAX_VISIBLE_ROWS as i32 + BASE_FOOTER_H);
+                    Some((w, h))
+                } else {
+                    None
+                };
+                if let Some((w, h)) = resized {
+                    if lparam != 0 {
+                        let suggested = *(lparam as *const Rect);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            0,
+                            suggested.left,
+                            suggested.top,
+                            w,
+                            h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    } else {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            0,
+                            0,
+                            0,
+                            w,
+                            h,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        state.sync_thumbnail(hwnd);
+                    }
                     let _ = InvalidateRect(hwnd, null(), 0);
                 }
                 0
@@ -1861,6 +1985,8 @@ fn main() {
             selected: 0,
             scroll: 0,
             hover: None,
+            hover_preview: false,
+            tracking_mouse: false,
             opened_at: Instant::now(),
             dpi: 96,
             font_input: 0,

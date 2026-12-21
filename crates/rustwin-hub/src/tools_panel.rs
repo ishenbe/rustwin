@@ -15,15 +15,17 @@ use rustwin_vram::locksmith::FileLockHolder;
 use rustwin_vram::minidump_ram::RamCompositionSnapshot;
 use rustwin_vram::net_diag::{HostsEntry, NetworkPulse, PingSummary};
 use rustwin_vram::power_tools::{AwakeGuard, CbsFaultSummary, PendingRebootReport};
-use rustwin_vram::privacy_ports::{PrivacyDevice, PrivacySnapshot};
+use rustwin_vram::privacy_ports::{PrivacyAccessEntry, PrivacyDevice, PrivacySnapshot};
 use rustwin_vram::radar::HungWindowInfo;
 
 use crate::data::is_protected_process;
 use crate::gdi::{
-    Rect, draw_round_box, draw_scrollbar, draw_text, draw_top_specular, measure_text_width,
+    PixelCanvas, Rect, draw_info_icon, draw_round_box, draw_scrollbar, draw_text,
+    draw_top_specular, measure_text_width,
 };
 use crate::i18n::{Lang, tr};
 use crate::theme::{Palette, contrasting_ink};
+use crate::tooltips::{TipKey, TipZone, clip_tips_to_rect};
 use crate::{
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HitAction, HitZone,
     clip_hits_to_rect,
@@ -425,12 +427,106 @@ pub(crate) fn draw_action_btn(
     );
 }
 
+/// Deduplicated ConsentStore row collapsing repeated Win32 paths (e.g. 4x `Discord.exe`) into 1 row.
+#[derive(Debug, Clone)]
+pub(crate) struct DedupPrivacyEntry {
+    pub entry: PrivacyAccessEntry,
+    pub duplicate_count: usize,
+}
+
+/// Deduplicates `ConsentStore` entries by `(device, display_name.to_ascii_lowercase())`.
+/// Keeps the live active row (preferring `!stale_active_hint`), otherwise an explicit allow/deny row,
+/// otherwise the first observed entry.
+pub(crate) fn deduplicate_privacy_entries(entries: &[PrivacyAccessEntry]) -> Vec<DedupPrivacyEntry> {
+    let mut out: Vec<DedupPrivacyEntry> = Vec::new();
+    let score = |e: &PrivacyAccessEntry| -> u8 {
+        if e.active_now && !e.stale_active_hint {
+            4
+        } else if e.active_now {
+            3
+        } else if e.allowed.is_some() {
+            2
+        } else {
+            1
+        }
+    };
+    for e in entries {
+        let key_name = e.display_name.trim().to_ascii_lowercase();
+        if let Some(existing) = out.iter_mut().find(|d| {
+            d.entry.device == e.device
+                && d.entry.display_name.trim().to_ascii_lowercase() == key_name
+        }) {
+            existing.duplicate_count += 1;
+            if score(e) > score(&existing.entry) {
+                existing.entry = e.clone();
+            }
+        } else {
+            out.push(DedupPrivacyEntry {
+                entry: e.clone(),
+                duplicate_count: 1,
+            });
+        }
+    }
+    out
+}
+
+/// Draws a card title followed by a crisp geometric `14 DIP` info circle inside a `24×24 DIP` tip target.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_heading_with_tip(
+    hdc: isize,
+    canvas: PixelCanvas,
+    font: isize,
+    p: &Palette,
+    dpi: u32,
+    hover_pt: (i32, i32),
+    x: i32,
+    y: i32,
+    max_w: i32,
+    h: i32,
+    title: &str,
+    tip_key: TipKey,
+    tips: &mut Vec<TipZone>,
+) {
+    let icon_zone = dip(dpi, 24);
+    let icon_gap = dip(dpi, 4);
+    let text_max = (max_w - icon_zone - icon_gap).max(60);
+    let measured = measure_text_width(hdc, font, title).min(text_max);
+    draw_text(
+        hdc,
+        font,
+        p.text,
+        title,
+        Rect::new(x, y, text_max, h),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    let ix = x + measured + icon_gap;
+    if ix + icon_zone <= x + max_w + dip(dpi, 4) {
+        let irc = Rect::new(ix, y + (h - icon_zone) / 2, icon_zone, icon_zone);
+        let hov = irc.contains(hover_pt.0, hover_pt.1);
+        draw_info_icon(
+            hdc,
+            canvas,
+            irc.left + icon_zone / 2,
+            irc.top + icon_zone / 2,
+            dip(dpi, 7).max(5),
+            hov,
+            p,
+        );
+        tips.push(TipZone {
+            rect: irc,
+            key: tip_key,
+            is_icon: true,
+        });
+    }
+}
+
 /// Renders the `System -> Tools` ("Инструменты") panel with a pinned 3-pill sub-mode header strip
 /// and a scrollable body for `System`, `FsPrivacy`, or `Diagnostics` at 0.0 MiB GPU VRAM.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint(
     state: &mut ToolsState,
     hdc: isize,
+    canvas: PixelCanvas,
     area: Rect,
     p: &Palette,
     f_sub: isize,
@@ -441,6 +537,7 @@ pub(crate) fn paint(
     lang: Lang,
     hover_pt: (i32, i32),
     hits: &mut Vec<HitZone>,
+    tips: &mut Vec<TipZone>,
 ) {
     let gap = dip(dpi, 10);
     let pad = dip(dpi, 10);
@@ -560,23 +657,24 @@ pub(crate) fn paint(
         (area.bottom - cards_top).max(120),
     );
 
+    let clipped_canvas = canvas.clipped(cards_area);
     match state.section {
         ToolsSection::System => {
             paint_system_cards(
-                state, hdc, cards_area, p, f_sub, f_body, f_small, f_mono_s, dpi, lang, hover_pt,
-                hits,
+                state, hdc, clipped_canvas, cards_area, p, f_sub, f_body, f_small, f_mono_s, dpi, lang,
+                hover_pt, hits, tips,
             );
         }
         ToolsSection::FsPrivacy => {
             crate::privacy_panel::paint(
-                state, hdc, cards_area, p, f_sub, f_body, f_small, f_mono_s, dpi, lang, hover_pt,
-                hits,
+                state, hdc, clipped_canvas, cards_area, p, f_sub, f_body, f_small, f_mono_s, dpi, lang,
+                hover_pt, hits, tips,
             );
         }
         ToolsSection::Diagnostics => {
             paint_diagnostics_cards(
-                state, hdc, cards_area, p, f_sub, f_body, f_small, f_mono_s, dpi, lang, hover_pt,
-                hits,
+                state, hdc, clipped_canvas, cards_area, p, f_sub, f_body, f_small, f_mono_s, dpi, lang,
+                hover_pt, hits, tips,
             );
         }
     }
@@ -586,6 +684,7 @@ pub(crate) fn paint(
 fn paint_system_cards(
     state: &mut ToolsState,
     hdc: isize,
+    canvas: PixelCanvas,
     area: Rect,
     p: &Palette,
     f_sub: isize,
@@ -596,6 +695,7 @@ fn paint_system_cards(
     lang: Lang,
     hover_pt: (i32, i32),
     hits: &mut Vec<HitZone>,
+    tips: &mut Vec<TipZone>,
 ) {
     let gap = dip(dpi, 10);
     let pad = dip(dpi, 12);
@@ -603,22 +703,26 @@ fn paint_system_cards(
     let row_h = dip(dpi, 28);
     let row_gap = dip(dpi, 4);
 
-    // Pre-calculate exact natural height of all cards so scroll range & clipping are exact.
+    // Responsive File Locksmith stacking when narrow (< 526 DIP)
+    let stack_locksmith = area.width() < dip(dpi, 526);
+    let lock_extra_h = if stack_locksmith { dip(dpi, 36) } else { 0 };
     let lock_rows_n = state.locksmith_holders.len().min(4);
     let lock_body_h = if lock_rows_n > 0 {
         (lock_rows_n as i32) * row_h + ((lock_rows_n as i32) - 1) * row_gap
     } else {
         dip(dpi, 24)
     };
-    let card1_h = dip(dpi, 76) + lock_body_h + dip(dpi, 10);
+    let card1_h = dip(dpi, 76) + lock_extra_h + lock_body_h + dip(dpi, 10);
 
-    let priv_rows_n = state.snapshot.privacy.entries.len().min(5);
+    let dedup_priv = deduplicate_privacy_entries(&state.snapshot.privacy.entries);
+    let priv_rows_n = dedup_priv.len().min(5);
+    let priv_extra_more_h = if dedup_priv.len() > 5 { dip(dpi, 20) } else { 0 };
     let priv_body_h = if priv_rows_n > 0 {
         (priv_rows_n as i32) * row_h + ((priv_rows_n as i32) - 1) * row_gap
     } else {
         dip(dpi, 24)
     };
-    let card2_h = dip(dpi, 46) + priv_body_h + dip(dpi, 10);
+    let card2_h = dip(dpi, 46) + priv_body_h + priv_extra_more_h + dip(dpi, 10);
 
     let card3_h = dip(dpi, 122);
 
@@ -649,16 +753,17 @@ fn paint_system_cards(
         }
     }
     let hits_start = hits.len();
+    let tips_start = tips.len();
     let mut cur_y = area.top - state.scroll;
 
-    // ---- Card 1: File Locksmith + POSIX Unlink ----
+    // ---- Card 1: File Locksmith + Force Delete ----
     let c1_rc = Rect::new(clip_rc.left, cur_y, clip_rc.width(), card1_h);
     draw_round_box(hdc, c1_rc, p.surface, p.border, rad);
     draw_top_specular(hdc, c1_rc, p.specular, rad);
 
     let c1_hint = if state.locksmith_holders.len() > 4 {
         format!(
-            "rstrtmgr.dll · {}: {} (+{})",
+            "{}: {} (+{})",
             tr(lang, "блокировок", "locks"),
             state.locksmith_holders.len(),
             state.locksmith_holders.len() - 4
@@ -666,8 +771,8 @@ fn paint_system_cards(
     } else {
         tr(
             lang,
-            "rstrtmgr.dll · Перетащите файл в окно или Ctrl+V",
-            "rstrtmgr.dll · Drag & Drop file here or Ctrl+V",
+            "Перетащите файл в окно или нажмите Ctrl+V",
+            "Drag & Drop a file here or press Ctrl+V",
         )
         .to_string()
     };
@@ -684,42 +789,55 @@ fn paint_system_cards(
             c1_hint_w,
             dip(dpi, 20),
         ),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
-    draw_text(
+    draw_heading_with_tip(
         hdc,
+        canvas,
         f_sub,
-        p.text,
-        tr(
-            lang,
-            "Кто держит файл (File Locksmith + POSIX Unlink)",
-            "File Locksmith + POSIX Unlink",
-        ),
-        Rect::new(
-            c1_rc.left + pad,
-            c1_rc.top + dip(dpi, 8),
-            (c1_rc.width() - pad * 2 - c1_hint_w - dip(dpi, 10)).max(120),
-            dip(dpi, 20),
-        ),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        p,
+        dpi,
+        hover_pt,
+        c1_rc.left + pad,
+        c1_rc.top + dip(dpi, 8),
+        (c1_rc.width() - pad * 2 - c1_hint_w - dip(dpi, 10)).max(120),
+        dip(dpi, 20),
+        tr(lang, "Кто держит файл", "File Locksmith"),
+        TipKey::FileLocksmith,
+        tips,
     );
 
-    // Path input box + 3 action buttons on the right
+    // Path input box + 3 action buttons (stacks below input when narrow < 526 DIP)
     let row1_y = c1_rc.top + dip(dpi, 34);
     let row1_h = dip(dpi, 30);
     let btn_gap = dip(dpi, 6);
     let has_path = !state.locksmith_path.trim().is_empty();
 
-    let posix_w = dip(dpi, 132);
-    let check_w = dip(dpi, 112);
-    let paste_w = dip(dpi, 90);
-
-    let posix_rc = Rect::new(c1_rc.right - pad - posix_w, row1_y, posix_w, row1_h);
-    let check_rc = Rect::new(posix_rc.left - btn_gap - check_w, row1_y, check_w, row1_h);
-    let paste_rc = Rect::new(check_rc.left - btn_gap - paste_w, row1_y, paste_w, row1_h);
-
-    let input_w = (paste_rc.left - c1_rc.left - pad - dip(dpi, 8)).max(dip(dpi, 140));
-    let input_rc = Rect::new(c1_rc.left + pad, row1_y, input_w, row1_h);
+    let (input_rc, paste_rc, check_rc, posix_rc) = if stack_locksmith {
+        let in_rc = Rect::new(c1_rc.left + pad, row1_y, c1_rc.width() - pad * 2, row1_h);
+        let by = row1_y + row1_h + dip(dpi, 6);
+        let bw = (c1_rc.width() - pad * 2 - btn_gap * 2) / 3;
+        (
+            in_rc,
+            Rect::new(c1_rc.left + pad, by, bw, row1_h),
+            Rect::new(c1_rc.left + pad + bw + btn_gap, by, bw, row1_h),
+            Rect::new(
+                c1_rc.left + pad + (bw + btn_gap) * 2,
+                by,
+                c1_rc.right - pad - (c1_rc.left + pad + (bw + btn_gap) * 2),
+                row1_h,
+            ),
+        )
+    } else {
+        let posix_w = dip(dpi, 138);
+        let check_w = dip(dpi, 112);
+        let paste_w = dip(dpi, 90);
+        let prc = Rect::new(c1_rc.right - pad - posix_w, row1_y, posix_w, row1_h);
+        let crc = Rect::new(prc.left - btn_gap - check_w, row1_y, check_w, row1_h);
+        let pastec = Rect::new(crc.left - btn_gap - paste_w, row1_y, paste_w, row1_h);
+        let in_w = (pastec.left - c1_rc.left - pad - dip(dpi, 8)).max(dip(dpi, 140));
+        (Rect::new(c1_rc.left + pad, row1_y, in_w, row1_h), pastec, crc, prc)
+    };
     draw_round_box(
         hdc,
         input_rc,
@@ -786,7 +904,7 @@ fn paint_system_cards(
             p.pill_bg
         },
         if has_path && !state.locksmith_scanning {
-            contrasting_ink(p.accent)
+            p.accent_ink
         } else {
             p.muted
         },
@@ -804,7 +922,7 @@ fn paint_system_cards(
         dpi,
         hover_pt,
         posix_rc,
-        tr(lang, "POSIX Удалить", "POSIX Delete"),
+        tr(lang, "Принуд. удалить", "Force Delete"),
         if has_path { p.coral } else { p.track },
         if has_path {
             contrasting_ink(p.coral)
@@ -818,9 +936,14 @@ fn paint_system_cards(
         },
         hits,
     );
+    tips.push(TipZone {
+        rect: posix_rc,
+        key: TipKey::PosixDelete,
+        is_icon: false,
+    });
 
     // Card 1 results area
-    let res_y = c1_rc.top + dip(dpi, 72);
+    let res_y = c1_rc.top + dip(dpi, 72) + lock_extra_h;
     let inner_w = c1_rc.width() - pad * 2;
     if state.locksmith_scanning {
         draw_text(
@@ -960,44 +1083,56 @@ fn paint_system_cards(
     let mic_state = state.snapshot.privacy.mic_global_allowed;
     let cam_state = state.snapshot.privacy.cam_global_allowed;
 
-    let (mic_lbl, mic_bg, mic_fg, mic_next) = match mic_state {
+    let (mic_lbl, mic_bg, mic_fg, mic_act) = match mic_state {
         Some(true) => (
             tr(lang, "Микрофон: РАЗР", "Mic: ALLOW"),
-            p.green,
-            contrasting_ink(p.green),
-            false,
+            p.safety_green_bg,
+            p.safety_green_fg,
+            Some(ToolsAction::ToggleGlobalPrivacy {
+                device: PrivacyDevice::Microphone,
+                allow: false,
+            }),
         ),
         Some(false) => (
             tr(lang, "Микрофон: ЗАПР", "Mic: DENY"),
             p.coral,
             contrasting_ink(p.coral),
-            true,
+            Some(ToolsAction::ToggleGlobalPrivacy {
+                device: PrivacyDevice::Microphone,
+                allow: true,
+            }),
         ),
         None => (
             tr(lang, "Микрофон: Н/Д", "Mic: N/A"),
-            p.pill_bg,
-            p.text,
-            false,
+            p.track,
+            p.muted,
+            None,
         ),
     };
-    let (cam_lbl, cam_bg, cam_fg, cam_next) = match cam_state {
+    let (cam_lbl, cam_bg, cam_fg, cam_act) = match cam_state {
         Some(true) => (
             tr(lang, "Камера: РАЗР", "Cam: ALLOW"),
-            p.green,
-            contrasting_ink(p.green),
-            false,
+            p.safety_green_bg,
+            p.safety_green_fg,
+            Some(ToolsAction::ToggleGlobalPrivacy {
+                device: PrivacyDevice::Webcam,
+                allow: false,
+            }),
         ),
         Some(false) => (
             tr(lang, "Камера: ЗАПР", "Cam: DENY"),
             p.coral,
             contrasting_ink(p.coral),
-            true,
+            Some(ToolsAction::ToggleGlobalPrivacy {
+                device: PrivacyDevice::Webcam,
+                allow: true,
+            }),
         ),
         None => (
             tr(lang, "Камера: Н/Д", "Cam: N/A"),
-            p.pill_bg,
-            p.text,
-            false,
+            p.track,
+            p.muted,
+            None,
         ),
     };
 
@@ -1011,10 +1146,7 @@ fn paint_system_cards(
         mic_lbl,
         mic_bg,
         mic_fg,
-        Some(ToolsAction::ToggleGlobalPrivacy {
-            device: PrivacyDevice::Microphone,
-            allow: mic_next,
-        }),
+        mic_act,
         hits,
     );
     draw_action_btn(
@@ -1027,33 +1159,28 @@ fn paint_system_cards(
         cam_lbl,
         cam_bg,
         cam_fg,
-        Some(ToolsAction::ToggleGlobalPrivacy {
-            device: PrivacyDevice::Webcam,
-            allow: cam_next,
-        }),
+        cam_act,
         hits,
     );
 
-    draw_text(
+    draw_heading_with_tip(
         hdc,
+        canvas,
         f_sub,
-        p.text,
-        tr(
-            lang,
-            "Приватность: Микрофон и Камера (ConsentStore)",
-            "Privacy: Microphone & Camera (ConsentStore)",
-        ),
-        Rect::new(
-            c2_rc.left + pad,
-            c2_rc.top + dip(dpi, 10),
-            (mic_rc.left - c2_rc.left - pad - dip(dpi, 10)).max(120),
-            dip(dpi, 22),
-        ),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        p,
+        dpi,
+        hover_pt,
+        c2_rc.left + pad,
+        c2_rc.top + dip(dpi, 10),
+        (mic_rc.left - c2_rc.left - pad - dip(dpi, 10)).max(120),
+        dip(dpi, 22),
+        tr(lang, "Доступ к микрофону и камере", "Microphone & Camera Access"),
+        TipKey::ConsentStore,
+        tips,
     );
 
     let priv_y = c2_rc.top + dip(dpi, 44);
-    if state.snapshot.privacy.entries.is_empty() {
+    if dedup_priv.is_empty() {
         draw_text(
             hdc,
             f_small,
@@ -1061,8 +1188,8 @@ fn paint_system_cards(
             if state.loading {
                 tr(
                     lang,
-                    "Сканирование ConsentStore (HKCU)...",
-                    "Scanning HKCU ConsentStore...",
+                    "Проверка доступа приложений к микрофону и камере...",
+                    "Scanning microphone & camera access records...",
                 )
             } else {
                 tr(
@@ -1078,7 +1205,8 @@ fn paint_system_cards(
         let dev_badge_w = dip(dpi, 48);
         let live_badge_w = dip(dpi, 48);
         let toggle_w = dip(dpi, 114);
-        for (i, entry) in state.snapshot.privacy.entries.iter().take(5).enumerate() {
+        for (i, dedup) in dedup_priv.iter().take(5).enumerate() {
+            let entry = &dedup.entry;
             let ry = priv_y + (i as i32) * (row_h + row_gap);
             let rrc = Rect::new(c2_rc.left + pad, ry, inner_w, row_h);
             draw_round_box(hdc, rrc, p.surface_alt, p.border, dip(dpi, 6));
@@ -1134,24 +1262,32 @@ fn paint_system_cards(
                 toggle_w,
                 row_h - dip(dpi, 6),
             );
-            let (btn_lbl, btn_bg, btn_fg, next_allow) = match entry.allowed {
+            let (btn_lbl, btn_bg, btn_fg, row_act) = match entry.allowed {
                 Some(true) => (
                     tr(lang, "Разрешено", "Allowed"),
-                    p.green,
-                    contrasting_ink(p.green),
-                    false,
+                    p.safety_green_bg,
+                    p.safety_green_fg,
+                    Some(ToolsAction::ToggleAppPrivacy {
+                        device: entry.device,
+                        app_key: entry.app_key.clone(),
+                        allow: false,
+                    }),
                 ),
                 Some(false) => (
                     tr(lang, "Запрещено", "Denied"),
                     p.coral,
                     contrasting_ink(p.coral),
-                    true,
+                    Some(ToolsAction::ToggleAppPrivacy {
+                        device: entry.device,
+                        app_key: entry.app_key.clone(),
+                        allow: true,
+                    }),
                 ),
                 None => (
                     tr(lang, "По умолч.", "Default"),
-                    p.pill_bg,
-                    p.text,
-                    false,
+                    p.track,
+                    p.muted,
+                    None,
                 ),
             };
             draw_action_btn(
@@ -1164,18 +1300,19 @@ fn paint_system_cards(
                 btn_lbl,
                 btn_bg,
                 btn_fg,
-                Some(ToolsAction::ToggleAppPrivacy {
-                    device: entry.device,
-                    app_key: entry.app_key.clone(),
-                    allow: next_allow,
-                }),
+                row_act,
                 hits,
             );
 
-            let app_label = if entry.non_packaged {
-                format!("{} (Win32)", entry.display_name)
+            let dup_suffix = if dedup.duplicate_count > 1 {
+                format!(" ×{}", dedup.duplicate_count)
             } else {
-                entry.display_name.clone()
+                String::new()
+            };
+            let app_label = if entry.non_packaged {
+                format!("{} (Win32){dup_suffix}", entry.display_name)
+            } else {
+                format!("{}{dup_suffix}", entry.display_name)
             };
             draw_text(
                 hdc,
@@ -1191,6 +1328,24 @@ fn paint_system_cards(
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         }
+        if dedup_priv.len() > 5 {
+            let more_y = priv_y + 5 * (row_h + row_gap);
+            let more_txt = format!(
+                "{}: {} (+{} {})",
+                tr(lang, "Всего уникальных приложений", "Total unique apps"),
+                dedup_priv.len(),
+                dedup_priv.len() - 5,
+                tr(lang, "скрыто", "more"),
+            );
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.muted,
+                &more_txt,
+                Rect::new(c2_rc.left + pad, more_y, inner_w, dip(dpi, 18)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
     }
     cur_y += card2_h + gap;
 
@@ -1199,17 +1354,20 @@ fn paint_system_cards(
     draw_round_box(hdc, c3_rc, p.surface, p.border, rad);
     draw_top_specular(hdc, c3_rc, p.specular, rad);
 
-    draw_text(
+    draw_heading_with_tip(
         hdc,
+        canvas,
         f_sub,
-        p.text,
-        tr(
-            lang,
-            "Питание, Не спать (Awake), Пипетка цвета и UEFI BIOS",
-            "Power, Keep Awake, Color Picker & UEFI BIOS",
-        ),
-        Rect::new(c3_rc.left + pad, c3_rc.top + dip(dpi, 8), inner_w, dip(dpi, 20)),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        p,
+        dpi,
+        hover_pt,
+        c3_rc.left + pad,
+        c3_rc.top + dip(dpi, 8),
+        inner_w,
+        dip(dpi, 20),
+        tr(lang, "Питание, Не спать и загрузка", "Power, Keep Awake & Firmware"),
+        TipKey::Awake,
+        tips,
     );
 
     // Row 1: 5 action buttons (including 1-click Color Picker -> rustwin-palette --color)
@@ -1308,6 +1466,9 @@ fn paint_system_cards(
         Some(ToolsAction::RequestRebootFirmware { uefi: false }),
         hits,
     );
+    tips.push(TipZone { rect: b1, key: TipKey::Awake, is_icon: false });
+    tips.push(TipZone { rect: b4, key: TipKey::UefiBios, is_icon: false });
+    tips.push(TipZone { rect: b5, key: TipKey::WinRe, is_icon: false });
 
     // Row 2: PendingRebootReport live status line
     let st1_y = c3_rc.top + dip(dpi, 71);
@@ -1451,18 +1612,20 @@ fn paint_system_cards(
         count_rc,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
-    draw_text(
+    draw_heading_with_tip(
         hdc,
+        canvas,
         f_sub,
-        p.text,
-        tr(lang, "Зависшие окна (Radar)", "Hung Windows (Radar)"),
-        Rect::new(
-            c4_rc.left + pad,
-            c4_rc.top + dip(dpi, 8),
-            (count_rc.left - c4_rc.left - pad - dip(dpi, 10)).max(120),
-            dip(dpi, 20),
-        ),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        p,
+        dpi,
+        hover_pt,
+        c4_rc.left + pad,
+        c4_rc.top + dip(dpi, 8),
+        (count_rc.left - c4_rc.left - pad - dip(dpi, 10)).max(120),
+        dip(dpi, 20),
+        tr(lang, "Зависшие окна", "Hung Windows"),
+        TipKey::HungRadar,
+        tips,
     );
 
     let hung_y = c4_rc.top + dip(dpi, 36);
@@ -1547,8 +1710,9 @@ fn paint_system_cards(
         }
     }
 
-    // Restore clip region and clip scrolled hit zones strictly to viewport
+    // Restore clip region and clip scrolled hit & tip zones strictly to viewport
     clip_hits_to_rect(hits, hits_start, clip_rc);
+    clip_tips_to_rect(tips, tips_start, clip_rc);
     if clip_rgn != 0 {
         unsafe {
             let _ = SelectClipRgn(hdc, 0);
@@ -1604,6 +1768,7 @@ fn format_ping_pill(
 fn paint_diagnostics_cards(
     state: &mut ToolsState,
     hdc: isize,
+    canvas: PixelCanvas,
     area: Rect,
     p: &Palette,
     f_sub: isize,
@@ -1614,6 +1779,7 @@ fn paint_diagnostics_cards(
     lang: Lang,
     hover_pt: (i32, i32),
     hits: &mut Vec<HitZone>,
+    tips: &mut Vec<TipZone>,
 ) {
     let gap = dip(dpi, 10);
     let pad = dip(dpi, 12);
@@ -1676,6 +1842,7 @@ fn paint_diagnostics_cards(
         }
     }
     let hits_start = hits.len();
+    let tips_start = tips.len();
     let mut cur_y = area.top - state.scroll;
     let inner_w = clip_rc.width() - pad * 2;
 
@@ -1684,7 +1851,7 @@ fn paint_diagnostics_cards(
     draw_round_box(hdc, c1_rc, p.surface, p.border, rad);
     draw_top_specular(hdc, c1_rc, p.specular, rad);
 
-    let standby_lbl = tr(lang, "Сброс Standby", "Purge Standby");
+    let standby_lbl = tr(lang, "Очистить кэш памяти", "Clear Memory Cache");
     let trim_lbl = if state.ram_trimming {
         tr(lang, "Сжатие RAM...", "Trimming RAM...")
     } else {
@@ -1738,23 +1905,26 @@ fn paint_diagnostics_cards(
         Some(HitAction::PurgeStandby),
         hits,
     );
+    tips.push(TipZone {
+        rect: standby_rc,
+        key: TipKey::StandbyRam,
+        is_icon: false,
+    });
 
-    draw_text(
+    draw_heading_with_tip(
         hdc,
+        canvas,
         f_sub,
-        p.text,
-        tr(
-            lang,
-            "RAMMap: Состав памяти и сброс рабочих наборов",
-            "RAMMap: Memory Composition & Working Sets",
-        ),
-        Rect::new(
-            c1_rc.left + pad,
-            c1_rc.top + dip(dpi, 9),
-            (trim_rc.left - c1_rc.left - pad - dip(dpi, 10)).max(120),
-            dip(dpi, 22),
-        ),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        p,
+        dpi,
+        hover_pt,
+        c1_rc.left + pad,
+        c1_rc.top + dip(dpi, 9),
+        (trim_rc.left - c1_rc.left - pad - dip(dpi, 10)).max(120),
+        dip(dpi, 22),
+        tr(lang, "Состав памяти и кэш RAM", "Memory Composition & Working Sets"),
+        TipKey::StandbyRam,
+        tips,
     );
 
     // 4-tile KPI metrics strip
@@ -2331,8 +2501,9 @@ fn paint_diagnostics_cards(
         }
     }
 
-    // Restore clip region and clip scrolled hit zones strictly to viewport
+    // Restore clip region and clip scrolled hit & tip zones strictly to viewport
     clip_hits_to_rect(hits, hits_start, clip_rc);
+    clip_tips_to_rect(tips, tips_start, clip_rc);
     if clip_rgn != 0 {
         unsafe {
             let _ = SelectClipRgn(hdc, 0);
@@ -2356,6 +2527,39 @@ fn paint_diagnostics_cards(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consent_store_deduplication_collapses_duplicate_win32_apps_keeping_live() {
+        let mk = |key: &str, name: &str, dev: PrivacyDevice, active: bool, allowed: Option<bool>| {
+            PrivacyAccessEntry {
+                device: dev,
+                app_key: key.into(),
+                display_name: name.into(),
+                full_path_or_id: key.into(),
+                non_packaged: true,
+                allowed,
+                active_now: active,
+                stale_active_hint: false,
+                last_used_unix_secs: None,
+            }
+        };
+        let entries = vec![
+            mk("k1", "Discord.exe", PrivacyDevice::Microphone, false, Some(true)),
+            mk("k2", "discord.exe", PrivacyDevice::Microphone, true, Some(true)),
+            mk("k3", "Discord.exe", PrivacyDevice::Microphone, false, None),
+            mk("k4", "Discord.exe", PrivacyDevice::Microphone, false, Some(true)),
+            mk("k5", "Discord.exe", PrivacyDevice::Webcam, false, Some(false)),
+            mk("k6", "OBS64.exe", PrivacyDevice::Microphone, false, Some(true)),
+        ];
+        let deduped = deduplicate_privacy_entries(&entries);
+        assert_eq!(deduped.len(), 3);
+        assert_eq!(deduped[0].entry.display_name, "discord.exe");
+        assert!(deduped[0].entry.active_now);
+        assert_eq!(deduped[0].duplicate_count, 4);
+        assert_eq!(deduped[1].entry.device, PrivacyDevice::Webcam);
+        assert_eq!(deduped[1].duplicate_count, 1);
+        assert_eq!(deduped[2].entry.display_name, "OBS64.exe");
+    }
 
     #[test]
     fn normalize_pasted_path_strips_quotes_and_extra_lines() {

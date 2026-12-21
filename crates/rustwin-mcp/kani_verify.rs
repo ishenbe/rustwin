@@ -77,4 +77,20 @@ mod kani_control_plane_extensions {
             ".claude* config path must always be protected",
         );
     }
+
+    /// Formally proves with ZERO heap allocations that any path containing the
+    /// `RustWin\plugins` segment sequence (both `%LOCALAPPDATA%\RustWin\plugins` and
+    /// portable/custom RustWin roots) is ALWAYS rejected by `ImmutableControlPlaneGuard`.
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn prove_rustwin_plugins_dir_always_protected() {
+        let prefix: &str = if kani::any() { "c:" } else { "d:" };
+        let parent: &str = if kani::any() { "local" } else { "portable" };
+        let leaf: &str = if kani::any() { "tool.toml" } else { "evil.toml" };
+        let plugin_segs = [prefix, parent, "rustwin", "plugins", leaf];
+        kani::assert(
+            ImmutableControlPlaneGuard::protected_segments_reason(&plugin_segs).is_some(),
+            "RustWin\\plugins path must always be protected",
+        );
+    }
 }

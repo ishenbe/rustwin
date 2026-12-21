@@ -279,6 +279,9 @@ impl ImmutableControlPlaneGuard {
         {
             return Some("RustWin installation or data directory is immutable");
         }
+        if segs_contains_seq(segs, &["rustwin", "plugins"]) {
+            return Some("RustWin plugins directory (RustWin\\plugins) is immutable");
+        }
         if segs_contains_seq(segs, &["windows", "system32"])
             || segs_contains_seq(segs, &["windows", "syswow64"])
         {
@@ -351,7 +354,11 @@ impl ImmutableControlPlaneGuard {
         let basename = norm.rsplit('\\').next().unwrap_or("");
         if matches!(
             basename,
-            "mcp_config.json" | ".mcp.json" | "claude_desktop_config.json" | "rustwin-os.toml"
+            "mcp_config.json"
+                | ".mcp.json"
+                | "claude_desktop_config.json"
+                | "rustwin-os.toml"
+                | "plugins-consent.tsv"
         ) {
             return Some("MCP or RustWin control-plane configuration file is immutable");
         }
@@ -702,6 +709,10 @@ mod tests {
             r"D:\Repo\src\..\.claude\hooks\guard.ps1",
             r"D:\Repo\.git\hooks\pre-commit",
             r"D:/Repo/src/../.git/hooks/post-checkout",
+            r"C:\Users\Alice\AppData\Local\RustWin\plugins\custom.toml",
+            r"D:\Portable\RustWin\plugins\custom.toml",
+            r"D:\Portable\RustWin.\plugins.\custom.toml",
+            r"D:\CustomData\plugins-consent.tsv",
             "bad\0path.txt",
         ] {
             assert!(

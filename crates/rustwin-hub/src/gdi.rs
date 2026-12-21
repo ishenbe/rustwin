@@ -18,12 +18,24 @@ const DC_PEN: i32 = 19;
 const TRANSPARENT: i32 = 1;
 const SRCCOPY: u32 = 0x00CC_0020;
 const CLEARTYPE_QUALITY: u32 = 5;
+const DT_WORDBREAK: u32 = 0x0010;
+const DT_CALCRECT: u32 = 0x0400;
 const DT_NOPREFIX: u32 = 0x0800;
 const DIB_RGB_COLORS: u32 = 0;
 const BI_RGB: u32 = 0;
 
+/// Exact DPI-scaled pixel helper matching Win32 `MulDiv(v, dpi, 96)` with rounding.
+#[inline]
+pub fn dip_px(dpi: u32, v: i32) -> i32 {
+    if v >= 0 {
+        ((v as i64 * dpi as i64 + 48) / 96) as i32
+    } else {
+        -((-v as i64 * dpi as i64 + 48) / 96) as i32
+    }
+}
+
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
@@ -169,15 +181,15 @@ impl CachedFonts {
             return;
         }
         self.release();
-        let dip = |v: i32| (v as i64 * dpi as i64 / 96).max(8) as i32;
-        self.brand = make_font(display_face, dip(15), 700);
-        self.title = make_font(ui_face, dip(17), 700);
+        let dip = |v: i32| dip_px(dpi, v).max(8);
+        self.brand = make_font(display_face, dip(16), 600);
+        self.title = make_font(ui_face, dip(17), 600);
         self.sub = make_font(ui_face, dip(14), 600);
         self.body = make_font(ui_face, dip(14), 400);
-        self.small = make_font(ui_face, dip(12), 500);
+        self.small = make_font(ui_face, dip(13), 400);
         self.kpi = make_font(mono_face, dip(22), 700);
         self.mono = make_font(mono_face, dip(13), 500);
-        self.mono_small = make_font(mono_face, dip(11), 500);
+        self.mono_small = make_font(mono_face, dip(12), 500);
         self.dpi = dpi;
     }
 
@@ -239,6 +251,7 @@ pub struct PixelCanvas {
     bits: *mut u32,
     pub w: i32,
     pub h: i32,
+    clip: Rect,
 }
 
 impl PixelCanvas {
@@ -247,9 +260,31 @@ impl PixelCanvas {
         !self.bits.is_null() && self.w > 0 && self.h > 0
     }
 
+    /// Returns a view of this canvas clipped to the intersection with `rc`.
+    #[inline]
+    pub fn clipped(mut self, rc: Rect) -> Self {
+        let left = self.clip.left.max(rc.left).max(0);
+        let top = self.clip.top.max(rc.top).max(0);
+        let right = self.clip.right.min(rc.right).min(self.w);
+        let bottom = self.clip.bottom.min(rc.bottom).min(self.h);
+        self.clip = Rect {
+            left,
+            top,
+            right: right.max(left),
+            bottom: bottom.max(top),
+        };
+        self
+    }
+
     #[inline]
     fn blend_px(self, x: i32, y: i32, r: u32, g: u32, b: u32, alpha: u32) {
-        if alpha == 0 || !self.is_valid() || x < 0 || y < 0 || x >= self.w || y >= self.h {
+        if alpha == 0
+            || !self.is_valid()
+            || x < self.clip.left
+            || y < self.clip.top
+            || x >= self.clip.right
+            || y >= self.clip.bottom
+        {
             return;
         }
         let a = alpha.min(255);
@@ -331,6 +366,107 @@ impl PixelCanvas {
                     self.blend_px(x, y, cr, cg, cb, (edge_cov * 255.0).round() as u32);
                 }
             }
+        }
+    }
+
+    /// Draws an anti-aliased hollow ring (used for geometric info circles & refresh glyphs).
+    pub fn draw_ring_aa(self, cx: f32, cy: f32, radius: f32, stroke: f32, col: u32) {
+        if !self.is_valid() || radius < 1.5 || stroke <= 0.0 {
+            return;
+        }
+        unsafe {
+            let _ = GdiFlush();
+        }
+        let r = col & 0xFF;
+        let g = (col >> 8) & 0xFF;
+        let b = (col >> 16) & 0xFF;
+        let half = (stroke * 0.5).max(0.55);
+        let outer = radius + half + 1.0;
+        let x0 = ((cx - outer).floor() as i32).max(0);
+        let y0 = ((cy - outer).floor() as i32).max(0);
+        let x1 = ((cx + outer).ceil() as i32).min(self.w - 1);
+        let y1 = ((cy + outer).ceil() as i32).min(self.h - 1);
+        for y in y0..=y1 {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in x0..=x1 {
+                let dx = (x as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let d_ring = (dist - radius).abs();
+                let cov = (half + 0.65 - d_ring).clamp(0.0, 1.0);
+                if cov > 0.01 {
+                    self.blend_px(x, y, r, g, b, (cov * 255.0).round() as u32);
+                }
+            }
+        }
+    }
+
+    /// Draws an anti-aliased partial arc (angles in radians, standard math screen coords) for crisp icons.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_arc_aa(
+        self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        stroke: f32,
+        start_rad: f32,
+        sweep_rad: f32,
+        col: u32,
+    ) {
+        if !self.is_valid() || radius < 1.5 || stroke <= 0.0 || sweep_rad <= 0.0 {
+            return;
+        }
+        unsafe {
+            let _ = GdiFlush();
+        }
+        let r = col & 0xFF;
+        let g = (col >> 8) & 0xFF;
+        let b = (col >> 16) & 0xFF;
+        let half = (stroke * 0.5).max(0.55);
+        let outer = radius + half + 1.0;
+        let x0 = ((cx - outer).floor() as i32).max(0);
+        let y0 = ((cy - outer).floor() as i32).max(0);
+        let x1 = ((cx + outer).ceil() as i32).min(self.w - 1);
+        let y1 = ((cy + outer).ceil() as i32).min(self.h - 1);
+        let two_pi = std::f32::consts::TAU;
+        for y in y0..=y1 {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in x0..=x1 {
+                let dx = (x as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let d_ring = (dist - radius).abs();
+                let cov = (half + 0.65 - d_ring).clamp(0.0, 1.0);
+                if cov > 0.01 {
+                    let mut ang = dy.atan2(dx) - start_rad;
+                    while ang < 0.0 {
+                        ang += two_pi;
+                    }
+                    while ang >= two_pi {
+                        ang -= two_pi;
+                    }
+                    if ang <= sweep_rad {
+                        self.blend_px(x, y, r, g, b, (cov * 255.0).round() as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draws a restrained soft 4-layer elevation shadow beneath a floating popover/tooltip (0.0 MiB VRAM).
+    pub fn draw_soft_shadow(self, rc: Rect, offset_y: i32, spread: i32, max_alpha: u8) {
+        if !self.is_valid() || max_alpha == 0 {
+            return;
+        }
+        let layers = spread.clamp(2, 6);
+        for i in 0..layers {
+            let grow = layers - i;
+            let s_rc = Rect {
+                left: rc.left - grow / 2,
+                top: rc.top + offset_y - grow / 3,
+                right: rc.right + grow / 2,
+                bottom: rc.bottom + offset_y + grow,
+            };
+            let a = ((max_alpha as i32) * (i + 1) / (layers * 2)).clamp(4, max_alpha as i32) as u8;
+            self.fill_alpha_rect(s_rc, 0x0000_0000, a);
         }
     }
 
@@ -493,6 +629,7 @@ impl GdiSurface {
                 bits: self.bits,
                 w: self.w,
                 h: self.h,
+                clip: Rect::new(0, 0, self.w, self.h),
             },
         )
     }
@@ -595,16 +732,172 @@ pub fn fill_solid(hdc: isize, rc: Rect, color: u32) {
 }
 
 /// Zero-allocation rounded box using stock `DC_BRUSH` + `DC_PEN`.
+/// Passes `2 * radius` to Win32 `RoundRect` (which expects full corner ellipse diameter, not radius).
 pub fn draw_round_box(hdc: isize, rc: Rect, fill: u32, border: u32, radius: i32) {
     if rc.width() <= 0 || rc.height() <= 0 {
         return;
     }
+    let diam = (radius.max(0).saturating_mul(2))
+        .min(rc.width())
+        .min(rc.height());
     unsafe {
         let _ = SelectObject(hdc, GetStockObject(DC_BRUSH));
         let _ = SelectObject(hdc, GetStockObject(DC_PEN));
         let _ = SetDCBrushColor(hdc, fill);
         let _ = SetDCPenColor(hdc, border);
-        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, diam, diam);
+    }
+}
+
+/// Draws a rounded box with an explicit border width in physical pixels (e.g. 2 DIP selected cards).
+pub fn draw_round_box_stroke(
+    hdc: isize,
+    rc: Rect,
+    fill: u32,
+    border: u32,
+    radius: i32,
+    stroke_px: i32,
+) {
+    if rc.width() <= 0 || rc.height() <= 0 {
+        return;
+    }
+    if stroke_px <= 1 {
+        draw_round_box(hdc, rc, fill, border, radius);
+        return;
+    }
+    let diam = (radius.max(0).saturating_mul(2))
+        .min(rc.width())
+        .min(rc.height());
+    unsafe {
+        let _ = SelectObject(hdc, GetStockObject(DC_BRUSH));
+        let _ = SetDCBrushColor(hdc, fill);
+        let pen = CreatePen(PS_SOLID, stroke_px, border);
+        let old_p = SelectObject(hdc, pen);
+        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, diam, diam);
+        let _ = SelectObject(hdc, old_p);
+        let _ = DeleteObject(pen);
+        let _ = SelectObject(hdc, GetStockObject(DC_PEN));
+    }
+}
+
+/// Draws a crisp `40×22 DIP` pill toggle switch (`radius = 11 DIP`, `16 DIP` AA circular thumb, `inset = 3 DIP`).
+/// Uses v2.2.0 palette tokens: amber `#F6AD35` (dark) / `#925000` (light) when ON, slate when OFF.
+pub fn draw_toggle_switch(
+    hdc: isize,
+    canvas: PixelCanvas,
+    rc: Rect,
+    on: bool,
+    enabled: bool,
+    p: &crate::theme::Palette,
+    dpi: u32,
+) {
+    let sw_w = dip_px(dpi, 40).min(rc.width()).max(24);
+    let sw_h = dip_px(dpi, 22).min(rc.height()).max(14);
+    let x = rc.left + (rc.width() - sw_w) / 2;
+    let y = rc.top + (rc.height() - sw_h) / 2;
+    let pill = Rect::new(x, y, sw_w, sw_h);
+    let rad = (sw_h / 2).max(4);
+
+    let (track_bg, track_bd) = if !enabled {
+        (p.track, p.border)
+    } else if on {
+        (p.toggle_on_track, p.toggle_on_track)
+    } else {
+        (p.toggle_off_track, p.toggle_off_track)
+    };
+    draw_round_box(hdc, pill, track_bg, track_bd, rad);
+
+    let inset = dip_px(dpi, 3).max(2);
+    let thumb_d = (sw_h - inset * 2).max(8);
+    let thumb_r = thumb_d as f32 * 0.5;
+    let cy = pill.top as f32 + sw_h as f32 * 0.5;
+    let cx = if on {
+        pill.right as f32 - inset as f32 - thumb_r
+    } else {
+        pill.left as f32 + inset as f32 + thumb_r
+    };
+    let thumb_col = if !enabled {
+        p.muted
+    } else if on {
+        p.accent_ink
+    } else {
+        crate::theme::rgb(248, 250, 252)
+    };
+    if canvas.is_valid() {
+        canvas.draw_circle_aa(cx, cy, thumb_r, thumb_col, thumb_col);
+    } else {
+        let tx = (cx - thumb_r).round() as i32;
+        let ty = (cy - thumb_r).round() as i32;
+        draw_round_box(hdc, Rect::new(tx, ty, thumb_d, thumb_d), thumb_col, thumb_col, thumb_d / 2);
+    }
+}
+
+/// Geometrically draws a crisp `14 DIP` outlined info circle + `i` (ZERO font-dependent Unicode boxes on Win10!).
+pub fn draw_info_icon(
+    hdc: isize,
+    canvas: PixelCanvas,
+    cx: i32,
+    cy: i32,
+    r_px: i32,
+    hovered: bool,
+    p: &crate::theme::Palette,
+) {
+    let r = r_px.max(5) as f32;
+    let fg = if hovered { p.accent } else { p.muted };
+    let fcx = cx as f32;
+    let fcy = cy as f32;
+    if canvas.is_valid() {
+        if hovered {
+            let halo = Rect::new(cx - r_px - 3, cy - r_px - 3, (r_px + 3) * 2, (r_px + 3) * 2);
+            canvas.fill_alpha_rect(halo, p.accent, 28);
+        }
+        let stroke = (r * 0.19).clamp(1.15, 2.2);
+        canvas.draw_ring_aa(fcx, fcy, r, stroke, fg);
+        // Dot of 'i'
+        let dot_r = (r * 0.16).clamp(1.0, 2.2);
+        canvas.draw_circle_aa(fcx, fcy - r * 0.40, dot_r, fg, fg);
+        // Vertical stem of 'i'
+        let stem_w = ((r * 0.24).round() as i32).max(1);
+        let stem_top = (fcy - r * 0.10).round() as i32;
+        let stem_bot = (fcy + r * 0.52).round() as i32;
+        fill_solid(
+            hdc,
+            Rect::new(cx - stem_w / 2, stem_top, stem_w, (stem_bot - stem_top).max(2)),
+            fg,
+        );
+    } else {
+        let d = r_px.max(5) * 2;
+        draw_round_box(hdc, Rect::new(cx - r_px, cy - r_px, d, d), p.surface, fg, r_px);
+    }
+}
+
+/// Geometrically draws a crisp circular refresh glyph (open arc + arrowhead) — ZERO font glyph dependency on Win10.
+pub fn draw_refresh_icon(
+    hdc: isize,
+    canvas: PixelCanvas,
+    cx: i32,
+    cy: i32,
+    r_px: i32,
+    color: u32,
+) {
+    let r = r_px.max(4) as f32;
+    let stroke = (r * 0.28).clamp(1.25, 2.4);
+    if canvas.is_valid() {
+        // 292° clockwise open arc ending cleanly at ~2 o'clock (angle = 5.55 rad = -42°)
+        canvas.draw_arc_aa(cx as f32, cy as f32, r, stroke, 0.45, 5.55, color);
+        let tip_x = (cx as f32 + r * 0.74).round() as i32;
+        let tip_y = (cy as f32 - r * 0.67).round() as i32;
+        let wing = (r * 0.58).round().max(3.0) as i32;
+        unsafe {
+            let pen = CreatePen(PS_SOLID, stroke.round().max(1.0) as i32, color);
+            let old = SelectObject(hdc, pen);
+            let _ = MoveToEx(hdc, tip_x - wing, tip_y + (wing / 4).max(1), null_mut());
+            let _ = LineTo(hdc, tip_x + 1, tip_y + (wing / 4).max(1));
+            let _ = LineTo(hdc, tip_x + 1, tip_y - wing + (wing / 4).max(1));
+            let _ = SelectObject(hdc, old);
+            let _ = DeleteObject(pen);
+            let _ = SelectObject(hdc, GetStockObject(DC_PEN));
+        }
     }
 }
 
@@ -613,14 +906,17 @@ pub fn draw_clipped_table_header(hdc: isize, tbl_rc: Rect, th_h: i32, radius: i3
     if tbl_rc.width() <= 4 || th_h <= 2 {
         return;
     }
+    let diam = (radius.max(0).saturating_mul(2))
+        .min(tbl_rc.width())
+        .min(tbl_rc.height());
     unsafe {
         let rgn = CreateRoundRectRgn(
             tbl_rc.left + 1,
             tbl_rc.top + 1,
             tbl_rc.right,
             tbl_rc.bottom,
-            radius,
-            radius,
+            diam,
+            diam,
         );
         if rgn != 0 {
             let _ = SelectClipRgn(hdc, rgn);
@@ -715,6 +1011,32 @@ pub fn measure_text_width(hdc: isize, font: isize, text: &str) -> i32 {
         let _ = SelectObject(hdc, old);
     }
     sz.cx.max(0)
+}
+
+/// Measures multi-line word-wrapped text `(width, height)` inside `max_w` using `DrawTextW(DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX)`.
+pub fn measure_wrapped_text(hdc: isize, font: isize, text: &str, max_w: i32) -> (i32, i32) {
+    if text.is_empty() || hdc == 0 || max_w <= 0 {
+        return (0, 0);
+    }
+    let w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let mut rc = Rect::new(0, 0, max_w.max(16), 0);
+    unsafe {
+        let old = SelectObject(hdc, font);
+        let _ = DrawTextW(
+            hdc,
+            w.as_ptr(),
+            (w.len() - 1) as i32,
+            &mut rc,
+            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        let _ = SelectObject(hdc, old);
+    }
+    (rc.width(), rc.height())
+}
+
+/// Draws multi-line word-wrapped text cleanly inside `rc` (`DT_WORDBREAK | DT_NOPREFIX`).
+pub fn draw_text_wrapped(hdc: isize, font: isize, color: u32, text: &str, rc: Rect) {
+    draw_text(hdc, font, color, text, rc, DT_WORDBREAK);
 }
 
 /// Draws text safely with zero-allocation stack `[u16; 256]` fast path for short UI labels.

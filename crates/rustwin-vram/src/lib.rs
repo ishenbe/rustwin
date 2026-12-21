@@ -35,6 +35,7 @@ pub mod nt_basis;
 pub mod occlusion;
 pub mod os_native;
 pub mod paths;
+pub mod plugins;
 pub mod policy;
 pub mod power_tools;
 pub mod privacy_ports;

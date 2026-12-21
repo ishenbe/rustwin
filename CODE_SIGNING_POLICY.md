@@ -3,7 +3,7 @@
 This policy defines how official Windows binaries of **RustWin** (`https://github.com/ishenbe/rustwin`) are built, verified, and signed.
 
 ## Status & Signing Service
-- **Current status (`v2.1.1`):** Official release binaries are built cleanly on unmodified public GitHub Actions `windows-latest` runners while open-source code signing is provided/onboarding via the **SignPath Foundation** (`https://signpath.org/open-source`).
+- **Current status (`v2.2.0`):** Official release binaries are built cleanly on unmodified public GitHub Actions `windows-latest` runners while open-source code signing is provided/onboarding via the **SignPath Foundation** (`https://signpath.org/open-source`).
 - **Free OSS signing service:** Code signing certificates are issued by the **SignPath Foundation** and delivered through [SignPath.io](https://signpath.io).
 - Every release ships with `SHA256SUMS.txt` verifiable offline via `rustwin update --verify <file> <sha256>`, and verified automatically by the opt-in manual updater (`rustwin update --check-online` / `--apply` or Hub `About -> Check for updates`).
 

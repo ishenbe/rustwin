@@ -116,12 +116,29 @@ fn active_pad_palette() -> PadPalette {
     }
 }
 
-const STATUS_H: i32 = 26;
+const STATUS_H: i32 = 28;
 const BAR_H: i32 = 34;
+const WM_ACTIVATE: u32 = 0x0006;
+const WM_SETCURSOR: u32 = 0x0020;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_DPICHANGED: u32 = 0x02E0;
+const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const TME_LEAVE: u32 = 0x0000_0002;
+const IDC_ARROW: usize = 32512;
+const IDC_HAND: usize = 32649;
+const PS_SOLID: i32 = 0;
+const MF_STRING: u32 = 0x0000;
+const MF_SEPARATOR: u32 = 0x0800;
+const MF_CHECKED: u32 = 0x0008;
+const TPM_RETURNCMD: u32 = 0x0100;
+const TPM_NONOTIFY: u32 = 0x0080;
+const TPM_LEFTALIGN: u32 = 0x0000;
+const DT_CENTER: u32 = 0x0001;
+const DT_NOPREFIX: u32 = 0x0800;
 const EM_REPLACESEL: u32 = 0x00C2;
 const EM_GETLINECOUNT: u32 = 0x00BA;
 const EM_LINEINDEX: u32 = 0x00BB;
@@ -241,6 +258,21 @@ struct Point {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+struct Size {
+    cx: i32,
+    cy: i32,
+}
+
+#[repr(C)]
+struct TrackMouseEvent {
+    cb_size: u32,
+    dw_flags: u32,
+    hwnd_track: isize,
+    dw_hover_time: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Rect {
     left: i32,
     top: i32,
@@ -388,6 +420,21 @@ unsafe extern "system" {
     fn SetWindowTextW(hwnd: isize, lpString: *const u16) -> i32;
     fn GetKeyState(nVirtKey: i32) -> i16;
     fn LoadCursorW(hInstance: isize, lpCursorName: *const u16) -> isize;
+    fn SetCursor(hCursor: isize) -> isize;
+    fn TrackMouseEvent(lpEventTrack: *mut TrackMouseEvent) -> i32;
+    fn ClientToScreen(hwnd: isize, lpPoint: *mut Point) -> i32;
+    fn CreatePopupMenu() -> isize;
+    fn AppendMenuW(hMenu: isize, uFlags: u32, uIDNewItem: usize, lpNewItem: *const u16) -> i32;
+    fn TrackPopupMenu(
+        hMenu: isize,
+        uFlags: u32,
+        x: i32,
+        y: i32,
+        nReserved: i32,
+        hWnd: isize,
+        prcRect: *const c_void,
+    ) -> i32;
+    fn DestroyMenu(hMenu: isize) -> i32;
     fn BeginPaint(hwnd: isize, lpPaint: *mut PaintStruct) -> isize;
     fn EndPaint(hwnd: isize, lpPaint: *const PaintStruct) -> i32;
     fn FillRect(hdc: isize, lprc: *const Rect, hbr: isize) -> i32;
@@ -403,6 +450,9 @@ unsafe extern "system" {
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateSolidBrush(color: u32) -> isize;
+    fn CreatePen(iStyle: i32, cWidth: i32, color: u32) -> isize;
+    fn RoundRect(hdc: isize, left: i32, top: i32, right: i32, bottom: i32, w: i32, h: i32) -> i32;
+    fn GetTextExtentPoint32W(hdc: isize, lpString: *const u16, c: i32, psizl: *mut Size) -> i32;
     fn DeleteObject(ho: isize) -> i32;
     fn CreateBitmap(nWidth: i32, nHeight: i32, nPlanes: u32, nBitCount: u32, lpBits: *const c_void) -> isize;
     fn SetBkMode(hdc: isize, mode: i32) -> i32;
@@ -539,6 +589,254 @@ enum BarMode {
     Goto,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusHit {
+    Eol,
+    HintSave,
+    HintFind,
+    HintReplace,
+    HintWrap,
+}
+
+/// Detects RU/EN UI language from `<data_dir>\hub-lang.txt` or `%LOCALAPPDATA%\RustWin\data\hub-lang.txt`,
+/// falling back to `GetUserDefaultUILanguage()` via `rustwin_vram::paths::is_ui_russian()`.
+fn is_pad_russian() -> bool {
+    for dir in [
+        rustwin_vram::paths::data_dir(),
+        rustwin_vram::paths::local_appdata_root().join("data"),
+    ] {
+        if let Ok(raw) = fs::read_to_string(dir.join("hub-lang.txt")) {
+            let low = raw.trim().to_ascii_lowercase();
+            if low == "en" || low == "en-us" {
+                return false;
+            }
+            if low == "ru" || low == "ru-ru" {
+                return true;
+            }
+        }
+    }
+    rustwin_vram::paths::is_ui_russian()
+}
+
+fn untitled_label(ru: bool) -> &'static str {
+    if ru { "Безымянный" } else { "Untitled" }
+}
+
+fn display_encoding(enc: &'static str, ru: bool) -> &'static str {
+    if !ru {
+        return enc;
+    }
+    match enc {
+        "UTF-8 (new)" => "UTF-8 (нов.)",
+        "UTF-8 (lossy)" => "UTF-8 (потери)",
+        other => other,
+    }
+}
+
+fn pt_in_rect(rc: Rect, x: i32, y: i32) -> bool {
+    x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+}
+
+fn hit_status_bar(hits: &[(StatusHit, Rect)], x: i32, y: i32) -> Option<StatusHit> {
+    hits.iter()
+        .find(|(_, rc)| pt_in_rect(*rc, x, y))
+        .map(|(h, _)| *h)
+}
+
+#[derive(Debug, Clone)]
+struct StatusLayout {
+    left_rc: Rect,
+    pos_rc: Option<Rect>,
+    enc_rc: Option<Rect>,
+    eol_rc: Option<Rect>,
+    wrap_rc: Option<Rect>,
+    pt_rc: Rect,
+    sep_xs: Vec<i32>,
+    hint_pills: Vec<(StatusHit, &'static str, Rect)>,
+    hits: Vec<(StatusHit, Rect)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_status_layout(
+    client_w: i32,
+    st_top: i32,
+    st_bottom: i32,
+    dpi: u32,
+    pos_w: i32,
+    enc_w: i32,
+    eol_w: i32,
+    wrap_w: i32,
+    pt_w: i32,
+    sep_w: i32,
+    hint_specs: [(StatusHit, &'static str, i32); 4],
+) -> StatusLayout {
+    let margin = dip(dpi, 12);
+    let pill_px = dip(dpi, 6);
+    let pill_vy = dip(dpi, 3);
+    let text_top = st_top + 1;
+    let pill_top = (st_top + 1 + pill_vy).min(st_bottom - 2);
+    let pill_bot = (st_bottom - pill_vy).max(pill_top + 2);
+    let min_right_x = dip(dpi, 96);
+
+    let mut rx = (client_w - margin).max(margin);
+    let mut sep_xs = Vec::with_capacity(4);
+    let mut hits = Vec::with_capacity(5);
+
+    // Right-to-left exact segment placement: `pt` <- `Wrap` <- `[EOL]` <- `UTF-8` <- `Ln/Col`
+    let pt_rc = Rect {
+        left: (rx - pt_w).max(min_right_x),
+        top: text_top,
+        right: rx,
+        bottom: st_bottom,
+    };
+    rx = pt_rc.left;
+
+    let mut wrap_rc = None;
+    if rx - sep_w - wrap_w >= min_right_x {
+        sep_xs.push(rx - sep_w);
+        rx -= sep_w;
+        let rc = Rect {
+            left: rx - wrap_w,
+            top: text_top,
+            right: rx,
+            bottom: st_bottom,
+        };
+        rx = rc.left;
+        wrap_rc = Some(rc);
+    }
+
+    let mut eol_rc = None;
+    let eol_pill_w = eol_w + pill_px * 2;
+    if rx - sep_w - eol_pill_w >= min_right_x {
+        sep_xs.push(rx - sep_w);
+        rx -= sep_w;
+        let rc = Rect {
+            left: rx - eol_pill_w,
+            top: pill_top,
+            right: rx,
+            bottom: pill_bot,
+        };
+        rx = rc.left;
+        eol_rc = Some(rc);
+        hits.push((StatusHit::Eol, rc));
+    }
+
+    let mut enc_rc = None;
+    if rx - sep_w - enc_w >= min_right_x {
+        sep_xs.push(rx - sep_w);
+        rx -= sep_w;
+        let rc = Rect {
+            left: rx - enc_w,
+            top: text_top,
+            right: rx,
+            bottom: st_bottom,
+        };
+        rx = rc.left;
+        enc_rc = Some(rc);
+    }
+
+    let mut pos_rc = None;
+    if rx - sep_w - pos_w >= min_right_x {
+        sep_xs.push(rx - sep_w);
+        rx -= sep_w;
+        let rc = Rect {
+            left: rx - pos_w,
+            top: text_top,
+            right: rx,
+            bottom: st_bottom,
+        };
+        rx = rc.left;
+        pos_rc = Some(rc);
+    }
+
+    // Optional compact interactive shortcut hint pills (`Ctrl+S · Ctrl+F · Ctrl+H · Alt+Z`)
+    // placed between left path and right metrics ONLY when there is generous non-overlapping space.
+    let hint_px = dip(dpi, 5);
+    let hint_gap = dip(dpi, 4);
+    let hints_total_w: i32 = hint_specs.iter().map(|(_, _, w)| *w + hint_px * 2).sum::<i32>()
+        + hint_gap * (hint_specs.len() as i32 - 1);
+    let right_guard = dip(dpi, 14);
+    let min_left_w = dip(dpi, 175);
+    let mut hint_pills = Vec::new();
+    let left_right = if rx - right_guard - hints_total_w >= margin + min_left_w {
+        let mut hx = rx - right_guard - hints_total_w;
+        let first_hx = hx;
+        for (hit, label, tw) in hint_specs {
+            let pw = tw + hint_px * 2;
+            let rc = Rect {
+                left: hx,
+                top: pill_top,
+                right: hx + pw,
+                bottom: pill_bot,
+            };
+            hint_pills.push((hit, label, rc));
+            hits.push((hit, rc));
+            hx += pw + hint_gap;
+        }
+        (first_hx - dip(dpi, 10)).max(margin + 40)
+    } else {
+        (rx - dip(dpi, 10)).max(margin + 40)
+    };
+
+    let left_rc = Rect {
+        left: margin,
+        top: text_top,
+        right: left_right,
+        bottom: st_bottom,
+    };
+
+    StatusLayout {
+        left_rc,
+        pos_rc,
+        enc_rc,
+        eol_rc,
+        wrap_rc,
+        pt_rc,
+        sep_xs,
+        hint_pills,
+        hits,
+    }
+}
+
+/// Computes `(bar_text, sel_start_u16, sel_end_u16)` for `Ctrl+H` Replace pre-fill so typing
+/// NEVER overwrites the ` => ` separator.
+fn compute_replace_bar_state(
+    editor_selection: Option<&str>,
+    existing_bar: &str,
+) -> (String, usize, usize) {
+    if let Some(piece) = editor_selection {
+        let text = format!("{piece} => ");
+        let end = text.encode_utf16().count();
+        return (text, end, end);
+    }
+    if let Some(arrow_pos) = existing_bar.find("=>") {
+        let after = arrow_pos + 2;
+        let rest = &existing_bar[after..];
+        let trim_lead = rest.len() - rest.trim_start().len();
+        let mut text = existing_bar.to_string();
+        let caret_byte = if trim_lead == 0 && rest.is_empty() {
+            text.push(' ');
+            text.len()
+        } else {
+            after + trim_lead
+        };
+        if existing_bar[..arrow_pos].trim().is_empty() {
+            return (text, 0, 0);
+        }
+        let start_u16 = text[..caret_byte].encode_utf16().count();
+        let end_u16 = text.encode_utf16().count();
+        return (text, start_u16, end_u16);
+    }
+    let existing_trim = existing_bar.trim();
+    if !existing_trim.is_empty() {
+        let text = format!("{existing_trim} => ");
+        let end = text.encode_utf16().count();
+        (text, end, end)
+    } else {
+        (" => ".to_string(), 0, 0)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Handles {
     main: isize,
@@ -551,6 +849,7 @@ struct AppState {
     h: Handles,
     dpi: u32,
     pal: PadPalette,
+    ru: bool,
     bar_mode: BarMode,
     word_wrap: bool,
     font_pt: i32,
@@ -563,6 +862,9 @@ struct AppState {
     total_lines: usize,
     char_count: usize,
     last_find_msg: String,
+    status_hits: Vec<(StatusHit, Rect)>,
+    status_hover: Option<StatusHit>,
+    tracking_mouse: bool,
     brush_void: isize,
     brush_bar: isize,
     brush_border: isize,
@@ -700,12 +1002,16 @@ fn set_editor_sel(h: Handles, start: usize, end: usize) {
     }
 }
 
-fn sync_shutdown_block_reason(hwnd: isize, dirty: bool) {
+fn sync_shutdown_block_reason(hwnd: isize, dirty: bool, ru: bool) {
     if hwnd == 0 {
         return;
     }
     if dirty {
-        let reason = wide("Unsaved changes in RustWin Pad");
+        let reason = wide(if ru {
+            "Несохранённые изменения в RustWin Pad"
+        } else {
+            "Unsaved changes in RustWin Pad"
+        });
         // SAFETY: `hwnd` is the live main window and `reason` is NUL-terminated UTF-16.
         unsafe {
             let _ = ShutdownBlockReasonCreate(hwnd, reason.as_ptr());
@@ -723,16 +1029,16 @@ fn query_end_session_result(dirty: bool) -> isize {
 }
 
 fn update_title() {
-    let Some((hwnd, dirty, title_str)) = STATE.with(|c| {
+    let Some((hwnd, dirty, ru, title_str)) = STATE.with(|c| {
         c.borrow().as_ref().map(|s| {
             let name = s
                 .file_path
                 .as_ref()
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Untitled".into());
+                .unwrap_or_else(|| untitled_label(s.ru).into());
             let star = if s.dirty { "*" } else { "" };
-            (s.h.main, s.dirty, format!("{name}{star} — RustWin Pad"))
+            (s.h.main, s.dirty, s.ru, format!("{name}{star} — RustWin Pad"))
         })
     }) else {
         return;
@@ -741,7 +1047,7 @@ fn update_title() {
     unsafe {
         let _ = SetWindowTextW(hwnd, title.as_ptr());
     }
-    sync_shutdown_block_reason(hwnd, dirty);
+    sync_shutdown_block_reason(hwnd, dirty, ru);
 }
 
 fn refresh_metrics() {
@@ -791,9 +1097,9 @@ fn layout_children() {
     let edit_h = (h_px - top_y - status_h).max(32);
     unsafe {
         if bar_mode != BarMode::Hidden {
-            let x_in = dip(dpi, 118);
+            let x_in = dip(dpi, 128);
             let max_w = (w - x_in - dip(dpi, 16)).max(dip(dpi, 40));
-            let input_w = (w - dip(dpi, 410)).max(dip(dpi, 160)).min(max_w);
+            let input_w = (w - dip(dpi, 420)).max(dip(dpi, 160)).min(max_w);
             MoveWindow(h.bar, x_in, dip(dpi, 6), input_w, dip(dpi, 22), 1);
             ShowWindow(h.bar, SW_SHOW);
         } else {
@@ -856,7 +1162,12 @@ fn load_file_into_editor(path: &Path) {
             set_editor_text("");
         }
         Err(e) => {
-            let msg = wide(&format!("Cannot open {}:\n{e}", path.display()));
+            let ru = STATE.with(|c| c.borrow().as_ref().is_some_and(|s| s.ru));
+            let msg = wide(&if ru {
+                format!("Не удалось открыть {}:\n{e}", path.display())
+            } else {
+                format!("Cannot open {}:\n{e}", path.display())
+            });
             let cap = wide("RustWin Pad");
             unsafe {
                 MessageBoxW(h.main, msg.as_ptr(), cap.as_ptr(), MB_ICONERROR);
@@ -881,8 +1192,8 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn save_to_path(path: &Path) -> bool {
-    let Some((h, encoding, eol)) = STATE.with(|c| {
-        c.borrow().as_ref().map(|s| (s.h, s.encoding, s.eol))
+    let Some((h, encoding, eol, ru)) = STATE.with(|c| {
+        c.borrow().as_ref().map(|s| (s.h, s.encoding, s.eol, s.ru))
     }) else {
         return false;
     };
@@ -901,7 +1212,7 @@ fn save_to_path(path: &Path) -> bool {
                     s.file_path = Some(path.to_path_buf());
                     s.encoding = target_enc;
                     s.dirty = false;
-                    s.last_find_msg = "SAVED".into();
+                    s.last_find_msg = if ru { "СОХРАНЕНО" } else { "SAVED" }.into();
                 }
             });
             update_title();
@@ -909,7 +1220,11 @@ fn save_to_path(path: &Path) -> bool {
             true
         }
         Err(e) => {
-            let msg = wide(&format!("Failed to save {}:\n{e}", path.display()));
+            let msg = wide(&if ru {
+                format!("Не удалось сохранить {}:\n{e}", path.display())
+            } else {
+                format!("Failed to save {}:\n{e}", path.display())
+            });
             let cap = wide("RustWin Pad");
             unsafe {
                 MessageBoxW(h.main, msg.as_ptr(), cap.as_ptr(), MB_ICONERROR);
@@ -919,12 +1234,19 @@ fn save_to_path(path: &Path) -> bool {
     }
 }
 
-fn prompt_open_path(hwnd: isize) -> Option<PathBuf> {
+fn prompt_open_path(hwnd: isize, ru: bool) -> Option<PathBuf> {
     let mut file_buf = vec![0u16; 4096];
-    let filter: Vec<u16> = "Text & Code (*.txt;*.log;*.md;*.json;*.toml;*.rs;*.ini)\0*.txt;*.log;*.md;*.json;*.toml;*.rs;*.ini;*.cfg;*.ps1\0All Files (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let title = wide("Open File — RustWin Pad");
+    let filter_str = if ru {
+        "Текст и код (*.txt;*.log;*.md;*.json;*.toml;*.rs;*.ini)\0*.txt;*.log;*.md;*.json;*.toml;*.rs;*.ini;*.cfg;*.ps1\0Все файлы (*.*)\0*.*\0\0"
+    } else {
+        "Text & Code (*.txt;*.log;*.md;*.json;*.toml;*.rs;*.ini)\0*.txt;*.log;*.md;*.json;*.toml;*.rs;*.ini;*.cfg;*.ps1\0All Files (*.*)\0*.*\0\0"
+    };
+    let filter: Vec<u16> = filter_str.encode_utf16().collect();
+    let title = wide(if ru {
+        "Открыть файл — RustWin Pad"
+    } else {
+        "Open File — RustWin Pad"
+    });
     let mut ofn: OpenFileNameW = unsafe { zeroed() };
     ofn.l_struct_size = size_of::<OpenFileNameW>() as u32;
     ofn.hwnd_owner = hwnd;
@@ -941,18 +1263,25 @@ fn prompt_open_path(hwnd: isize) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_wide(&file_buf[..end])))
 }
 
-fn prompt_save_path(hwnd: isize, current: Option<&Path>) -> Option<PathBuf> {
+fn prompt_save_path(hwnd: isize, current: Option<&Path>, ru: bool) -> Option<PathBuf> {
     let mut file_buf = vec![0u16; 4096];
     if let Some(p) = current {
         let cur_w: Vec<u16> = p.as_os_str().encode_wide().collect();
         let n = cur_w.len().min(file_buf.len() - 1);
         file_buf[..n].copy_from_slice(&cur_w[..n]);
     }
-    let filter: Vec<u16> = "Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
+    let filter_str = if ru {
+        "Текстовые файлы (*.txt)\0*.txt\0Все файлы (*.*)\0*.*\0\0"
+    } else {
+        "Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0\0"
+    };
+    let filter: Vec<u16> = filter_str.encode_utf16().collect();
     let def_ext = wide("txt");
-    let title = wide("Save File — RustWin Pad");
+    let title = wide(if ru {
+        "Сохранить файл — RustWin Pad"
+    } else {
+        "Save File — RustWin Pad"
+    });
     let mut ofn: OpenFileNameW = unsafe { zeroed() };
     ofn.l_struct_size = size_of::<OpenFileNameW>() as u32;
     ofn.hwnd_owner = hwnd;
@@ -971,8 +1300,8 @@ fn prompt_save_path(hwnd: isize, current: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn do_save(force_as: bool) -> bool {
-    let Some((hwnd, cur_path)) =
-        STATE.with(|c| c.borrow().as_ref().map(|s| (s.h.main, s.file_path.clone())))
+    let Some((hwnd, cur_path, ru)) =
+        STATE.with(|c| c.borrow().as_ref().map(|s| (s.h.main, s.file_path.clone(), s.ru)))
     else {
         return false;
     };
@@ -981,7 +1310,7 @@ fn do_save(force_as: bool) -> bool {
     {
         return save_to_path(&p);
     }
-    if let Some(p) = prompt_save_path(hwnd, cur_path.as_deref()) {
+    if let Some(p) = prompt_save_path(hwnd, cur_path.as_deref(), ru) {
         save_to_path(&p)
     } else {
         false
@@ -989,13 +1318,19 @@ fn do_save(force_as: bool) -> bool {
 }
 
 fn confirm_discard_if_dirty() -> bool {
-    let Some((hwnd, dirty)) = STATE.with(|c| c.borrow().as_ref().map(|s| (s.h.main, s.dirty))) else {
+    let Some((hwnd, dirty, ru)) =
+        STATE.with(|c| c.borrow().as_ref().map(|s| (s.h.main, s.dirty, s.ru)))
+    else {
         return true;
     };
     if !dirty {
         return true;
     }
-    let msg = wide("Save changes before continuing?");
+    let msg = wide(if ru {
+        "Сохранить изменения перед продолжением?"
+    } else {
+        "Save changes before continuing?"
+    });
     let cap = wide("RustWin Pad");
     let ans = unsafe { MessageBoxW(hwnd, msg.as_ptr(), cap.as_ptr(), MB_YESNOCANCEL | MB_ICONWARNING) };
     match ans {
@@ -1012,36 +1347,48 @@ fn open_bar(mode: BarMode) {
             s.bar_mode = mode;
         }
     });
+    let mut replace_sel: Option<(usize, usize)> = None;
     if mode == BarMode::Goto {
         let empty = wide("");
         unsafe {
             let _ = SetWindowTextW(h.bar, empty.as_ptr());
         }
     } else if matches!(mode, BarMode::Find | BarMode::Replace) {
-        // Pre-fill Find/Replace bar with current short single-line editor selection
+        // Extract short single-line editor selection if present
+        let mut selected_piece: Option<String> = None;
         let (sel_s, sel_e) = get_editor_sel(h);
         if sel_e > sel_s && sel_e - sel_s <= 120 {
             let hay = read_editor_index_utf16(h);
             if sel_e <= hay.len() {
                 let piece = String::from_utf16_lossy(&hay[sel_s..sel_e]);
                 if !piece.contains('\r') && !piece.contains('\n') && !piece.trim().is_empty() {
-                    let pre = if mode == BarMode::Replace {
-                        format!("{piece} => ")
-                    } else {
-                        piece
-                    };
-                    let w = wide(&pre);
-                    unsafe {
-                        let _ = SetWindowTextW(h.bar, w.as_ptr());
-                    }
+                    selected_piece = Some(piece);
                 }
+            }
+        }
+        if mode == BarMode::Replace {
+            let existing = String::from_utf16_lossy(&read_window_utf16(h.bar));
+            let (pre, s0, s1) = compute_replace_bar_state(selected_piece.as_deref(), &existing);
+            let w = wide(&pre);
+            unsafe {
+                let _ = SetWindowTextW(h.bar, w.as_ptr());
+            }
+            replace_sel = Some((s0, s1));
+        } else if let Some(piece) = selected_piece {
+            let w = wide(&piece);
+            unsafe {
+                let _ = SetWindowTextW(h.bar, w.as_ptr());
             }
         }
     }
     layout_children();
     unsafe {
         SetFocus(h.bar);
-        SendMessageW(h.bar, EM_SETSEL, 0, -1);
+        if let Some((s0, s1)) = replace_sel {
+            SendMessageW(h.bar, EM_SETSEL, s0, s1 as isize);
+        } else {
+            SendMessageW(h.bar, EM_SETSEL, 0, -1);
+        }
     }
 }
 
@@ -1066,7 +1413,9 @@ fn close_bar() {
 }
 
 fn run_find(backwards: bool) {
-    let Some(h) = get_handles() else { return };
+    let Some((h, ru)) = STATE.with(|c| c.borrow().as_ref().map(|s| (s.h, s.ru))) else {
+        return;
+    };
     let q_u16 = read_window_utf16(h.bar);
     let query = String::from_utf16_lossy(&q_u16);
     if query.is_empty() {
@@ -1077,7 +1426,13 @@ fn run_find(backwards: bool) {
     let from = if backwards { sel_start } else { sel_end };
     let msg = if let Some((m_start, m_end)) = text::find_utf16(&hay, &query, from, backwards) {
         set_editor_sel(h, m_start, m_end);
-        format!("MATCH @ {m_start}")
+        if ru {
+            format!("НАЙДЕНО @ {m_start}")
+        } else {
+            format!("MATCH @ {m_start}")
+        }
+    } else if ru {
+        "НЕ НАЙДЕНО".into()
     } else {
         "NO MATCH".into()
     };
@@ -1090,13 +1445,20 @@ fn run_find(backwards: bool) {
 }
 
 fn run_replace(replace_all: bool) {
-    let Some(h) = get_handles() else { return };
+    let Some((h, ru)) = STATE.with(|c| c.borrow().as_ref().map(|s| (s.h, s.ru))) else {
+        return;
+    };
     let q_u16 = read_window_utf16(h.bar);
     let raw = String::from_utf16_lossy(&q_u16);
     let Some((needle, repl)) = text::parse_replace_spec(&raw) else {
         STATE.with(|c| {
             if let Some(s) = c.borrow_mut().as_mut() {
-                s.last_find_msg = "USE: find => replace".into();
+                s.last_find_msg = if ru {
+                    "ФОРМАТ: найти => заменить"
+                } else {
+                    "USE: find => replace"
+                }
+                .into();
             }
         });
         unsafe {
@@ -1119,14 +1481,18 @@ fn run_replace(replace_all: bool) {
             STATE.with(|c| {
                 if let Some(s) = c.borrow_mut().as_mut() {
                     s.dirty = true;
-                    s.last_find_msg = format!("REPLACED {count}");
+                    s.last_find_msg = if ru {
+                        format!("ЗАМЕНЕНО: {count}")
+                    } else {
+                        format!("REPLACED {count}")
+                    };
                 }
             });
             update_title();
         } else {
             STATE.with(|c| {
                 if let Some(s) = c.borrow_mut().as_mut() {
-                    s.last_find_msg = "NO MATCH".into();
+                    s.last_find_msg = if ru { "НЕ НАЙДЕНО" } else { "NO MATCH" }.into();
                 }
             });
         }
@@ -1148,7 +1514,13 @@ fn run_replace(replace_all: bool) {
             }
         });
         update_title();
-        format!("REPLACED @ {m_start}")
+        if ru {
+            format!("ЗАМЕНЕНО @ {m_start}")
+        } else {
+            format!("REPLACED @ {m_start}")
+        }
+    } else if ru {
+        "НЕ НАЙДЕНО".into()
     } else {
         "NO MATCH".into()
     };
@@ -1161,7 +1533,9 @@ fn run_replace(replace_all: bool) {
 }
 
 fn run_goto() {
-    let Some(h) = get_handles() else { return };
+    let Some((h, ru)) = STATE.with(|c| c.borrow().as_ref().map(|s| (s.h, s.ru))) else {
+        return;
+    };
     let q_u16 = read_window_utf16(h.bar);
     let raw = String::from_utf16_lossy(&q_u16);
     if let Ok(line_num) = raw.trim().parse::<usize>() {
@@ -1173,13 +1547,28 @@ fn run_goto() {
     } else {
         STATE.with(|c| {
             if let Some(s) = c.borrow_mut().as_mut() {
-                s.last_find_msg = "INVALID LINE".into();
+                s.last_find_msg = if ru {
+                    "НЕВЕРНАЯ СТРОКА"
+                } else {
+                    "INVALID LINE"
+                }
+                .into();
             }
         });
         unsafe {
             InvalidateRect(h.main, std::ptr::null(), 0);
         }
     }
+}
+
+fn measure_text_w(hdc: isize, text: &str) -> i32 {
+    let w = wide(text);
+    let len = w.len().saturating_sub(1) as i32;
+    let mut sz = Size::default();
+    unsafe {
+        let _ = GetTextExtentPoint32W(hdc, w.as_ptr(), len, &mut sz);
+    }
+    sz.cx
 }
 
 fn paint_chrome(hwnd: isize) {
@@ -1193,66 +1582,122 @@ fn paint_chrome(hwnd: isize) {
     // Snapshot display strings & GDI handles in one short immutable borrow; release before EndPaint.
     let snap = STATE.with(|c| {
         c.borrow().as_ref().map(|st| {
+            let ru = st.ru;
             let path_disp = st
                 .file_path
                 .as_ref()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "Untitled".into());
+                .unwrap_or_else(|| untitled_label(ru).into());
+            let mod_tag = if st.dirty {
+                if ru { " [ИЗМЕНЕНО]" } else { " [MODIFIED]" }
+            } else {
+                ""
+            };
             let left_str = format!(
                 "{}{}{}",
                 path_disp,
-                if st.dirty { " [MODIFIED]" } else { "" },
+                mod_tag,
                 if st.last_find_msg.is_empty() {
                     String::new()
                 } else {
                     format!("  ·  {}", st.last_find_msg)
                 }
             );
-            let right_str = format!(
-                "Ln {}, Col {} ({}L·{}ch) · {} {} · Wrap:{} · {}pt",
-                st.line,
-                st.col,
-                st.total_lines,
-                st.char_count,
-                st.encoding,
-                st.eol.label(),
-                if st.word_wrap { "ON" } else { "OFF" },
-                st.font_pt
-            );
+            let pos_str = if ru {
+                format!(
+                    "Стр {}, Кол {} ({} стр·{} симв)",
+                    st.line, st.col, st.total_lines, st.char_count
+                )
+            } else {
+                format!(
+                    "Ln {}, Col {} ({}L·{}ch)",
+                    st.line, st.col, st.total_lines, st.char_count
+                )
+            };
+            let enc_str = display_encoding(st.encoding, ru).to_string();
+            let eol_str = st.eol.label().to_string();
+            let wrap_str = if ru {
+                if st.word_wrap { "Перенос: ВКЛ" } else { "Перенос: ВЫКЛ" }
+            } else if st.word_wrap {
+                "Wrap: ON"
+            } else {
+                "Wrap: OFF"
+            }
+            .to_string();
+            let pt_str = format!("{}pt", st.font_pt);
             let hint_str = match st.bar_mode {
                 BarMode::Find => {
                     if st.last_find_msg.is_empty() {
-                        "ENTER: Next · SHIFT+ENTER: Prev · ESC".to_string()
+                        if ru {
+                            "ENTER: Далее · SHIFT+ENTER: Назад · ESC".to_string()
+                        } else {
+                            "ENTER: Next · SHIFT+ENTER: Prev · ESC".to_string()
+                        }
                     } else {
                         format!("{} · ESC", st.last_find_msg)
                     }
                 }
                 BarMode::Replace => {
                     if st.last_find_msg.is_empty() {
-                        "find => repl · ENTER: Next · SHIFT+ENTER: All · ESC".to_string()
+                        if ru {
+                            "найти => заменить · ENTER: Далее · SHIFT+ENTER: Все · ESC".to_string()
+                        } else {
+                            "find => repl · ENTER: Next · SHIFT+ENTER: All · ESC".to_string()
+                        }
                     } else {
                         format!("{} · ESC", st.last_find_msg)
                     }
                 }
-                BarMode::Goto => "ENTER: Jump · ESC".to_string(),
+                BarMode::Goto => {
+                    if ru {
+                        "ENTER: Перейти · ESC".to_string()
+                    } else {
+                        "ENTER: Jump · ESC".to_string()
+                    }
+                }
                 BarMode::Hidden => String::new(),
             };
             (
                 st.dpi,
                 st.pal,
+                ru,
                 st.bar_mode,
+                st.status_hover,
                 st.brush_bar,
                 st.brush_border,
                 st.brush_amber,
                 st.font_ui,
                 left_str,
-                right_str,
+                pos_str,
+                enc_str,
+                eol_str,
+                wrap_str,
+                pt_str,
                 hint_str,
             )
         })
     });
 
-    if let Some((dpi, pal, bar_mode, brush_bar, brush_border, brush_amber, font_ui, left_str, right_str, hint_str)) = snap {
+    let mut next_hits: Option<Vec<(StatusHit, Rect)>> = None;
+    if let Some((
+        dpi,
+        pal,
+        ru,
+        bar_mode,
+        status_hover,
+        brush_bar,
+        brush_border,
+        brush_amber,
+        font_ui,
+        left_str,
+        pos_str,
+        enc_str,
+        eol_str,
+        wrap_str,
+        pt_str,
+        hint_str,
+    )) = snap
+    {
         let bar_h = dip(dpi, BAR_H);
         let status_h = dip(dpi, STATUS_H);
         unsafe {
@@ -1260,12 +1705,12 @@ fn paint_chrome(hwnd: isize) {
             let prev_font = SelectObject(hdc, font_ui);
 
             if bar_mode != BarMode::Hidden {
-                let x_in = dip(dpi, 118);
+                let x_in = dip(dpi, 128);
                 let bar_rc = Rect { left: 0, top: 0, right: rc.right, bottom: bar_h };
                 let line_rc = Rect { left: 0, top: bar_h - 1, right: rc.right, bottom: bar_h };
                 let accent_rc = Rect { left: 0, top: 0, right: dip(dpi, 3), bottom: bar_h };
                 let max_w = (rc.right - x_in - dip(dpi, 16)).max(dip(dpi, 40));
-                let input_w = (rc.right - dip(dpi, 410)).max(dip(dpi, 160)).min(max_w);
+                let input_w = (rc.right - dip(dpi, 420)).max(dip(dpi, 160)).min(max_w);
                 let input_frame = Rect {
                     left: x_in - 1,
                     top: dip(dpi, 5),
@@ -1277,14 +1722,17 @@ fn paint_chrome(hwnd: isize) {
                 FillRect(hdc, &accent_rc, brush_amber);
                 FrameRect(hdc, &input_frame, brush_amber);
                 SetTextColor(hdc, pal.gold);
-                let label = wide(match bar_mode {
-                    BarMode::Find => "FIND //",
-                    BarMode::Replace => "REPLACE //",
-                    BarMode::Goto => "GOTO LN //",
-                    BarMode::Hidden => "",
+                let label = wide(match (bar_mode, ru) {
+                    (BarMode::Find, true) => "НАЙТИ //",
+                    (BarMode::Find, false) => "FIND //",
+                    (BarMode::Replace, true) => "ЗАМЕНИТЬ //",
+                    (BarMode::Replace, false) => "REPLACE //",
+                    (BarMode::Goto, true) => "К СТРОКЕ //",
+                    (BarMode::Goto, false) => "GOTO LN //",
+                    (BarMode::Hidden, _) => "",
                 });
                 let mut lbl_rc = Rect { left: dip(dpi, 12), top: 0, right: x_in - dip(dpi, 6), bottom: bar_h };
-                DrawTextW(hdc, label.as_ptr(), -1, &mut lbl_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(hdc, label.as_ptr(), -1, &mut lbl_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                 if rc.right > dip(dpi, 420) {
                     SetTextColor(hdc, pal.muted);
@@ -1300,7 +1748,7 @@ fn paint_chrome(hwnd: isize) {
                         hint.as_ptr(),
                         -1,
                         &mut hint_rc,
-                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
                 }
             }
@@ -1313,33 +1761,139 @@ fn paint_chrome(hwnd: isize) {
             FillRect(hdc, &st_line, brush_border);
             FillRect(hdc, &st_tick, brush_amber);
 
-            // Strictly non-overlapping split giving right metrics ample room even on 800px windows
-            let split_x = (rc.right * 26) / 100;
+            // Measure exact segment pixel widths so ONLY the EOL pill & interactive hint pills are clickable
+            let sep_txt = " · ";
+            let sep_w = measure_text_w(hdc, sep_txt);
+            let pos_w = measure_text_w(hdc, &pos_str);
+            let enc_w = measure_text_w(hdc, &enc_str);
+            let eol_w = measure_text_w(hdc, &eol_str);
+            let wrap_w = measure_text_w(hdc, &wrap_str);
+            let pt_w = measure_text_w(hdc, &pt_str);
+            let hint_specs = [
+                (StatusHit::HintSave, "Ctrl+S", measure_text_w(hdc, "Ctrl+S")),
+                (StatusHit::HintFind, "Ctrl+F", measure_text_w(hdc, "Ctrl+F")),
+                (StatusHit::HintReplace, "Ctrl+H", measure_text_w(hdc, "Ctrl+H")),
+                (StatusHit::HintWrap, "Alt+Z", measure_text_w(hdc, "Alt+Z")),
+            ];
+
+            let lay = compute_status_layout(
+                rc.right,
+                st_top,
+                rc.bottom,
+                dpi,
+                pos_w,
+                enc_w,
+                eol_w,
+                wrap_w,
+                pt_w,
+                sep_w,
+                hint_specs,
+            );
+
+            // Left filename + modified + find message
             let left_text = wide(&left_str);
             SetTextColor(hdc, pal.gold);
-            let mut l_rc = Rect { left: dip(dpi, 12), top: st_top + 1, right: (split_x - dip(dpi, 8)).max(40), bottom: rc.bottom };
+            let mut l_rc = lay.left_rc;
             DrawTextW(
                 hdc,
                 left_text.as_ptr(),
                 -1,
                 &mut l_rc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
 
-            let right_text = wide(&right_str);
+            // Interactive shortcut hint pills (`Ctrl+S · Ctrl+F · Ctrl+H · Alt+Z`)
+            let rad = dip(dpi, 5);
+            let br_pill_idle = CreateSolidBrush(pal.bg_void);
+            let br_pill_hov = CreateSolidBrush(pal.border);
+            let pen_pill_idle = CreatePen(PS_SOLID, 1, pal.border);
+            let pen_pill_hov = CreatePen(PS_SOLID, 1, pal.amber);
+            let old_p = SelectObject(hdc, pen_pill_idle);
+            let old_b = SelectObject(hdc, br_pill_idle);
+            for (hit, label, hrc) in &lay.hint_pills {
+                let hovered = status_hover == Some(*hit);
+                let _ = SelectObject(hdc, if hovered { pen_pill_hov } else { pen_pill_idle });
+                let _ = SelectObject(hdc, if hovered { br_pill_hov } else { br_pill_idle });
+                let _ = RoundRect(hdc, hrc.left, hrc.top, hrc.right, hrc.bottom, rad, rad);
+                SetTextColor(hdc, if hovered { pal.gold } else { pal.muted });
+                let w_lbl = wide(label);
+                let mut trc = *hrc;
+                DrawTextW(
+                    hdc,
+                    w_lbl.as_ptr(),
+                    -1,
+                    &mut trc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            // Right metrics: non-interactive text segments + exact clickable EOL pill
+            SetTextColor(hdc, pal.muted);
+            let sep_w_u16 = wide(sep_txt);
+            for &sx in &lay.sep_xs {
+                let mut src = Rect {
+                    left: sx,
+                    top: st_top + 1,
+                    right: sx + sep_w,
+                    bottom: rc.bottom,
+                };
+                DrawTextW(
+                    hdc,
+                    sep_w_u16.as_ptr(),
+                    -1,
+                    &mut src,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
             SetTextColor(hdc, pal.cyan);
-            let mut r_rc = Rect { left: split_x.max(48), top: st_top + 1, right: rc.right - dip(dpi, 12), bottom: rc.bottom };
-            DrawTextW(
-                hdc,
-                right_text.as_ptr(),
-                -1,
-                &mut r_rc,
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
+            if let Some(mut prc) = lay.pos_rc {
+                let w_pos = wide(&pos_str);
+                DrawTextW(hdc, w_pos.as_ptr(), -1, &mut prc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
+            if let Some(mut erc) = lay.enc_rc {
+                let w_enc = wide(&enc_str);
+                DrawTextW(hdc, w_enc.as_ptr(), -1, &mut erc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+            if let Some(eol_rc) = lay.eol_rc {
+                let hovered = status_hover == Some(StatusHit::Eol);
+                let _ = SelectObject(hdc, if hovered { pen_pill_hov } else { pen_pill_idle });
+                let _ = SelectObject(hdc, if hovered { br_pill_hov } else { br_pill_idle });
+                let _ = RoundRect(hdc, eol_rc.left, eol_rc.top, eol_rc.right, eol_rc.bottom, rad, rad);
+                SetTextColor(hdc, if hovered { pal.gold } else { pal.amber });
+                let w_eol = wide(&eol_str);
+                let mut trc = eol_rc;
+                DrawTextW(hdc, w_eol.as_ptr(), -1, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+            SetTextColor(hdc, pal.cyan);
+            if let Some(mut wrc) = lay.wrap_rc {
+                let w_wrap = wide(&wrap_str);
+                DrawTextW(hdc, w_wrap.as_ptr(), -1, &mut wrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+            let mut pt_rc = lay.pt_rc;
+            let w_pt = wide(&pt_str);
+            DrawTextW(hdc, w_pt.as_ptr(), -1, &mut pt_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+            let _ = SelectObject(hdc, old_b);
+            let _ = SelectObject(hdc, old_p);
+            let _ = DeleteObject(br_pill_idle);
+            let _ = DeleteObject(br_pill_hov);
+            let _ = DeleteObject(pen_pill_idle);
+            let _ = DeleteObject(pen_pill_hov);
+
             if prev_font != 0 {
                 let _ = SelectObject(hdc, prev_font);
             }
+            next_hits = Some(lay.hits);
         }
+    }
+
+    if let Some(hits) = next_hits {
+        STATE.with(|c| {
+            if let Some(st) = c.borrow_mut().as_mut() {
+                st.status_hits = hits;
+            }
+        });
     }
 
     unsafe {
@@ -1427,8 +1981,9 @@ fn handle_shortcut(msg: &Msg) -> bool {
                 return true;
             }
             w if w == ('O' as usize) => {
+                let ru = STATE.with(|c| c.borrow().as_ref().is_some_and(|s| s.ru));
                 if confirm_discard_if_dirty()
-                    && let Some(p) = prompt_open_path(h.main)
+                    && let Some(p) = prompt_open_path(h.main, ru)
                 {
                     load_file_into_editor(&p);
                 }
@@ -1628,36 +2183,254 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
             }
             0
         }
+        WM_ACTIVATE => {
+            if (wparam & 0xFFFF) != 0 {
+                let fresh_ru = is_pad_russian();
+                let changed = STATE.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut()
+                        && st.ru != fresh_ru
+                    {
+                        st.ru = fresh_ru;
+                        return true;
+                    }
+                    false
+                });
+                if changed {
+                    update_title();
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                }
+            }
+            0
+        }
+        WM_SETCURSOR => {
+            if wparam as isize == hwnd && (lparam & 0xFFFF) == 1 {
+                let is_interactive = STATE.with(|c| {
+                    c.borrow().as_ref().is_some_and(|st| st.status_hover.is_some())
+                });
+                let cur = if is_interactive { IDC_HAND } else { IDC_ARROW };
+                unsafe {
+                    let _ = SetCursor(LoadCursorW(0, cur as *const u16));
+                }
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let (need_track, changed) = STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    let track = !st.tracking_mouse;
+                    if track {
+                        st.tracking_mouse = true;
+                    }
+                    let hit = hit_status_bar(&st.status_hits, x, y);
+                    let diff = hit != st.status_hover;
+                    if diff {
+                        st.status_hover = hit;
+                    }
+                    (track, diff)
+                } else {
+                    (false, false)
+                }
+            });
+            if need_track {
+                let mut tme = TrackMouseEvent {
+                    cb_size: size_of::<TrackMouseEvent>() as u32,
+                    dw_flags: TME_LEAVE,
+                    hwnd_track: hwnd,
+                    dw_hover_time: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+            }
+            if changed {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            let changed = STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    st.tracking_mouse = false;
+                    st.status_hover.take().is_some()
+                } else {
+                    false
+                }
+            });
+            if changed {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
         WM_LBUTTONUP => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let mut rc = Rect::default();
-            unsafe {
-                GetClientRect(hwnd, &mut rc);
-            }
-            let toggled = STATE.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    let st_top = (rc.bottom - dip(st.dpi, STATUS_H)).max(0);
-                    if y >= st_top && x >= (rc.right * 65) / 100 {
-                        st.eol = match st.eol {
-                            text::LineEnding::Crlf => text::LineEnding::Lf,
-                            text::LineEnding::Lf => text::LineEnding::Crlf,
-                        };
-                        st.dirty = true;
-                        return true;
+            let hit = STATE.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .and_then(|st| hit_status_bar(&st.status_hits, x, y))
+            });
+            match hit {
+                Some(StatusHit::Eol) => {
+                    let toggled = STATE.with(|c| {
+                        if let Some(st) = c.borrow_mut().as_mut() {
+                            st.eol = match st.eol {
+                                text::LineEnding::Crlf => text::LineEnding::Lf,
+                                text::LineEnding::Lf => text::LineEnding::Crlf,
+                            };
+                            st.dirty = true;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if toggled {
+                        update_title();
+                        refresh_metrics();
                     }
                 }
-                false
+                Some(StatusHit::HintSave) => {
+                    let _ = do_save(false);
+                }
+                Some(StatusHit::HintFind) => {
+                    open_bar(BarMode::Find);
+                }
+                Some(StatusHit::HintReplace) => {
+                    open_bar(BarMode::Replace);
+                }
+                Some(StatusHit::HintWrap) => {
+                    STATE.with(|c| {
+                        if let Some(s) = c.borrow_mut().as_mut() {
+                            s.word_wrap = !s.word_wrap;
+                        }
+                    });
+                    apply_editor_style();
+                    refresh_metrics();
+                }
+                None => {}
+            }
+            0
+        }
+        WM_RBUTTONUP => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let info = STATE.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map(|st| (st.ru, st.word_wrap, st.eol))
             });
-            if toggled {
-                update_title();
-                refresh_metrics();
+            if let Some((ru, word_wrap, eol)) = info {
+                let mut pt = Point { x, y };
+                let cmd = unsafe {
+                    let _ = ClientToScreen(hwnd, &mut pt);
+                    let hmenu = CreatePopupMenu();
+                    if hmenu == 0 {
+                        0
+                    } else {
+                        let entries: [(usize, u32, &str); 9] = [
+                            (1, MF_STRING, if ru { "Сохранить\tCtrl+S" } else { "Save\tCtrl+S" }),
+                            (2, MF_STRING, if ru { "Сохранить как…\tCtrl+Shift+S" } else { "Save As…\tCtrl+Shift+S" }),
+                            (3, MF_STRING, if ru { "Открыть…\tCtrl+O" } else { "Open…\tCtrl+O" }),
+                            (0, MF_SEPARATOR, ""),
+                            (4, MF_STRING, if ru { "Найти\tCtrl+F" } else { "Find\tCtrl+F" }),
+                            (5, MF_STRING, if ru { "Заменить\tCtrl+H" } else { "Replace\tCtrl+H" }),
+                            (6, MF_STRING, if ru { "Перейти к строке\tCtrl+G" } else { "Go To Line\tCtrl+G" }),
+                            (
+                                7,
+                                MF_STRING | if word_wrap { MF_CHECKED } else { 0 },
+                                if ru { "Перенос строк\tAlt+Z" } else { "Word Wrap\tAlt+Z" },
+                            ),
+                            (
+                                8,
+                                MF_STRING,
+                                match (ru, eol) {
+                                    (true, text::LineEnding::Crlf) => "Переключить EOL -> LF",
+                                    (true, text::LineEnding::Lf) => "Переключить EOL -> CRLF",
+                                    (false, text::LineEnding::Crlf) => "Switch Line Ending -> LF",
+                                    (false, text::LineEnding::Lf) => "Switch Line Ending -> CRLF",
+                                },
+                            ),
+                        ];
+                        for (id, flags, label) in entries {
+                            if flags == MF_SEPARATOR {
+                                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+                            } else {
+                                let w = wide(label);
+                                let _ = AppendMenuW(hmenu, flags, id, w.as_ptr());
+                            }
+                        }
+                        let picked = TrackPopupMenu(
+                            hmenu,
+                            TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN,
+                            pt.x,
+                            pt.y,
+                            0,
+                            hwnd,
+                            std::ptr::null(),
+                        );
+                        let _ = DestroyMenu(hmenu);
+                        picked
+                    }
+                };
+                match cmd {
+                    1 => {
+                        let _ = do_save(false);
+                    }
+                    2 => {
+                        let _ = do_save(true);
+                    }
+                    3 => {
+                        if confirm_discard_if_dirty()
+                            && let Some(p) = prompt_open_path(hwnd, ru)
+                        {
+                            load_file_into_editor(&p);
+                        }
+                    }
+                    4 => open_bar(BarMode::Find),
+                    5 => open_bar(BarMode::Replace),
+                    6 => open_bar(BarMode::Goto),
+                    7 => {
+                        STATE.with(|c| {
+                            if let Some(s) = c.borrow_mut().as_mut() {
+                                s.word_wrap = !s.word_wrap;
+                            }
+                        });
+                        apply_editor_style();
+                        refresh_metrics();
+                    }
+                    8 => {
+                        STATE.with(|c| {
+                            if let Some(s) = c.borrow_mut().as_mut() {
+                                s.eol = match s.eol {
+                                    text::LineEnding::Crlf => text::LineEnding::Lf,
+                                    text::LineEnding::Lf => text::LineEnding::Crlf,
+                                };
+                                s.dirty = true;
+                            }
+                        });
+                        update_title();
+                        refresh_metrics();
+                    }
+                    _ => {}
+                }
             }
             0
         }
         WM_QUERYENDSESSION => {
-            let dirty = STATE.with(|c| c.borrow().as_ref().is_some_and(|st| st.dirty));
-            sync_shutdown_block_reason(hwnd, dirty);
+            let (dirty, ru) = STATE.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map_or((false, false), |st| (st.dirty, st.ru))
+            });
+            sync_shutdown_block_reason(hwnd, dirty, ru);
             query_end_session_result(dirty)
         }
         WM_CLOSE => {
@@ -1775,7 +2548,8 @@ fn main() {
             return;
         }
 
-        let title = wide("Untitled — RustWin Pad");
+        let ru = is_pad_russian();
+        let title = wide(&format!("{} — RustWin Pad", untitled_label(ru)));
         let hwnd_main = CreateWindowExW(
             WS_EX_ACCEPTFILES,
             class_name.as_ptr(),
@@ -1867,6 +2641,7 @@ fn main() {
                 },
                 dpi,
                 pal,
+                ru,
                 bar_mode: BarMode::Hidden,
                 word_wrap: true,
                 font_pt: 11,
@@ -1879,6 +2654,9 @@ fn main() {
                 total_lines: 1,
                 char_count: 0,
                 last_find_msg: String::new(),
+                status_hits: Vec::new(),
+                status_hover: None,
+                tracking_mouse: false,
                 brush_void,
                 brush_bar,
                 brush_border,
@@ -1935,5 +2713,63 @@ mod tests {
         assert_eq!(WM_QUERYENDSESSION, 0x0011);
         assert_eq!(query_end_session_result(true), 0);
         assert_eq!(query_end_session_result(false), 1);
+    }
+
+    #[test]
+    fn status_bar_only_toggles_eol_inside_exact_eol_pill() {
+        let hints = [
+            (StatusHit::HintSave, "Ctrl+S", 42),
+            (StatusHit::HintFind, "Ctrl+F", 42),
+            (StatusHit::HintReplace, "Ctrl+H", 42),
+            (StatusHit::HintWrap, "Alt+Z", 36),
+        ];
+        let lay = compute_status_layout(1080, 692, 720, 96, 170, 42, 30, 88, 30, 16, hints);
+        let eol_rc = lay.eol_rc.expect("eol pill rect");
+        let pos_rc = lay.pos_rc.expect("pos rect");
+        let enc_rc = lay.enc_rc.expect("enc rect");
+        let wrap_rc = lay.wrap_rc.expect("wrap rect");
+        let mid_y = (eol_rc.top + eol_rc.bottom) / 2;
+
+        // Direct click inside EOL pill hits StatusHit::Eol
+        assert_eq!(
+            hit_status_bar(&lay.hits, (eol_rc.left + eol_rc.right) / 2, mid_y),
+            Some(StatusHit::Eol)
+        );
+        // Clicking Ln/Col, UTF-8, Wrap, or font size MUST NEVER hit Eol!
+        assert_eq!(hit_status_bar(&lay.hits, (pos_rc.left + pos_rc.right) / 2, mid_y), None);
+        assert_eq!(hit_status_bar(&lay.hits, (enc_rc.left + enc_rc.right) / 2, mid_y), None);
+        assert_eq!(hit_status_bar(&lay.hits, (wrap_rc.left + wrap_rc.right) / 2, mid_y), None);
+        assert_eq!(hit_status_bar(&lay.hits, (lay.pt_rc.left + lay.pt_rc.right) / 2, mid_y), None);
+        // Clicking each shortcut hint pill hits its own action (never Eol)
+        assert_eq!(lay.hint_pills.len(), 4);
+        for (expected, _, hrc) in &lay.hint_pills {
+            assert_eq!(
+                hit_status_bar(&lay.hits, (hrc.left + hrc.right) / 2, (hrc.top + hrc.bottom) / 2),
+                Some(*expected)
+            );
+        }
+    }
+
+    #[test]
+    fn replace_prefill_preserves_arrow_separator_when_typing() {
+        // Editor selection pre-fill puts caret AFTER " => "
+        let (txt, s0, s1) = compute_replace_bar_state(Some("hello"), "");
+        assert_eq!(txt, "hello => ");
+        assert_eq!((s0, s1), (9, 9));
+
+        // Empty bar puts caret BEFORE " => "
+        let (txt2, s0_2, s1_2) = compute_replace_bar_state(None, "");
+        assert_eq!(txt2, " => ");
+        assert_eq!((s0_2, s1_2), (0, 0));
+
+        // Existing Find query moves caret AFTER " => "
+        let (txt3, s0_3, s1_3) = compute_replace_bar_state(None, "needle");
+        assert_eq!(txt3, "needle => ");
+        assert_eq!((s0_3, s1_3), (10, 10));
+
+        // Existing "needle => repl" selects only "repl" so " => " is never overwritten
+        let (txt4, s0_4, s1_4) = compute_replace_bar_state(None, "needle => repl");
+        assert_eq!(txt4, "needle => repl");
+        assert_eq!((s0_4, s1_4), (10, 14));
     }
 }

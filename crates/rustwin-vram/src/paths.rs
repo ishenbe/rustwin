@@ -3,11 +3,12 @@
 //! Resolves installed binaries, data directories, themes, fonts, and optional ecosystem runtimes
 //! cleanly on any Windows 11 installation with zero hardcoded personal drive or username literals.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString, c_void};
 use std::fs;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::ptr::null_mut;
 use std::sync::OnceLock;
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -284,11 +285,95 @@ pub fn user_profile_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KnownFolderGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+/// `{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}` — `FOLDERID_LocalAppData`.
+const FOLDERID_LOCAL_APP_DATA: KnownFolderGuid = KnownFolderGuid {
+    data1: 0xF1B3_2785,
+    data2: 0x6FBA,
+    data3: 0x4FCF,
+    data4: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91],
+};
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHGetKnownFolderPath(
+        rfid: *const KnownFolderGuid,
+        flags: u32,
+        token: isize,
+        out: *mut *mut u16,
+    ) -> i32;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoTaskMemFree(pv: *mut c_void);
+}
+
+fn known_local_app_data() -> Option<PathBuf> {
+    let mut ptr: *mut u16 = null_mut();
+    // SAFETY: `SHGetKnownFolderPath` allocates a NUL-terminated UTF-16 string freed via `CoTaskMemFree`.
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_LOCAL_APP_DATA, 0, 0, &raw mut ptr) };
+    if ptr.is_null() {
+        return None;
+    }
+    let path = if hr >= 0 {
+        // SAFETY: `ptr` is non-null and NUL-terminated per Win32 KnownFolders contract.
+        unsafe {
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 && len < 32_768 {
+                len += 1;
+            }
+            let p = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(ptr, len)));
+            CoTaskMemFree(ptr.cast());
+            Some(p)
+        }
+    } else {
+        // SAFETY: `ptr` was allocated by the COM task allocator even on error.
+        unsafe {
+            CoTaskMemFree(ptr.cast());
+        }
+        None
+    };
+    path.filter(|p| is_local_drive_path(p))
+}
+
+fn is_local_drive_path(p: &Path) -> bool {
+    if !p.is_absolute() {
+        return false;
+    }
+    let Some(Component::Prefix(pref)) = p.components().next() else {
+        return false;
+    };
+    !matches!(
+        pref.kind(),
+        Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)
+    )
+}
+
 /// Returns `%LOCALAPPDATA%\RustWin` as the portable per-user installation root.
+/// Prefers `SHGetKnownFolderPath(FOLDERID_LocalAppData)` so untrusted env-var overrides
+/// cannot redirect per-user roots; falls back to env only if the Known Folder API fails.
 pub fn local_appdata_root() -> PathBuf {
-    std::env::var("LOCALAPPDATA")
-        .map(|v| PathBuf::from(v).join("RustWin"))
-        .unwrap_or_else(|_| user_profile_dir().join("AppData").join("Local").join("RustWin"))
+    if let Some(local) = known_local_app_data() {
+        return local.join("RustWin");
+    }
+    if crate::nt_basis::is_confirmed_unprivileged()
+        && let Ok(v) = std::env::var("LOCALAPPDATA")
+    {
+        let p = PathBuf::from(v.trim());
+        if is_local_drive_path(&p) {
+            return p.join("RustWin");
+        }
+    }
+    user_profile_dir().join("AppData").join("Local").join("RustWin")
 }
 
 fn is_cargo_build_dir(p: &Path) -> bool {
@@ -363,6 +448,71 @@ pub fn data_dir() -> PathBuf {
     let pf = crate::crash_guard::known_program_files();
     let local = local_appdata_root();
     resolve_data_dir_inner(unpriv, env_val.as_deref(), &inst, pf.as_deref(), &local)
+}
+
+/// Returns `%LOCALAPPDATA%\RustWin\data` resolved strictly via `local_appdata_root()`
+/// (never trusting `RUSTWIN_DATA_DIR` or `%LOCALAPPDATA%` env vars) and validated against
+/// NTFS reparse points / junctions across the full existing ancestor chain.
+pub fn per_user_data_dir() -> Option<PathBuf> {
+    let dir = local_appdata_root().join("data");
+    if is_local_drive_path(&dir) && has_no_reparse_in_chain(&dir) {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+fn push_unique_clean_candidate(out: &mut Vec<PathBuf>, cand: PathBuf) {
+    if !is_local_drive_path(&cand) || !has_no_reparse_in_chain(&cand) {
+        return;
+    }
+    let cand_str = cand.to_string_lossy();
+    if !out
+        .iter()
+        .any(|existing| existing.to_string_lossy().eq_ignore_ascii_case(&cand_str))
+    {
+        out.push(cand);
+    }
+}
+
+fn build_user_pref_candidates(
+    primary_dir: &Path,
+    per_user_dir: Option<&Path>,
+    filename: &str,
+    prefer_per_user: bool,
+) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(2);
+    if prefer_per_user {
+        if let Some(user_dir) = per_user_dir {
+            push_unique_clean_candidate(&mut out, user_dir.join(filename));
+        }
+        push_unique_clean_candidate(&mut out, primary_dir.join(filename));
+    } else {
+        push_unique_clean_candidate(&mut out, primary_dir.join(filename));
+        if let Some(user_dir) = per_user_dir {
+            push_unique_clean_candidate(&mut out, user_dir.join(filename));
+        }
+    }
+    out
+}
+
+/// Returns deduplicated, non-reparse-validated candidate paths for `rustwin-os.toml`:
+/// `[data_dir()/rustwin-os.toml, per_user_data_dir()/rustwin-os.toml]`.
+///
+/// Allows elevated `rustwind` on Machine-scope installs to read machine baseline settings first
+/// and then overlay allowlisted per-user preferences written by Medium-IL Hub/CLI.
+pub fn user_manifest_candidates() -> Vec<PathBuf> {
+    let primary = data_dir();
+    let per_user = per_user_data_dir();
+    build_user_pref_candidates(&primary, per_user.as_deref(), "rustwin-os.toml", false)
+}
+
+/// Returns deduplicated, non-reparse-validated candidate paths for `hub-lang.txt`:
+/// `[per_user_data_dir()/hub-lang.txt, data_dir()/hub-lang.txt]` (preferring per-user first).
+pub fn user_lang_candidates() -> Vec<PathBuf> {
+    let primary = data_dir();
+    let per_user = per_user_data_dir();
+    build_user_pref_candidates(&primary, per_user.as_deref(), "hub-lang.txt", true)
 }
 
 /// Returns candidate paths for `display-comfort.toml` so even an elevated `rustwind` daemon can
@@ -706,15 +856,19 @@ pub const fn night_strength_to_kelvin(strength_pct: u32) -> u32 {
 }
 
 /// Shared RU/EN UI locale lookup synchronized across `rustwin-hub`, `rustwin-bar`,
-/// `rustwin-palette`, and `rustwind` tray menu via `<data_dir>/hub-lang.txt`.
+/// `rustwin-palette`, and `rustwind` tray menu via `hub-lang.txt` (preferring per-user).
 pub fn is_ui_russian() -> bool {
-    if let Ok(raw) = fs::read_to_string(data_dir().join("hub-lang.txt")) {
-        let low = raw.trim().to_ascii_lowercase();
-        if low == "en" || low == "en-us" {
-            return false;
-        }
-        if low == "ru" || low == "ru-ru" {
-            return true;
+    for p in user_lang_candidates() {
+        if has_no_reparse_in_chain(&p)
+            && let Ok(raw) = fs::read_to_string(&p)
+        {
+            let low = raw.trim().to_ascii_lowercase();
+            if low == "en" || low == "en-us" {
+                return false;
+            }
+            if low == "ru" || low == "ru-ru" {
+                return true;
+            }
         }
     }
     #[link(name = "kernel32")]
@@ -988,5 +1142,47 @@ mod tests {
         assert_eq!(decrypted, sample);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn per_user_data_dir_and_preference_candidates_dedup_and_order_cleanly() {
+        let per_user = per_user_data_dir().expect("per_user_data_dir should resolve cleanly");
+        assert!(per_user.ends_with(Path::new("RustWin").join("data")));
+        assert!(has_no_reparse_in_chain(&per_user));
+
+        let manifests = user_manifest_candidates();
+        assert!(!manifests.is_empty());
+        assert!(manifests.iter().all(|p| p.ends_with("rustwin-os.toml")));
+        assert!(manifests.iter().all(|p| has_no_reparse_in_chain(p)));
+
+        let langs = user_lang_candidates();
+        assert!(!langs.is_empty());
+        assert!(langs.iter().all(|p| p.ends_with("hub-lang.txt")));
+        assert_eq!(langs[0], per_user.join("hub-lang.txt"));
+
+        // Distinct Machine vs User directories keep explicit precedence order:
+        // manifest -> [primary, per_user]; lang -> [per_user, primary].
+        let base = std::env::temp_dir().join(format!("rustwin-pref-cand-{}", std::process::id()));
+        let mach = base.join("machine_data");
+        let usr = base.join("user_data");
+        let m_cands = build_user_pref_candidates(&mach, Some(&usr), "rustwin-os.toml", false);
+        assert_eq!(m_cands, vec![mach.join("rustwin-os.toml"), usr.join("rustwin-os.toml")]);
+
+        let l_cands = build_user_pref_candidates(&mach, Some(&usr), "hub-lang.txt", true);
+        assert_eq!(l_cands, vec![usr.join("hub-lang.txt"), mach.join("hub-lang.txt")]);
+
+        // Case-insensitive deduplication when primary and per-user point to the same directory.
+        let usr_upper = PathBuf::from(usr.to_string_lossy().to_ascii_uppercase());
+        let deduped = build_user_pref_candidates(&usr, Some(&usr_upper), "rustwin-os.toml", false);
+        assert_eq!(deduped.len(), 1);
+
+        // UNC network paths are rejected fail-closed.
+        let unc_cands = build_user_pref_candidates(
+            Path::new(r"\\evil\share\data"),
+            Some(&usr),
+            "rustwin-os.toml",
+            false,
+        );
+        assert_eq!(unc_cands, vec![usr.join("rustwin-os.toml")]);
     }
 }

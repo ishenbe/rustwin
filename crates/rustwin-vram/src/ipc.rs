@@ -28,6 +28,8 @@ const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
 const MAX_PIPE_INSTANCES: u32 = 16;
 const MAX_IPC_WORKERS: usize = 16;
 const IPC_IO_TIMEOUT_MS: u32 = 3000;
+const IPC_CLIENT_MIN_TIMEOUT_MS: u32 = 25;
+const IPC_CLIENT_MAX_TIMEOUT_MS: u32 = 10_000;
 const PIPE_DRAIN_TIMEOUT_MS: u32 = 50;
 const INVALID_HANDLE_VALUE: isize = -1;
 const ERROR_PIPE_BUSY: u32 = 231;
@@ -943,18 +945,35 @@ pub fn is_pipe_available(pipe_name: &str, wait_ms: u32) -> bool {
     }
 }
 
+/// Clamps a caller-supplied client IPC timeout into `[25, 10_000]` ms so short UI polls
+/// (e.g. `40 ms` / `150 ms`) are respected instead of being inflated to `3000 ms`.
+pub(crate) const fn clamp_ipc_client_timeout_ms(wait_ms: u32) -> u32 {
+    if wait_ms < IPC_CLIENT_MIN_TIMEOUT_MS {
+        IPC_CLIENT_MIN_TIMEOUT_MS
+    } else if wait_ms > IPC_CLIENT_MAX_TIMEOUT_MS {
+        IPC_CLIENT_MAX_TIMEOUT_MS
+    } else {
+        wait_ms
+    }
+}
+
 /// Sends a single NDJSON request over an arbitrary local Win32 Named Pipe using overlapped I/O
 /// with strict bounded timeouts (`< 1 ms` typical RTT; never hangs on a stalled server).
 ///
 /// Connects via `CreateFileW` directly first; ONLY on `ERROR_PIPE_BUSY (231)` calls
-/// `WaitNamedPipeW(..., 25)` and retries up to 2 times.
+/// `WaitNamedPipeW` within the caller's bounded `connect_wait_ms` budget and retries up to 2 times.
 pub fn send_request_to_checked(
     pipe_name: &str,
     json_req: &str,
-    _connect_wait_ms: u32,
+    connect_wait_ms: u32,
     io_timeout_ms: u32,
 ) -> Result<String, PipeClientError> {
     let pipe_w = to_wide_nul(pipe_name);
+    let connect_ms = clamp_ipc_client_timeout_ms(connect_wait_ms);
+    let io_ms = io_timeout_ms.max(IPC_CLIENT_MIN_TIMEOUT_MS);
+    let write_ms = io_ms.min(IPC_CLIENT_MAX_TIMEOUT_MS);
+    let connect_deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(u64::from(connect_ms));
     // SAFETY: Overlapped Win32 handle opened with `FILE_FLAG_OVERLAPPED` and closed before return.
     unsafe {
         let mut h = INVALID_HANDLE_VALUE;
@@ -975,13 +994,17 @@ pub fn send_request_to_checked(
             if err != ERROR_PIPE_BUSY || attempt == 2 {
                 break;
             }
-            let _ = WaitNamedPipeW(pipe_w.as_ptr(), 25);
+            let Some(rem) = connect_deadline.checked_duration_since(std::time::Instant::now())
+            else {
+                break;
+            };
+            let wait_slice = (rem.as_millis().min(u128::from(connect_ms)) as u32).max(1);
+            let _ = WaitNamedPipeW(pipe_w.as_ptr(), wait_slice);
         }
         if h == INVALID_HANDLE_VALUE || h == 0 {
             return Err(PipeClientError::Offline(format!("IPC pipe offline: {pipe_name}")));
         }
-        let io_ms = io_timeout_ms.max(200);
-        let ok_w = write_pipe_line_overlapped(h, json_req, io_ms.min(3000));
+        let ok_w = write_pipe_line_overlapped(h, json_req, write_ms);
         if !ok_w {
             let _ = CloseHandle(h);
             return Err(PipeClientError::AfterWrite(format!(
@@ -1006,9 +1029,11 @@ pub fn send_request_to_checked(
 }
 
 /// Sends a single NDJSON request over an arbitrary local Win32 Named Pipe (`< 1 ms` RTT).
+/// Strictly respects the caller's `wait_ms` budget (clamped to `[25, 10_000]` ms) for both
+/// `WaitNamedPipeW` and overlapped read/write I/O so short UI polls never stall for 3+ seconds.
 pub fn send_request_to(pipe_name: &str, json_req: &str, wait_ms: u32) -> Result<String, String> {
-    send_request_to_checked(pipe_name, json_req, wait_ms, wait_ms.max(IPC_IO_TIMEOUT_MS))
-        .map_err(|e| e.to_string())
+    let clamped = clamp_ipc_client_timeout_ms(wait_ms);
+    send_request_to_checked(pipe_name, json_req, clamped, clamped).map_err(|e| e.to_string())
 }
 
 /// Sends a single JSON request over `\\.\pipe\rustwin-os` and returns the JSON response (<1 ms).
@@ -1626,6 +1651,74 @@ mod tests {
         assert_eq!(
             parse_profile_status_response(prof_err),
             Err("unknown profile".to_string())
+        );
+    }
+
+    #[test]
+    fn client_timeout_clamping_respects_short_ui_polls_without_3s_floor() {
+        assert_eq!(clamp_ipc_client_timeout_ms(0), 25);
+        assert_eq!(clamp_ipc_client_timeout_ms(10), 25);
+        assert_eq!(clamp_ipc_client_timeout_ms(25), 25);
+        assert_eq!(clamp_ipc_client_timeout_ms(40), 40);
+        assert_eq!(clamp_ipc_client_timeout_ms(150), 150);
+        assert_eq!(clamp_ipc_client_timeout_ms(1200), 1200);
+        assert_eq!(clamp_ipc_client_timeout_ms(3000), 3000);
+        assert_eq!(clamp_ipc_client_timeout_ms(10_000), 10_000);
+        assert_eq!(clamp_ipc_client_timeout_ms(60_000), 10_000);
+
+        // Live overlapped pipe stall regression: a 60 ms UI poll MUST fail promptly (< 1000 ms),
+        // never stalling for the old 3000 ms floor!
+        let pipe_name = format!(r"\\.\pipe\rustwin-ipc-timeout-test-{}", std::process::id());
+        let pipe_srv = pipe_name.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let srv = thread::spawn(move || {
+            let pw = to_wide_nul(&pipe_srv);
+            let h = unsafe {
+                CreateNamedPipeW(
+                    pw.as_ptr(),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    MAX_IPC_MSG_BYTES as u32,
+                    MAX_IPC_MSG_BYTES as u32,
+                    500,
+                    null(),
+                )
+            };
+            if h == INVALID_HANDLE_VALUE || h == 0 {
+                return;
+            }
+            if connect_pipe_overlapped(h) {
+                let _ = read_pipe_line_overlapped_checked(h, 500);
+                // Intentionally stall response until client times out (bounded by 2s safety cap).
+                let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+                unsafe {
+                    let _ = DisconnectNamedPipe(h);
+                }
+            }
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        });
+
+        for _ in 0..30 {
+            if is_pipe_available(&pipe_name, 10) {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let t0 = std::time::Instant::now();
+        let res = send_request_to(&pipe_name, "{\"cmd\":\"ping\"}", 60);
+        let elapsed = t0.elapsed();
+        let _ = done_tx.send(());
+        let _ = srv.join();
+
+        assert!(res.is_err(), "stalled pipe must time out");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1000),
+            "short 60ms IPC poll stalled for {:?} (expected << 3000ms)",
+            elapsed
         );
     }
 }

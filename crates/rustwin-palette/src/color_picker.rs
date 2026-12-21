@@ -58,6 +58,7 @@ const DT_LEFT: u32 = 0x0000;
 const DT_CENTER: u32 = 0x0001;
 const DT_VCENTER: u32 = 0x0004;
 const DT_SINGLELINE: u32 = 0x0020;
+const DT_END_ELLIPSIS: u32 = 0x0000_8000;
 const DT_NOPREFIX: u32 = 0x0000_0800;
 const CLEARTYPE_QUALITY: u32 = 5;
 const FW_NORMAL: i32 = 400;
@@ -406,7 +407,7 @@ fn draw_text_line(hdc: isize, font: isize, color: u32, text: &str, mut rc: Rect,
             w.as_ptr(),
             (w.len().saturating_sub(1)) as i32,
             &mut rc,
-            flags | DT_SINGLELINE | DT_NOPREFIX,
+            flags | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
         let _ = SelectObject(hdc, old);
     }
@@ -468,7 +469,7 @@ fn paint_picker(hwnd: isize, st: &PickerState) {
         let pad = scale_px(12, dpi);
         let bw1 = scale_px(1, dpi);
         let bw2 = scale_px(2, dpi);
-        let min_inner_w = scale_px(196, dpi);
+        let min_inner_w = scale_px(232, dpi);
         let card_w = grid_px.max(min_inner_w) + pad * 2;
         let card_h = grid_px + scale_px(if st.hdr_active { 122 } else { 102 }, dpi);
         let offset = scale_px(24, dpi);

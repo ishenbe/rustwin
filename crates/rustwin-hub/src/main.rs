@@ -24,6 +24,7 @@ mod privacy_panel;
 mod subsystems;
 mod theme;
 mod tools_panel;
+mod tooltips;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -39,17 +40,20 @@ use std::time::{Duration, Instant};
 use data::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, CpuDeltaTracker,
     DEFAULT_NIGHT_STRENGTH, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
-    ProcItem, SettingsState, SortCol, StartupRow, SystemSnapshot, TelemetryHistory,
-    collect_startup_rows, copy_text_to_clipboard, delete_hkcu_startup_row,
-    ensure_rustwind_running, is_onboarding_needed, is_protected_process, kill_process_safe,
-    kill_process_tree, lock_workstation, mark_onboarding_done, open_file_location,
-    open_folder_path, open_nvidia_app, open_shell_target, read_settings_snapshot,
-    relaunch_as_admin, run_cli_bg, run_cli_bg_checked, run_new_task, save_hotkeys_profile,
-    set_process_priority_class, to_wide_nul, toggle_process_eco, toggle_startup_row,
+    ProcItem, RustWinModulesState, SettingsState, SortCol, StartupRow, SystemSnapshot,
+    TelemetryHistory, collect_rustwin_modules_state, collect_startup_rows, copy_text_to_clipboard,
+    delete_hkcu_startup_row, ensure_rustwind_running, is_onboarding_needed, is_protected_process,
+    kill_process_safe, kill_process_tree, lock_workstation, mark_onboarding_done,
+    open_file_location, open_folder_path, open_nvidia_app, open_shell_target, parse_dnd_policy,
+    persist_manifest_bool_keys, read_settings_snapshot, relaunch_as_admin, run_cli_bg,
+    run_cli_bg_checked, run_new_task, save_hotkeys_profile, set_process_priority_class,
+    to_wide_nul, toggle_process_eco, toggle_startup_row,
 };
 use gdi::{
-    GdiSurface, PixelCanvas, Rect, draw_clipped_table_header, draw_round_box, draw_scrollbar,
-    draw_speaker_glyph, draw_text, draw_top_specular, fill_solid, measure_text_width,
+    GdiSurface, PixelCanvas, Rect, dip_px, draw_clipped_table_header, draw_info_icon,
+    draw_refresh_icon, draw_round_box, draw_round_box_stroke, draw_scrollbar, draw_speaker_glyph,
+    draw_text, draw_text_wrapped, draw_toggle_switch, draw_top_specular, fill_solid,
+    measure_text_width,
 };
 use i18n::{Lang, ProcPriority, format_kb_bilingual, format_size_bilingual, tr};
 use icons::IconCache;
@@ -57,10 +61,15 @@ use theme::{
     FontPair, Palette, UiTheme, contrasting_ink, load_private_fonts, persist_hub_theme,
     read_active_theme, refresh_windows_dwm_accent,
 };
+use tooltips::{
+    HOVER_TIP_DELAY_MS, HOVER_TIP_TIMER_ID, TipKey, TipZone, clip_tips_to_rect,
+    paint_tooltip_overlay,
+};
 
 const HUB_CLASS_NAME: &str = "RustWinHubWndClass";
 const HUB_COPYDATA_MAGIC: usize = 0x5257_4855; // "RWHU"
 const HUB_COPYDATA_APPLY_PACKS_MAGIC: usize = 0x5257_4850; // "RWHP"
+const HUB_COPYDATA_CHECK_UPDATES_MAGIC: usize = 0x5257_4851; // "RWHQ"
 const LOOK_REVERT_TIMER_ID: usize = 2;
 const LOOK_REVERT_COUNTDOWN_SECS: u8 = 15;
 
@@ -127,6 +136,7 @@ const CTX_ST_OPEN_LOC: u32 = 2040;
 const CTX_ST_COPY_CMD: u32 = 2041;
 const CTX_ST_TOGGLE: u32 = 2042;
 const CTX_ST_DELETE: u32 = 2043;
+const CTX_OVERFLOW_TAB_BASE: u32 = 2100;
 
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 const WS_CLIPCHILDREN: u32 = 0x0200_0000;
@@ -270,7 +280,9 @@ unsafe extern "system" {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(ctx: isize) -> i32;
+    fn GetDpiForSystem() -> u32;
     fn GetDpiForWindow(hwnd: isize) -> u32;
+    fn DestroyIcon(hicon: isize) -> i32;
     fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, winini: u32) -> i32;
     fn FindWindowW(class: *const u16, title: *const u16) -> isize;
     fn SendMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
@@ -407,7 +419,8 @@ impl HubTab {
     }
     fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "apps" | "programs" | "uninstall" | "appwiz" | "программы" => Self::Apps,
+            "apps" | "programs" | "uninstall" | "appwiz" | "plugins" | "modules"
+            | "программы" | "плагины" | "модули" => Self::Apps,
             "notifications" | "notifs" | "notif" | "уведомления" => Self::Notifications,
             "audio" | "mixer" | "sound" | "звук" | "микшер" => Self::Audio,
             "settings" | "control" | "panel" | "настройки" | "панель" | "hw" | "hardware" => {
@@ -438,6 +451,19 @@ impl HubTab {
     }
 }
 
+fn header_tab_label(tab: HubTab, lang: Lang) -> &'static str {
+    match tab {
+        HubTab::Processes => tr(lang, "Процессы", "Processes"),
+        HubTab::Apps => tr(lang, "Плагины", "Plugins"),
+        HubTab::Notifications => tr(lang, "Уведомления", "Notifs"),
+        HubTab::Audio => tr(lang, "Звук", "Audio"),
+        HubTab::Settings => tr(lang, "Панель", "Control"),
+        HubTab::Startup => tr(lang, "Автозагрузка", "Startup"),
+        HubTab::System => tr(lang, "Система", "System"),
+        HubTab::About => tr(lang, "Справка", "About"),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppSortCol {
     Name,
@@ -454,10 +480,40 @@ enum SliderKind {
     AppVolume(u32),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum AppsSubTab {
-    Installed,
+    #[default]
+    Modules,
     DreamSuite,
+    CustomPlugins,
+    Installed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SuiteStatusFilter {
+    #[default]
+    All,
+    NotInstalled,
+    Installed,
+    FossOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum AppsScopeFilter {
+    #[default]
+    All,
+    User,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModuleToggleKind {
+    Snip,
+    Palette,
+    Bar,
+    Border,
+    Pad,
+    GpuShield,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -691,6 +747,22 @@ pub(crate) enum HitAction {
     ToggleNetPortsMode(bool),
     SelectListeningPort(usize),
     RequestKillPortOwner,
+    HeaderUpdates,
+    HeaderMoreTabs,
+    DismissUpdatedBanner,
+    ToggleModule(ModuleToggleKind),
+    LaunchModuleApp(&'static str),
+    SetupMcp,
+    OpenPrivacyTools,
+    SuiteStatusFilter(SuiteStatusFilter),
+    ClearSuiteSearch,
+    CancelPackQueue,
+    AppsScopeFilter(AppsScopeFilter),
+    OpenPluginsFolder,
+    RefreshCustomPlugins,
+    TogglePluginApproval(usize),
+    LaunchCustomPlugin(usize),
+    ToggleBasisExpanded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -947,6 +1019,8 @@ struct SharedWorkerData {
     entered_settings: AtomicBool,
 }
 
+type AppsScanResult = (Vec<apps::InstalledApp>, HashSet<&'static str>);
+
 struct LaunchOptions {
     tab: HubTab,
     system_subtab: Option<SystemSubTab>,
@@ -956,10 +1030,13 @@ struct LaunchOptions {
     force_onboarding: bool,
     apply_packs: bool,
     pack_ids: Vec<String>,
+    check_updates: bool,
+    just_updated: bool,
 }
 
 struct HubApp {
     hwnd: isize,
+    window_icon: isize,
     dpi: u32,
     width: i32,
     height: i32,
@@ -970,7 +1047,9 @@ struct HubApp {
     theme: UiTheme,
     theme_locked: bool,
     onboarding_active: bool,
+    updated_banner_visible: bool,
     tab: HubTab,
+    overflow_tabs: Vec<HubTab>,
     sort_col: SortCol,
     sort_asc: bool,
     tree_view: bool,
@@ -987,12 +1066,14 @@ struct HubApp {
     selected_startup_id: Option<String>,
     startup_scroll: usize,
     last_startup_vis_rows: usize,
+    startup_bg: Arc<Mutex<Option<Vec<StartupRow>>>>,
     audio_scroll: usize,
     about_scroll: usize,
     settings_scroll: i32,
     settings_max_scroll: i32,
     system_scroll: i32,
     system_max_scroll: i32,
+    basis_expanded: bool,
     paint_clip: Option<Rect>,
     display_cli: DisplayCliQueue,
     display_cli_error: Option<String>,
@@ -1006,6 +1087,11 @@ struct HubApp {
     toast_is_err: bool,
     toast_until: Option<Instant>,
     hits: Vec<HitZone>,
+    tips: Vec<TipZone>,
+    hovered_tip: Option<(TipKey, Rect)>,
+    pinned_tip: Option<(TipKey, Rect)>,
+    tip_visible: bool,
+    active_tip_rect: Option<Rect>,
     shared: Arc<Mutex<SharedWorkerData>>,
     snap: Option<SystemSnapshot>,
     history: TelemetryHistory,
@@ -1023,22 +1109,36 @@ struct HubApp {
     look_revert_secs_left: Option<u8>,
     look_switch_until: Option<Instant>,
     apps: Vec<apps::InstalledApp>,
+    installed_catalog_ids: HashSet<&'static str>,
     apps_loading: bool,
     apps_loaded: bool,
     apps_search: String,
     apps_sort: AppSortCol,
     apps_sort_asc: bool,
+    apps_scope_filter: AppsScopeFilter,
     selected_app_id: Option<String>,
     apps_scroll: usize,
     last_apps_vis_rows: usize,
-    apps_bg: Arc<Mutex<Option<Vec<apps::InstalledApp>>>>,
+    apps_bg: Arc<Mutex<Option<AppsScanResult>>>,
     apps_subtab: AppsSubTab,
     suite_pack: Option<dream_suite::SuitePack>,
+    suite_status_filter: SuiteStatusFilter,
     suite_search: String,
     suite_scroll: usize,
     last_suite_vis_rows: usize,
     suite_busy_id: Option<&'static str>,
     pack_queue: Arc<Mutex<dream_suite::PackQueueState>>,
+    modules_state: RustWinModulesState,
+    modules_loaded: bool,
+    modules_loading: bool,
+    modules_bg: Arc<Mutex<Option<RustWinModulesState>>>,
+    modules_scroll: i32,
+    modules_max_scroll: i32,
+    custom_plugins: Option<Result<rustwin_vram::plugins::PluginCatalogResult, String>>,
+    custom_plugins_loading: bool,
+    custom_plugins_bg: Arc<Mutex<Option<Result<rustwin_vram::plugins::PluginCatalogResult, String>>>>,
+    custom_plugins_scroll: i32,
+    custom_plugins_max_scroll: i32,
     notifs: notifs::NotifState,
     notifs_loading: bool,
     notifs_loaded: bool,
@@ -1348,6 +1448,40 @@ impl HubApp {
         }
     }
 
+    fn clear_tooltip_state(&mut self) {
+        self.hovered_tip = None;
+        self.pinned_tip = None;
+        self.tip_visible = false;
+        self.active_tip_rect = None;
+        if self.hwnd != 0 {
+            unsafe {
+                let _ = KillTimer(self.hwnd, HOVER_TIP_TIMER_ID);
+            }
+        }
+    }
+
+    fn draw_info_tip_icon(
+        &mut self,
+        hdc: isize,
+        canvas: PixelCanvas,
+        x: i32,
+        cy: i32,
+        key: TipKey,
+        p: &Palette,
+    ) -> i32 {
+        let sz = self.dip(18);
+        let rc = Rect::new(x, cy - sz / 2, sz, sz);
+        let hov = rc.contains(self.hover_pt.0, self.hover_pt.1)
+            || self.pinned_tip.is_some_and(|(k, _)| k == key);
+        draw_info_icon(hdc, canvas, x + sz / 2, cy, self.dip(7).max(5), hov, p);
+        self.tips.push(TipZone {
+            rect: rc,
+            key,
+            is_icon: true,
+        });
+        rc.right
+    }
+
     fn start_apps_scan_bg(&mut self) {
         if self.apps_loading || self.hwnd == 0 {
             return;
@@ -1359,13 +1493,209 @@ impl HubApp {
             .name("rustwin-hub-apps-scan".into())
             .spawn(move || {
                 let list = apps::collect_installed_apps();
+                let catalog_ids = dream_suite::compute_installed_catalog_ids(&list);
                 if let Ok(mut g) = slot.lock() {
-                    *g = Some(list);
+                    *g = Some((list, catalog_ids));
                 }
                 unsafe {
                     let _ = PostMessageW(hwnd, WM_APP_APPS_DONE, 0, 0);
                 }
             });
+    }
+
+    fn start_modules_scan_bg(&mut self) {
+        if self.modules_loading || self.hwnd == 0 {
+            return;
+        }
+        self.modules_loading = true;
+        let slot = Arc::clone(&self.modules_bg);
+        let hwnd = self.hwnd;
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-modules-scan".into())
+            .spawn(move || {
+                let st = collect_rustwin_modules_state();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(st);
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 17, 0);
+                }
+            });
+    }
+
+    fn start_custom_plugins_scan_bg(&mut self) {
+        if self.custom_plugins_loading || self.hwnd == 0 {
+            return;
+        }
+        self.custom_plugins_loading = true;
+        let slot = Arc::clone(&self.custom_plugins_bg);
+        let hwnd = self.hwnd;
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-plugins-scan".into())
+            .spawn(move || {
+                let res = rustwin_vram::plugins::load_local_plugins();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(res);
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 18, 0);
+                }
+            });
+    }
+
+    fn start_startup_scan_bg(&mut self) {
+        if self.hwnd == 0 {
+            return;
+        }
+        let slot = Arc::clone(&self.startup_bg);
+        let hwnd = self.hwnd;
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-startup-scan".into())
+            .spawn(move || {
+                let rows = collect_startup_rows();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(rows);
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 19, 0);
+                }
+            });
+    }
+
+    fn toggle_rustwin_module(&mut self, kind: ModuleToggleKind) {
+        let lang = self.lang;
+        let hwnd = self.hwnd;
+        let slot = Arc::clone(&self.subsystem_mutation_result);
+        match kind {
+            ModuleToggleKind::GpuShield => {
+                let next = !self.autopilot_enabled;
+                self.modules_state.gpu_lease_auto_yield = next;
+                self.set_autopilot_bg(next, true);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-mod-gpu".into())
+                    .spawn(move || {
+                        let _ = persist_manifest_bool_keys(&[("gpu_lease_auto_yield", next)], false);
+                    });
+            }
+            ModuleToggleKind::Pad => {
+                let next = !self.modules_state.pad_registered;
+                self.modules_state.pad_registered = next;
+                let flag = if next { "--register" } else { "--unregister" };
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-mod-pad".into())
+                    .spawn(move || {
+                        let cli = rustwin_vram::paths::sibling_exe("rustwin.exe");
+                        let ok = Command::new(&cli)
+                            .args(["pad", flag])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .creation_flags(0x0800_0000)
+                            .status()
+                            .is_ok_and(|s| s.success());
+                        let msg = if ok {
+                            if next {
+                                tr(lang, "RustWin Pad связан с .txt (HKCU)", "RustWin Pad associated with .txt (HKCU)")
+                            } else {
+                                tr(lang, "Ассоциация RustWin Pad (.txt) снята", "RustWin Pad (.txt) association removed")
+                            }
+                            .to_string()
+                        } else {
+                            tr(lang, "Не удалось обновить ассоциацию RustWin Pad", "Failed to update RustWin Pad association").to_string()
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, !ok, 14));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+            }
+            ModuleToggleKind::Snip
+            | ModuleToggleKind::Palette
+            | ModuleToggleKind::Bar
+            | ModuleToggleKind::Border => {
+                let (updates, reload_hk, label, next_val): (Vec<(&'static str, bool)>, bool, &'static str, bool) = match kind {
+                    ModuleToggleKind::Snip => {
+                        let next = !self.modules_state.snip_annotate;
+                        self.modules_state.snip_annotate = next;
+                        (vec![("snip_annotate", next)], true, tr(lang, "Скриншотер", "Snip & Annotate"), next)
+                    }
+                    ModuleToggleKind::Palette => {
+                        let next = !self.modules_state.palette_hotkeys;
+                        self.modules_state.palette_hotkeys = next;
+                        self.modules_state.clipboard_history = next;
+                        (
+                            vec![("palette_hotkeys", next), ("clipboard_history", next)],
+                            true,
+                            tr(lang, "Палитра команд и буфер", "Command Palette & Clipboard"),
+                            next,
+                        )
+                    }
+                    ModuleToggleKind::Bar => {
+                        let next = !self.modules_state.stage_a_floating_wings;
+                        self.modules_state.stage_a_floating_wings = next;
+                        (
+                            vec![("stage_a_floating_wings", next)],
+                            false,
+                            tr(lang, "Плавающая панель", "Floating Bar"),
+                            next,
+                        )
+                    }
+                    ModuleToggleKind::Border => {
+                        let next = !self.modules_state.active_border;
+                        self.modules_state.active_border = next;
+                        (
+                            vec![("active_border", next)],
+                            true,
+                            tr(lang, "Подсветка активного окна", "Active Window Border"),
+                            next,
+                        )
+                    }
+                    ModuleToggleKind::Pad | ModuleToggleKind::GpuShield => unreachable!(),
+                };
+                let launch_bar = matches!(kind, ModuleToggleKind::Bar) && next_val;
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-mod-save".into())
+                    .spawn(move || {
+                        let res = persist_manifest_bool_keys(&updates, reload_hk);
+                        if res.is_ok() && launch_bar {
+                            let bar = rustwin_vram::paths::sibling_exe("rustwin-bar.exe");
+                            if bar.is_file() {
+                                let _ = Command::new(&bar)
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .spawn();
+                            }
+                        }
+                        let (msg, is_err) = match res {
+                            Ok(()) => (
+                                format!(
+                                    "{label} → {}",
+                                    if next_val {
+                                        tr(lang, "ВКЛ", "ON")
+                                    } else {
+                                        tr(lang, "ВЫКЛ", "OFF")
+                                    }
+                                ),
+                                false,
+                            ),
+                            Err(e) => (e, true),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 14));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+            }
+        }
     }
 
     fn start_notifs_scan_bg(&mut self) {
@@ -2442,7 +2772,8 @@ impl HubApp {
     }
 
     fn filtered_suite_indices(&self) -> Vec<usize> {
-        let q = self.suite_search.trim().to_ascii_lowercase();
+        let q = self.suite_search.trim().to_lowercase();
+        let is_ru = self.lang == Lang::Ru;
         dream_suite::SUITE_CATALOG
             .iter()
             .enumerate()
@@ -2452,16 +2783,30 @@ impl HubApp {
                 {
                     return None;
                 }
+                let is_inst = self.installed_catalog_ids.contains(app.id);
+                match self.suite_status_filter {
+                    SuiteStatusFilter::All => {}
+                    SuiteStatusFilter::NotInstalled if is_inst => return None,
+                    SuiteStatusFilter::Installed if !is_inst => return None,
+                    SuiteStatusFilter::FossOnly
+                        if app.license.starts_with("Proprietary")
+                            || app.license.eq_ignore_ascii_case("Freeware") =>
+                    {
+                        return None;
+                    }
+                    _ => {}
+                }
                 if q.is_empty()
-                    || app.name.to_ascii_lowercase().contains(&q)
-                    || app.replaces.to_ascii_lowercase().contains(&q)
-                    || app.id.to_ascii_lowercase().contains(&q)
-                    || app.winget_id.to_ascii_lowercase().contains(&q)
-                    || app.license.to_ascii_lowercase().contains(&q)
-                    || app.desc_ru.to_ascii_lowercase().contains(&q)
-                    || app.desc_en.to_ascii_lowercase().contains(&q)
-                    || app.pack.title_ru().to_ascii_lowercase().contains(&q)
-                    || app.pack.title_en().to_ascii_lowercase().contains(&q)
+                    || app.name.to_lowercase().contains(&q)
+                    || app.replaces.to_lowercase().contains(&q)
+                    || app.replaces_localized(is_ru).to_lowercase().contains(&q)
+                    || app.id.to_lowercase().contains(&q)
+                    || app.winget_id.to_lowercase().contains(&q)
+                    || app.license.to_lowercase().contains(&q)
+                    || app.desc_ru.to_lowercase().contains(&q)
+                    || app.desc_en.to_lowercase().contains(&q)
+                    || app.pack.title_ru().to_lowercase().contains(&q)
+                    || app.pack.title_en().to_lowercase().contains(&q)
                 {
                     Some(i)
                 } else {
@@ -2625,7 +2970,11 @@ impl HubApp {
                         let Ok(mut g) = queue.lock() else {
                             return;
                         };
-                        if let Some(idx) = g.next_pending_index() {
+                        if g.cancel_requested {
+                            g.cancel_pending();
+                            g.running = false;
+                            None
+                        } else if let Some(idx) = g.next_pending_index() {
                             g.items[idx].status = dream_suite::PackItemStatus::Installing;
                             Some((idx, g.items[idx].app))
                         } else {
@@ -3200,6 +3549,12 @@ impl HubApp {
             .iter()
             .enumerate()
             .filter_map(|(i, a)| {
+                match self.apps_scope_filter {
+                    AppsScopeFilter::All => {}
+                    AppsScopeFilter::User if !a.is_user_scope => return None,
+                    AppsScopeFilter::System if a.is_user_scope => return None,
+                    _ => {}
+                }
                 if q.is_empty()
                     || a.display_name.to_lowercase().contains(&q)
                     || a.publisher.to_lowercase().contains(&q)
@@ -3442,7 +3797,7 @@ impl HubApp {
             CTX_ST_TOGGLE => match toggle_startup_row(row, lang) {
                 Ok(m) => {
                     self.set_toast(m, false);
-                    self.startup = collect_startup_rows();
+                    self.start_startup_scan_bg();
                 }
                 Err(e) => self.set_toast(e, true),
             },
@@ -3531,6 +3886,9 @@ impl HubApp {
 
     fn apply_slider_value(&mut self, kind: SliderKind, pct: u32, commit_now: bool) {
         if kind == SliderKind::Brightness && !self.settings.brightness_supported {
+            return;
+        }
+        if kind == SliderKind::NightStrength && self.settings.hdr_active {
             return;
         }
         let clamped = pct.min(100);
@@ -3650,7 +4008,7 @@ impl HubApp {
                     match delete_hkcu_startup_row(&row, self.lang) {
                         Ok(m) => {
                             self.set_toast(m, false);
-                            self.startup = collect_startup_rows();
+                            self.start_startup_scan_bg();
                             self.selected_startup_id = None;
                         }
                         Err(e) => self.set_toast(e, true),
@@ -4134,6 +4492,7 @@ impl HubApp {
         match action {
             HitAction::Tab(t) => {
                 self.onboarding_active = false;
+                self.clear_tooltip_state();
                 self.tab = t;
                 self.run_bar_active = false;
                 self.confirm = None;
@@ -4147,10 +4506,21 @@ impl HubApp {
                     }
                 }
                 if matches!(t, HubTab::Startup | HubTab::System) {
-                    self.startup = collect_startup_rows();
+                    self.start_startup_scan_bg();
                 }
-                if t == HubTab::Apps && !self.apps_loaded && !self.apps_loading {
-                    self.start_apps_scan_bg();
+                if t == HubTab::Apps {
+                    if !self.apps_loaded && !self.apps_loading {
+                        self.start_apps_scan_bg();
+                    }
+                    if !self.modules_loaded && !self.modules_loading {
+                        self.start_modules_scan_bg();
+                    }
+                    if self.apps_subtab == AppsSubTab::CustomPlugins
+                        && self.custom_plugins.is_none()
+                        && !self.custom_plugins_loading
+                    {
+                        self.start_custom_plugins_scan_bg();
+                    }
                 }
                 if t == HubTab::Notifications && !self.notifs_loaded && !self.notifs_loading {
                     self.start_notifs_scan_bg();
@@ -4439,6 +4809,17 @@ impl HubApp {
                 }
             }
             HitAction::ToggleNight => {
+                if self.settings.hdr_active {
+                    self.set_toast(
+                        tr(
+                            self.lang,
+                            "Ночной свет отключён, пока активен HDR в Windows",
+                            "Night Light is disabled while Windows HDR is active",
+                        ),
+                        false,
+                    );
+                    return;
+                }
                 self.display_cli_error = None;
                 self.settings.night_on = !self.settings.night_on;
                 if self.settings.night_on {
@@ -4631,7 +5012,7 @@ impl HubApp {
                     match toggle_startup_row(&row, self.lang) {
                         Ok(m) => {
                             self.set_toast(m, false);
-                            self.startup = collect_startup_rows();
+                            self.start_startup_scan_bg();
                         }
                         Err(e) => self.set_toast(e, true),
                     }
@@ -4949,9 +5330,13 @@ impl HubApp {
                 );
             }
             HitAction::RefreshAll => {
-                self.startup = collect_startup_rows();
+                self.start_startup_scan_bg();
                 if self.tab == HubTab::Apps {
                     self.start_apps_scan_bg();
+                    self.start_modules_scan_bg();
+                    if self.apps_subtab == AppsSubTab::CustomPlugins {
+                        self.start_custom_plugins_scan_bg();
+                    }
                 } else if self.tab == HubTab::Notifications {
                     self.start_notifs_scan_bg();
                 } else if self.tab == HubTab::Settings {
@@ -5162,15 +5547,59 @@ impl HubApp {
                 );
             }
             HitAction::AppsSubTab(sub) => {
+                self.clear_tooltip_state();
                 self.apps_subtab = sub;
                 self.confirm = None;
+                match sub {
+                    AppsSubTab::Modules if !self.modules_loaded && !self.modules_loading => {
+                        self.start_modules_scan_bg();
+                    }
+                    AppsSubTab::CustomPlugins if self.custom_plugins.is_none() && !self.custom_plugins_loading => {
+                        self.start_custom_plugins_scan_bg();
+                    }
+                    AppsSubTab::DreamSuite | AppsSubTab::Installed if !self.apps_loaded && !self.apps_loading => {
+                        self.start_apps_scan_bg();
+                    }
+                    _ => {}
+                }
             }
             HitAction::SuitePack(pack) => {
                 self.suite_pack = pack;
                 self.suite_scroll = 0;
             }
+            HitAction::SuiteStatusFilter(filter) => {
+                self.suite_status_filter = filter;
+                self.suite_scroll = 0;
+            }
+            HitAction::ClearSuiteSearch => {
+                self.suite_search.clear();
+                self.suite_scroll = 0;
+            }
+            HitAction::CancelPackQueue => {
+                let cancelled = self
+                    .pack_queue
+                    .lock()
+                    .map(|mut g| g.cancel_pending())
+                    .unwrap_or(0);
+                self.set_toast(
+                    if cancelled > 0 {
+                        format!(
+                            "{} ({cancelled})",
+                            tr(self.lang, "Очередь отменена · текущая установка завершится корректно", "Queue cancelled · current install will finish safely")
+                        )
+                    } else {
+                        tr(self.lang, "Отмена очереди запрошена", "Queue cancellation requested").to_string()
+                    },
+                    false,
+                );
+            }
+            HitAction::AppsScopeFilter(scope) => {
+                self.apps_scope_filter = scope;
+                self.apps_scroll = 0;
+            }
             HitAction::InstallPackDefaults(pack) => {
-                let (ids, mb) = dream_suite::remaining_pack_defaults(pack, &self.apps);
+                let (ids, mb) =
+                    dream_suite::remaining_pack_defaults_cached(pack, &self.installed_catalog_ids);
                 if ids.is_empty() {
                     self.set_toast(
                         tr(
@@ -5230,11 +5659,26 @@ impl HubApp {
                     return;
                 }
                 if let Some(app) = dream_suite::lookup_catalog_app(id) {
-                    self.confirm = Some(ConfirmAction::DreamSuiteAction {
-                        id: app.id,
-                        name: app.name,
-                        install,
-                    });
+                    if install {
+                        // True 1-click install directly into the WinGet queue!
+                        self.confirm = None;
+                        self.start_pack_install_queue(&[app.id]);
+                        self.set_toast(
+                            format!(
+                                "{}: {} (WinGet)...",
+                                tr(self.lang, "Установка", "Installing"),
+                                app.name
+                            ),
+                            false,
+                        );
+                    } else {
+                        // Keep confirmation strip strictly on destructive Uninstall!
+                        self.confirm = Some(ConfirmAction::DreamSuiteAction {
+                            id: app.id,
+                            name: app.name,
+                            install: false,
+                        });
+                    }
                 }
             }
             HitAction::SelectNetProc(pid) => {
@@ -5476,6 +5920,262 @@ impl HubApp {
                     name: ep.process_name,
                 });
             }
+            HitAction::HeaderUpdates => {
+                self.onboarding_active = false;
+                self.clear_tooltip_state();
+                self.tab = HubTab::About;
+                self.about_scroll = 0;
+                self.confirm = None;
+                let should_check = self
+                    .update_state
+                    .lock()
+                    .is_ok_and(|st| matches!(*st, about::UpdateUiState::Idle | about::UpdateUiState::Error(_)));
+                if should_check {
+                    self.start_update_check_bg();
+                }
+            }
+            HitAction::HeaderMoreTabs => {
+                // Pop up a clean native Win32 menu with any overflow header tabs
+                if !self.overflow_tabs.is_empty() && self.hwnd != 0 {
+                    let tabs_copy = self.overflow_tabs.clone();
+                    let lang = self.lang;
+                    let cmd = unsafe {
+                        let hm = CreatePopupMenu();
+                        if hm != 0 {
+                            for (i, &t) in tabs_copy.iter().enumerate() {
+                                let lbl = to_wide_nul(header_tab_label(t, lang));
+                                let _ = AppendMenuW(
+                                    hm,
+                                    MF_STRING,
+                                    (CTX_OVERFLOW_TAB_BASE + i as u32) as usize,
+                                    lbl.as_ptr(),
+                                );
+                            }
+                            let mut pt = Point::default();
+                            let _ = GetCursorPos(&mut pt);
+                            let picked = TrackPopupMenu(
+                                hm,
+                                TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                                pt.x,
+                                pt.y,
+                                0,
+                                self.hwnd,
+                                null(),
+                            ) as u32;
+                            let _ = DestroyMenu(hm);
+                            picked
+                        } else {
+                            0
+                        }
+                    };
+                    if cmd >= CTX_OVERFLOW_TAB_BASE {
+                        let idx = (cmd - CTX_OVERFLOW_TAB_BASE) as usize;
+                        if let Some(&t) = tabs_copy.get(idx) {
+                            self.trigger_action(HitAction::Tab(t));
+                        }
+                    }
+                }
+            }
+            HitAction::DismissUpdatedBanner => {
+                self.updated_banner_visible = false;
+            }
+            HitAction::ToggleModule(kind) => {
+                self.toggle_rustwin_module(kind);
+            }
+            HitAction::LaunchModuleApp(exe_name) => {
+                let exe = rustwin_vram::paths::sibling_exe(exe_name);
+                if exe.is_file() {
+                    match Command::new(&exe)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        Ok(_) => self.set_toast(
+                            format!("{}: {exe_name}", tr(self.lang, "Запущено", "Launched")),
+                            false,
+                        ),
+                        Err(e) => self.set_toast(format!("{exe_name}: {e}"), true),
+                    }
+                } else {
+                    self.set_toast(
+                        format!(
+                            "{}: {exe_name}",
+                            tr(self.lang, "Файл модуля не найден рядом с Hub", "Module binary not found next to Hub")
+                        ),
+                        true,
+                    );
+                }
+            }
+            HitAction::SetupMcp => {
+                let lang = self.lang;
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-mcp-setup".into())
+                    .spawn(move || {
+                        let mcp_exe = rustwin_vram::paths::sibling_exe("rustwin-mcp.exe");
+                        let (msg, is_err) = if !mcp_exe.is_file() {
+                            (
+                                tr(
+                                    lang,
+                                    "rustwin-mcp.exe не найден рядом с RustWin Hub",
+                                    "rustwin-mcp.exe not found next to RustWin Hub",
+                                )
+                                .to_string(),
+                                true,
+                            )
+                        } else {
+                            match rustwin_vram::mcp_setup::register_rustwin_mcp(&mcp_exe, false) {
+                                Ok(actions) if actions.is_empty() => (
+                                    tr(
+                                        lang,
+                                        "ИИ-клиенты уже настроены (или не обнаружены на ПК)",
+                                        "AI clients already configured (or none detected on this PC)",
+                                    )
+                                    .to_string(),
+                                    false,
+                                ),
+                                Ok(actions) => (
+                                    format!(
+                                        "{}: {}",
+                                        tr(lang, "MCP настроен", "MCP configured"),
+                                        actions.len()
+                                    ),
+                                    false,
+                                ),
+                                Err(e) => (e, true),
+                            }
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 14));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+                self.set_toast(
+                    tr(self.lang, "Настройка ИИ-моста (MCP)...", "Configuring AI Bridge (MCP)..."),
+                    false,
+                );
+            }
+            HitAction::OpenPrivacyTools => {
+                self.clear_tooltip_state();
+                self.tab = HubTab::System;
+                self.system_subtab = SystemSubTab::Tools;
+                self.tools_state.section = tools_panel::ToolsSection::FsPrivacy;
+                self.tools_state.scroll = 0;
+                self.start_fs_privacy_scan_bg();
+            }
+            HitAction::OpenPluginsFolder => match rustwin_vram::plugins::plugins_dir() {
+                Ok(dir) => {
+                    let s = dir.to_string_lossy().to_string();
+                    match open_folder_path(&s, self.lang) {
+                        Ok(m) => self.set_toast(m, false),
+                        Err(e) => self.set_toast(e, true),
+                    }
+                }
+                Err(e) => self.set_toast(e, true),
+            },
+            HitAction::RefreshCustomPlugins => {
+                self.start_custom_plugins_scan_bg();
+                self.set_toast(
+                    tr(self.lang, "Обновление списка плагинов...", "Refreshing custom plugins..."),
+                    false,
+                );
+            }
+            HitAction::TogglePluginApproval(idx) => {
+                let plugin_opt = self.custom_plugins.as_ref().and_then(|r| {
+                    if let Ok(rustwin_vram::plugins::PluginCatalogResult::Ready { plugins, .. }) = r {
+                        plugins.get(idx).cloned()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(plugin) = plugin_opt {
+                    if plugin.invalid_reason.is_some() {
+                        self.set_toast(
+                            tr(
+                                self.lang,
+                                "Нельзя одобрить плагин с ошибкой проверки",
+                                "Cannot approve a plugin that failed validation",
+                            ),
+                            true,
+                        );
+                        return;
+                    }
+                    let next = !plugin.approved;
+                    let lang = self.lang;
+                    let hwnd = self.hwnd;
+                    let slot = Arc::clone(&self.subsystem_mutation_result);
+                    let pname = plugin.name.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("rustwin-hub-plugin-consent".into())
+                        .spawn(move || {
+                            let (msg, is_err) = match rustwin_vram::plugins::set_plugin_approval(&plugin, next) {
+                                Ok(()) => (
+                                    format!(
+                                        "{pname} → {}",
+                                        if next {
+                                            tr(lang, "ОДОБРЕНО", "APPROVED")
+                                        } else {
+                                            tr(lang, "ОТКЛЮЧЕНО", "REVOKED")
+                                        }
+                                    ),
+                                    false,
+                                ),
+                                Err(e) => (e, true),
+                            };
+                            if let Ok(mut g) = slot.lock() {
+                                g.push_back((msg, is_err, 15));
+                            }
+                            if hwnd != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                                }
+                            }
+                        });
+                }
+            }
+            HitAction::LaunchCustomPlugin(idx) => {
+                let plugin_opt = self.custom_plugins.as_ref().and_then(|r| {
+                    if let Ok(rustwin_vram::plugins::PluginCatalogResult::Ready { plugins, .. }) = r {
+                        plugins.get(idx).cloned()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(plugin) = plugin_opt {
+                    let lang = self.lang;
+                    let hwnd = self.hwnd;
+                    let slot = Arc::clone(&self.subsystem_mutation_result);
+                    let pname = plugin.name.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("rustwin-hub-plugin-launch".into())
+                        .spawn(move || {
+                            let (msg, is_err) = match rustwin_vram::plugins::launch_local_plugin(&plugin) {
+                                Ok(()) => (
+                                    format!("{}: {pname}", tr(lang, "Запущен плагин", "Launched plugin")),
+                                    false,
+                                ),
+                                Err(e) => (e, true),
+                            };
+                            if let Ok(mut g) = slot.lock() {
+                                g.push_back((msg, is_err, 15));
+                            }
+                            if hwnd != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                                }
+                            }
+                        });
+                }
+            }
+            HitAction::ToggleBasisExpanded => {
+                self.basis_expanded = !self.basis_expanded;
+            }
         }
     }
 
@@ -5496,6 +6196,8 @@ impl HubApp {
         let h = self.height.max(1);
         let p = self.theme.palette();
         self.hits.clear();
+        self.tips.clear();
+        self.overflow_tabs.clear();
 
         let (mem_dc, canvas) = self.surface.begin_frame(
             screen_hdc,
@@ -5518,21 +6220,26 @@ impl HubApp {
         // Background
         fill_solid(mem_dc, Rect::new(0, 0, w, h), p.bg);
 
-        // 1. Seamless Header Bar with real brand icon + wordmark + 8 DPI-adaptive underline tabs
-        let hdr_h = self.dip(54);
+        // 1. Streamlined 56 DIP Header Bar (Brand + 8 Tabs + Temp/VRAM pill + Persistent Updates CTA + RU/EN)
+        let hdr_h = self.dip(56);
         fill_solid(mem_dc, Rect::new(0, 0, w, hdr_h), p.surface);
         fill_solid(mem_dc, Rect::new(0, hdr_h - 1, w, 1), p.border);
 
         let pad = self.dip(14);
-        let ico_sz = self.dip(22).max(16);
+        let ico_sz = self.dip(24).max(16);
         if !self
             .icon_cache
             .draw_brand_icon(mem_dc, pad, (hdr_h - ico_sz) / 2, ico_sz)
         {
-            let dot = Rect::new(pad + self.dip(4), (hdr_h - self.dip(10)) / 2, self.dip(10), self.dip(10));
-            draw_round_box(mem_dc, dot, p.accent, p.accent, self.dip(10));
+            let dot = Rect::new(
+                pad + self.dip(4),
+                (hdr_h - self.dip(12)) / 2,
+                self.dip(12),
+                self.dip(12),
+            );
+            draw_round_box(mem_dc, dot, p.accent, p.accent, self.dip(6));
         }
-        let brand_w = (measure_text_width(mem_dc, f_brand, "RUSTWIN") + self.dip(8)).max(self.dip(86));
+        let brand_w = (measure_text_width(mem_dc, f_brand, "RUSTWIN") + self.dip(6)).max(self.dip(82));
         let brand_x = pad + ico_sz + self.dip(8);
         draw_text(
             mem_dc,
@@ -5543,42 +6250,169 @@ impl HubApp {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
-        // Right-side [RU|EN] toggle pill reserved first so 8 tabs NEVER overlap it at any DPI!
+        // Reserve right-side controls first so 8 tabs NEVER overlap them at any DPI!
+        let ctrl_h = self.dip(32);
+        let ctrl_y = (hdr_h - ctrl_h) / 2;
         let lang_w = self.dip(44);
-        let lang_rc = Rect::new(w - pad - lang_w, (hdr_h - self.dip(28)) / 2, lang_w, self.dip(28));
+        let lang_rc = Rect::new(w - pad - lang_w, ctrl_y, lang_w, ctrl_h);
+        self.draw_btn(
+            mem_dc,
+            f_mono_s,
+            &p,
+            lang_rc,
+            self.lang.badge(),
+            p.pill_bg,
+            p.accent,
+            HitAction::ToggleLang,
+        );
+
+        // Persistent 1-click `↻ Обновления` / `Updates` pill (strictly opt-in — 0 auto network!)
+        let upd_available = self
+            .update_state
+            .lock()
+            .is_ok_and(|st| matches!(*st, about::UpdateUiState::Available(_)));
+        let upd_checking = self
+            .update_state
+            .lock()
+            .is_ok_and(|st| matches!(*st, about::UpdateUiState::Checking | about::UpdateUiState::Downloading { .. }));
+        let upd_lbl = if upd_checking {
+            tr(self.lang, "Проверка...", "Checking...")
+        } else {
+            tr(self.lang, "Обновления", "Updates")
+        };
+        let icon_slot = self.dip(18);
+        let dot_slot = if upd_available { self.dip(12) } else { 0 };
+        let upd_w = (measure_text_width(mem_dc, f_small, upd_lbl)
+            + icon_slot
+            + dot_slot
+            + self.dip(22))
+        .clamp(self.dip(98), self.dip(148));
+        let upd_rc = Rect::new(lang_rc.left - self.dip(8) - upd_w, ctrl_y, upd_w, ctrl_h);
+        let upd_hov = upd_rc.contains(self.hover_pt.0, self.hover_pt.1);
+        let upd_bg = if upd_hov { p.hover } else { p.pill_bg };
+        let upd_bd = if upd_hov || upd_available { p.accent } else { p.border };
+        draw_round_box(mem_dc, upd_rc, upd_bg, upd_bd, self.dip(8));
+        draw_refresh_icon(
+            mem_dc,
+            canvas,
+            upd_rc.left + self.dip(15),
+            upd_rc.top + ctrl_h / 2,
+            self.dip(5).max(4),
+            if upd_available || upd_hov { p.accent } else { p.text_secondary },
+        );
+        draw_text(
+            mem_dc,
+            f_small,
+            if upd_available || upd_hov { p.text } else { p.text_secondary },
+            upd_lbl,
+            Rect::new(
+                upd_rc.left + self.dip(26),
+                upd_rc.top,
+                (upd_rc.width() - self.dip(32) - dot_slot).max(40),
+                ctrl_h,
+            ),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        if upd_available {
+            let dot_r = self.dip(3).max(3) as f32;
+            canvas.draw_circle_aa(
+                (upd_rc.right - self.dip(10)) as f32,
+                (upd_rc.top + ctrl_h / 2) as f32,
+                dot_r,
+                p.accent,
+                p.accent,
+            );
+        }
+        self.hits.push(HitZone {
+            rect: upd_rc,
+            action: HitAction::HeaderUpdates,
+        });
+        self.tips.push(TipZone {
+            rect: upd_rc,
+            key: TipKey::UpdatesBtn,
+            is_icon: false,
+        });
+
+        let mut right_edge = upd_rc.left - self.dip(8);
+
+        // Compact live GPU temp + 0 VRAM telemetry pill (shown when space allows; read-only tooltip, never clickable)
+        let telem_txt = if let Some(ref sn) = self.snap {
+            if let Some(t) = sn.gpu_temp_c {
+                format!("{t}°C · 0 VRAM")
+            } else {
+                "0 VRAM".into()
+            }
+        } else {
+            "0 VRAM".into()
+        };
+        let telem_w = (measure_text_width(mem_dc, f_mono_s, &telem_txt) + self.dip(18))
+            .clamp(self.dip(66), self.dip(124));
 
         let tabs = [
-            (HubTab::Processes, tr(self.lang, "Процессы", "Processes")),
-            (HubTab::Apps, tr(self.lang, "Программы", "Apps")),
-            (HubTab::Notifications, tr(self.lang, "Уведомления", "Notifs")),
-            (HubTab::Audio, tr(self.lang, "Звук", "Audio")),
-            (HubTab::Settings, tr(self.lang, "Панель", "Control")),
-            (HubTab::Startup, tr(self.lang, "Автозагрузка", "Startup")),
-            (HubTab::System, tr(self.lang, "Система", "System")),
-            (HubTab::About, tr(self.lang, "Справка", "About")),
+            HubTab::Processes,
+            HubTab::Apps,
+            HubTab::Notifications,
+            HubTab::Audio,
+            HubTab::Settings,
+            HubTab::Startup,
+            HubTab::System,
+            HubTab::About,
         ];
-        let mut tx = brand_x + brand_w + self.dip(10);
-        let avail_tabs_w = (lang_rc.left - self.dip(8) - tx).max(self.dip(360));
+        let mut tx = brand_x + brand_w + self.dip(12);
         let tab_gap = self.dip(3);
         let sum_sub: i32 = tabs
             .iter()
-            .map(|(_, lbl)| measure_text_width(mem_dc, f_sub, lbl))
+            .map(|&t| measure_text_width(mem_dc, f_sub, header_tab_label(t, self.lang)))
             .sum();
-        let tab_font = if sum_sub + (tabs.len() as i32) * self.dip(14) + ((tabs.len() as i32) - 1) * tab_gap <= avail_tabs_w {
-            f_sub
-        } else {
-            f_small
-        };
-        let label_ws: [i32; 8] = tabs.map(|(_, lbl)| measure_text_width(mem_dc, tab_font, lbl));
+        let min_tabs_need = sum_sub + (tabs.len() as i32) * self.dip(12) + ((tabs.len() as i32) - 1) * tab_gap;
+        if right_edge - tx >= min_tabs_need + telem_w + self.dip(14) {
+            let st_rc = Rect::new(right_edge - telem_w, ctrl_y + self.dip(2), telem_w, ctrl_h - self.dip(4));
+            draw_round_box(mem_dc, st_rc, p.track, p.border, self.dip(7));
+            draw_text(
+                mem_dc,
+                f_mono_s,
+                p.muted,
+                &telem_txt,
+                st_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            self.tips.push(TipZone {
+                rect: st_rc,
+                key: TipKey::TempTelemetry,
+                is_icon: false,
+            });
+            right_edge = st_rc.left - self.dip(8);
+        }
+
+        let avail_tabs_w = (right_edge - tx).max(self.dip(240));
+        let tab_font = if min_tabs_need <= avail_tabs_w { f_sub } else { f_small };
+        let label_ws: [i32; 8] = tabs.map(|t| measure_text_width(mem_dc, tab_font, header_tab_label(t, self.lang)));
         let sum_lbl: i32 = label_ws.iter().sum();
-        let max_pad_total = ((avail_tabs_w - sum_lbl - ((tabs.len() as i32) - 1) * tab_gap)
-            / tabs.len() as i32)
-            .clamp(self.dip(6), self.dip(20));
+        let all_min_w = sum_lbl + (tabs.len() as i32) * self.dip(10) + ((tabs.len() as i32) - 1) * tab_gap;
+        let more_lbl = tr(self.lang, "Ещё ▾", "More ▾");
+        let more_w = (measure_text_width(mem_dc, f_small, more_lbl) + self.dip(16)).max(self.dip(58));
+        let pad_each = if all_min_w <= avail_tabs_w {
+            ((avail_tabs_w - sum_lbl - ((tabs.len() as i32) - 1) * tab_gap) / tabs.len() as i32)
+                .clamp(self.dip(8), self.dip(18))
+        } else {
+            self.dip(10)
+        };
 
         let ty = self.dip(8);
         let th = hdr_h - self.dip(12);
-        for (idx, (t, lbl)) in tabs.into_iter().enumerate() {
-            let tw = (label_ws[idx] + max_pad_total).max(self.dip(44));
+        let need_overflow = all_min_w > avail_tabs_w;
+        let tab_limit_x = if need_overflow {
+            right_edge - more_w - self.dip(6)
+        } else {
+            right_edge
+        };
+        for (idx, t) in tabs.into_iter().enumerate() {
+            let lbl = header_tab_label(t, self.lang);
+            let tw = (label_ws[idx] + pad_each).max(self.dip(42));
+            if need_overflow && tx + tw > tab_limit_x {
+                self.overflow_tabs.push(t);
+                continue;
+            }
             let rc = Rect::new(tx, ty, tw, th);
             let active = !self.onboarding_active && self.tab == t;
             let hovered = rc.contains(self.hover_pt.0, self.hover_pt.1);
@@ -5600,10 +6434,10 @@ impl HubApp {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
             if active {
-                // Crisp 3px bottom accent bar (Linear/Win11 tab indicator)
+                // Crisp 2 DIP bottom amber accent bar
                 let ind_w = (rc.width() - self.dip(12)).max(self.dip(20));
                 let ind_x = rc.left + (rc.width() - ind_w) / 2;
-                let ind_h = self.dip(3).max(2);
+                let ind_h = self.dip(2).max(2);
                 draw_round_box(
                     mem_dc,
                     Rect::new(ind_x, hdr_h - ind_h - 1, ind_w, ind_h),
@@ -5618,53 +6452,66 @@ impl HubApp {
             });
             tx += tw + tab_gap;
         }
-
-        self.draw_btn(
-            mem_dc,
-            f_mono_s,
-            &p,
-            lang_rc,
-            self.lang.badge(),
-            p.pill_bg,
-            p.accent,
-            HitAction::ToggleLang,
-        );
-
-        let status_txt = if let Some(ref sn) = self.snap {
-            let temp_s = sn
-                .gpu_temp_c
-                .map_or_else(String::new, |t| format!(" · {t}°C"));
-            format!(
-                "{} · {:.2} ms{temp_s} · 0 VRAM",
-                self.settings.os_mode.to_uppercase(),
-                sn.timer_ms
-            )
-        } else {
-            tr(self.lang, "Загрузка телеметрии...", "Loading telemetry...").into()
-        };
-        let st_w = (measure_text_width(mem_dc, f_mono_s, &status_txt) + self.dip(20))
-            .clamp(self.dip(180), self.dip(264));
-        if lang_rc.left - tx > st_w + self.dip(12) {
-            let st_rc = Rect::new(
-                lang_rc.left - self.dip(8) - st_w,
-                (hdr_h - self.dip(28)) / 2,
-                st_w,
-                self.dip(28),
-            );
-            draw_round_box(mem_dc, st_rc, p.track, p.border, self.dip(8));
-            draw_text(
+        if !self.overflow_tabs.is_empty() {
+            let active_in_overflow = !self.onboarding_active && self.overflow_tabs.contains(&self.tab);
+            let mrc = Rect::new(tx.min(tab_limit_x), ctrl_y + self.dip(2), more_w, ctrl_h - self.dip(4));
+            self.draw_btn(
                 mem_dc,
-                f_mono_s,
-                p.cyan,
-                &status_txt,
-                st_rc,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                f_small,
+                &p,
+                mrc,
+                more_lbl,
+                if active_in_overflow { p.selected } else { p.pill_bg },
+                if active_in_overflow { p.accent } else { p.text },
+                HitAction::HeaderMoreTabs,
             );
         }
 
-        // Content area (with optional high-contrast 15-second Dual-Look revert safety banner at top)
+        // Content area (with optional post-update confirmation banner & 15s Dual-Look revert safety banner)
         let footer_h = self.dip(28);
         let mut content_top = hdr_h + self.dip(12);
+        if self.updated_banner_visible {
+            let banner_h = self.dip(40);
+            let b_rc = Rect::new(pad, content_top, (w - pad * 2).max(200), banner_h);
+            draw_round_box(mem_dc, b_rc, p.safety_green_bg, p.green, self.dip(8));
+            let close_sz = self.dip(26);
+            let close_rc = Rect::new(
+                b_rc.right - self.dip(8) - close_sz,
+                b_rc.top + (banner_h - close_sz) / 2,
+                close_sz,
+                close_sz,
+            );
+            let ver = env!("CARGO_PKG_VERSION");
+            let msg = if self.lang == Lang::Ru {
+                format!("RustWin успешно обновлён до v{ver} ✓ — перезапуск выполнен автоматически")
+            } else {
+                format!("RustWin updated to v{ver} ✓ — restarted automatically")
+            };
+            draw_text(
+                mem_dc,
+                f_sub,
+                p.safety_green_fg,
+                &msg,
+                Rect::new(
+                    b_rc.left + self.dip(14),
+                    b_rc.top,
+                    (close_rc.left - b_rc.left - self.dip(20)).max(120),
+                    banner_h,
+                ),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            self.draw_btn(
+                mem_dc,
+                f_sub,
+                &p,
+                close_rc,
+                "×",
+                p.safety_green_bg,
+                p.safety_green_fg,
+                HitAction::DismissUpdatedBanner,
+            );
+            content_top = b_rc.bottom + self.dip(8);
+        }
         if let Some(secs) = self.look_revert_secs_left {
             let banner_h = self.dip(44);
             let b_rc = Rect::new(pad, content_top, (w - pad * 2).max(200), banner_h);
@@ -5761,7 +6608,7 @@ impl HubApp {
                     self.paint_processes(mem_dc, canvas, content, &p, f_sub, f_body, f_small, f_kpi, f_mono, f_mono_s)
                 }
                 HubTab::Apps => {
-                    self.paint_apps(mem_dc, content, &p, f_title, f_sub, f_body, f_small, f_mono, f_mono_s)
+                    self.paint_apps(mem_dc, canvas, content, &p, f_title, f_sub, f_body, f_small, f_mono, f_mono_s)
                 }
                 HubTab::Notifications => {
                     self.paint_notifications(mem_dc, content, &p, f_title, f_sub, f_body, f_small, f_mono_s)
@@ -5773,7 +6620,7 @@ impl HubApp {
                     self.paint_settings(mem_dc, canvas, content, &p, f_title, f_sub, f_body, f_small, f_mono_s)
                 }
                 HubTab::Startup => self.paint_startup(mem_dc, content, &p, f_sub, f_body, f_small),
-                HubTab::System => self.paint_system(mem_dc, content, &p, f_sub, f_body, f_small, f_mono_s),
+                HubTab::System => self.paint_system(mem_dc, canvas, content, &p, f_sub, f_body, f_small, f_mono_s),
                 HubTab::About => {
                     let ipc_online = self.snap.as_ref().is_some_and(|s| s.ipc_online);
                     let update_snap = self
@@ -5833,6 +6680,37 @@ impl HubApp {
             Rect::new(pad, h - footer_h, w - pad * 2, footer_h),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
+
+        // Render active contextual tooltip overlay LAST into the same 32bpp DIB (`0.0 MiB VRAM`)!
+        let active_tip = if let Some((k, rc)) = self.pinned_tip {
+            Some((k, rc, true))
+        } else if self.tip_visible {
+            self.hovered_tip.map(|(k, rc)| (k, rc, false))
+        } else {
+            None
+        };
+        if let Some((tip_key, anchor_rc, is_pinned)) = active_tip {
+            let painted_rc = paint_tooltip_overlay(
+                mem_dc,
+                canvas,
+                w,
+                h,
+                hdr_h,
+                footer_h,
+                self.dpi,
+                self.lang,
+                &p,
+                f_sub,
+                f_small,
+                f_mono_s,
+                tip_key,
+                anchor_rc,
+                is_pinned,
+            );
+            self.active_tip_rect = Some(painted_rc);
+        } else {
+            self.active_tip_rect = None;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6632,9 +7510,9 @@ impl HubApp {
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
             );
             let disk_txt = if disk_val >= 1024.0 {
-                format!("{:.1} MB/s", disk_val / 1024.0)
+                format!("{:.1} {}", disk_val / 1024.0, tr(lang, "МБ/с", "MB/s"))
             } else if disk_val >= 1.0 {
-                format!("{disk_val:.0} KB/s")
+                format!("{disk_val:.0} {}", tr(lang, "КБ/с", "KB/s"))
             } else {
                 "—".into()
             };
@@ -6647,9 +7525,9 @@ impl HubApp {
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
             );
             let vram_txt = if vram_val >= 1024.0 {
-                format!("{:.1} GB", vram_val / 1024.0)
+                format!("{:.1} {}", vram_val / 1024.0, tr(lang, "ГБ", "GB"))
             } else if vram_val >= 1.0 {
-                format!("{vram_val:.0} MB")
+                format!("{vram_val:.0} {}", tr(lang, "МБ", "MB"))
             } else {
                 "—".into()
             };
@@ -6796,11 +7674,16 @@ impl HubApp {
                 f_sub,
                 p,
                 b_eco,
-                tr(lang, "Эко / Норм", "Eco / Normal"),
+                tr(lang, "Эко-режим", "Eco Mode"),
                 if has_sel { p.pill_bg } else { p.track },
                 if has_sel { p.text } else { p.muted },
                 HitAction::ToggleEcoSelected,
             );
+            self.tips.push(TipZone {
+                rect: b_eco,
+                key: TipKey::EcoQos,
+                is_icon: false,
+            });
             self.draw_btn(
                 hdc,
                 f_sub,
@@ -6891,6 +7774,7 @@ impl HubApp {
     fn paint_apps(
         &mut self,
         hdc: isize,
+        canvas: PixelCanvas,
         area: Rect,
         p: &Palette,
         f_title: isize,
@@ -6901,22 +7785,23 @@ impl HubApp {
         f_mono_s: isize,
     ) {
         let lang = self.lang;
-        // ---- Top 2-button segmented sub-bar: Installed | Dream Suite (FOSS) ----
-        let bar_h = self.dip(36);
+        // ---- Top 4-button segmented sub-bar: RustWin Modules | App Catalog | Custom Plugins | Installed ----
+        let bar_h = self.dip(38);
         let bar_rc = Rect::new(area.left, area.top, area.width(), bar_h);
         draw_round_box(hdc, bar_rc, p.surface, p.border, self.dip(10));
         draw_top_specular(hdc, bar_rc, p.specular, self.dip(10));
 
         let sub_tabs = [
+            (AppsSubTab::Modules, tr(lang, "Модули RustWin", "RustWin Modules")),
+            (AppsSubTab::DreamSuite, tr(lang, "Каталог программ", "App Catalog")),
+            (AppsSubTab::CustomPlugins, tr(lang, "Свои плагины", "Custom Plugins")),
             (AppsSubTab::Installed, tr(lang, "Установленные", "Installed")),
-            (
-                AppsSubTab::DreamSuite,
-                tr(lang, "Dream Suite · Каталог (6 паков)", "Dream Suite · App Packs (6)"),
-            ),
         ];
         let pad = self.dip(5);
         let seg_gap = self.dip(6);
-        let seg_w = (bar_rc.width() - pad * 2 - seg_gap) / 2;
+        let seg_cnt = sub_tabs.len() as i32;
+        let seg_w = (bar_rc.width() - pad * 2 - seg_gap * (seg_cnt - 1)) / seg_cnt;
+        let seg_font = if seg_w < self.dip(155) { f_small } else { f_sub };
         for (i, (st, lbl)) in sub_tabs.iter().enumerate() {
             let s_rc = Rect::new(
                 bar_rc.left + pad + i as i32 * (seg_w + seg_gap),
@@ -6927,7 +7812,7 @@ impl HubApp {
             let active = self.apps_subtab == *st;
             self.draw_btn(
                 hdc,
-                f_sub,
+                seg_font,
                 p,
                 s_rc,
                 lbl,
@@ -6937,11 +7822,22 @@ impl HubApp {
             );
         }
 
-        let body_top = bar_rc.bottom + self.dip(8);
+        let body_top = bar_rc.bottom + self.dip(10);
         let area = Rect::new(area.left, body_top, area.width(), (area.bottom - body_top).max(160));
-        if self.apps_subtab == AppsSubTab::DreamSuite {
-            self.paint_apps_dream_suite(hdc, area, p, f_title, f_sub, f_body, f_small, f_mono, f_mono_s);
-            return;
+        match self.apps_subtab {
+            AppsSubTab::Modules => {
+                self.paint_apps_modules(hdc, canvas, area, p, f_title, f_sub, f_body, f_small, f_mono_s);
+                return;
+            }
+            AppsSubTab::DreamSuite => {
+                self.paint_apps_dream_suite(hdc, area, p, f_title, f_sub, f_body, f_small, f_mono, f_mono_s);
+                return;
+            }
+            AppsSubTab::CustomPlugins => {
+                self.paint_apps_custom_plugins(hdc, canvas, area, p, f_title, f_sub, f_body, f_small, f_mono_s);
+                return;
+            }
+            AppsSubTab::Installed => {}
         }
 
         let gap = self.dip(10);
@@ -6961,7 +7857,7 @@ impl HubApp {
         };
         let title_str = format!(
             "{} · {sum_badge}",
-            tr(lang, "Программы и компоненты", "Programs & Features")
+            tr(lang, "Установленные программы", "Installed Programs")
         );
 
         let ref_w = self.dip(104);
@@ -7012,10 +7908,20 @@ impl HubApp {
             sx += pill_w + self.dip(5);
         }
 
-        // 2. Search Row (`Ctrl+F`)
+        // 2. Search Row (`Ctrl+F`) + Scope Filter Pills (All | User | System)
         let tb_y = area.top + hdr_h + self.dip(6);
         let tb_h = self.dip(34);
-        let search_w = self.dip(380).min((area.width() * 55) / 100);
+        let scope_specs = [
+            (AppsScopeFilter::All, tr(lang, "Все", "All")),
+            (AppsScopeFilter::User, tr(lang, "Пользователь", "User")),
+            (AppsScopeFilter::System, tr(lang, "Система", "System")),
+        ];
+        let mut scope_total_w = 0;
+        let scope_ws: [i32; 3] = scope_specs.map(|(_, l)| (measure_text_width(hdc, f_small, l) + self.dip(18)).max(self.dip(56)));
+        for w_i in scope_ws {
+            scope_total_w += w_i + self.dip(5);
+        }
+        let search_w = self.dip(340).min((area.width() - scope_total_w - self.dip(120)).max(self.dip(180)));
         let search_rc = Rect::new(area.left, tb_y, search_w, tb_h);
         draw_round_box(hdc, search_rc, p.track, p.accent, self.dip(8));
         let placeholder = if self.apps_search.is_empty() {
@@ -7045,6 +7951,24 @@ impl HubApp {
             action: HitAction::FocusSearch,
         });
 
+        let mut fx = search_rc.right + self.dip(8);
+        for (i, (sc, lbl)) in scope_specs.into_iter().enumerate() {
+            let sw = scope_ws[i];
+            let frc = Rect::new(fx, tb_y + self.dip(2), sw, tb_h - self.dip(4));
+            let active = self.apps_scope_filter == sc;
+            self.draw_btn(
+                hdc,
+                f_small,
+                p,
+                frc,
+                lbl,
+                if active { p.selected } else { p.pill_bg },
+                if active { p.accent } else { p.text },
+                HitAction::AppsScopeFilter(sc),
+            );
+            fx += sw + self.dip(5);
+        }
+
         let filtered = self.filtered_apps_indices();
         let shown_lbl = format!(
             "{}: {} / {}",
@@ -7052,19 +7976,16 @@ impl HubApp {
             filtered.len(),
             self.apps.len()
         );
-        draw_text(
-            hdc,
-            f_small,
-            p.muted,
-            &shown_lbl,
-            Rect::new(
-                search_rc.right + self.dip(14),
-                tb_y,
-                (area.right - search_rc.right - self.dip(14)).max(80),
-                tb_h,
-            ),
-            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
+        if area.right - fx >= self.dip(70) {
+            draw_text(
+                hdc,
+                f_small,
+                p.muted,
+                &shown_lbl,
+                Rect::new(fx + self.dip(6), tb_y, (area.right - fx - self.dip(6)).max(40), tb_h),
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
 
         // 3. Scrollable Installed Programs Table
         let act_h = self.dip(44);
@@ -7375,17 +8296,15 @@ impl HubApp {
             );
         }
 
-        // 2. Search Bar + Pack Defaults CTA / Catalog Summary
+        // 2. Search Bar + Status Filter Chips + Pack Defaults CTA / Catalog Summary
         let tb_y = cy + cat_h + self.dip(6);
         let tb_h = self.dip(32);
         let filtered = self.filtered_suite_indices();
-        let installed_cnt = dream_suite::SUITE_CATALOG
-            .iter()
-            .filter(|a| dream_suite::is_suite_app_installed(a, &self.apps))
-            .count();
+        let installed_cnt = self.installed_catalog_ids.len();
 
         let pack_btn_w = if let Some(pack) = self.suite_pack {
-            let (rem_ids, rem_mb) = dream_suite::remaining_pack_defaults(pack, &self.apps);
+            let (rem_ids, rem_mb) =
+                dream_suite::remaining_pack_defaults_cached(pack, &self.installed_catalog_ids);
             let btn_lbl = if rem_ids.is_empty() {
                 tr(
                     lang,
@@ -7396,13 +8315,13 @@ impl HubApp {
             } else {
                 let sz = dream_suite::format_est_size(rem_mb, is_ru);
                 if is_ru {
-                    format!("Установить рекомендованные пака ({} · {sz})", rem_ids.len())
+                    format!("Установить рекомендованные ({} · {sz})", rem_ids.len())
                 } else {
                     format!("Install Pack Defaults ({} · {sz})", rem_ids.len())
                 }
             };
             let bw = (measure_text_width(hdc, f_small, &btn_lbl) + self.dip(22))
-                .clamp(self.dip(180), (area.width() * 48) / 100);
+                .clamp(self.dip(180), (area.width() * 44) / 100);
             let brc = Rect::new(area.right - bw, tb_y, bw, tb_h);
             let (bg, fg) = if rem_ids.is_empty() {
                 (p.pill_bg, p.green)
@@ -7424,11 +8343,13 @@ impl HubApp {
             0
         };
 
-        let search_max_w = (area.width() - pack_btn_w - self.dip(140)).max(self.dip(200));
-        let search_w = self.dip(380).min(search_max_w);
+        let search_max_w = (area.width() - pack_btn_w - self.dip(130)).max(self.dip(180));
+        let search_w = self.dip(340).min(search_max_w);
         let search_rc = Rect::new(area.left, tb_y, search_w, tb_h);
         draw_round_box(hdc, search_rc, p.track, p.accent, self.dip(8));
-        let placeholder = if self.suite_search.is_empty() {
+        let has_q = !self.suite_search.is_empty();
+        let clear_w = if has_q { self.dip(26) } else { 0 };
+        let placeholder = if !has_q {
             tr(
                 lang,
                 "Поиск программ (VS Code, Office, Blender, Docker)...",
@@ -7441,27 +8362,73 @@ impl HubApp {
         draw_text(
             hdc,
             f_body,
-            if self.suite_search.is_empty() { p.muted } else { p.text },
+            if !has_q { p.muted } else { p.text },
             &placeholder,
             Rect::new(
                 search_rc.left + self.dip(10),
                 search_rc.top,
-                search_rc.width() - self.dip(16),
+                (search_rc.width() - self.dip(16) - clear_w).max(40),
                 tb_h,
             ),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         self.hits.push(HitZone {
-            rect: search_rc,
+            rect: Rect::new(search_rc.left, search_rc.top, (search_rc.width() - clear_w).max(40), tb_h),
             action: HitAction::FocusSearch,
         });
+        if has_q {
+            let clr_rc = Rect::new(
+                search_rc.right - clear_w - self.dip(2),
+                search_rc.top + self.dip(3),
+                clear_w,
+                tb_h - self.dip(6),
+            );
+            self.draw_btn(
+                hdc,
+                f_sub,
+                p,
+                clr_rc,
+                "×",
+                p.pill_bg,
+                p.text,
+                HitAction::ClearSuiteSearch,
+            );
+        }
 
-        let summary_left = search_rc.right + self.dip(10);
+        // Compact status filter chips on the same row (or wrapped cleanly if tight)
+        let st_filters = [
+            (SuiteStatusFilter::All, tr(lang, "Все", "All")),
+            (SuiteStatusFilter::NotInstalled, tr(lang, "Не уст.", "Not Inst.")),
+            (SuiteStatusFilter::Installed, tr(lang, "Установлены", "Installed")),
+            (SuiteStatusFilter::FossOnly, tr(lang, "Свободные", "FOSS")),
+        ];
+        let mut sfx = search_rc.right + self.dip(8);
         let summary_right = area.right - pack_btn_w;
+        for (sf, lbl) in st_filters {
+            let bw = (measure_text_width(hdc, f_small, lbl) + self.dip(16)).max(self.dip(48));
+            if sfx + bw > summary_right - self.dip(4) {
+                break;
+            }
+            let rc = Rect::new(sfx, tb_y + self.dip(2), bw, tb_h - self.dip(4));
+            let active = self.suite_status_filter == sf;
+            self.draw_btn(
+                hdc,
+                f_small,
+                p,
+                rc,
+                lbl,
+                if active { p.selected } else { p.pill_bg },
+                if active { p.accent } else { p.text },
+                HitAction::SuiteStatusFilter(sf),
+            );
+            sfx += bw + self.dip(4);
+        }
+
+        let summary_left = sfx + self.dip(4);
         if summary_right - summary_left >= self.dip(100) {
             let shown_lbl = if let Some(pack) = self.suite_pack {
                 let pack_inst = dream_suite::apps_in_pack(pack)
-                    .filter(|a| dream_suite::is_suite_app_installed(a, &self.apps))
+                    .filter(|a| self.installed_catalog_ids.contains(a.id))
                     .count();
                 format!(
                     "{} {} · {}: {}",
@@ -7472,11 +8439,10 @@ impl HubApp {
                 )
             } else {
                 format!(
-                    "{}: {} / {} · {}: {}",
-                    tr(lang, "Каталог", "Catalog"),
+                    "{}/{} · {}: {}",
                     filtered.len(),
                     dream_suite::SUITE_CATALOG.len(),
-                    tr(lang, "Установлено", "Installed"),
+                    tr(lang, "Уст.", "Inst."),
                     installed_cnt
                 )
             };
@@ -7523,7 +8489,23 @@ impl HubApp {
             let btn_h = self.dip(24);
             let btn_y = q_rc.top + self.dip(7);
 
-            if !queue_snap.running {
+            if queue_snap.running {
+                let cancel_lbl = tr(lang, "Отмена", "Cancel");
+                let cancel_w = (measure_text_width(hdc, f_small, cancel_lbl) + self.dip(20))
+                    .max(self.dip(76));
+                let cancel_rc = Rect::new(right_edge - cancel_w, btn_y, cancel_w, btn_h);
+                self.draw_btn(
+                    hdc,
+                    f_small,
+                    p,
+                    cancel_rc,
+                    cancel_lbl,
+                    p.pill_bg,
+                    p.coral,
+                    HitAction::CancelPackQueue,
+                );
+                right_edge = cancel_rc.left - self.dip(8);
+            } else {
                 let dis_lbl = tr(lang, "Скрыть", "Dismiss");
                 let dis_w = (measure_text_width(hdc, f_small, dis_lbl) + self.dip(18))
                     .max(self.dip(72));
@@ -7786,7 +8768,7 @@ impl HubApp {
                     fill_solid(hdc, rrc, p.surface_alt);
                 }
 
-                let installed = dream_suite::is_suite_app_installed(app, &self.apps);
+                let installed = self.installed_catalog_ids.contains(app.id);
                 let q_status = queue_snap.item_status(app.id);
                 let is_installing = self.suite_busy_id == Some(app.id)
                     || matches!(q_status, Some(dream_suite::PackItemStatus::Installing));
@@ -7871,7 +8853,7 @@ impl HubApp {
                     let rep_txt = format!(
                         "{} {}",
                         tr(lang, "вместо", "replaces"),
-                        app.replaces
+                        app.replaces_localized(is_ru)
                     );
                     let rep_w = (measure_text_width(hdc, f_small, &rep_txt) + self.dip(14))
                         .min(rep_rem);
@@ -7991,6 +8973,770 @@ impl HubApp {
             );
             let act_y = area.bottom - foot_h;
             self.paint_confirm_bar(hdc, p, f_sub, f_small, area, act_y, &prompt);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_apps_modules(
+        &mut self,
+        hdc: isize,
+        canvas: PixelCanvas,
+        area: Rect,
+        p: &Palette,
+        f_title: isize,
+        f_sub: isize,
+        _f_body: isize,
+        f_small: isize,
+        f_mono_s: isize,
+    ) {
+        let lang = self.lang;
+        let hdr_h = self.dip(34);
+        let ref_w = self.dip(104);
+        let ref_rc = Rect::new(area.right - ref_w, area.top + self.dip(2), ref_w, self.dip(30));
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            ref_rc,
+            tr(lang, "Обновить", "Refresh"),
+            p.pill_bg,
+            p.cyan,
+            HitAction::RefreshAll,
+        );
+
+        let daemon_ok = self.modules_state.daemon_online
+            || self.snap.as_ref().is_some_and(|s| s.ipc_online);
+        let badge_txt = if daemon_ok {
+            tr(lang, "Фоновая служба: активна", "Background service: active")
+        } else {
+            tr(lang, "Фоновая служба: не запущена", "Background service: offline")
+        };
+        let badge_w = (measure_text_width(hdc, f_mono_s, badge_txt) + self.dip(18))
+            .min(self.dip(240));
+        let badge_rc = Rect::new(
+            ref_rc.left - self.dip(8) - badge_w,
+            area.top + self.dip(5),
+            badge_w,
+            self.dip(24),
+        );
+        let (b_bg, b_fg) = if daemon_ok {
+            (p.safety_green_bg, p.safety_green_fg)
+        } else {
+            (p.safety_amber_bg, p.safety_amber_fg)
+        };
+        draw_round_box(hdc, badge_rc, b_bg, b_bg, self.dip(6));
+        draw_text(
+            hdc,
+            f_mono_s,
+            b_fg,
+            badge_txt,
+            badge_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        draw_text(
+            hdc,
+            f_title,
+            p.text,
+            tr(lang, "Встроенные модули RustWin", "Built-in RustWin Modules"),
+            Rect::new(
+                area.left,
+                area.top,
+                (badge_rc.left - area.left - self.dip(10)).max(self.dip(140)),
+                hdr_h,
+            ),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let list_top = area.top + hdr_h + self.dip(8);
+        let vp_h = (area.bottom - list_top).max(160);
+        let cols = if area.width() < self.dip(888) { 1 } else { 2 };
+        let gap = self.dip(12);
+        let card_h = self.dip(116);
+        let rows = (8 + cols - 1) / cols;
+        let total_h = rows * card_h + (rows - 1).max(0) * gap + self.dip(4);
+        let max_scroll = (total_h - vp_h).max(0);
+        self.modules_max_scroll = max_scroll;
+        self.modules_scroll = self.modules_scroll.clamp(0, max_scroll);
+
+        let sb_gutter = if max_scroll > 0 { self.dip(10) } else { 0 };
+        let clip_rc = Rect::new(area.left, list_top, (area.width() - sb_gutter).max(200), vp_h);
+        let card_w = (clip_rc.width() - gap * (cols - 1)) / cols;
+
+        let clip_rgn = unsafe { CreateRectRgn(clip_rc.left, clip_rc.top, clip_rc.right, clip_rc.bottom) };
+        if clip_rgn != 0 {
+            unsafe {
+                let _ = SelectClipRgn(hdc, clip_rgn);
+            }
+        }
+        let clipped_canvas = canvas.clipped(clip_rc);
+        let hits_start = self.hits.len();
+        let tips_start = self.tips.len();
+
+        let ms = self.modules_state.clone();
+        let gpu_on = self.autopilot_enabled || ms.gpu_lease_auto_yield;
+
+        enum ModControl {
+            Toggle(ModuleToggleKind, bool, Option<(&'static str, HitAction)>),
+            ActionOnly(&'static str, bool, &'static str, HitAction),
+        }
+        struct ModCardSpec {
+            title: &'static str,
+            desc: &'static str,
+            shortcut: String,
+            tip: TipKey,
+            ctrl: ModControl,
+        }
+        let cards = [
+            ModCardSpec {
+                title: tr(lang, "Скриншотер и редактор", "Snip & Annotate"),
+                desc: tr(
+                    lang,
+                    "Мгновенный захват области экрана со стрелками, размытием и копированием в буфер.",
+                    "Instant screen region capture with arrows, blur redaction, and clipboard copy.",
+                ),
+                shortcut: ms.snip_shortcut.clone(),
+                tip: TipKey::ModSnip,
+                ctrl: ModControl::Toggle(
+                    ModuleToggleKind::Snip,
+                    ms.snip_annotate,
+                    Some((tr(lang, "Открыть", "Open"), HitAction::LaunchModuleApp("rustwin-snip.exe"))),
+                ),
+            },
+            ModCardSpec {
+                title: tr(lang, "Палитра команд и буфер", "Command Palette & Clipboard"),
+                desc: tr(
+                    lang,
+                    "Быстрый запуск программ, поиск файлов, калькулятор и история буфера обмена.",
+                    "Fast app launcher, instant file search, calculator, and clipboard history.",
+                ),
+                shortcut: ms.palette_shortcut.clone(),
+                tip: TipKey::ModPalette,
+                ctrl: ModControl::Toggle(
+                    ModuleToggleKind::Palette,
+                    ms.palette_hotkeys,
+                    Some((tr(lang, "Открыть", "Open"), HitAction::LaunchModuleApp("rustwin-palette.exe"))),
+                ),
+            },
+            ModCardSpec {
+                title: tr(lang, "Плавающая панель и пульт", "Floating Bar & Quick Panel"),
+                desc: tr(
+                    lang,
+                    "Компактный пульт громкости, яркости и датчиков с нулевым расходом видеопамяти.",
+                    "Compact zero-VRAM quick controls for volume, brightness, and live system sensors.",
+                ),
+                shortcut: ms.bar_shortcut.clone(),
+                tip: TipKey::ModBar,
+                ctrl: ModControl::Toggle(
+                    ModuleToggleKind::Bar,
+                    ms.stage_a_floating_wings,
+                    Some((tr(lang, "Открыть", "Open"), HitAction::LaunchModuleApp("rustwin-bar.exe"))),
+                ),
+            },
+            ModCardSpec {
+                title: tr(lang, "Подсветка активного окна", "Active Window Border"),
+                desc: tr(
+                    lang,
+                    "Тонкая акцентная рамка вокруг окна в фокусе — помогает мгновенно видеть активное окно.",
+                    "Subtle accent frame around the focused window so you always see where keyboard focus is.",
+                ),
+                shortcut: tr(lang, "Авто", "Auto").to_string(),
+                tip: TipKey::ModBorder,
+                ctrl: ModControl::Toggle(ModuleToggleKind::Border, ms.active_border, None),
+            },
+            ModCardSpec {
+                title: tr(lang, "Быстрый блокнот RustWin Pad", "RustWin Pad"),
+                desc: tr(
+                    lang,
+                    "Сверхлёгкий нативный текстовый редактор. Переключатель привязывает .txt только для вашего профиля.",
+                    "Ultra-fast native text editor. The switch associates .txt files for your current user only.",
+                ),
+                shortcut: if ms.pad_registered {
+                    tr(lang, ".txt привязан", ".txt bound").to_string()
+                } else {
+                    tr(lang, ".txt по умолч.", ".txt default").to_string()
+                },
+                tip: TipKey::ModPad,
+                ctrl: ModControl::Toggle(
+                    ModuleToggleKind::Pad,
+                    ms.pad_registered,
+                    Some((tr(lang, "Открыть", "Open"), HitAction::LaunchModuleApp("rustwin-pad.exe"))),
+                ),
+            },
+            ModCardSpec {
+                title: tr(lang, "Защита от фризов GPU", "GPU Freeze Guard"),
+                desc: tr(
+                    lang,
+                    "Автопилот видеопамяти: мягко освобождает VRAM от локального ИИ при запуске игр и тяжёлых 3D-задач.",
+                    "VRAM Autopilot: asks local AI runtimes to yield video memory when games or 3D apps start.",
+                ),
+                shortcut: if gpu_on {
+                    tr(lang, "Автопилот активен", "Autopilot active").to_string()
+                } else {
+                    tr(lang, "Ручной режим", "Manual mode").to_string()
+                },
+                tip: TipKey::ModGpuShield,
+                ctrl: ModControl::Toggle(ModuleToggleKind::GpuShield, gpu_on, None),
+            },
+            ModCardSpec {
+                title: tr(lang, "ИИ-мост (MCP Server)", "AI Bridge (MCP Server)"),
+                desc: tr(
+                    lang,
+                    "Локальный сервер Model Context Protocol для безопасного доступа ИИ-ассистентов к статусу ПК.",
+                    "Local Model Context Protocol bridge letting supported AI clients inspect PC health safely.",
+                ),
+                shortcut: "rustwin-mcp.exe".to_string(),
+                tip: TipKey::ModMcp,
+                ctrl: ModControl::ActionOnly(
+                    if ms.mcp_exe_present {
+                        tr(lang, "Готов", "Ready")
+                    } else {
+                        tr(lang, "Не найден", "Missing")
+                    },
+                    ms.mcp_exe_present,
+                    tr(lang, "Настроить MCP", "Configure MCP"),
+                    HitAction::SetupMcp,
+                ),
+            },
+            ModCardSpec {
+                title: tr(lang, "Защита приватности и USB", "Privacy & USB Guard"),
+                desc: tr(
+                    lang,
+                    "Очистка EXIF/GPS метаданных, шредер файлов, следы проводника и защита флешек USB.",
+                    "Lossless EXIF/GPS stripping, file shredder, Explorer trace cleanup, and USB protection.",
+                ),
+                shortcut: tr(lang, "Инструменты", "Tools").to_string(),
+                tip: TipKey::ModPrivacy,
+                ctrl: ModControl::ActionOnly(
+                    tr(lang, "Доступен", "Available"),
+                    true,
+                    tr(lang, "Открыть", "Open"),
+                    HitAction::OpenPrivacyTools,
+                ),
+            },
+        ];
+
+        let ip = self.dip(14);
+        for (i, card) in cards.into_iter().enumerate() {
+            let col = (i as i32) % cols;
+            let row = (i as i32) / cols;
+            let cx = clip_rc.left + col * (card_w + gap);
+            let cy = clip_rc.top - self.modules_scroll + row * (card_h + gap);
+            let rc = Rect::new(cx, cy, card_w, card_h);
+            let is_active = match card.ctrl {
+                ModControl::Toggle(_, on, _) => on,
+                ModControl::ActionOnly(_, ok, _, _) => ok,
+            };
+            draw_round_box(hdc, rc, p.surface, p.border, self.dip(10));
+            draw_top_specular(hdc, rc, p.specular, self.dip(10));
+
+            // Top row: Title + geometric ⓘ icon (left), Switch or Status pill (right)
+            let top_y = rc.top + self.dip(12);
+            let right_ctrl_w = match card.ctrl {
+                ModControl::Toggle(_, _, _) => self.dip(44),
+                ModControl::ActionOnly(st_lbl, _, _, _) => {
+                    (measure_text_width(hdc, f_mono_s, st_lbl) + self.dip(16)).max(self.dip(68))
+                }
+            };
+            let title_max_w = (rc.width() - ip * 2 - right_ctrl_w - self.dip(28)).max(self.dip(100));
+            let title_nat = measure_text_width(hdc, f_sub, card.title).min(title_max_w);
+            draw_text(
+                hdc,
+                f_sub,
+                p.text,
+                card.title,
+                Rect::new(rc.left + ip, top_y, title_nat + self.dip(4), self.dip(22)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            let _ = self.draw_info_tip_icon(
+                hdc,
+                clipped_canvas,
+                rc.left + ip + title_nat + self.dip(6),
+                top_y + self.dip(11),
+                card.tip,
+                p,
+            );
+
+            match card.ctrl {
+                ModControl::Toggle(kind, on, open_opt) => {
+                    let sw_rc = Rect::new(
+                        rc.right - ip - self.dip(42),
+                        top_y,
+                        self.dip(42),
+                        self.dip(24),
+                    );
+                    draw_toggle_switch(hdc, clipped_canvas, sw_rc, on, true, p, self.dpi);
+                    self.hits.push(HitZone {
+                        rect: sw_rc,
+                        action: HitAction::ToggleModule(kind),
+                    });
+
+                    // Plain 2-line wrapped description
+                    draw_text_wrapped(
+                        hdc,
+                        f_small,
+                        p.muted,
+                        card.desc,
+                        Rect::new(
+                            rc.left + ip,
+                            rc.top + self.dip(38),
+                            rc.width() - ip * 2,
+                            self.dip(38),
+                        ),
+                    );
+
+                    // Bottom metadata row: shortcut badge + optional Launch button
+                    let bot_y = rc.bottom - self.dip(32);
+                    let mut left_avail = rc.width() - ip * 2;
+                    if let Some((btn_lbl, act)) = open_opt {
+                        let bw = (measure_text_width(hdc, f_small, btn_lbl) + self.dip(20))
+                            .max(self.dip(76));
+                        let brc = Rect::new(rc.right - ip - bw, bot_y, bw, self.dip(24));
+                        self.draw_btn(hdc, f_small, p, brc, btn_lbl, p.pill_bg, p.text, act);
+                        left_avail = (brc.left - rc.left - ip - self.dip(8)).max(60);
+                    }
+                    let sc_w = (measure_text_width(hdc, f_mono_s, &card.shortcut) + self.dip(14))
+                        .min(left_avail);
+                    let sc_rc = Rect::new(rc.left + ip, bot_y + self.dip(2), sc_w, self.dip(20));
+                    draw_round_box(hdc, sc_rc, p.surface_alt, p.border, self.dip(5));
+                    draw_text(
+                        hdc,
+                        f_mono_s,
+                        if is_active { p.text_secondary } else { p.muted },
+                        &card.shortcut,
+                        sc_rc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
+                ModControl::ActionOnly(status_lbl, ok, btn_lbl, act) => {
+                    let st_rc = Rect::new(
+                        rc.right - ip - right_ctrl_w,
+                        top_y + self.dip(1),
+                        right_ctrl_w,
+                        self.dip(20),
+                    );
+                    let (sbg, sfg) = if ok {
+                        (p.safety_green_bg, p.safety_green_fg)
+                    } else {
+                        (p.safety_amber_bg, p.safety_amber_fg)
+                    };
+                    draw_round_box(hdc, st_rc, sbg, sbg, self.dip(5));
+                    draw_text(
+                        hdc,
+                        f_mono_s,
+                        sfg,
+                        status_lbl,
+                        st_rc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+
+                    draw_text_wrapped(
+                        hdc,
+                        f_small,
+                        p.muted,
+                        card.desc,
+                        Rect::new(
+                            rc.left + ip,
+                            rc.top + self.dip(38),
+                            rc.width() - ip * 2,
+                            self.dip(38),
+                        ),
+                    );
+
+                    let bot_y = rc.bottom - self.dip(32);
+                    let bw = (measure_text_width(hdc, f_small, btn_lbl) + self.dip(22))
+                        .max(self.dip(88));
+                    let brc = Rect::new(rc.right - ip - bw, bot_y, bw, self.dip(24));
+                    self.draw_btn(hdc, f_small, p, brc, btn_lbl, p.pill_bg, p.accent, act);
+
+                    let sc_avail = (brc.left - rc.left - ip - self.dip(8)).max(60);
+                    let sc_w = (measure_text_width(hdc, f_mono_s, &card.shortcut) + self.dip(14))
+                        .min(sc_avail);
+                    let sc_rc = Rect::new(rc.left + ip, bot_y + self.dip(2), sc_w, self.dip(20));
+                    draw_round_box(hdc, sc_rc, p.surface_alt, p.border, self.dip(5));
+                    draw_text(
+                        hdc,
+                        f_mono_s,
+                        p.muted,
+                        &card.shortcut,
+                        sc_rc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
+            }
+        }
+
+        if clip_rgn != 0 {
+            unsafe {
+                let _ = SelectClipRgn(hdc, 0);
+                let _ = DeleteObject(clip_rgn);
+            }
+        }
+        clip_hits_to_rect(&mut self.hits, hits_start, clip_rc);
+        clip_tips_to_rect(&mut self.tips, tips_start, clip_rc);
+
+        if max_scroll > 0 {
+            let sb_track = Rect::new(
+                area.right - self.dip(6),
+                clip_rc.top + self.dip(4),
+                self.dip(5),
+                (clip_rc.height() - self.dip(8)).max(24),
+            );
+            draw_scrollbar(
+                hdc,
+                sb_track,
+                self.modules_scroll as usize,
+                vp_h as usize,
+                total_h as usize,
+                p.track,
+                p.border,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_apps_custom_plugins(
+        &mut self,
+        hdc: isize,
+        canvas: PixelCanvas,
+        area: Rect,
+        p: &Palette,
+        f_title: isize,
+        f_sub: isize,
+        f_body: isize,
+        f_small: isize,
+        f_mono_s: isize,
+    ) {
+        let lang = self.lang;
+        let hdr_h = self.dip(34);
+        let ref_w = self.dip(100);
+        let ref_rc = Rect::new(area.right - ref_w, area.top + self.dip(2), ref_w, self.dip(30));
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            ref_rc,
+            tr(lang, "Обновить", "Refresh"),
+            p.pill_bg,
+            p.cyan,
+            HitAction::RefreshCustomPlugins,
+        );
+
+        let is_elevated_blocked = matches!(
+            self.custom_plugins,
+            Some(Ok(rustwin_vram::plugins::PluginCatalogResult::DisabledElevated))
+        );
+        let folder_lbl = tr(lang, "+ Папка плагинов", "+ Plugins Folder");
+        let folder_w = (measure_text_width(hdc, f_small, folder_lbl) + self.dip(22)).max(self.dip(132));
+        let folder_rc = Rect::new(
+            ref_rc.left - self.dip(8) - folder_w,
+            area.top + self.dip(2),
+            folder_w,
+            self.dip(30),
+        );
+        if !is_elevated_blocked {
+            self.draw_btn(
+                hdc,
+                f_small,
+                p,
+                folder_rc,
+                folder_lbl,
+                p.accent,
+                contrasting_ink(p.accent),
+                HitAction::OpenPluginsFolder,
+            );
+        }
+
+        let title = tr(lang, "Пользовательские плагины (.toml)", "Custom Local Plugins (.toml)");
+        let title_limit = (if is_elevated_blocked { ref_rc.left } else { folder_rc.left })
+            - area.left
+            - self.dip(32);
+        let title_w = measure_text_width(hdc, f_title, title).min(title_limit.max(120));
+        draw_text(
+            hdc,
+            f_title,
+            p.text,
+            title,
+            Rect::new(area.left, area.top, title_w + self.dip(4), hdr_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        let _ = self.draw_info_tip_icon(
+            hdc,
+            canvas,
+            area.left + title_w + self.dip(8),
+            area.top + hdr_h / 2,
+            TipKey::CustomPlugins,
+            p,
+        );
+
+        let body_top = area.top + hdr_h + self.dip(10);
+        let body_h = (area.bottom - body_top).max(160);
+        let body_rc = Rect::new(area.left, body_top, area.width(), body_h);
+
+        let snapshot = self.custom_plugins.clone();
+        match snapshot {
+            None => {
+                draw_round_box(hdc, body_rc, p.surface, p.border, self.dip(10));
+                draw_text(
+                    hdc,
+                    f_body,
+                    p.muted,
+                    if self.custom_plugins_loading {
+                        tr(lang, "Сканирование папки плагинов...", "Scanning custom plugins folder...")
+                    } else {
+                        tr(lang, "Нажмите «Обновить» для загрузки плагинов", "Click Refresh to load local plugins")
+                    },
+                    Rect::new(body_rc.left + self.dip(18), body_rc.top + self.dip(20), body_rc.width() - self.dip(36), self.dip(28)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            Some(Err(err)) => {
+                draw_round_box(hdc, body_rc, p.surface, p.coral, self.dip(10));
+                draw_text_wrapped(
+                    hdc,
+                    f_body,
+                    p.coral,
+                    &err,
+                    Rect::new(body_rc.left + self.dip(18), body_rc.top + self.dip(18), body_rc.width() - self.dip(36), self.dip(80)),
+                );
+            }
+            Some(Ok(rustwin_vram::plugins::PluginCatalogResult::DisabledElevated)) => {
+                let notice_rc = Rect::new(body_rc.left, body_rc.top, body_rc.width(), self.dip(92));
+                draw_round_box(hdc, notice_rc, p.safety_amber_bg, p.warm, self.dip(10));
+                draw_text(
+                    hdc,
+                    f_sub,
+                    p.safety_amber_fg,
+                    tr(
+                        lang,
+                        "Пользовательские плагины отключены в режиме администратора (безопасность)",
+                        "Custom plugins are disabled in Administrator mode (security policy)",
+                    ),
+                    Rect::new(notice_rc.left + self.dip(16), notice_rc.top + self.dip(14), notice_rc.width() - self.dip(32), self.dip(24)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                draw_text_wrapped(
+                    hdc,
+                    f_small,
+                    p.text_secondary,
+                    tr(
+                        lang,
+                        "Чтобы просматривать, одобрять и запускать плагины из %LOCALAPPDATA%\\RustWin\\plugins, запустите RustWin Hub от обычного пользователя (без UAC).",
+                        "To inspect, approve, and launch .toml plugins from %LOCALAPPDATA%\\RustWin\\plugins, run RustWin Hub as a standard user (Medium IL).",
+                    ),
+                    Rect::new(notice_rc.left + self.dip(16), notice_rc.top + self.dip(42), notice_rc.width() - self.dip(32), self.dip(40)),
+                );
+            }
+            Some(Ok(rustwin_vram::plugins::PluginCatalogResult::Ready { plugins_dir, plugins })) => {
+                if plugins.is_empty() {
+                    let empty_rc = Rect::new(body_rc.left, body_rc.top, body_rc.width(), self.dip(132));
+                    draw_round_box(hdc, empty_rc, p.surface, p.border, self.dip(10));
+                    draw_text(
+                        hdc,
+                        f_sub,
+                        p.text,
+                        tr(lang, "Свои плагины ещё не добавлены", "No custom plugins installed yet"),
+                        Rect::new(empty_rc.left + self.dip(16), empty_rc.top + self.dip(14), empty_rc.width() - self.dip(32), self.dip(24)),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    let dir_line = format!(
+                        "{}: {}",
+                        tr(lang, "Папка", "Folder"),
+                        plugins_dir.display()
+                    );
+                    draw_text(
+                        hdc,
+                        f_mono_s,
+                        p.cyan,
+                        &dir_line,
+                        Rect::new(empty_rc.left + self.dip(16), empty_rc.top + self.dip(44), empty_rc.width() - self.dip(32), self.dip(20)),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    draw_text_wrapped(
+                        hdc,
+                        f_small,
+                        p.muted,
+                        tr(
+                            lang,
+                            "Поместите декларативный файл .toml (schema = \"rustwin-plugin/1\", id, name, version, category, description, [launch] exe + args). Новые и изменённые файлы всегда выключены до вашего явного одобрения.",
+                            "Drop a declarative .toml manifest (schema = \"rustwin-plugin/1\", id, name, version, category, description, [launch] exe + args). New or modified files stay OFF until explicitly approved.",
+                        ),
+                        Rect::new(empty_rc.left + self.dip(16), empty_rc.top + self.dip(70), empty_rc.width() - self.dip(32), self.dip(48)),
+                    );
+                    return;
+                }
+
+                let gap = self.dip(10);
+                let card_h = self.dip(112);
+                let total_h = plugins.len() as i32 * (card_h + gap);
+                let max_scroll = (total_h - body_h).max(0);
+                self.custom_plugins_max_scroll = max_scroll;
+                self.custom_plugins_scroll = self.custom_plugins_scroll.clamp(0, max_scroll);
+
+                let sb_gutter = if max_scroll > 0 { self.dip(10) } else { 0 };
+                let clip_rc = Rect::new(body_rc.left, body_rc.top, (body_rc.width() - sb_gutter).max(200), body_h);
+                let clip_rgn = unsafe { CreateRectRgn(clip_rc.left, clip_rc.top, clip_rc.right, clip_rc.bottom) };
+                if clip_rgn != 0 {
+                    unsafe {
+                        let _ = SelectClipRgn(hdc, clip_rgn);
+                    }
+                }
+                let clipped_canvas = canvas.clipped(clip_rc);
+                let hits_start = self.hits.len();
+                let ip = self.dip(14);
+
+                for (idx, pl) in plugins.iter().enumerate() {
+                    let cy = clip_rc.top - self.custom_plugins_scroll + idx as i32 * (card_h + gap);
+                    let rc = Rect::new(clip_rc.left, cy, clip_rc.width(), card_h);
+                    let valid = pl.invalid_reason.is_none();
+                    let can_launch = valid && pl.approved;
+                    let border_col = if !valid {
+                        p.coral
+                    } else if pl.approved {
+                        p.border
+                    } else {
+                        p.warm
+                    };
+                    draw_round_box(hdc, rc, p.surface, border_col, self.dip(10));
+
+                    // Right side: Consent Toggle Switch + Launch button
+                    let launch_w = self.dip(104);
+                    let launch_rc = Rect::new(
+                        rc.right - ip - launch_w,
+                        rc.bottom - self.dip(36),
+                        launch_w,
+                        self.dip(26),
+                    );
+                    if can_launch {
+                        self.draw_btn(
+                            hdc,
+                            f_small,
+                            p,
+                            launch_rc,
+                            tr(lang, "Запустить", "Launch"),
+                            p.accent,
+                            contrasting_ink(p.accent),
+                            HitAction::LaunchCustomPlugin(idx),
+                        );
+                    } else {
+                        draw_round_box(hdc, launch_rc, p.track, p.border, self.dip(8));
+                        draw_text(
+                            hdc,
+                            f_small,
+                            p.muted,
+                            tr(lang, "Запустить", "Launch"),
+                            launch_rc,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+                    }
+
+                    let sw_rc = Rect::new(
+                        rc.right - ip - self.dip(42),
+                        rc.top + self.dip(12),
+                        self.dip(42),
+                        self.dip(24),
+                    );
+                    draw_toggle_switch(hdc, clipped_canvas, sw_rc, pl.approved && valid, valid, p, self.dpi);
+                    if valid {
+                        self.hits.push(HitZone {
+                            rect: sw_rc,
+                            action: HitAction::TogglePluginApproval(idx),
+                        });
+                    }
+                    let consent_lbl = if !valid {
+                        tr(lang, "Заблокирован", "Blocked")
+                    } else if pl.approved {
+                        tr(lang, "Одобрен", "Approved")
+                    } else {
+                        tr(lang, "Требует одобрения", "Needs approval")
+                    };
+                    let cl_w = (measure_text_width(hdc, f_mono_s, consent_lbl) + self.dip(14)).max(self.dip(76));
+                    let cl_rc = Rect::new(sw_rc.left - self.dip(8) - cl_w, rc.top + self.dip(14), cl_w, self.dip(20));
+                    let (cbg, cfg) = if !valid {
+                        (p.safety_red_bg, p.safety_red_fg)
+                    } else if pl.approved {
+                        (p.safety_green_bg, p.safety_green_fg)
+                    } else {
+                        (p.safety_amber_bg, p.safety_amber_fg)
+                    };
+                    draw_round_box(hdc, cl_rc, cbg, cbg, self.dip(5));
+                    draw_text(hdc, f_mono_s, cfg, consent_lbl, cl_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+                    // Left side: Name + version + category, Description, Exact command (`exe args`) or invalid reason
+                    let title_line = format!("{}  v{}  ·  {}", pl.name, pl.version, pl.category);
+                    draw_text(
+                        hdc,
+                        f_sub,
+                        p.text,
+                        &title_line,
+                        Rect::new(rc.left + ip, rc.top + self.dip(12), (cl_rc.left - rc.left - ip - self.dip(10)).max(120), self.dip(22)),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    draw_text(
+                        hdc,
+                        f_small,
+                        p.muted,
+                        &pl.description,
+                        Rect::new(rc.left + ip, rc.top + self.dip(38), rc.width() - ip * 2, self.dip(20)),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    let cmd_str = if let Some(ref reason) = pl.invalid_reason {
+                        format!("{}: {reason}", tr(lang, "Ошибка проверки", "Validation error"))
+                    } else if pl.args.is_empty() {
+                        format!(
+                            "{}  ·  SHA-256 {}",
+                            pl.exe.display(),
+                            &pl.sha256[..pl.sha256.len().min(12)]
+                        )
+                    } else {
+                        format!(
+                            "{} {}  ·  SHA-256 {}",
+                            pl.exe.display(),
+                            pl.args.join(" "),
+                            &pl.sha256[..pl.sha256.len().min(12)]
+                        )
+                    };
+                    draw_text(
+                        hdc,
+                        f_mono_s,
+                        if valid { p.text_secondary } else { p.coral },
+                        &cmd_str,
+                        Rect::new(
+                            rc.left + ip,
+                            rc.bottom - self.dip(34),
+                            (launch_rc.left - rc.left - ip - self.dip(10)).max(120),
+                            self.dip(22),
+                        ),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
+
+                if clip_rgn != 0 {
+                    unsafe {
+                        let _ = SelectClipRgn(hdc, 0);
+                        let _ = DeleteObject(clip_rgn);
+                    }
+                }
+                clip_hits_to_rect(&mut self.hits, hits_start, clip_rc);
+
+                if max_scroll > 0 {
+                    let sb_track = Rect::new(
+                        area.right - self.dip(6),
+                        clip_rc.top + self.dip(4),
+                        self.dip(5),
+                        (clip_rc.height() - self.dip(8)).max(24),
+                    );
+                    draw_scrollbar(
+                        hdc,
+                        sb_track,
+                        self.custom_plugins_scroll as usize,
+                        body_h as usize,
+                        total_h as usize,
+                        p.track,
+                        p.border,
+                    );
+                }
+            }
         }
     }
 
@@ -8392,88 +10138,46 @@ impl HubApp {
         canvas: PixelCanvas,
         area: Rect,
         p: &Palette,
-        f_title: isize,
+        _f_title: isize,
         f_sub: isize,
         f_body: isize,
         f_small: isize,
         f_mono_s: isize,
     ) {
         let lang = self.lang;
-        let gap = self.dip(14);
+        let gap = self.dip(12);
+        let ip = self.dip(14);
+        let single_col = area.width() < self.dip(888);
 
-        // ---- TOP QUICK CONTROL PANEL JUMP STRIP (1-click access to every native RustWin panel) ----
-        let jump_h = self.dip(44);
-        let jump_rc = Rect::new(area.left, area.top, area.width(), jump_h);
-        draw_round_box(hdc, jump_rc, p.surface, p.border, self.dip(10));
-        draw_top_specular(hdc, jump_rc, p.specular, self.dip(10));
-        let jip = self.dip(12);
-        let strip_title = tr(lang, "Панель управления:", "Control Panel:");
-        let title_w = measure_text_width(hdc, f_sub, strip_title) + self.dip(12);
-        let show_strip_title = area.width() >= self.dip(860);
-        let pills_left = if show_strip_title {
-            draw_text(
-                hdc,
-                f_sub,
-                p.muted,
-                strip_title,
-                Rect::new(jump_rc.left + jip, jump_rc.top, title_w, jump_h),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-            jump_rc.left + jip + title_w + self.dip(4)
-        } else {
-            jump_rc.left + jip
-        };
-        let jumps = [
-            (tr(lang, "Программы", "Programs"), HubTab::Apps, p.accent),
-            (tr(lang, "Уведомления", "Notifications"), HubTab::Notifications, p.violet),
-            (tr(lang, "Звук", "Audio"), HubTab::Audio, p.cyan),
-            (tr(lang, "Очистка кэша", "Cache Cleaner"), HubTab::System, p.green),
-            (tr(lang, "Автозагрузка", "Startup"), HubTab::Startup, p.warm),
-            (tr(lang, "Процессы", "Processes"), HubTab::Processes, p.text),
-        ];
-        let jgap = self.dip(6);
-        let avail_jw = (jump_rc.right - jip - pills_left).max(self.dip(300));
-        let jw = (avail_jw - jgap * (jumps.len() as i32 - 1)) / jumps.len() as i32;
-        for (i, (lbl, target_tab, fg)) in jumps.into_iter().enumerate() {
-            let jrc = Rect::new(
-                pills_left + i as i32 * (jw + jgap),
-                jump_rc.top + self.dip(7),
-                jw,
-                jump_h - self.dip(14),
-            );
-            self.draw_btn(
-                hdc,
-                f_small,
-                p,
-                jrc,
-                lbl,
-                p.pill_bg,
-                fg,
-                HitAction::Tab(target_tab),
-            );
-        }
-
-        let cols_top = jump_rc.bottom + self.dip(10);
-        let vp_h = (area.bottom - cols_top).max(160);
         let has_hz_confirm = self.pending_hz_confirm.is_some();
         let has_cli_err = self.display_cli_error.is_some();
-        let gpu_card_h = if has_hz_confirm { self.dip(132) } else { self.dip(92) };
-        let look_card_h = self.dip(114);
-        let cli_err_h = if has_cli_err { self.dip(30) } else { 0 };
-        // Natural content heights of both columns so bottom cards/buttons scroll smoothly at 580 DIP
-        let left_nat_h = self.dip(422) + cli_err_h + gpu_card_h + look_card_h;
-        let right_nat_h = self.dip(664);
-        let cols_h = left_nat_h.max(right_nat_h).max(vp_h);
-        let max_scroll = cols_h.saturating_sub(vp_h);
+        let show_night_slider = !self.settings.hdr_active && self.settings.night_on;
+
+        // Calculate natural card heights for responsive 2x2 Bento grid (1-col below 888 DIP)
+        let c1_h = self.dip(224)
+            + if show_night_slider { self.dip(44) } else { 0 }
+            + if has_cli_err { self.dip(30) } else { 0 };
+        let c2_h = self.dip(244);
+        let c3_h = self.dip(240) + if has_hz_confirm { self.dip(42) } else { 0 };
+        let c4_h = self.dip(274);
+        let bot_h = self.dip(48);
+
+        let row1_h = c1_h.max(c2_h);
+        let row2_h = c3_h.max(c4_h);
+        let total_nat_h = if single_col {
+            c1_h + gap + c2_h + gap + c3_h + gap + c4_h + gap + bot_h + self.dip(4)
+        } else {
+            row1_h + gap + row2_h + gap + bot_h + self.dip(4)
+        };
+
+        let vp_h = area.height().max(160);
+        let max_scroll = (total_nat_h - vp_h).max(0);
         self.settings_max_scroll = max_scroll;
         self.settings_scroll = self.settings_scroll.clamp(0, max_scroll);
 
         let sb_gutter = if max_scroll > 0 { self.dip(10) } else { 0 };
-        let clip_rc = Rect::new(area.left, cols_top, (area.width() - sb_gutter).max(200), vp_h);
-        let col_w = (clip_rc.width() - gap) / 2;
-        let left_x = clip_rc.left;
-        let right_x = clip_rc.left + col_w + gap;
-        let scrolled_top = cols_top - self.settings_scroll;
+        let clip_rc = Rect::new(area.left, area.top, (area.width() - sb_gutter).max(200), vp_h);
+        let scrolled_top = area.top - self.settings_scroll;
 
         let clip_rgn = unsafe { CreateRectRgn(clip_rc.left, clip_rc.top, clip_rc.right, clip_rc.bottom) };
         if clip_rgn != 0 {
@@ -8482,240 +10186,427 @@ impl HubApp {
             }
         }
         self.paint_clip = Some(clip_rc);
+        let clipped_canvas = canvas.clipped(clip_rc);
         let hits_start = self.hits.len();
+        let tips_start = self.tips.len();
 
-        // ---- LEFT COLUMN: Phone-style interactive sliders & toggles ----
-        let card_l = Rect::new(left_x, scrolled_top, col_w, cols_h);
-        draw_round_box(hdc, card_l, p.surface, p.border, self.dip(12));
-        draw_top_specular(hdc, card_l, p.specular, self.dip(12));
-        let ip = self.dip(16);
-        let mut y = card_l.top + self.dip(12);
+        let (rc1, rc2, rc3, rc4, rc_bot) = if single_col {
+            let w = clip_rc.width();
+            let r1 = Rect::new(clip_rc.left, scrolled_top, w, c1_h);
+            let r2 = Rect::new(clip_rc.left, r1.bottom + gap, w, c2_h);
+            let r3 = Rect::new(clip_rc.left, r2.bottom + gap, w, c3_h);
+            let r4 = Rect::new(clip_rc.left, r3.bottom + gap, w, c4_h);
+            let rb = Rect::new(clip_rc.left, r4.bottom + gap, w, bot_h);
+            (r1, r2, r3, r4, rb)
+        } else {
+            let col_w = (clip_rc.width() - gap) / 2;
+            let lx = clip_rc.left;
+            let rx = clip_rc.left + col_w + gap;
+            let r1 = Rect::new(lx, scrolled_top, col_w, row1_h);
+            let r2 = Rect::new(rx, scrolled_top, col_w, row1_h);
+            let y2 = scrolled_top + row1_h + gap;
+            let r3 = Rect::new(lx, y2, col_w, row2_h);
+            let r4 = Rect::new(rx, y2, col_w, row2_h);
+            let rb = Rect::new(lx, y2 + row2_h + gap, clip_rc.width(), bot_h);
+            (r1, r2, r3, r4, rb)
+        };
+
+        // =====================================================================
+        // CARD 1 (Top-Left): «Экран и звук» / Display & Audio
+        // =====================================================================
+        draw_round_box(hdc, rc1, p.surface, p.border, self.dip(10));
+        draw_top_specular(hdc, rc1, p.specular, self.dip(10));
+        let mut y = rc1.top + self.dip(12);
         draw_text(
             hdc,
-            f_title,
-            p.text,
-            tr(lang, "Экран, звук и комфорт", "Display, Audio & Comfort"),
-            Rect::new(left_x + ip, y, col_w - ip * 2, self.dip(26)),
-            DT_LEFT | DT_SINGLELINE,
-        );
-        y += self.dip(30);
-
-        // Slider 1: Volume
-        let vol_lbl = if self.settings.muted {
-            tr(lang, "Громкость (ВЫКЛ / MUTE)", "Volume (MUTED)").into()
-        } else {
-            format!("{} · {}%", tr(lang, "Громкость", "Volume"), self.settings.volume_pct)
-        };
-        y = self.paint_phone_slider(
-            hdc,
-            canvas,
-            p,
             f_sub,
+            p.text,
+            tr(lang, "Экран и звук", "Display & Audio"),
+            Rect::new(rc1.left + ip, y, rc1.width() - ip * 2, self.dip(22)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        y += self.dip(28);
+
+        // 1.1 Volume (44 DIP sleek slider row + inline Mute button + ⓘ)
+        y = self.paint_settings_slider(
+            hdc,
+            clipped_canvas,
+            p,
+            f_body,
+            f_small,
             f_mono_s,
-            left_x + ip,
+            rc1.left + ip,
             y,
-            col_w - ip * 2,
-            &vol_lbl,
+            rc1.width() - ip * 2,
+            tr(lang, "Громкость", "Volume"),
             self.settings.volume_pct,
-            if self.settings.muted { p.muted } else { p.cyan },
+            if self.settings.muted { p.muted } else { p.accent },
             SliderKind::Volume,
             true,
-            0.0,
+            Some(self.settings.muted),
+            TipKey::Volume,
         );
-        let mute_rc = Rect::new(left_x + ip, y, self.dip(168), self.dip(30));
-        self.draw_btn(
-            hdc,
-            f_small,
-            p,
-            mute_rc,
-            if self.settings.muted {
-                tr(lang, "Включить звук", "Unmute Audio")
-            } else {
-                tr(lang, "Выключить (Mute)", "Mute Audio")
-            },
-            if self.settings.muted { p.coral } else { p.pill_bg },
-            if self.settings.muted { contrasting_ink(p.coral) } else { p.text },
-            HitAction::ToggleMute,
-        );
-        y += self.dip(38);
 
-        // Slider 2: Monitor Brightness (honest DDC/CI availability)
+        // 1.2 Brightness (honestly muted when unsupported + ⓘ)
         let br_ok = self.settings.brightness_supported;
-        let br_lbl = if br_ok {
-            format!(
-                "{} · {}%",
-                tr(lang, "Яркость монитора", "Display Brightness"),
-                self.settings.brightness_pct
-            )
-        } else {
-            tr(
-                lang,
-                "Яркость монитора · DDC/CI недоступен",
-                "Display Brightness · DDC/CI unavailable",
-            )
-            .into()
-        };
-        y = self.paint_phone_slider(
+        y = self.paint_settings_slider(
             hdc,
-            canvas,
+            clipped_canvas,
             p,
-            f_sub,
+            f_body,
+            f_small,
             f_mono_s,
-            left_x + ip,
+            rc1.left + ip,
             y,
-            col_w - ip * 2,
-            &br_lbl,
+            rc1.width() - ip * 2,
+            tr(lang, "Яркость монитора", "Display Brightness"),
             if br_ok { self.settings.brightness_pct } else { 0 },
             if br_ok { p.accent } else { p.muted },
             SliderKind::Brightness,
             br_ok,
-            0.0,
+            None,
+            TipKey::Brightness,
         );
-        y += self.dip(6);
 
-        // Slider 3: Night Light (Kelvin) — unified formula shared with rustwin-bar & rustwin-cli
+        // 1.3 Night Light row (40×22 pill toggle, honestly disabled when HDR active + ⓘ)
+        let row_h = self.dip(34);
         let hdr = self.settings.hdr_active;
-        let hdr_tag = if hdr { " [HDR]" } else { "" };
-        let kelvin = rustwin_vram::paths::night_strength_to_kelvin(self.settings.night_strength);
-        let nl_lbl = if self.settings.night_on {
-            format!(
-                "{}{hdr_tag} · {}% ({kelvin}K)",
-                tr(lang, "Ночной режим (Тёплый свет)", "Night Light (Warmth)"),
-                self.settings.night_strength
-            )
+        let nl_sw_rc = Rect::new(rc1.right - ip - self.dip(42), y + self.dip(5), self.dip(42), self.dip(24));
+        draw_toggle_switch(
+            hdc,
+            clipped_canvas,
+            nl_sw_rc,
+            self.settings.night_on && !hdr,
+            !hdr,
+            p,
+            self.dpi,
+        );
+        if !hdr {
+            self.hits.push(HitZone {
+                rect: nl_sw_rc,
+                action: HitAction::ToggleNight,
+            });
+        }
+        let nl_title = tr(lang, "Ночной свет", "Night Light");
+        let nl_tw = measure_text_width(hdc, f_body, nl_title);
+        draw_text(
+            hdc,
+            f_body,
+            if hdr { p.muted } else { p.text },
+            nl_title,
+            Rect::new(rc1.left + ip, y, nl_tw + self.dip(4), row_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        let after_nl = self.draw_info_tip_icon(
+            hdc,
+            clipped_canvas,
+            rc1.left + ip + nl_tw + self.dip(6),
+            y + row_h / 2,
+            TipKey::NightLight,
+            p,
+        );
+        let nl_state_txt = if hdr {
+            tr(lang, "Отключён (активен HDR)", "Disabled (HDR active)").to_string()
+        } else if self.settings.night_on {
+            let k = rustwin_vram::paths::night_strength_to_kelvin(self.settings.night_strength);
+            format!("{}% · {k}K", self.settings.night_strength)
         } else {
-            format!(
-                "{}{hdr_tag}",
-                tr(
-                    lang,
-                    "Ночной режим · Выключен (6500K)",
-                    "Night Light · Off (6500K)",
-                )
-            )
+            tr(lang, "Выключен (6500K)", "Off (6500K)").to_string()
         };
-        y = self.paint_phone_slider(
-            hdc,
-            canvas,
-            p,
-            f_sub,
-            f_mono_s,
-            left_x + ip,
-            y,
-            col_w - ip * 2,
-            &nl_lbl,
-            if self.settings.night_on {
-                self.settings.night_strength
-            } else {
-                0
-            },
-            p.warm,
-            SliderKind::NightStrength,
-            true,
-            0.0,
-        );
-
-        let nl_btn = Rect::new(left_x + ip, y, (col_w - ip * 2 - self.dip(10)) / 2, self.dip(32));
-        let dnd_btn = Rect::new(nl_btn.right + self.dip(10), y, nl_btn.width(), self.dip(32));
-        self.draw_btn(
-            hdc,
-            f_sub,
-            p,
-            nl_btn,
-            if self.settings.night_on {
-                tr(lang, "Ночь: ВКЛ", "Night: ON")
-            } else {
-                tr(lang, "Ночь: ВЫКЛ", "Night: OFF")
-            },
-            if self.settings.night_on { p.warm } else { p.pill_bg },
-            if self.settings.night_on { contrasting_ink(p.warm) } else { p.text },
-            HitAction::ToggleNight,
-        );
-        self.draw_btn(
-            hdc,
-            f_sub,
-            p,
-            dnd_btn,
-            if self.settings.dnd_on {
-                tr(lang, "Не беспокоить: ВКЛ", "DND: ON")
-            } else {
-                tr(lang, "Не беспокоить: ВЫКЛ", "DND: OFF")
-            },
-            if self.settings.dnd_on { p.violet } else { p.pill_bg },
-            if self.settings.dnd_on { contrasting_ink(p.violet) } else { p.text },
-            HitAction::ToggleDnd,
-        );
-        y += self.dip(42);
-
-        if let Some(ref err_msg) = self.display_cli_error {
-            let err_rc = Rect::new(left_x + ip, y, col_w - ip * 2, self.dip(24));
-            draw_round_box(hdc, err_rc, p.selected, p.coral, self.dip(6));
+        if nl_sw_rc.left - after_nl > self.dip(60) {
             draw_text(
                 hdc,
                 f_small,
-                p.coral,
+                if hdr { p.warm } else { p.muted },
+                &nl_state_txt,
+                Rect::new(
+                    after_nl + self.dip(6),
+                    y,
+                    nl_sw_rc.left - after_nl - self.dip(14),
+                    row_h,
+                ),
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+        y += row_h + self.dip(4);
+
+        if show_night_slider {
+            y = self.paint_settings_slider(
+                hdc,
+                clipped_canvas,
+                p,
+                f_small,
+                f_small,
+                f_mono_s,
+                rc1.left + ip,
+                y,
+                rc1.width() - ip * 2,
+                tr(lang, "Тёплость экрана", "Warmth strength"),
+                self.settings.night_strength,
+                p.warm,
+                SliderKind::NightStrength,
+                true,
+                None,
+                TipKey::NightLight,
+            );
+        }
+
+        // 1.4 Do Not Disturb row (40×22 pill toggle + ⓘ)
+        let dnd_sw_rc = Rect::new(rc1.right - ip - self.dip(42), y + self.dip(5), self.dip(42), self.dip(24));
+        draw_toggle_switch(hdc, clipped_canvas, dnd_sw_rc, self.settings.dnd_on, true, p, self.dpi);
+        self.hits.push(HitZone {
+            rect: dnd_sw_rc,
+            action: HitAction::ToggleDnd,
+        });
+        let dnd_title = tr(lang, "Не беспокоить", "Do Not Disturb");
+        let dnd_tw = measure_text_width(hdc, f_body, dnd_title);
+        draw_text(
+            hdc,
+            f_body,
+            p.text,
+            dnd_title,
+            Rect::new(rc1.left + ip, y, dnd_tw + self.dip(4), row_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        let after_dnd = self.draw_info_tip_icon(
+            hdc,
+            clipped_canvas,
+            rc1.left + ip + dnd_tw + self.dip(6),
+            y + row_h / 2,
+            TipKey::Dnd,
+            p,
+        );
+        let dnd_status = if self.settings.dnd_on {
+            tr(lang, "Уведомления скрыты", "Notifications silenced")
+        } else {
+            tr(lang, "Уведомления включены", "Notifications active")
+        };
+        if dnd_sw_rc.left - after_dnd > self.dip(60) {
+            draw_text(
+                hdc,
+                f_small,
+                p.muted,
+                dnd_status,
+                Rect::new(
+                    after_dnd + self.dip(6),
+                    y,
+                    dnd_sw_rc.left - after_dnd - self.dip(14),
+                    row_h,
+                ),
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+        y += row_h + self.dip(4);
+
+        if let Some(ref err_msg) = self.display_cli_error {
+            let err_rc = Rect::new(rc1.left + ip, y, rc1.width() - ip * 2, self.dip(24));
+            draw_round_box(hdc, err_rc, p.safety_red_bg, p.coral, self.dip(6));
+            draw_text(
+                hdc,
+                f_small,
+                p.safety_red_fg,
                 err_msg,
                 Rect::new(err_rc.left + self.dip(8), err_rc.top, err_rc.width() - self.dip(16), err_rc.height()),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
-            y += self.dip(30);
         }
 
-        // ---- GPU & Display Card (Extended NVML Telemetry + Safe 15s Hz Switcher + NVIDIA App) ----
-        let gpu_rc = Rect::new(left_x + ip, y, col_w - ip * 2, gpu_card_h);
-        draw_round_box(
+        // =====================================================================
+        // CARD 2 (Top-Right): «Режим работы ПК» / PC Mode + Inline VRAM Autopilot Switch
+        // =====================================================================
+        draw_round_box(hdc, rc2, p.surface, p.border, self.dip(10));
+        draw_top_specular(hdc, rc2, p.specular, self.dip(10));
+        let mut ry = rc2.top + self.dip(12);
+        draw_text(
             hdc,
-            gpu_rc,
-            p.surface_alt,
-            if has_hz_confirm { p.accent } else { p.border },
-            self.dip(10),
+            f_sub,
+            p.text,
+            tr(lang, "Режим работы ПК", "PC Mode"),
+            Rect::new(rc2.left + ip, ry, rc2.width() - ip * 2, self.dip(22)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
-        let gip = self.dip(12);
-        let nv_btn_w = self.dip(122);
-        let nv_btn_rc = Rect::new(
-            gpu_rc.right - gip - nv_btn_w,
-            gpu_rc.top + self.dip(8),
-            nv_btn_w,
+        ry += self.dip(28);
+
+        let modes = [
+            (
+                "workstation",
+                tr(lang, "Работа", "Workstation"),
+                tr(lang, "Плавный интерфейс · сбалансир.", "Smooth UI · Balanced power"),
+                TipKey::ProfileWorkstation,
+            ),
+            (
+                "gaming",
+                tr(lang, "Игры", "Gaming"),
+                tr(lang, "Макс. FPS · тишина · автопилот", "Max FPS · DND · VRAM autopilot"),
+                TipKey::ProfileGaming,
+            ),
+            (
+                "compute",
+                tr(lang, "Локальный ИИ", "Local AI"),
+                tr(lang, "Вся видеопамять моделям", "Full VRAM for AI models"),
+                TipKey::ProfileCompute,
+            ),
+            (
+                "stock",
+                tr(lang, "Стандарт Windows", "Windows Default"),
+                tr(lang, "Обычные настройки без твиков", "Standard Windows, no tweaks"),
+                TipKey::ProfileStock,
+            ),
+        ];
+        let tile_gap = self.dip(8);
+        let bw = (rc2.width() - ip * 2 - tile_gap) / 2;
+        let bh = self.dip(62);
+        for (i, (id, title, desc, tip_key)) in modes.iter().enumerate() {
+            let col = (i % 2) as i32;
+            let row = (i / 2) as i32;
+            let mrc = Rect::new(
+                rc2.left + ip + col * (bw + tile_gap),
+                ry + row * (bh + tile_gap),
+                bw,
+                bh,
+            );
+            let active = self.settings.os_mode.eq_ignore_ascii_case(id);
+            let hov = mrc.contains(self.hover_pt.0, self.hover_pt.1);
+            if active {
+                draw_round_box_stroke(hdc, mrc, p.selected, p.accent, self.dip(9), self.dip(2).max(2));
+            } else {
+                draw_round_box(
+                    hdc,
+                    mrc,
+                    if hov { p.hover } else { p.surface_alt },
+                    if hov { p.accent } else { p.border },
+                    self.dip(9),
+                );
+            }
+            draw_text(
+                hdc,
+                f_sub,
+                if active { p.accent } else { p.text },
+                title,
+                Rect::new(mrc.left + self.dip(12), mrc.top + self.dip(10), mrc.width() - self.dip(22), self.dip(20)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_text(
+                hdc,
+                f_small,
+                p.muted,
+                desc,
+                Rect::new(mrc.left + self.dip(12), mrc.top + self.dip(33), mrc.width() - self.dip(22), self.dip(18)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            self.hits.push(HitZone {
+                rect: mrc,
+                action: HitAction::SetMode(id),
+            });
+            self.tips.push(TipZone {
+                rect: mrc,
+                key: *tip_key,
+                is_icon: false,
+            });
+        }
+        ry += (bh + tile_gap) * 2 + self.dip(6);
+
+        // Inline VRAM Autopilot row with real 40×22 toggle switch + geometric ⓘ
+        let ap_box = Rect::new(rc2.left + ip, ry, rc2.width() - ip * 2, self.dip(46));
+        draw_round_box(hdc, ap_box, p.surface_alt, p.border, self.dip(8));
+        let ap_sw_rc = Rect::new(
+            ap_box.right - self.dip(12) - self.dip(42),
+            ap_box.top + (ap_box.height() - self.dip(24)) / 2,
+            self.dip(42),
             self.dip(24),
         );
+        draw_toggle_switch(hdc, clipped_canvas, ap_sw_rc, self.autopilot_enabled, true, p, self.dpi);
+        self.hits.push(HitZone {
+            rect: ap_sw_rc,
+            action: HitAction::ToggleAutopilot,
+        });
+        let ap_title = tr(lang, "Автопилот видеопамяти", "VRAM Autopilot");
+        let ap_tw = measure_text_width(hdc, f_sub, ap_title);
+        draw_text(
+            hdc,
+            f_sub,
+            p.text,
+            ap_title,
+            Rect::new(ap_box.left + self.dip(12), ap_box.top + self.dip(5), ap_tw + self.dip(4), self.dip(18)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        let _ = self.draw_info_tip_icon(
+            hdc,
+            clipped_canvas,
+            ap_box.left + self.dip(12) + ap_tw + self.dip(6),
+            ap_box.top + self.dip(14),
+            TipKey::VramAutopilot,
+            p,
+        );
+        let ap_sub = if self.autopilot_enabled {
+            tr(lang, "Активен · просит локальный ИИ уступить VRAM играм", "Active · yields local AI VRAM to games")
+        } else {
+            tr(lang, "Выключен · видеопамять управляется вручную", "Off · VRAM managed manually")
+        };
+        draw_text(
+            hdc,
+            f_small,
+            p.muted,
+            ap_sub,
+            Rect::new(
+                ap_box.left + self.dip(12),
+                ap_box.top + self.dip(24),
+                (ap_sw_rc.left - ap_box.left - self.dip(20)).max(80),
+                self.dip(17),
+            ),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        // =====================================================================
+        // CARD 3 (Bottom-Left): «Монитор и видеокарта» + Power Plan + DNS
+        // =====================================================================
+        draw_round_box(hdc, rc3, p.surface, p.border, self.dip(10));
+        draw_top_specular(hdc, rc3, p.specular, self.dip(10));
+        let mut gy = rc3.top + self.dip(12);
+        let nv_btn_w = self.dip(116);
+        let nv_btn_rc = Rect::new(rc3.right - ip - nv_btn_w, gy, nv_btn_w, self.dip(24));
         self.draw_btn(
             hdc,
             f_mono_s,
             p,
             nv_btn_rc,
-            tr(lang, "NVIDIA App ↗", "Open NVIDIA App"),
+            "NVIDIA App ↗",
             p.pill_bg,
-            p.green,
+            p.text,
             HitAction::OpenNvidiaApp,
         );
-
         let gpu_title = if let Some(ref sn) = self.snap {
-            sn.vram_adapter
+            let short = sn
+                .vram_adapter
                 .replace("NVIDIA GeForce ", "")
-                .replace("AMD Radeon ", "")
+                .replace("AMD Radeon ", "");
+            format!("{} · {short}", tr(lang, "Монитор и видеокарта", "Display & GPU"))
         } else {
-            "GPU & Display".into()
+            tr(lang, "Монитор и видеокарта", "Display & GPU").to_string()
         };
         draw_text(
             hdc,
             f_sub,
             p.text,
-            &format!("GPU & Display · {gpu_title}"),
+            &gpu_title,
             Rect::new(
-                gpu_rc.left + gip,
-                gpu_rc.top + self.dip(8),
-                (nv_btn_rc.left - gpu_rc.left - gip - self.dip(8)).max(120),
+                rc3.left + ip,
+                gy,
+                (nv_btn_rc.left - rc3.left - ip - self.dip(8)).max(100),
                 self.dip(22),
             ),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
+        gy += self.dip(26);
 
-        // Live NVML telemetry line (VRAM · Temp · Power W / Limit W · Gfx/Mem MHz · P-State)
+        // Live NVML telemetry line
         let telem_line = if let Some(ref sn) = self.snap {
             let mut parts: Vec<String> = Vec::with_capacity(5);
             parts.push(format!(
-                "VRAM {:.1}/{:.1} GB",
+                "VRAM {:.1}/{:.1} {}",
                 sn.vram_used_mb / 1024.0,
-                sn.vram_total_mb / 1024.0
+                sn.vram_total_mb / 1024.0,
+                tr(lang, "ГБ", "GB")
             ));
             if let Some(t) = sn.gpu_temp_c {
                 parts.push(format!("{t}°C"));
@@ -8744,38 +10635,45 @@ impl HubApp {
         draw_text(
             hdc,
             f_mono_s,
-            p.cyan,
+            p.text_secondary,
             &telem_line,
-            Rect::new(gpu_rc.left + gip, gpu_rc.top + self.dip(32), gpu_rc.width() - gip * 2, self.dip(18)),
+            Rect::new(rc3.left + ip, gy, rc3.width() - ip * 2, self.dip(18)),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
+        gy += self.dip(24);
 
-        // Compact Refresh Rate (Hz) switcher pills for current resolution
-        let hz_y = gpu_rc.top + self.dip(54);
+        // Refresh rate segmented selector + ⓘ
         let cur_mode = self.settings.display_mode;
         let res_lbl = cur_mode.map_or_else(
-            || "Hz:".to_string(),
+            || tr(lang, "Частота:", "Refresh:").to_string(),
             |m| format!("{}×{}:", m.width, m.height),
         );
-        let res_w = (measure_text_width(hdc, f_mono_s, &res_lbl) + self.dip(8)).min(self.dip(98));
+        let res_w = (measure_text_width(hdc, f_mono_s, &res_lbl) + self.dip(4)).min(self.dip(92));
         draw_text(
             hdc,
             f_mono_s,
             p.muted,
             &res_lbl,
-            Rect::new(gpu_rc.left + gip, hz_y, res_w, self.dip(26)),
+            Rect::new(rc3.left + ip, gy, res_w, self.dip(26)),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
-        let mut hx = gpu_rc.left + gip + res_w + self.dip(4);
+        let mut hx = self.draw_info_tip_icon(
+            hdc,
+            clipped_canvas,
+            rc3.left + ip + res_w + self.dip(2),
+            gy + self.dip(13),
+            TipKey::RefreshRate,
+            p,
+        ) + self.dip(6);
         let avail_hz = self.settings.available_hz.clone();
         let active_hz = cur_mode.map_or(0, |m| m.hz);
         for hz in avail_hz.iter().copied().take(6) {
             let lbl = format!("{hz} Hz");
             let hw = self.dip(56);
-            if hx + hw > gpu_rc.right - gip {
+            if hx + hw > rc3.right - ip {
                 break;
             }
-            let hrc = Rect::new(hx, hz_y, hw, self.dip(26));
+            let hrc = Rect::new(hx, gy, hw, self.dip(26));
             let is_cur = hz == active_hz;
             self.draw_btn(
                 hdc,
@@ -8789,19 +10687,18 @@ impl HubApp {
             );
             hx += hw + self.dip(5);
         }
+        gy += self.dip(34);
 
-        // 15-Second Safe Hz Confirmation Banner (default visual focus on Revert + Esc!)
         if let Some(ref cfm) = self.pending_hz_confirm {
             let rem = cfm
                 .deadline
                 .saturating_duration_since(Instant::now())
                 .as_secs()
                 .max(1);
-            let banner_y = gpu_rc.top + self.dip(88);
-            let banner_rc = Rect::new(gpu_rc.left + gip, banner_y, gpu_rc.width() - gip * 2, self.dip(34));
+            let banner_rc = Rect::new(rc3.left + ip, gy, rc3.width() - ip * 2, self.dip(34));
             draw_round_box(hdc, banner_rc, p.selected, p.coral, self.dip(7));
-            let rev_w = self.dip(112);
-            let keep_w = self.dip(106);
+            let rev_w = self.dip(106);
+            let keep_w = self.dip(98);
             let keep_rc = Rect::new(banner_rc.right - self.dip(5) - keep_w, banner_rc.top + self.dip(4), keep_w, self.dip(26));
             let rev_rc = Rect::new(keep_rc.left - self.dip(6) - rev_w, banner_rc.top + self.dip(4), rev_w, self.dip(26));
             let msg = format!(
@@ -8815,474 +10712,42 @@ impl HubApp {
                 f_small,
                 p.text,
                 &msg,
-                Rect::new(
-                    banner_rc.left + self.dip(8),
-                    banner_rc.top,
-                    (rev_rc.left - banner_rc.left - self.dip(12)).max(80),
-                    banner_rc.height(),
-                ),
+                Rect::new(banner_rc.left + self.dip(8), banner_rc.top, (rev_rc.left - banner_rc.left - self.dip(12)).max(60), banner_rc.height()),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
-            // Primary focus on Revert [Esc] for safe rollback!
-            self.draw_btn(
-                hdc,
-                f_mono_s,
-                p,
-                rev_rc,
-                tr(lang, "Откат [Esc]", "Revert [Esc]"),
-                p.coral,
-                contrasting_ink(p.coral),
-                HitAction::RevertHz,
-            );
-            self.draw_btn(
-                hdc,
-                f_mono_s,
-                p,
-                keep_rc,
-                tr(lang, "Оставить", "Keep [Enter]"),
-                p.pill_bg,
-                p.green,
-                HitAction::KeepHz,
-            );
+            self.draw_btn(hdc, f_mono_s, p, rev_rc, tr(lang, "Откат [Esc]", "Revert [Esc]"), p.coral, contrasting_ink(p.coral), HitAction::RevertHz);
+            self.draw_btn(hdc, f_mono_s, p, keep_rc, tr(lang, "Оставить", "Keep"), p.pill_bg, p.green, HitAction::KeepHz);
+            gy += self.dip(40);
         }
 
-        y += gpu_card_h + self.dip(10);
-
-        // ---- Dual-Look Live Switcher Card (Familiar Windows vs Full RustWin OS) ----
-        let look_rc = Rect::new(left_x + ip, y, col_w - ip * 2, look_card_h);
-        let look_revert_active = self.look_revert_secs_left.is_some();
-        draw_round_box(
-            hdc,
-            look_rc,
-            p.surface_alt,
-            if look_revert_active { p.warm } else { p.border },
-            self.dip(10),
-        );
-        let lip = self.dip(12);
-        let is_full_look = self.settings.look_mode.eq_ignore_ascii_case("full");
-        let look_badge = if is_full_look { "FULL OS" } else { "CLASSIC" };
-        let look_badge_w = measure_text_width(hdc, f_mono_s, look_badge) + self.dip(14);
-        let lb_rc = Rect::new(
-            look_rc.right - lip - look_badge_w,
-            look_rc.top + self.dip(8),
-            look_badge_w,
-            self.dip(20),
-        );
-        draw_round_box(
-            hdc,
-            lb_rc,
-            p.track,
-            if is_full_look { p.accent } else { p.cyan },
-            self.dip(5),
-        );
-        draw_text(
-            hdc,
-            f_mono_s,
-            if is_full_look { p.accent } else { p.cyan },
-            look_badge,
-            lb_rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-        draw_text(
-            hdc,
-            f_sub,
-            p.text,
-            tr(
-                lang,
-                "Внешний вид Windows (Dual-Look)",
-                "Desktop Look Mode",
-            ),
-            Rect::new(
-                look_rc.left + lip,
-                look_rc.top + self.dip(8),
-                (lb_rc.left - look_rc.left - lip - self.dip(8)).max(120),
-                self.dip(20),
-            ),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-
-        let look_gap = self.dip(8);
-        let look_tile_w = (look_rc.width() - lip * 2 - look_gap) / 2;
-        let look_tile_y = look_rc.top + self.dip(32);
-        let look_tile_h = look_card_h - self.dip(40);
-        let look_tiles = [
-            (
-                "classic",
-                tr(lang, "Привычный Windows", "Familiar Windows"),
-                tr(lang, "Стандартная панель задач,", "Standard taskbar,"),
-                tr(lang, "0 виджетов поверх экрана", "0 widgets over screen"),
-                false,
-            ),
-            (
-                "full",
-                tr(lang, "Полный RustWin OS", "Full RustWin OS"),
-                tr(lang, "Виджеты + Solar Forge + рамка", "Floating widgets + Solar Forge"),
-                tr(lang, "Ctrl+Win+Esc = мгновенный откат", "Ctrl+Win+Esc = instant reset"),
-                true,
-            ),
-        ];
-        for (i, (id, title, line1, line2, warn_hint)) in look_tiles.iter().enumerate() {
-            let trc = Rect::new(
-                look_rc.left + lip + i as i32 * (look_tile_w + look_gap),
-                look_tile_y,
-                look_tile_w,
-                look_tile_h,
-            );
-            let active = self.settings.look_mode.eq_ignore_ascii_case(id);
-            let hov = trc.contains(self.hover_pt.0, self.hover_pt.1);
-            draw_round_box(
-                hdc,
-                trc,
-                if active { p.selected } else if hov { p.hover } else { p.pill_bg },
-                if active { p.accent } else { p.border },
-                self.dip(8),
-            );
-            draw_text(
-                hdc,
-                f_sub,
-                if active { p.accent } else { p.text },
-                title,
-                Rect::new(trc.left + self.dip(10), trc.top + self.dip(6), trc.width() - self.dip(16), self.dip(20)),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-            draw_text(
-                hdc,
-                f_small,
-                p.muted,
-                line1,
-                Rect::new(trc.left + self.dip(10), trc.top + self.dip(28), trc.width() - self.dip(16), self.dip(18)),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-            draw_text(
-                hdc,
-                f_small,
-                if *warn_hint && active { p.warm } else { p.muted },
-                line2,
-                Rect::new(trc.left + self.dip(10), trc.top + self.dip(47), trc.width() - self.dip(16), self.dip(18)),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-            self.hits.push(HitZone {
-                rect: trc,
-                action: HitAction::SetLookMode(id),
-            });
-        }
-
-        y += look_card_h + self.dip(8);
-
-        // Compact Hotkey Profile selector (AltGr-safe) directly on Left Column bottom (reachable via scroll!)
-        let hk_hdr = if self.settings.altgr_detected {
-            tr(lang, "Хоткеи (обнаружен AltGr → SAFE)", "Hotkeys (AltGr detected → SAFE)")
-        } else {
-            tr(lang, "Профиль горячих клавиш", "Global Hotkey Profile")
-        };
+        // Power Plan (3-segment selector + ⓘ)
+        let pp_lbl = tr(lang, "План питания", "Power Plan");
+        let pp_tw = measure_text_width(hdc, f_small, pp_lbl);
         draw_text(
             hdc,
             f_small,
             p.muted,
-            hk_hdr,
-            Rect::new(left_x + ip, y, col_w - ip * 2, self.dip(18)),
-            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            pp_lbl,
+            Rect::new(rc3.left + ip, gy, pp_tw + self.dip(4), self.dip(18)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
-        y += self.dip(21);
-        let hk_opts = [
-            ("auto", "AUTO"),
-            ("safe", "SAFE"),
-            ("classic", "CLASSIC"),
-            ("off", "OFF"),
-        ];
-        let hk_w = (col_w - ip * 2 - self.dip(18)) / 4;
-        for (i, (id, lbl)) in hk_opts.iter().enumerate() {
-            let hrc = Rect::new(left_x + ip + i as i32 * (hk_w + self.dip(6)), y, hk_w, self.dip(28));
-            let active = self.settings.hotkeys_profile.eq_ignore_ascii_case(id);
-            self.draw_btn(
-                hdc,
-                f_mono_s,
-                p,
-                hrc,
-                lbl,
-                if active { p.selected } else { p.pill_bg },
-                if active { p.accent } else { p.text },
-                HitAction::SetHotkeyProfile(id),
-            );
-        }
-
-        // ---- RIGHT COLUMN: OS Mode + 6 Themes (incl. System & Daylight Studio) + Quick OS Actions ----
-        let card_r = Rect::new(right_x, scrolled_top, col_w, cols_h);
-        draw_round_box(hdc, card_r, p.surface, p.border, self.dip(12));
-        draw_top_specular(hdc, card_r, p.specular, self.dip(12));
-        let mut ry = card_r.top + self.dip(12);
-        let ap_w = self.dip(198).min((col_w - ip * 2) / 2);
-        let ap_rc = Rect::new(
-            right_x + col_w - ip - ap_w,
-            ry,
-            ap_w,
-            self.dip(26),
-        );
-        self.draw_btn(
+        let _ = self.draw_info_tip_icon(
             hdc,
-            f_small,
+            clipped_canvas,
+            rc3.left + ip + pp_tw + self.dip(6),
+            gy + self.dip(9),
+            TipKey::PowerPlan,
             p,
-            ap_rc,
-            if self.autopilot_enabled {
-                tr(lang, "Автопилот VRAM: ВКЛ", "VRAM Autopilot: ON")
-            } else {
-                tr(lang, "Автопилот VRAM: ВЫКЛ", "VRAM Autopilot: OFF")
-            },
-            if self.autopilot_enabled { p.green } else { p.pill_bg },
-            if self.autopilot_enabled { contrasting_ink(p.green) } else { p.muted },
-            HitAction::ToggleAutopilot,
         );
-        draw_text(
-            hdc,
-            f_title,
-            p.text,
-            tr(lang, "Профиль RustWin OS", "Workspace Profile"),
-            Rect::new(
-                right_x + ip,
-                ry,
-                (ap_rc.left - right_x - ip - self.dip(8)).max(100),
-                self.dip(26),
-            ),
-            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-        ry += self.dip(30);
-
-        let modes = [
-            (
-                "workstation",
-                "WORKSTATION",
-                tr(lang, "Плавный GPU · Сбалансир. · DND ВЫКЛ", "Smooth GPU · Balanced · DND OFF"),
-            ),
-            (
-                "compute",
-                "COMPUTE (Local AI)",
-                tr(lang, "0 VRAM оболочки · Автопилот ВЫКЛ", "0 shell VRAM · Autopilot OFF"),
-            ),
-            (
-                "gaming",
-                "GAMING",
-                tr(lang, "Макс. FPS · DND ВКЛ · Автопилот ВКЛ", "Max FPS · DND ON · Autopilot ON"),
-            ),
-            (
-                "stock",
-                "STOCK",
-                tr(lang, "Стандарт Windows · Сбалансир. · ВЫКЛ", "Standard Windows · Balanced · OFF"),
-            ),
-        ];
-        let bw = (col_w - ip * 2 - self.dip(10)) / 2;
-        let bh = self.dip(52);
-        for (i, (id, title, desc)) in modes.iter().enumerate() {
-            let col = (i % 2) as i32;
-            let row = (i / 2) as i32;
-            let rc = Rect::new(
-                right_x + ip + col * (bw + self.dip(10)),
-                ry + row * (bh + self.dip(8)),
-                bw,
-                bh,
-            );
-            let active = self.settings.os_mode.eq_ignore_ascii_case(id);
-            let hov = rc.contains(self.hover_pt.0, self.hover_pt.1);
-            draw_round_box(
-                hdc,
-                rc,
-                if active { p.selected } else if hov { p.hover } else { p.pill_bg },
-                if active { p.accent } else { p.border },
-                self.dip(10),
-            );
-            draw_text(
-                hdc,
-                f_sub,
-                if active { p.accent } else { p.text },
-                title,
-                Rect::new(rc.left + self.dip(12), rc.top + self.dip(7), rc.width() - self.dip(20), self.dip(20)),
-                DT_LEFT | DT_SINGLELINE,
-            );
-            draw_text(
-                hdc,
-                f_small,
-                p.muted,
-                desc,
-                Rect::new(rc.left + self.dip(12), rc.top + self.dip(28), rc.width() - self.dip(20), self.dip(18)),
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-            self.hits.push(HitZone {
-                rect: rc,
-                action: HitAction::SetMode(id),
-            });
-        }
-        ry += (bh + self.dip(8)) * 2 + self.dip(12);
-
-        draw_text(
-            hdc,
-            f_title,
-            p.text,
-            tr(lang, "Тема оформления (System + 4 Dark + Light)", "Theme (System + 4 Dark + Light)"),
-            Rect::new(right_x + ip, ry, col_w - ip * 2, self.dip(24)),
-            DT_LEFT | DT_SINGLELINE,
-        );
-        ry += self.dip(28);
-
-        // 6 Themes neatly laid out: 2 rows × 3 cards
-        let th_h = self.dip(38);
-        let row_w = (col_w - ip * 2 - self.dip(16)) / 3;
-        for (i, t) in UiTheme::ALL.iter().enumerate() {
-            let col_i = (i % 3) as i32;
-            let row_i = (i / 3) as i32;
-            let rc = Rect::new(
-                right_x + ip + col_i * (row_w + self.dip(8)),
-                ry + row_i * (th_h + self.dip(8)),
-                row_w,
-                th_h,
-            );
-            let active = self.theme == *t;
-            let hov = rc.contains(self.hover_pt.0, self.hover_pt.1);
-            let tp = t.palette();
-            draw_round_box(
-                hdc,
-                rc,
-                if active { p.selected } else if hov { p.hover } else { p.pill_bg },
-                if active { tp.accent } else { p.border },
-                self.dip(9),
-            );
-            // Dual swatch dot (bg + accent ring) so Daylight Studio stands out immediately
-            let sw_sz = self.dip(14).max(10);
-            let sw_y = rc.top + (th_h - sw_sz) / 2;
-            draw_round_box(
-                hdc,
-                Rect::new(rc.left + self.dip(8), sw_y, sw_sz, sw_sz),
-                tp.bg,
-                tp.accent,
-                sw_sz / 2,
-            );
-            let in_sz = (sw_sz / 2).max(4);
-            let in_off = (sw_sz - in_sz) / 2;
-            draw_round_box(
-                hdc,
-                Rect::new(rc.left + self.dip(8) + in_off, sw_y + in_off, in_sz, in_sz),
-                tp.accent,
-                tp.accent,
-                in_sz / 2,
-            );
-            let txt_x = rc.left + self.dip(8) + sw_sz + self.dip(6);
-            let th_font = if row_w < self.dip(148) { f_small } else { f_body };
-            draw_text(
-                hdc,
-                th_font,
-                p.text,
-                t.title(),
-                Rect::new(txt_x, rc.top, (rc.right - txt_x - self.dip(5)).max(24), th_h),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-            self.hits.push(HitZone {
-                rect: rc,
-                action: HitAction::SetTheme(*t),
-            });
-        }
-        ry += (th_h + self.dip(8)) * 2 + self.dip(12);
-
-        draw_text(
-            hdc,
-            f_sub,
-            p.muted,
-            tr(lang, "Быстрые действия ОС", "Quick OS Actions"),
-            Rect::new(right_x + ip, ry, col_w - ip * 2, self.dip(20)),
-            DT_LEFT | DT_SINGLELINE,
-        );
-        ry += self.dip(24);
-        let qa_h = self.dip(36);
-        let q1 = Rect::new(right_x + ip, ry, bw, qa_h);
-        let q2 = Rect::new(q1.right + self.dip(10), ry, bw, qa_h);
-        let q3 = Rect::new(right_x + ip, ry + qa_h + self.dip(8), bw, qa_h);
-        let q4 = Rect::new(q3.right + self.dip(10), ry + qa_h + self.dip(8), bw, qa_h);
-        let q5 = Rect::new(right_x + ip, ry + (qa_h + self.dip(8)) * 2, bw, qa_h);
-        let q6 = Rect::new(q5.right + self.dip(10), ry + (qa_h + self.dip(8)) * 2, bw, qa_h);
-        self.draw_btn(
-            hdc,
-            f_small,
-            p,
-            q1,
-            tr(lang, "Очистить Standby RAM", "Purge Standby RAM"),
-            p.pill_bg,
-            p.green,
-            HitAction::PurgeStandby,
-        );
-        self.draw_btn(
-            hdc,
-            f_small,
-            p,
-            q2,
-            tr(lang, "Заблокировать экран", "Lock Screen"),
-            p.pill_bg,
-            p.text,
-            HitAction::LockPc,
-        );
-        self.draw_btn(
-            hdc,
-            f_small,
-            p,
-            q3,
-            tr(lang, "Папка восстановления", "Recovery Folder"),
-            p.pill_bg,
-            p.cyan,
-            HitAction::OpenRecovery,
-        );
-        self.draw_btn(
-            hdc,
-            f_small,
-            p,
-            q4,
-            tr(lang, "Справка и обновления", "About & Updates"),
-            p.pill_bg,
-            p.violet,
-            HitAction::Tab(HubTab::About),
-        );
-        self.draw_btn(
-            hdc,
-            f_small,
-            p,
-            q5,
-            tr(lang, "Мастер настройки", "Setup Wizard"),
-            p.pill_bg,
-            p.accent,
-            HitAction::OpenOnboarding,
-        );
-        self.draw_btn(
-            hdc,
-            f_small,
-            p,
-            q6,
-            tr(lang, "Откат в Stock", "Rollback to Stock"),
-            p.pill_bg,
-            p.coral,
-            HitAction::SetMode("stock"),
-        );
-
-        // ---- Compact Power Plan, Bluetooth & Network DNS Card (scrollable on Right Column) ----
-        ry += (qa_h + self.dip(8)) * 3 + self.dip(6);
-        let hw_card_h = self.dip(174);
-        let hw_rc = Rect::new(right_x + ip, ry, col_w - ip * 2, hw_card_h);
-        draw_round_box(hdc, hw_rc, p.surface_alt, p.border, self.dip(10));
-        let hip = self.dip(10);
-        let mut hy = hw_rc.top + self.dip(8);
-
-        // 1) Power Plan (3-button segmented selector)
-        draw_text(
-            hdc,
-            f_small,
-            p.muted,
-            tr(lang, "План питания Windows", "Windows Power Plan"),
-            Rect::new(hw_rc.left + hip, hy, hw_rc.width() - hip * 2, self.dip(18)),
-            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-        hy += self.dip(20);
+        gy += self.dip(21);
         let p_plans = [
             (subsystems::PowerPlan::Balanced, tr(lang, "Сбалансированный", "Balanced")),
             (subsystems::PowerPlan::HighPerformance, tr(lang, "Высокая", "High Perf")),
             (subsystems::PowerPlan::UltimatePerformance, tr(lang, "Макс.", "Ultimate")),
         ];
-        let pw = (hw_rc.width() - hip * 2 - self.dip(12)) / 3;
+        let pw = (rc3.width() - ip * 2 - self.dip(12)) / 3;
         for (i, (plan, lbl)) in p_plans.iter().enumerate() {
-            let prc = Rect::new(hw_rc.left + hip + i as i32 * (pw + self.dip(6)), hy, pw, self.dip(28));
+            let prc = Rect::new(rc3.left + ip + i as i32 * (pw + self.dip(6)), gy, pw, self.dip(28));
             let active = self.hw_controls.power_plan == *plan;
             self.draw_btn(
                 hdc,
@@ -9295,71 +10760,44 @@ impl HubApp {
                 HitAction::SetPowerPlan(*plan),
             );
         }
-        hy += self.dip(36);
+        gy += self.dip(36);
 
-        // 2) Paired Bluetooth count / connected status
-        let bt_total = self
-            .hw_controls
-            .bluetooth
-            .iter()
-            .filter(|b| b.remembered || b.connected)
-            .count();
-        let bt_conn = self.hw_controls.bluetooth.iter().filter(|b| b.connected).count();
-        let bt_first = self
-            .hw_controls
-            .bluetooth
-            .iter()
-            .find(|b| b.connected)
-            .map(|b| format!(" ({})", b.name))
-            .unwrap_or_default();
-        let bt_text = if !self.hw_controls.loaded {
-            tr(lang, "Bluetooth: сканирование...", "Bluetooth: scanning...").to_string()
-        } else if bt_total == 0 {
-            tr(lang, "Bluetooth: нет сопряжённых устройств", "Bluetooth: no paired devices").to_string()
-        } else {
-            format!(
-                "Bluetooth: {bt_total} {} · {bt_conn} {}{bt_first}",
-                tr(lang, "устр.", "paired"),
-                tr(lang, "подкл.", "connected"),
-            )
-        };
-        draw_text(
-            hdc,
-            f_mono_s,
-            if bt_conn > 0 { p.cyan } else { p.muted },
-            &bt_text,
-            Rect::new(hw_rc.left + hip, hy, hw_rc.width() - hip * 2, self.dip(20)),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-        hy += self.dip(24);
-
-        // 3) Network Adapter + Current DNS + 1-click presets (DHCP / 1.1.1.1 / 8.8.8.8)
+        // Network DNS (3-segment selector + ⓘ)
         let net_hdr = if self.hw_controls.network.adapter_name.is_empty() {
-            tr(lang, "Сеть / DNS: адаптер не обнаружен", "Network / DNS: no active adapter").to_string()
+            tr(lang, "DNS сети", "Network DNS").to_string()
         } else {
             format!(
-                "{}: {} · DNS {}",
-                tr(lang, "Сеть", "Net"),
+                "DNS · {} ({})",
                 self.hw_controls.network.adapter_name,
                 self.hw_controls.network.dns_servers
             )
         };
+        let net_max_w = (rc3.width() - ip * 2 - self.dip(26)).max(100);
+        let net_tw = measure_text_width(hdc, f_small, &net_hdr).min(net_max_w);
         draw_text(
             hdc,
             f_small,
-            p.text,
+            p.muted,
             &net_hdr,
-            Rect::new(hw_rc.left + hip, hy, hw_rc.width() - hip * 2, self.dip(18)),
-            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            Rect::new(rc3.left + ip, gy, net_tw + self.dip(4), self.dip(18)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
-        hy += self.dip(22);
+        let _ = self.draw_info_tip_icon(
+            hdc,
+            clipped_canvas,
+            rc3.left + ip + net_tw + self.dip(6),
+            gy + self.dip(9),
+            TipKey::DnsPreset,
+            p,
+        );
+        gy += self.dip(21);
         let dns_presets = [
             (subsystems::DnsPreset::Dhcp, "DHCP"),
             (subsystems::DnsPreset::Cloudflare, "1.1.1.1"),
             (subsystems::DnsPreset::Google, "8.8.8.8"),
         ];
         for (i, (preset, lbl)) in dns_presets.iter().enumerate() {
-            let drc = Rect::new(hw_rc.left + hip + i as i32 * (pw + self.dip(6)), hy, pw, self.dip(28));
+            let drc = Rect::new(rc3.left + ip + i as i32 * (pw + self.dip(6)), gy, pw, self.dip(28));
             let active = match preset {
                 subsystems::DnsPreset::Dhcp => self.hw_controls.network.is_dhcp,
                 subsystems::DnsPreset::Cloudflare => self.hw_controls.network.dns_servers.contains("1.1.1.1"),
@@ -9377,6 +10815,258 @@ impl HubApp {
             );
         }
 
+        // =====================================================================
+        // CARD 4 (Bottom-Right): «Внешний вид и система» / Appearance & Hotkeys
+        // =====================================================================
+        draw_round_box(hdc, rc4, p.surface, p.border, self.dip(10));
+        draw_top_specular(hdc, rc4, p.specular, self.dip(10));
+        let mut ay = rc4.top + self.dip(12);
+
+        // 4.1 Dual-Look 2-segment selector + ⓘ
+        let look_lbl = tr(lang, "Внешний вид Windows", "Windows Desktop Look");
+        let look_tw = measure_text_width(hdc, f_sub, look_lbl);
+        draw_text(
+            hdc,
+            f_sub,
+            p.text,
+            look_lbl,
+            Rect::new(rc4.left + ip, ay, look_tw + self.dip(4), self.dip(20)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        let _ = self.draw_info_tip_icon(
+            hdc,
+            clipped_canvas,
+            rc4.left + ip + look_tw + self.dip(6),
+            ay + self.dip(10),
+            TipKey::DualLook,
+            p,
+        );
+        ay += self.dip(25);
+
+        let look_w = (rc4.width() - ip * 2 - self.dip(8)) / 2;
+        let look_h = self.dip(48);
+        let look_opts = [
+            (
+                "classic",
+                tr(lang, "Привычный Windows", "Familiar Windows"),
+                tr(lang, "0 виджетов поверх экрана", "Standard taskbar, 0 widgets"),
+            ),
+            (
+                "full",
+                tr(lang, "Полный RustWin", "Full RustWin"),
+                tr(lang, "Виджеты + рамка · Ctrl+Win+Esc", "Widgets + border · Ctrl+Win+Esc"),
+            ),
+        ];
+        for (i, (id, title, sub)) in look_opts.iter().enumerate() {
+            let lrc = Rect::new(rc4.left + ip + i as i32 * (look_w + self.dip(8)), ay, look_w, look_h);
+            let active = self.settings.look_mode.eq_ignore_ascii_case(id);
+            let hov = lrc.contains(self.hover_pt.0, self.hover_pt.1);
+            if active {
+                draw_round_box_stroke(hdc, lrc, p.selected, p.accent, self.dip(8), self.dip(2).max(2));
+            } else {
+                draw_round_box(
+                    hdc,
+                    lrc,
+                    if hov { p.hover } else { p.surface_alt },
+                    if hov { p.accent } else { p.border },
+                    self.dip(8),
+                );
+            }
+            draw_text(
+                hdc,
+                f_sub,
+                if active { p.accent } else { p.text },
+                title,
+                Rect::new(lrc.left + self.dip(10), lrc.top + self.dip(6), lrc.width() - self.dip(16), self.dip(18)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_text(
+                hdc,
+                f_small,
+                p.muted,
+                sub,
+                Rect::new(lrc.left + self.dip(10), lrc.top + self.dip(25), lrc.width() - self.dip(16), self.dip(16)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            self.hits.push(HitZone {
+                rect: lrc,
+                action: HitAction::SetLookMode(id),
+            });
+        }
+        ay += look_h + self.dip(12);
+
+        // 4.2 Compact 6 Theme Color-Swatch Pills + ⓘ
+        let th_lbl = tr(lang, "Тема оформления", "Theme");
+        let th_tw = measure_text_width(hdc, f_small, th_lbl);
+        draw_text(
+            hdc,
+            f_small,
+            p.muted,
+            th_lbl,
+            Rect::new(rc4.left + ip, ay, th_tw + self.dip(4), self.dip(18)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        let _ = self.draw_info_tip_icon(
+            hdc,
+            clipped_canvas,
+            rc4.left + ip + th_tw + self.dip(6),
+            ay + self.dip(9),
+            TipKey::ThemePicker,
+            p,
+        );
+        ay += self.dip(22);
+
+        let th_h = self.dip(34);
+        let th_gap = self.dip(6);
+        let row_w = (rc4.width() - ip * 2 - th_gap * 2) / 3;
+        for (i, t) in UiTheme::ALL.iter().enumerate() {
+            let col_i = (i % 3) as i32;
+            let row_i = (i / 3) as i32;
+            let trc = Rect::new(
+                rc4.left + ip + col_i * (row_w + th_gap),
+                ay + row_i * (th_h + th_gap),
+                row_w,
+                th_h,
+            );
+            let active = self.theme == *t;
+            let hov = trc.contains(self.hover_pt.0, self.hover_pt.1);
+            let tp = t.palette();
+            if active {
+                draw_round_box_stroke(hdc, trc, p.selected, p.accent, self.dip(8), self.dip(2).max(2));
+            } else {
+                draw_round_box(
+                    hdc,
+                    trc,
+                    if hov { p.hover } else { p.pill_bg },
+                    if hov { p.accent } else { p.border },
+                    self.dip(8),
+                );
+            }
+            let sw_r = self.dip(6).max(5) as f32;
+            let sw_cx = (trc.left + self.dip(14)) as f32;
+            let sw_cy = (trc.top + th_h / 2) as f32;
+            clipped_canvas.draw_circle_aa(sw_cx, sw_cy, sw_r, tp.bg, tp.accent);
+            clipped_canvas.draw_circle_aa(sw_cx, sw_cy, (sw_r * 0.48).max(2.5), tp.accent, tp.accent);
+            let txt_x = trc.left + self.dip(26);
+            draw_text(
+                hdc,
+                f_small,
+                if active { p.text } else { p.text_secondary },
+                t.title(),
+                Rect::new(txt_x, trc.top, (trc.right - txt_x - self.dip(5)).max(24), th_h),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            self.hits.push(HitZone {
+                rect: trc,
+                action: HitAction::SetTheme(*t),
+            });
+        }
+        ay += (th_h + th_gap) * 2 + self.dip(10);
+
+        // 4.3 Compact Hotkey Profile Selector + ⓘ
+        let hk_lbl = if self.settings.altgr_detected {
+            tr(lang, "Горячие клавиши (AltGr → Безопасный)", "Hotkeys (AltGr → Safe)")
+        } else {
+            tr(lang, "Горячие клавиши", "Global Hotkeys")
+        };
+        let hk_tw = measure_text_width(hdc, f_small, hk_lbl);
+        draw_text(
+            hdc,
+            f_small,
+            p.muted,
+            hk_lbl,
+            Rect::new(rc4.left + ip, ay, hk_tw + self.dip(4), self.dip(18)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        let _ = self.draw_info_tip_icon(
+            hdc,
+            clipped_canvas,
+            rc4.left + ip + hk_tw + self.dip(6),
+            ay + self.dip(9),
+            TipKey::HotkeyProfile,
+            p,
+        );
+        ay += self.dip(22);
+
+        let hk_opts = [
+            ("auto", tr(lang, "Авто", "Auto")),
+            ("safe", tr(lang, "Безопасный", "Safe")),
+            ("classic", tr(lang, "Классика", "Classic")),
+            ("off", tr(lang, "Выкл", "Off")),
+        ];
+        let hk_w = (rc4.width() - ip * 2 - self.dip(18)) / 4;
+        for (i, (id, lbl)) in hk_opts.iter().enumerate() {
+            let hrc = Rect::new(rc4.left + ip + i as i32 * (hk_w + self.dip(6)), ay, hk_w, self.dip(28));
+            let active = self.settings.hotkeys_profile.eq_ignore_ascii_case(id);
+            self.draw_btn(
+                hdc,
+                f_small,
+                p,
+                hrc,
+                lbl,
+                if active { p.selected } else { p.pill_bg },
+                if active { p.accent } else { p.text },
+                HitAction::SetHotkeyProfile(id),
+            );
+        }
+
+        // =====================================================================
+        // BOTTOM QUICK UTILITY ROW (No duplicates of top tabs or Stock mode!)
+        // =====================================================================
+        draw_round_box(hdc, rc_bot, p.surface, p.border, self.dip(10));
+        let util_y = rc_bot.top + (bot_h - self.dip(30)) / 2;
+        let util_h = self.dip(30);
+        let util_specs = [
+            (tr(lang, "Очистить кэш памяти", "Purge Standby RAM"), HitAction::PurgeStandby, TipKey::StandbyRam, p.green),
+            (tr(lang, "Резервные копии", "Backup Folder"), HitAction::OpenRecovery, TipKey::RecoveryFolder, p.text),
+            (tr(lang, "Заблокировать ПК", "Lock PC"), HitAction::LockPc, TipKey::LockPc, p.text),
+            (tr(lang, "Мастер настройки", "Setup Wizard"), HitAction::OpenOnboarding, TipKey::SetupWizard, p.accent),
+        ];
+        let mut ux = rc_bot.left + ip;
+        for (lbl, act, tip_key, fg) in util_specs {
+            let uw = (measure_text_width(hdc, f_small, lbl) + self.dip(22)).max(self.dip(106));
+            if ux + uw > rc_bot.right - ip {
+                break;
+            }
+            let urc = Rect::new(ux, util_y, uw, util_h);
+            self.draw_btn(hdc, f_small, p, urc, lbl, p.pill_bg, fg, act);
+            self.tips.push(TipZone {
+                rect: urc,
+                key: tip_key,
+                is_icon: false,
+            });
+            ux += uw + self.dip(8);
+        }
+
+        let bt_rem = rc_bot.right - ip - ux;
+        if bt_rem >= self.dip(120) {
+            let bt_conn = self.hw_controls.bluetooth.iter().filter(|b| b.connected).count();
+            let bt_total = self
+                .hw_controls
+                .bluetooth
+                .iter()
+                .filter(|b| b.remembered || b.connected)
+                .count();
+            let bt_txt = if !self.hw_controls.loaded {
+                tr(lang, "Bluetooth: ...", "Bluetooth: ...").to_string()
+            } else if bt_total == 0 {
+                tr(lang, "Bluetooth: нет устройств", "Bluetooth: none").to_string()
+            } else {
+                format!(
+                    "Bluetooth: {bt_conn}/{bt_total} {}",
+                    tr(lang, "подкл.", "connected")
+                )
+            };
+            draw_text(
+                hdc,
+                f_mono_s,
+                if bt_conn > 0 { p.cyan } else { p.muted },
+                &bt_txt,
+                Rect::new(ux + self.dip(6), rc_bot.top, bt_rem - self.dip(6), bot_h),
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+
         self.paint_clip = None;
         if clip_rgn != 0 {
             unsafe {
@@ -9385,6 +11075,7 @@ impl HubApp {
             }
         }
         clip_hits_to_rect(&mut self.hits, hits_start, clip_rc);
+        clip_tips_to_rect(&mut self.tips, tips_start, clip_rc);
 
         if max_scroll > 0 {
             let sb_track = Rect::new(
@@ -9398,11 +11089,150 @@ impl HubApp {
                 sb_track,
                 self.settings_scroll as usize,
                 vp_h as usize,
-                cols_h as usize,
+                total_nat_h as usize,
                 p.track,
                 p.border,
             );
         }
+    }
+
+    /// Sleek `44 DIP` Settings slider row: single right `%`, thin `4 DIP` track, `16 DIP` circular thumb,
+    /// compact `±` steps, optional inline Mute button, and geometric `14 DIP` `ⓘ` hover tooltip trigger.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_settings_slider(
+        &mut self,
+        hdc: isize,
+        canvas: PixelCanvas,
+        p: &Palette,
+        f_lbl: isize,
+        f_small: isize,
+        f_mono_s: isize,
+        x: i32,
+        y: i32,
+        w: i32,
+        label: &str,
+        pct: u32,
+        fill_col: u32,
+        kind: SliderKind,
+        enabled: bool,
+        mute_state: Option<bool>,
+        tip_key: TipKey,
+    ) -> i32 {
+        let lbl_h = self.dip(18);
+        let val_w = self.dip(46);
+        let tw = measure_text_width(hdc, f_lbl, label).min((w - val_w - self.dip(30)).max(60));
+        draw_text(
+            hdc,
+            f_lbl,
+            if enabled { p.text } else { p.muted },
+            label,
+            Rect::new(x, y, tw + self.dip(4), lbl_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        let _ = self.draw_info_tip_icon(hdc, canvas, x + tw + self.dip(6), y + lbl_h / 2, tip_key, p);
+
+        let right_txt = if !enabled {
+            tr(self.lang, "Н/Д", "N/A").to_string()
+        } else if mute_state == Some(true) {
+            tr(self.lang, "ВЫКЛ", "MUTE").to_string()
+        } else {
+            format!("{pct}%")
+        };
+        draw_text(
+            hdc,
+            f_mono_s,
+            if enabled && mute_state != Some(true) {
+                p.text_secondary
+            } else {
+                p.muted
+            },
+            &right_txt,
+            Rect::new(x + w - val_w, y, val_w, lbl_h),
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let sy = y + self.dip(20);
+        let sh = self.dip(24);
+        let step_w = self.dip(24);
+        let mute_w = if mute_state.is_some() { self.dip(58) } else { 0 };
+        let mute_gap = if mute_state.is_some() { self.dip(6) } else { 0 };
+
+        let minus_rc = Rect::new(x, sy, step_w, sh);
+        let plus_x = x + w - mute_w - mute_gap - step_w;
+        let plus_rc = Rect::new(plus_x, sy, step_w, sh);
+        let hit_rc = Rect::new(
+            minus_rc.right + self.dip(10),
+            sy,
+            (plus_rc.left - minus_rc.right - self.dip(20)).max(60),
+            sh,
+        );
+
+        if enabled {
+            self.draw_btn(hdc, f_small, p, minus_rc, "−", p.pill_bg, p.text, HitAction::SliderStep(kind, -5));
+            self.draw_btn(hdc, f_small, p, plus_rc, "+", p.pill_bg, p.text, HitAction::SliderStep(kind, 5));
+        } else {
+            draw_round_box(hdc, minus_rc, p.track, p.border, self.dip(6));
+            draw_text(hdc, f_small, p.muted, "−", minus_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            draw_round_box(hdc, plus_rc, p.track, p.border, self.dip(6));
+            draw_text(hdc, f_small, p.muted, "+", plus_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+
+        if let Some(muted) = mute_state {
+            let mrc = Rect::new(x + w - mute_w, sy, mute_w, sh);
+            self.draw_btn(
+                hdc,
+                f_mono_s,
+                p,
+                mrc,
+                if muted { tr(self.lang, "Вкл", "Unmute") } else { tr(self.lang, "Тихо", "Mute") },
+                if muted { p.coral } else { p.pill_bg },
+                if muted { contrasting_ink(p.coral) } else { p.text },
+                HitAction::ToggleMute,
+            );
+        }
+
+        // Sleek 4 DIP rail + filled bar + 16 DIP AA circular thumb
+        let rail_h = self.dip(4).max(4);
+        let rail_y = hit_rc.top + (hit_rc.height() - rail_h) / 2;
+        let rail_rc = Rect::new(hit_rc.left, rail_y, hit_rc.width(), rail_h);
+        draw_round_box(hdc, rail_rc, p.track, p.track, rail_h / 2);
+
+        if enabled {
+            let frac = pct.min(100) as f32 / 100.0;
+            let fw = ((rail_rc.width() as f32 * frac).round() as i32).clamp(0, rail_rc.width());
+            if fw >= 3 {
+                draw_round_box(
+                    hdc,
+                    Rect::new(rail_rc.left, rail_rc.top, fw, rail_h),
+                    fill_col,
+                    fill_col,
+                    rail_h / 2,
+                );
+            }
+            let thumb_r = (self.dip(8) as f32).clamp(6.0, 14.0);
+            let hovered = hit_rc.contains(self.hover_pt.0, self.hover_pt.1)
+                || self.dragging_slider.is_some_and(|(k, _)| k == kind);
+            let cx = (rail_rc.left as f32 + frac * rail_rc.width() as f32)
+                .clamp(rail_rc.left as f32 + thumb_r, rail_rc.right as f32 - thumb_r);
+            let cy = (rail_rc.top + rail_rc.bottom) as f32 * 0.5;
+            let draw_r = if hovered { thumb_r + 1.0 } else { thumb_r };
+            canvas.draw_circle_aa(cx, cy, draw_r, p.surface, fill_col);
+            canvas.draw_circle_aa(cx, cy, (thumb_r * 0.45).max(2.5), fill_col, fill_col);
+            self.hits.push(HitZone {
+                rect: hit_rc,
+                action: HitAction::Slider(kind),
+            });
+        } else {
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.muted,
+                tr(self.lang, "Монитор не поддерживает DDC/CI", "Monitor has no DDC/CI"),
+                hit_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+        sy + sh + self.dip(8)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10118,6 +11948,7 @@ impl HubApp {
     fn paint_system(
         &mut self,
         hdc: isize,
+        canvas: PixelCanvas,
         area: Rect,
         p: &Palette,
         f_sub: isize,
@@ -10171,7 +12002,7 @@ impl HubApp {
 
         match self.system_subtab {
             SystemSubTab::Overview => {
-                self.paint_system_overview(hdc, body_area, p, f_sub, f_body, f_small, f_mono_s);
+                self.paint_system_overview(hdc, canvas, body_area, p, f_sub, f_body, f_small, f_mono_s);
             }
             SystemSubTab::Services => {
                 self.paint_system_services(hdc, body_area, p, f_sub, f_body, f_small, f_mono_s);
@@ -10189,7 +12020,7 @@ impl HubApp {
                 self.paint_system_doctor(hdc, body_area, p, f_sub, f_body, f_small, f_mono_s);
             }
             SystemSubTab::Tools => {
-                self.paint_system_tools(hdc, body_area, p, f_sub, f_body, f_small, f_mono_s);
+                self.paint_system_tools(hdc, canvas, body_area, p, f_sub, f_body, f_small, f_mono_s);
             }
         }
     }
@@ -10198,6 +12029,7 @@ impl HubApp {
     fn paint_system_tools(
         &mut self,
         hdc: isize,
+        canvas: PixelCanvas,
         area: Rect,
         p: &Palette,
         f_sub: isize,
@@ -10288,6 +12120,7 @@ impl HubApp {
         tools_panel::paint(
             &mut self.tools_state,
             hdc,
+            canvas,
             panel_area,
             p,
             f_sub,
@@ -10298,6 +12131,7 @@ impl HubApp {
             self.lang,
             self.hover_pt,
             &mut self.hits,
+            &mut self.tips,
         );
         if let Some(prompt) = confirm_prompt {
             let act_y = area.bottom - confirm_h + self.dip(4);
@@ -11898,6 +13732,16 @@ impl HubApp {
                 retrim_only: true,
             },
         );
+        self.tips.push(TipZone {
+            rect: trim_one_rc,
+            key: TipKey::TrimDisk,
+            is_icon: false,
+        });
+        self.tips.push(TipZone {
+            rect: trim_all_rc,
+            key: TipKey::TrimDisk,
+            is_icon: false,
+        });
         let trim_badge_w = self.dip(122);
         let trim_badge_rc = Rect::new(
             trim_one_rc.left - self.dip(8) - trim_badge_w,
@@ -11982,6 +13826,11 @@ impl HubApp {
                 p.warm,
                 HitAction::RequestPruneDrivers,
             );
+            self.tips.push(TipZone {
+                rect: prune_rc,
+                key: TipKey::DriverStore,
+                is_icon: false,
+            });
         }
         let fold_txt = if self.net_disk.top_folders.is_empty() {
             format!(
@@ -12584,23 +14433,33 @@ impl HubApp {
                 btn_w,
                 foot_rc.height() - self.dip(10),
             );
-            let (btn_lbl, btn_bg, btn_fg) = if !can_toggle {
-                (tr(lang, "Блокировать сеть", "Block Network"), p.track, p.muted)
-            } else if is_blocked {
-                (tr(lang, "Разблокировать", "Unblock Network"), p.green, contrasting_ink(p.green))
+            if !can_toggle {
+                draw_round_box(hdc, btn_rc, p.track, p.border, self.dip(8));
+                draw_text(
+                    hdc,
+                    f_small,
+                    p.muted,
+                    tr(lang, "Блокировать сеть", "Block Network"),
+                    btn_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
             } else {
-                (tr(lang, "Блокировать сеть", "Block Network"), p.coral, contrasting_ink(p.coral))
-            };
-            self.draw_btn(
-                hdc,
-                f_small,
-                p,
-                btn_rc,
-                btn_lbl,
-                btn_bg,
-                btn_fg,
-                HitAction::RequestToggleFirewall,
-            );
+                let (btn_lbl, btn_bg, btn_fg) = if is_blocked {
+                    (tr(lang, "Разблокировать", "Unblock Network"), p.green, contrasting_ink(p.green))
+                } else {
+                    (tr(lang, "Блокировать сеть", "Block Network"), p.coral, contrasting_ink(p.coral))
+                };
+                self.draw_btn(
+                    hdc,
+                    f_small,
+                    p,
+                    btn_rc,
+                    btn_lbl,
+                    btn_bg,
+                    btn_fg,
+                    HitAction::RequestToggleFirewall,
+                );
+            }
             let detail = sel_np
                 .map(|n| {
                     if n.exe_path.is_empty() {
@@ -13059,6 +14918,7 @@ impl HubApp {
     fn paint_system_overview(
         &mut self,
         hdc: isize,
+        canvas: PixelCanvas,
         area: Rect,
         p: &Palette,
         f_sub: isize,
@@ -13093,13 +14953,21 @@ impl HubApp {
         let foot_summary_h = self.dip(26);
         let has_drift_confirm = matches!(self.confirm, Some(ConfirmAction::RemediateHkcuDrift { .. }));
         let drift_h = if has_drift_confirm { self.dip(120) } else { self.dip(78) };
+        let all_basis_pass = self.snap.as_ref().is_some_and(|s| {
+            s.basis.total_count > 0 && s.basis.applied_count == s.basis.total_count
+        });
+        let basis_collapsed = all_basis_pass && !self.basis_expanded;
         let chk_count = self.snap.as_ref().map_or(0, |s| s.basis.checks.len());
         let left_nat_h = self.dip(46) + (cats.len().max(1) as i32) * cat_row_h + foot_summary_h + self.dip(8);
-        let right_nat_h = self.dip(46) + (chk_count.max(1) as i32) * chk_row_h + self.dip(12);
+        let right_nat_h = if basis_collapsed {
+            self.dip(116)
+        } else {
+            self.dip(46) + (chk_count.max(1) as i32) * chk_row_h + self.dip(12)
+        };
         let min_box_h = (area.height() - disk_h - gap - drift_h - gap).max(self.dip(160));
         let box_h = left_nat_h.max(right_nat_h).max(min_box_h);
         let total_nat_h = disk_h + gap + drift_h + gap + box_h;
-        let max_scroll = total_nat_h.saturating_sub(area.height());
+        let max_scroll = (total_nat_h - area.height()).max(0);
         self.system_max_scroll = max_scroll;
         self.system_scroll = self.system_scroll.clamp(0, max_scroll);
 
@@ -13111,7 +14979,9 @@ impl HubApp {
                 let _ = SelectClipRgn(hdc, clip_rgn);
             }
         }
+        let clipped_canvas = canvas.clipped(clip_rc);
         let hits_start = self.hits.len();
+        let tips_start = self.tips.len();
         let top_y = area.top - self.system_scroll;
 
         let shown: Vec<_> = disks.iter().take(6).collect();
@@ -13185,8 +15055,9 @@ impl HubApp {
         draw_top_specular(hdc, drift_rc, p.specular, self.dip(10));
 
         let dip_pad = self.dip(14);
-        let fix_w = self.dip(132);
-        let base_w = self.dip(174);
+        let fix_lbl = tr(lang, "Восстановить настройки", "Restore Settings");
+        let fix_w = (measure_text_width(hdc, f_small, fix_lbl) + self.dip(20)).max(self.dip(148));
+        let base_w = self.dip(168);
         let fix_rc = Rect::new(
             drift_rc.right - dip_pad - fix_w,
             drift_rc.top + self.dip(10),
@@ -13210,27 +15081,47 @@ impl HubApp {
             p.cyan,
             HitAction::SaveDriftBaseline,
         );
-        self.draw_btn(
-            hdc,
-            f_small,
-            p,
-            fix_rc,
-            tr(lang, "Исправить HKCU", "Fix HKCU Drift"),
-            if hkcu_drifted > 0 { p.warm } else { p.track },
-            if hkcu_drifted > 0 { contrasting_ink(p.warm) } else { p.muted },
-            HitAction::RequestRemediateHkcuDrift,
-        );
+        if hkcu_drifted > 0 {
+            self.draw_btn(
+                hdc,
+                f_small,
+                p,
+                fix_rc,
+                fix_lbl,
+                p.warm,
+                contrasting_ink(p.warm),
+                HitAction::RequestRemediateHkcuDrift,
+            );
+        } else {
+            draw_round_box(hdc, fix_rc, p.track, p.border, self.dip(8));
+            draw_text(
+                hdc,
+                f_small,
+                p.muted,
+                fix_lbl,
+                fix_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
 
-        let drift_title = tr(lang, "Контроль дрейфа и безопасность", "Declarative Drift & Security Hygiene");
-        let title_w = (measure_text_width(hdc, f_sub, drift_title) + self.dip(10))
-            .min((base_rc.left - drift_rc.left - dip_pad - self.dip(12)).max(120));
+        let drift_title = tr(lang, "Контроль настроек и безопасности", "Settings Drift & Security");
+        let title_w = measure_text_width(hdc, f_sub, drift_title)
+            .min((base_rc.left - drift_rc.left - dip_pad - self.dip(36)).max(110));
         draw_text(
             hdc,
             f_sub,
             p.text,
             drift_title,
-            Rect::new(drift_rc.left + dip_pad, drift_rc.top + self.dip(12), title_w, self.dip(24)),
+            Rect::new(drift_rc.left + dip_pad, drift_rc.top + self.dip(12), title_w + self.dip(4), self.dip(24)),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        let after_drift_ico = self.draw_info_tip_icon(
+            hdc,
+            clipped_canvas,
+            drift_rc.left + dip_pad + title_w + self.dip(6),
+            drift_rc.top + self.dip(24),
+            TipKey::DriftMonitor,
+            p,
         );
 
         let (pill_txt, pill_col) = match &self.drift_report {
@@ -13265,7 +15156,7 @@ impl HubApp {
                 if rep.policy_drifted > 0 { p.coral } else { p.warm },
             ),
         };
-        let pill_x = drift_rc.left + dip_pad + title_w + self.dip(8);
+        let pill_x = after_drift_ico + self.dip(8);
         let pill_max_w = (base_rc.left - pill_x - self.dip(10)).max(0);
         if pill_max_w >= self.dip(80) {
             let pill_w = (measure_text_width(hdc, f_mono_s, &pill_txt) + self.dip(18)).min(pill_max_w);
@@ -13399,18 +15290,23 @@ impl HubApp {
             tr(lang, "Очистка кэша", "Safe Cache Cleaner"),
             format_size_bilingual(sel_bytes, lang)
         );
+        let ch_max_w = (btn_scan_rc.left - clean_rc.left - cip - self.dip(30)).max(100);
+        let ch_tw = measure_text_width(hdc, f_sub, &clean_hdr).min(ch_max_w);
         draw_text(
             hdc,
             f_sub,
             p.text,
             &clean_hdr,
-            Rect::new(
-                clean_rc.left + cip,
-                clean_rc.top + self.dip(10),
-                (btn_scan_rc.left - clean_rc.left - cip - self.dip(8)).max(120),
-                self.dip(24),
-            ),
+            Rect::new(clean_rc.left + cip, clean_rc.top + self.dip(10), ch_tw + self.dip(4), self.dip(24)),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        let _ = self.draw_info_tip_icon(
+            hdc,
+            clipped_canvas,
+            clean_rc.left + cip + ch_tw + self.dip(6),
+            clean_rc.top + self.dip(22),
+            TipKey::CacheCleaner,
+            p,
         );
 
         let list_top = clean_rc.top + self.dip(42);
@@ -13463,8 +15359,13 @@ impl HubApp {
                     );
                 }
 
-                // SAFE / OPT-IN badge
-                let b_w = self.dip(52);
+                // Localized SAFE / OPT-IN badge
+                let b_txt = if cat.safe_auto_clean {
+                    tr(lang, "БЕЗОПАСНО", "SAFE")
+                } else {
+                    tr(lang, "ПО ВЫБОРУ", "OPT-IN")
+                };
+                let b_w = (measure_text_width(hdc, f_mono_s, b_txt) + self.dip(12)).max(self.dip(68));
                 let b_rc = Rect::new(cb_rc.right + self.dip(8), ry + (row_h - self.dip(18)) / 2, b_w, self.dip(18));
                 let b_col = if cat.safe_auto_clean { p.green } else { p.warm };
                 draw_round_box(hdc, b_rc, p.track, b_col, self.dip(4));
@@ -13472,7 +15373,7 @@ impl HubApp {
                     hdc,
                     f_mono_s,
                     b_col,
-                    if cat.safe_auto_clean { "SAFE" } else { "OPT-IN" },
+                    b_txt,
                     b_rc,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
@@ -13563,16 +15464,21 @@ impl HubApp {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        // ---- RIGHT CARD: Windows NT Basis Health Checks ----
-        let box_rc = Rect::new(clean_rc.right + split_gap, box_top, basis_w, box_h);
+        // ---- RIGHT CARD: Collapsible «Проверки системы» (NT Basis Health Checks) ----
+        let basis_card_h = if basis_collapsed {
+            right_nat_h.min(box_h)
+        } else {
+            box_h
+        };
+        let box_rc = Rect::new(clean_rc.right + split_gap, box_top, basis_w, basis_card_h);
         draw_round_box(hdc, box_rc, p.surface, p.border, self.dip(10));
         draw_top_specular(hdc, box_rc, p.specular, self.dip(10));
 
         let ip = self.dip(14);
         let btn_ref_rc = Rect::new(
-            box_rc.right - ip - self.dip(92),
+            box_rc.right - ip - self.dip(86),
             box_rc.top + self.dip(8),
-            self.dip(92),
+            self.dip(86),
             self.dip(28),
         );
         self.draw_btn(
@@ -13586,77 +15492,155 @@ impl HubApp {
             HitAction::RefreshAll,
         );
 
+        let mut hdr_right = btn_ref_rc.left - self.dip(6);
+        if all_basis_pass {
+            let exp_lbl = if self.basis_expanded {
+                tr(lang, "Свернуть ▴", "Collapse ▴")
+            } else {
+                tr(lang, "Подробнее ▾", "Details ▾")
+            };
+            let exp_w = (measure_text_width(hdc, f_small, exp_lbl) + self.dip(18)).max(self.dip(92));
+            let exp_rc = Rect::new(hdr_right - exp_w, box_rc.top + self.dip(8), exp_w, self.dip(28));
+            self.draw_btn(
+                hdc,
+                f_small,
+                p,
+                exp_rc,
+                exp_lbl,
+                p.pill_bg,
+                p.accent,
+                HitAction::ToggleBasisExpanded,
+            );
+            hdr_right = exp_rc.left - self.dip(6);
+        }
+
+        let mut basis_tip_pos: Option<(i32, i32)> = None;
         if let Some(ref sn) = self.snap {
             let hdr = format!(
-                "NT Basis ({}/{}) · {:.2} ms · FG:{} · {}",
+                "{} · {}/{}",
+                tr(lang, "Проверки системы", "System Checks"),
                 sn.basis.applied_count,
-                sn.basis.total_count,
-                sn.timer_ms,
-                sn.fg_switches,
-                if sn.daemon_elevated { "ADMIN" } else { "USER" }
+                sn.basis.total_count
             );
+            let hdr_max_w = (hdr_right - box_rc.left - ip - self.dip(26)).max(90);
+            let hdr_tw = measure_text_width(hdc, f_sub, &hdr).min(hdr_max_w);
             draw_text(
                 hdc,
                 f_sub,
-                p.cyan,
+                if all_basis_pass { p.green } else { p.warm },
                 &hdr,
-                Rect::new(
-                    box_rc.left + ip,
-                    box_rc.top + self.dip(10),
-                    (btn_ref_rc.left - box_rc.left - ip - self.dip(8)).max(120),
-                    self.dip(24),
-                ),
+                Rect::new(box_rc.left + ip, box_rc.top + self.dip(10), hdr_tw + self.dip(4), self.dip(24)),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
+            basis_tip_pos = Some((box_rc.left + ip + hdr_tw + self.dip(6), box_rc.top + self.dip(22)));
 
-            let row_h = ((box_rc.height() - self.dip(50)) / sn.basis.checks.len().max(1) as i32)
-                .clamp(chk_row_h, self.dip(40));
-            for (i, chk) in sn.basis.checks.iter().enumerate() {
-                let ry = box_rc.top + self.dip(42) + i as i32 * row_h;
-                if i % 2 == 1 {
-                    fill_solid(
-                        hdc,
-                        Rect::new(box_rc.left + self.dip(6), ry, box_rc.width() - self.dip(12), row_h - 1),
-                        p.surface_alt,
-                    );
-                }
-                let badge_rc = Rect::new(
+            if basis_collapsed {
+                let sum_rc = Rect::new(
                     box_rc.left + ip,
-                    ry + (row_h - self.dip(18)) / 2,
-                    self.dip(48),
-                    self.dip(18),
+                    box_rc.top + self.dip(46),
+                    box_rc.width() - ip * 2,
+                    self.dip(56),
                 );
-                let bcol = if chk.applied { p.green } else { p.coral };
-                draw_round_box(hdc, badge_rc, p.track, bcol, self.dip(4));
+                draw_round_box(hdc, sum_rc, p.safety_green_bg, p.green, self.dip(8));
+                let ok_line = if lang == Lang::Ru {
+                    format!(
+                        "Проверки системы · {} из {} в норме ✓",
+                        sn.basis.applied_count, sn.basis.total_count
+                    )
+                } else {
+                    format!(
+                        "System Health Checks · {} of {} OK ✓",
+                        sn.basis.applied_count, sn.basis.total_count
+                    )
+                };
+                let meta_line = format!(
+                    "{}: {:.2} ms · FG:{} · {}",
+                    tr(lang, "Таймер", "Timer"),
+                    sn.timer_ms,
+                    sn.fg_switches,
+                    if sn.daemon_elevated {
+                        tr(lang, "Админ", "Admin")
+                    } else {
+                        tr(lang, "Пользователь", "User")
+                    }
+                );
                 draw_text(
                     hdc,
-                    f_mono_s,
-                    bcol,
-                    if chk.applied { "PASS" } else { "WARN" },
-                    badge_rc,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-
-                let tx = badge_rc.right + self.dip(8);
-                let val_w = self.dip(110);
-                let title_w = (box_rc.right - ip - val_w - tx - self.dip(6)).max(90);
-                draw_text(
-                    hdc,
-                    f_small,
-                    p.text,
-                    chk.title,
-                    Rect::new(tx, ry, title_w, row_h),
+                    f_sub,
+                    p.safety_green_fg,
+                    &ok_line,
+                    Rect::new(sum_rc.left + self.dip(12), sum_rc.top + self.dip(7), sum_rc.width() - self.dip(24), self.dip(22)),
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
                 draw_text(
                     hdc,
                     f_mono_s,
-                    p.muted,
-                    &chk.current,
-                    Rect::new(box_rc.right - ip - val_w, ry, val_w, row_h),
-                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    p.text_secondary,
+                    &meta_line,
+                    Rect::new(sum_rc.left + self.dip(12), sum_rc.top + self.dip(30), sum_rc.width() - self.dip(24), self.dip(18)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
+            } else {
+                // Sort WARN checks first so issues are immediately surfaced!
+                let mut sorted_idx: Vec<usize> = (0..sn.basis.checks.len()).collect();
+                sorted_idx.sort_by_key(|&i| sn.basis.checks[i].applied);
+                let row_h = ((box_rc.height() - self.dip(50)) / sn.basis.checks.len().max(1) as i32)
+                    .clamp(chk_row_h, self.dip(40));
+                for (vi, idx) in sorted_idx.into_iter().enumerate() {
+                    let chk = &sn.basis.checks[idx];
+                    let ry = box_rc.top + self.dip(42) + vi as i32 * row_h;
+                    if vi % 2 == 1 {
+                        fill_solid(
+                            hdc,
+                            Rect::new(box_rc.left + self.dip(6), ry, box_rc.width() - self.dip(12), row_h - 1),
+                            p.surface_alt,
+                        );
+                    }
+                    let badge_rc = Rect::new(
+                        box_rc.left + ip,
+                        ry + (row_h - self.dip(18)) / 2,
+                        self.dip(52),
+                        self.dip(18),
+                    );
+                    let bcol = if chk.applied { p.green } else { p.coral };
+                    draw_round_box(hdc, badge_rc, p.track, bcol, self.dip(4));
+                    draw_text(
+                        hdc,
+                        f_mono_s,
+                        bcol,
+                        if chk.applied {
+                            tr(lang, "НОРМА", "PASS")
+                        } else {
+                            tr(lang, "ВНИМ.", "WARN")
+                        },
+                        badge_rc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+
+                    let tx = badge_rc.right + self.dip(8);
+                    let val_w = self.dip(110);
+                    let title_w = (box_rc.right - ip - val_w - tx - self.dip(6)).max(90);
+                    draw_text(
+                        hdc,
+                        f_small,
+                        p.text,
+                        chk.title,
+                        Rect::new(tx, ry, title_w, row_h),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    draw_text(
+                        hdc,
+                        f_mono_s,
+                        p.muted,
+                        &chk.current,
+                        Rect::new(box_rc.right - ip - val_w, ry, val_w, row_h),
+                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
             }
+        }
+        if let Some((tx, ty)) = basis_tip_pos {
+            let _ = self.draw_info_tip_icon(hdc, clipped_canvas, tx, ty, TipKey::NtBasis, p);
         }
 
         if clip_rgn != 0 {
@@ -13666,6 +15650,7 @@ impl HubApp {
             }
         }
         clip_hits_to_rect(&mut self.hits, hits_start, clip_rc);
+        clip_tips_to_rect(&mut self.tips, tips_start, clip_rc);
 
         if max_scroll > 0 {
             let sb_track = Rect::new(
@@ -14114,9 +16099,15 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
         WM_ERASEBKGND => 1,
         WM_SETCURSOR => {
             if (lp & 0xFFFF) == 1 {
-                let is_hand = cell
-                    .try_borrow()
-                    .is_ok_and(|app| app.hovered_hit.is_some() || app.dragging_slider.is_some());
+                let is_hand = cell.try_borrow().is_ok_and(|app| {
+                    app.hovered_hit.is_some()
+                        || app.dragging_slider.is_some()
+                        || app
+                            .tips
+                            .iter()
+                            .rev()
+                            .any(|z| z.is_icon && z.rect.contains(app.hover_pt.0, app.hover_pt.1))
+                });
                 let cid = if is_hand { IDC_HAND } else { IDC_ARROW };
                 unsafe {
                     let _ = SetCursor(LoadCursorW(0, cid as *const u16));
@@ -14185,6 +16176,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             let cds = lp as *const CopyDataStruct;
             let mut activate_tab: Option<(u8, Option<u8>)> = None;
             let mut apply_packs_csv: Option<String> = None;
+            let mut check_updates_now = false;
             if !cds.is_null() {
                 let c = unsafe { &*cds };
                 if c.dw_data == HUB_COPYDATA_MAGIC && c.cb_data >= 1 && !c.lp_data.is_null() {
@@ -14195,6 +16187,8 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         None
                     };
                     activate_tab = Some((t, sub));
+                } else if c.dw_data == HUB_COPYDATA_CHECK_UPDATES_MAGIC {
+                    check_updates_now = true;
                 } else if c.dw_data == HUB_COPYDATA_APPLY_PACKS_MAGIC && c.cb_data <= 65_536 {
                     let csv = if c.cb_data > 0 && !c.lp_data.is_null() {
                         let slice = unsafe { std::slice::from_raw_parts(c.lp_data, c.cb_data as usize) };
@@ -14206,6 +16200,19 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                     };
                     apply_packs_csv = Some(csv);
                 }
+            }
+            if check_updates_now {
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.trigger_action(HitAction::Tab(HubTab::About));
+                    app.about_scroll = 0;
+                    app.start_update_check_bg();
+                }
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+                return 1;
             }
             if let Some(csv) = apply_packs_csv {
                 let pending = dream_suite::take_pending_packs();
@@ -14320,8 +16327,9 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
         WM_APP_APPS_DONE => {
             if let Ok(mut app) = cell.try_borrow_mut() {
                 let fresh = app.apps_bg.lock().ok().and_then(|mut g| g.take());
-                if let Some(fresh) = fresh {
-                    app.apps = fresh;
+                if let Some((fresh_apps, catalog_ids)) = fresh {
+                    app.apps = fresh_apps;
+                    app.installed_catalog_ids = catalog_ids;
                     app.apps_loaded = true;
                 }
                 app.apps_loading = false;
@@ -14521,6 +16529,25 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         }
                         app.tools_state.net_pinging = false;
                     }
+                    17 => {
+                        if let Some(fresh) = app.modules_bg.lock().ok().and_then(|mut g| g.take()) {
+                            app.autopilot_enabled = fresh.gpu_lease_auto_yield || app.autopilot_enabled;
+                            app.modules_state = fresh;
+                            app.modules_loaded = true;
+                        }
+                        app.modules_loading = false;
+                    }
+                    18 => {
+                        if let Some(fresh) = app.custom_plugins_bg.lock().ok().and_then(|mut g| g.take()) {
+                            app.custom_plugins = Some(fresh);
+                        }
+                        app.custom_plugins_loading = false;
+                    }
+                    19 => {
+                        if let Some(rows) = app.startup_bg.lock().ok().and_then(|mut g| g.take()) {
+                            app.startup = rows;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -14569,6 +16596,8 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             app.start_diagnostics_scan_bg(false);
                         }
                         13 => app.start_diagnostics_scan_bg(false),
+                        14 => app.start_modules_scan_bg(),
+                        15 => app.start_custom_plugins_scan_bg(),
                         _ => {}
                     }
                 }
@@ -14661,7 +16690,13 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         if let Some(fresh) = comp.state {
                             app.notifs = fresh;
                             app.notifs_loaded = true;
-                            app.settings.dnd_on = !app.notifs.banners_enabled;
+                            let policy_raw = std::fs::read_to_string(
+                                rustwin_vram::paths::data_dir().join("notify-policy.tsv"),
+                            )
+                            .unwrap_or_default();
+                            let policy_dnd = parse_dnd_policy(&policy_raw);
+                            app.settings.dnd_on =
+                                notifs::combine_unified_dnd(policy_dnd, app.notifs.banners_enabled);
                             if let Ok(mut g) = app.shared.lock() {
                                 g.settings.dnd_on = app.settings.dnd_on;
                             }
@@ -14918,6 +16953,29 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             0
         }
         WM_TIMER => {
+            if wp == HOVER_TIP_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(hwnd, HOVER_TIP_TIMER_ID);
+                }
+                let repaint = cell.try_borrow_mut().is_ok_and(|mut app| {
+                    if app.hovered_tip.is_some()
+                        && app.pinned_tip.is_none()
+                        && app.dragging_slider.is_none()
+                        && !app.tip_visible
+                    {
+                        app.tip_visible = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if repaint {
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+                return 0;
+            }
             if wp == LOOK_REVERT_TIMER_ID {
                 let repaint = cell.try_borrow_mut().is_ok_and(|mut app| {
                     if let Some(secs) = app.look_revert_secs_left {
@@ -14967,31 +17025,90 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
         WM_MOUSEMOVE => {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
-            let (need_tme, need_repaint) = if let Ok(mut app) = cell.try_borrow_mut() {
+            let (need_tme, need_repaint, tip_timer_op) = if let Ok(mut app) = cell.try_borrow_mut() {
                 app.hover_pt = (x, y);
                 let tme = !app.tracking_mouse;
                 if tme {
                     app.tracking_mouse = true;
                 }
+                let mut timer_op: i8 = 0; // -1 kill, +1 arm 150ms
                 let repaint = if let Some((kind, rc)) = app.dragging_slider {
+                    if app.hovered_tip.take().is_some() || app.tip_visible {
+                        app.tip_visible = false;
+                        timer_op = -1;
+                    }
                     let pct = (((x - rc.left) as f64 / rc.width().max(1) as f64) * 100.0)
                         .round()
                         .clamp(0.0, 100.0) as u32;
                     app.apply_slider_value(kind, pct, false);
                     true
                 } else {
+                    let mut rep = false;
                     let hit_idx = app.hits.iter().rposition(|z| z.rect.contains(x, y));
                     if hit_idx != app.hovered_hit {
                         app.hovered_hit = hit_idx;
-                        true
-                    } else {
-                        false
+                        rep = true;
                     }
+                    // Contextual hover tooltip state machine (instant on ⓘ icon, 150ms on row/control)
+                    if app.pinned_tip.is_none() {
+                        let icon_zone = app
+                            .tips
+                            .iter()
+                            .rev()
+                            .find(|z| z.is_icon && z.rect.contains(x, y))
+                            .copied();
+                        let any_zone = icon_zone.or_else(|| {
+                            app.tips
+                                .iter()
+                                .rev()
+                                .find(|z| z.rect.contains(x, y))
+                                .copied()
+                        });
+                        if let Some(z) = any_zone {
+                            let same_key = app.hovered_tip.is_some_and(|(k, _)| k == z.key);
+                            if z.is_icon {
+                                if !same_key || !app.tip_visible {
+                                    app.hovered_tip = Some((z.key, z.rect));
+                                    app.tip_visible = true;
+                                    timer_op = -1;
+                                    rep = true;
+                                }
+                            } else if !same_key {
+                                app.hovered_tip = Some((z.key, z.rect));
+                                if app.tip_visible {
+                                    // Moving cleanly between adjacent hover targets keeps delay fresh
+                                    app.tip_visible = false;
+                                    rep = true;
+                                }
+                                timer_op = 1;
+                            }
+                        } else if app
+                            .active_tip_rect
+                            .is_some_and(|trc| app.tip_visible && trc.contains(x, y))
+                        {
+                            // WCAG 2.2: hovering inside the open tooltip popover keeps it open!
+                        } else if app.hovered_tip.is_some() || app.tip_visible {
+                            app.hovered_tip = None;
+                            app.tip_visible = false;
+                            timer_op = -1;
+                            rep = true;
+                        }
+                    }
+                    rep
                 };
-                (tme, repaint)
+                (tme, repaint, timer_op)
             } else {
-                (false, false)
+                (false, false, 0)
             };
+            if tip_timer_op < 0 {
+                unsafe {
+                    let _ = KillTimer(hwnd, HOVER_TIP_TIMER_ID);
+                }
+            } else if tip_timer_op > 0 {
+                unsafe {
+                    let _ = SetTimer(hwnd, HOVER_TIP_TIMER_ID, HOVER_TIP_DELAY_MS, null());
+                }
+            }
             if need_tme {
                 let mut tme = TrackMouseEvent {
                     cb_size: size_of::<TrackMouseEvent>() as u32,
@@ -15011,10 +17128,18 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             0
         }
         WM_MOUSELEAVE => {
+            unsafe {
+                let _ = KillTimer(hwnd, HOVER_TIP_TIMER_ID);
+            }
             let repaint = cell.try_borrow_mut().is_ok_and(|mut app| {
                 app.tracking_mouse = false;
                 app.hover_pt = (-1, -1);
-                app.hovered_hit.take().is_some()
+                let mut rep = app.hovered_hit.take().is_some();
+                if app.hovered_tip.take().is_some() || app.tip_visible {
+                    app.tip_visible = false;
+                    rep = true;
+                }
+                rep
             });
             if repaint {
                 unsafe {
@@ -15034,26 +17159,63 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             let (want_capture, repaint) = if let Ok(mut app) = cell.try_borrow_mut() {
                 app.hover_pt = (x, y);
-                let hit = app
-                    .hits
+                // 1. Clicking a geometric ⓘ icon pins/unpins its tooltip without toggling underlying settings!
+                if let Some(icon_z) = app
+                    .tips
                     .iter()
                     .rev()
-                    .find(|z| z.rect.contains(x, y))
-                    .map(|z| (z.action.clone(), z.rect));
-                if let Some((act, rc)) = hit {
-                    if let HitAction::Slider(kind) = act {
-                        app.dragging_slider = Some((kind, rc));
-                        let pct = (((x - rc.left) as f64 / rc.width().max(1) as f64) * 100.0)
-                            .round()
-                            .clamp(0.0, 100.0) as u32;
-                        app.apply_slider_value(kind, pct, true);
-                        (true, true)
+                    .find(|z| z.is_icon && z.rect.contains(x, y))
+                    .copied()
+                {
+                    if app.pinned_tip.is_some_and(|(k, _)| k == icon_z.key) {
+                        app.pinned_tip = None;
+                        app.hovered_tip = None;
+                        app.tip_visible = false;
                     } else {
-                        app.trigger_action(act);
-                        (false, true)
+                        app.pinned_tip = Some((icon_z.key, icon_z.rect));
+                        app.hovered_tip = Some((icon_z.key, icon_z.rect));
+                        app.tip_visible = true;
                     }
+                    unsafe {
+                        let _ = KillTimer(hwnd, HOVER_TIP_TIMER_ID);
+                    }
+                    (false, true)
+                } else if app.pinned_tip.is_some()
+                    && app.active_tip_rect.is_some_and(|trc| trc.contains(x, y))
+                {
+                    // Clicking inside a pinned tooltip dismisses it cleanly without clicking through
+                    app.pinned_tip = None;
+                    app.hovered_tip = None;
+                    app.tip_visible = false;
+                    (false, true)
                 } else {
-                    (false, false)
+                    let mut rep = app.pinned_tip.take().is_some();
+                    if app.tip_visible {
+                        app.tip_visible = false;
+                        rep = true;
+                    }
+                    let hit = app
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|z| z.rect.contains(x, y))
+                        .map(|z| (z.action.clone(), z.rect));
+                    if let Some((act, rc)) = hit {
+                        if let HitAction::Slider(kind) = act {
+                            app.hovered_tip = None;
+                            app.dragging_slider = Some((kind, rc));
+                            let pct = (((x - rc.left) as f64 / rc.width().max(1) as f64) * 100.0)
+                                .round()
+                                .clamp(0.0, 100.0) as u32;
+                            app.apply_slider_value(kind, pct, true);
+                            (true, true)
+                        } else {
+                            app.trigger_action(act);
+                            (false, true)
+                        }
+                    } else {
+                        (false, rep)
+                    }
                 }
             } else {
                 (false, false)
@@ -15100,6 +17262,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                 if app.onboarding_active {
                     return 0;
                 }
+                app.clear_tooltip_state();
                 let hovered_slider = app.hits.iter().rev().find_map(|z| {
                     if z.rect.contains(app.hover_pt.0, app.hover_pt.1)
                         && let HitAction::Slider(kind) = z.action
@@ -15120,6 +17283,14 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             app.proc_scroll = app.proc_scroll.saturating_add_signed(step);
                         }
                         HubTab::Apps => match app.apps_subtab {
+                            AppsSubTab::Modules => {
+                                app.modules_scroll =
+                                    (app.modules_scroll + px_step).clamp(0, app.modules_max_scroll);
+                            }
+                            AppsSubTab::CustomPlugins => {
+                                app.custom_plugins_scroll = (app.custom_plugins_scroll + px_step)
+                                    .clamp(0, app.custom_plugins_max_scroll);
+                            }
                             AppsSubTab::Installed => {
                                 app.apps_scroll = app.apps_scroll.saturating_add_signed(step);
                             }
@@ -15181,7 +17352,9 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             let ctrl = unsafe { (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0 };
             let shift = unsafe { (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0 };
             if let Ok(mut app) = cell.try_borrow_mut() {
-                if app.pending_hz_confirm.is_some() {
+                if wp == VK_ESCAPE && (app.pinned_tip.is_some() || app.tip_visible) {
+                    app.clear_tooltip_state();
+                } else if app.pending_hz_confirm.is_some() {
                     match wp {
                         VK_ESCAPE => app.pending_hz_op = Some(PendingHzOp::Revert),
                         VK_RETURN => app.pending_hz_op = Some(PendingHzOp::Keep),
@@ -15310,6 +17483,30 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         VK_NEXT => app.proc_scroll = app.proc_scroll.saturating_add(10),
                         _ => {}
                     }
+                } else if app.tab == HubTab::Apps && app.apps_subtab == AppsSubTab::Modules {
+                    let page = app.dip(180);
+                    match wp {
+                        VK_PRIOR => {
+                            app.modules_scroll = (app.modules_scroll - page).clamp(0, app.modules_max_scroll);
+                        }
+                        VK_NEXT => {
+                            app.modules_scroll = (app.modules_scroll + page).clamp(0, app.modules_max_scroll);
+                        }
+                        _ => {}
+                    }
+                } else if app.tab == HubTab::Apps && app.apps_subtab == AppsSubTab::CustomPlugins {
+                    let page = app.dip(180);
+                    match wp {
+                        VK_PRIOR => {
+                            app.custom_plugins_scroll = (app.custom_plugins_scroll - page)
+                                .clamp(0, app.custom_plugins_max_scroll);
+                        }
+                        VK_NEXT => {
+                            app.custom_plugins_scroll = (app.custom_plugins_scroll + page)
+                                .clamp(0, app.custom_plugins_max_scroll);
+                        }
+                        _ => {}
+                    }
                 } else if app.tab == HubTab::Apps && app.apps_subtab == AppsSubTab::DreamSuite {
                     match wp {
                         VK_ESCAPE => {
@@ -15324,7 +17521,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         VK_NEXT => app.suite_scroll = app.suite_scroll.saturating_add(6),
                         _ => {}
                     }
-                } else if app.tab == HubTab::Apps {
+                } else if app.tab == HubTab::Apps && app.apps_subtab == AppsSubTab::Installed {
                     let ids = app.filtered_apps_indices();
                     let vis = app.last_apps_vis_rows.max(1);
                     match wp {
@@ -15414,6 +17611,22 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         VK_DELETE => app.trigger_action(HitAction::RequestDeleteStartup),
                         VK_PRIOR => app.startup_scroll = app.startup_scroll.saturating_sub(8),
                         VK_NEXT => app.startup_scroll = app.startup_scroll.saturating_add(8),
+                        _ => {}
+                    }
+                } else if app.tab == HubTab::Audio {
+                    match wp {
+                        VK_UP => app.audio_scroll = app.audio_scroll.saturating_sub(1),
+                        VK_DOWN => app.audio_scroll = app.audio_scroll.saturating_add(1),
+                        VK_PRIOR => app.audio_scroll = app.audio_scroll.saturating_sub(5),
+                        VK_NEXT => app.audio_scroll = app.audio_scroll.saturating_add(5),
+                        _ => {}
+                    }
+                } else if app.tab == HubTab::About {
+                    match wp {
+                        VK_UP => app.about_scroll = app.about_scroll.saturating_sub(1),
+                        VK_DOWN => app.about_scroll = app.about_scroll.saturating_add(1),
+                        VK_PRIOR => app.about_scroll = app.about_scroll.saturating_sub(5),
+                        VK_NEXT => app.about_scroll = app.about_scroll.saturating_add(5),
                         _ => {}
                     }
                 } else if app.tab == HubTab::Settings {
@@ -15715,59 +17928,69 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                 {
                     if app.tab == HubTab::Processes {
                         if app.run_bar_active {
-                            if app.run_input.len() < 160 {
+                            if app.run_input.chars().count() < 160 {
                                 app.run_input.push(ch);
                             }
-                        } else if !(ch == ' ' && app.search_query.is_empty()) && app.search_query.len() < 48 {
+                        } else if !(ch == ' ' && app.search_query.is_empty())
+                            && app.search_query.chars().count() < 48
+                        {
                             app.search_query.push(ch);
                             app.proc_cache_dirty = true;
                             app.proc_scroll = 0;
                         }
                         return true;
-                    } else if app.tab == HubTab::Apps && app.apps_subtab == AppsSubTab::DreamSuite && app.suite_search.len() < 48 {
+                    } else if app.tab == HubTab::Apps
+                        && app.apps_subtab == AppsSubTab::DreamSuite
+                        && app.suite_search.chars().count() < 48
+                    {
                         app.suite_search.push(ch);
                         app.suite_scroll = 0;
                         return true;
-                    } else if app.tab == HubTab::Apps && app.apps_search.len() < 48 {
+                    } else if app.tab == HubTab::Apps
+                        && app.apps_subtab == AppsSubTab::Installed
+                        && app.apps_search.chars().count() < 48
+                    {
                         app.apps_search.push(ch);
                         app.apps_scroll = 0;
                         return true;
-                    } else if app.tab == HubTab::Notifications && app.notifs_search.len() < 48 {
+                    } else if app.tab == HubTab::Notifications
+                        && app.notifs_search.chars().count() < 48
+                    {
                         app.notifs_search.push(ch);
                         app.notifs_scroll = 0;
                         return true;
                     } else if app.tab == HubTab::Startup
                         && !(ch == ' ' && app.startup_search.is_empty())
-                        && app.startup_search.len() < 48
+                        && app.startup_search.chars().count() < 48
                     {
                         app.startup_search.push(ch);
                         app.startup_scroll = 0;
                         return true;
                     } else if app.tab == HubTab::System {
                         match app.system_subtab {
-                            SystemSubTab::Services if app.services_search.len() < 48 => {
+                            SystemSubTab::Services if app.services_search.chars().count() < 48 => {
                                 app.services_search.push(ch);
                                 app.services_scroll = 0;
                                 return true;
                             }
-                            SystemSubTab::Tasks if app.tasks_search.len() < 48 => {
+                            SystemSubTab::Tasks if app.tasks_search.chars().count() < 48 => {
                                 app.tasks_search.push(ch);
                                 app.tasks_scroll = 0;
                                 return true;
                             }
-                            SystemSubTab::NetDisk if app.net_disk_search.len() < 48 => {
+                            SystemSubTab::NetDisk if app.net_disk_search.chars().count() < 48 => {
                                 app.net_disk_search.push(ch);
                                 app.net_disk_scroll = 0;
                                 return true;
                             }
-                            SystemSubTab::Crashes if app.events_search.len() < 48 => {
+                            SystemSubTab::Crashes if app.events_search.chars().count() < 48 => {
                                 app.events_search.push(ch);
                                 app.events_scroll = 0;
                                 return true;
                             }
                             SystemSubTab::Tools => match app.tools_state.section {
                                 tools_panel::ToolsSection::System
-                                    if app.tools_state.locksmith_path.len() < 320 =>
+                                    if app.tools_state.locksmith_path.chars().count() < 320 =>
                                 {
                                     app.tools_state.locksmith_path.push(ch);
                                     app.tools_state.locksmith_checked = false;
@@ -15775,7 +17998,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                                     return true;
                                 }
                                 tools_panel::ToolsSection::FsPrivacy
-                                    if app.tools_state.fs_target_path.len() < 320 =>
+                                    if app.tools_state.fs_target_path.chars().count() < 320 =>
                                 {
                                     app.tools_state.fs_target_path.push(ch);
                                     return true;
@@ -15809,14 +18032,15 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             0
         }
         WM_DESTROY => {
-            let (pending_hz, had_unconfirmed_look) = cell.try_borrow_mut().map_or((None, false), |mut app| {
+            let (pending_hz, had_unconfirmed_look, hico) = cell.try_borrow_mut().map_or((None, false, 0), |mut app| {
                 if let Ok(g) = app.shared.lock() {
                     g.stop.store(true, Ordering::Release);
                 }
                 app.display_cli.signal_stop();
                 app.tools_state.awake_guard = None;
                 let unconfirmed_look = app.look_revert_secs_left.take().is_some();
-                (app.pending_hz_confirm.take(), unconfirmed_look)
+                let icon = std::mem::take(&mut app.window_icon);
+                (app.pending_hz_confirm.take(), unconfirmed_look, icon)
             });
             // Revert any unconfirmed temporary Hz or Full Look mode cleanly on window close
             if let Some(cfm) = pending_hz {
@@ -15827,8 +18051,12 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                 run_cli_bg(vec!["look".into(), "classic".into()]);
             }
             unsafe {
+                if hico != 0 {
+                    let _ = DestroyIcon(hico);
+                }
                 let _ = KillTimer(hwnd, 1);
                 let _ = KillTimer(hwnd, LOOK_REVERT_TIMER_ID);
+                let _ = KillTimer(hwnd, HOVER_TIP_TIMER_ID);
                 let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
             }
@@ -15876,6 +18104,8 @@ fn parse_launch_args(args: &[String]) -> LaunchOptions {
     let mut force_onboarding = false;
     let mut apply_packs = false;
     let mut pack_ids: Vec<String> = Vec::new();
+    let mut check_updates = false;
+    let mut just_updated = false;
     let mut i = 0;
     let parse_target = |raw: &str,
                         tab: &mut HubTab,
@@ -15951,6 +18181,13 @@ fn parse_launch_args(args: &[String]) -> LaunchOptions {
                 tools_section = Some(tools_panel::ToolsSection::Diagnostics);
             }
             "--about" | "--help" | "--hotkeys" => tab = HubTab::About,
+            "--check-updates" => {
+                tab = HubTab::About;
+                check_updates = true;
+            }
+            "--updated" => {
+                just_updated = true;
+            }
             "--tab" => {
                 if let Some(t) = args.get(i + 1) {
                     parse_target(t, &mut tab, &mut system_subtab, &mut tools_section);
@@ -15992,6 +18229,8 @@ fn parse_launch_args(args: &[String]) -> LaunchOptions {
         force_onboarding,
         apply_packs,
         pack_ids,
+        check_updates,
+        just_updated,
     }
 }
 
@@ -16006,11 +18245,33 @@ fn try_focus_existing_hub(
     tools_section: Option<tools_panel::ToolsSection>,
     apply_packs: bool,
     pack_ids: &[String],
+    check_updates: bool,
 ) -> bool {
     let cls = to_wide_nul(HUB_CLASS_NAME);
     let existing = unsafe { FindWindowW(cls.as_ptr(), null()) };
     if existing == 0 {
         return false;
+    }
+    if check_updates {
+        let marker = [1u8];
+        let cds = CopyDataStruct {
+            dw_data: HUB_COPYDATA_CHECK_UPDATES_MAGIC,
+            cb_data: 1,
+            lp_data: marker.as_ptr(),
+        };
+        let mut result = 0usize;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                existing,
+                WM_COPYDATA,
+                0,
+                (&raw const cds) as isize,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                800,
+                &mut result,
+            )
+        };
+        return sent != 0;
     }
     if apply_packs {
         let validated = dream_suite::merge_allowlisted_pack_ids(pack_ids, &[]);
@@ -16126,27 +18387,31 @@ fn maybe_run_diagnostic_cli() -> bool {
                 _ => tools_panel::ToolsSection::System,
             };
             let (tab, apps_subtab, system_subtab) = match tab_arg.as_str() {
+                "apps-modules" => (HubTab::Apps, AppsSubTab::Modules, SystemSubTab::Overview),
+                "apps-plugins" => (HubTab::Apps, AppsSubTab::CustomPlugins, SystemSubTab::Overview),
+                "apps-installed" => (HubTab::Apps, AppsSubTab::Installed, SystemSubTab::Overview),
                 "apps-suite" | "apps-suite-heavy" | "apps-suite-queue" => {
                     (HubTab::Apps, AppsSubTab::DreamSuite, SystemSubTab::Overview)
                 }
-                "settings-look-revert" => {
-                    (HubTab::Settings, AppsSubTab::Installed, SystemSubTab::Overview)
+                "settings-look-revert" | "settings-tooltip" => {
+                    (HubTab::Settings, AppsSubTab::Modules, SystemSubTab::Overview)
                 }
-                "system-overview" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::Overview),
-                "system-services" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::Services),
-                "system-tasks" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::Tasks),
+                "system-overview" => (HubTab::System, AppsSubTab::Modules, SystemSubTab::Overview),
+                "system-services" => (HubTab::System, AppsSubTab::Modules, SystemSubTab::Services),
+                "system-tasks" => (HubTab::System, AppsSubTab::Modules, SystemSubTab::Tasks),
                 "system-netdisk" | "system-netdisk-ports" => {
-                    (HubTab::System, AppsSubTab::Installed, SystemSubTab::NetDisk)
+                    (HubTab::System, AppsSubTab::Modules, SystemSubTab::NetDisk)
                 }
-                "system-crashes" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::Crashes),
-                "system-doctor" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::Doctor),
+                "system-crashes" => (HubTab::System, AppsSubTab::Modules, SystemSubTab::Crashes),
+                "system-doctor" => (HubTab::System, AppsSubTab::Modules, SystemSubTab::Doctor),
                 "system-tools" | "system-tools-privacy" | "system-tools-diag" => {
-                    (HubTab::System, AppsSubTab::Installed, SystemSubTab::Tools)
+                    (HubTab::System, AppsSubTab::Modules, SystemSubTab::Tools)
                 }
                 "about-update-available"
                 | "about-update-downloading"
                 | "about-update-launched"
-                | "about-update-error" => (HubTab::About, AppsSubTab::Installed, SystemSubTab::Overview),
+                | "about-update-error"
+                | "about-updated" => (HubTab::About, AppsSubTab::Modules, SystemSubTab::Overview),
                 _ => (HubTab::parse(&args[1]), AppsSubTab::Installed, SystemSubTab::Overview),
             };
             let out_path = std::path::PathBuf::from(&args[2]);
@@ -16391,8 +18656,16 @@ fn maybe_run_diagnostic_cli() -> bool {
                 _ => about::UpdateUiState::Idle,
             };
             let selected_app_id = live_apps.first().map(apps::InstalledApp::stable_id);
+            let live_catalog_ids = dream_suite::compute_installed_catalog_ids(&live_apps);
+            let live_modules = collect_rustwin_modules_state();
+            let live_custom_plugins = if apps_subtab == AppsSubTab::CustomPlugins {
+                Some(rustwin_vram::plugins::load_local_plugins())
+            } else {
+                None
+            };
             let mut app = HubApp {
                 hwnd: 0,
+                window_icon: 0,
                 dpi,
                 width,
                 height,
@@ -16403,7 +18676,9 @@ fn maybe_run_diagnostic_cli() -> bool {
                 theme,
                 theme_locked: true,
                 onboarding_active,
+                updated_banner_visible: tab_arg == "about-updated",
                 tab,
+                overflow_tabs: Vec::new(),
                 sort_col: SortCol::Cpu,
                 sort_asc: false,
                 tree_view: false,
@@ -16420,12 +18695,14 @@ fn maybe_run_diagnostic_cli() -> bool {
                 selected_startup_id: None,
                 startup_scroll: 0,
                 last_startup_vis_rows: 12,
+                startup_bg: Arc::new(Mutex::new(None)),
                 audio_scroll: 0,
                 about_scroll: 0,
                 settings_scroll: 0,
                 settings_max_scroll: 0,
                 system_scroll: 0,
                 system_max_scroll: 0,
+                basis_expanded: false,
                 paint_clip: None,
                 display_cli: DisplayCliQueue::inert(),
                 display_cli_error: None,
@@ -16439,6 +18716,11 @@ fn maybe_run_diagnostic_cli() -> bool {
                 toast_is_err: false,
                 toast_until: None,
                 hits: Vec::with_capacity(128),
+                tips: Vec::with_capacity(64),
+                hovered_tip: None,
+                pinned_tip: None,
+                tip_visible: false,
+                active_tip_rect: None,
                 shared,
                 snap: Some(live_snap),
                 history,
@@ -16456,22 +18738,36 @@ fn maybe_run_diagnostic_cli() -> bool {
                 look_revert_secs_left: test_look_revert,
                 look_switch_until: None,
                 apps: live_apps,
+                installed_catalog_ids: live_catalog_ids,
                 apps_loading: false,
                 apps_loaded: true,
                 apps_search: String::new(),
                 apps_sort: AppSortCol::Name,
                 apps_sort_asc: true,
+                apps_scope_filter: AppsScopeFilter::All,
                 selected_app_id,
                 apps_scroll: 0,
                 last_apps_vis_rows: 12,
                 apps_bg: Arc::new(Mutex::new(None)),
                 apps_subtab,
                 suite_pack: test_suite_pack,
+                suite_status_filter: SuiteStatusFilter::All,
                 suite_search: String::new(),
                 suite_scroll: 0,
                 last_suite_vis_rows: 10,
                 suite_busy_id: None,
                 pack_queue: test_pack_queue,
+                modules_state: live_modules,
+                modules_loaded: true,
+                modules_loading: false,
+                modules_bg: Arc::new(Mutex::new(None)),
+                modules_scroll: 0,
+                modules_max_scroll: 0,
+                custom_plugins: live_custom_plugins,
+                custom_plugins_loading: false,
+                custom_plugins_bg: Arc::new(Mutex::new(None)),
+                custom_plugins_scroll: 0,
+                custom_plugins_max_scroll: 0,
                 notifs: live_notifs,
                 notifs_loading: false,
                 notifs_loaded: true,
@@ -16550,6 +18846,19 @@ fn maybe_run_diagnostic_cli() -> bool {
             };
 
             app.paint_offscreen();
+            if tab_arg == "settings-tooltip"
+                && let Some(tz) = app
+                    .tips
+                    .iter()
+                    .find(|z| z.key == TipKey::VramAutopilot)
+                    .or_else(|| app.tips.first())
+                    .copied()
+            {
+                app.pinned_tip = Some((tz.key, tz.rect));
+                app.hovered_tip = Some((tz.key, tz.rect));
+                app.tip_visible = true;
+                app.paint_offscreen();
+            }
             match app.surface.encode_png() {
                 Ok(png_bytes) => {
                     if let Some(parent) = out_path.parent()
@@ -16594,12 +18903,14 @@ fn main() {
     if opts.lang_override.is_none()
         && opts.theme_override.is_none()
         && !opts.force_onboarding
+        && !opts.just_updated
         && try_focus_existing_hub(
             opts.tab,
             opts.system_subtab,
             opts.tools_section,
             opts.apply_packs,
             &opts.pack_ids,
+            opts.check_updates,
         )
     {
         return;
@@ -16614,9 +18925,9 @@ fn main() {
     let initial_apps_subtab = if launch_into_suite {
         AppsSubTab::DreamSuite
     } else {
-        AppsSubTab::Installed
+        AppsSubTab::Modules
     };
-    let initial_onboarding = if launch_into_suite {
+    let initial_onboarding = if launch_into_suite || opts.check_updates || opts.just_updated {
         false
     } else {
         opts.force_onboarding || is_onboarding_needed()
@@ -16626,7 +18937,7 @@ fn main() {
     let initial_lang = opts.lang_override.unwrap_or_else(Lang::load);
     let initial_theme = opts.theme_override.unwrap_or_else(read_active_theme);
     let theme_locked = opts.theme_override.is_some();
-    let initial_startup = collect_startup_rows();
+    let initial_startup: Vec<StartupRow> = Vec::new();
 
     // Keep the Win32 GUI thread free of COM MTA initialization; worker thread populates live audio on tick 0.
     let initial_audio = audio::AudioSnapshot::default();
@@ -16675,8 +18986,14 @@ fn main() {
     unsafe {
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0);
     }
-    let init_w = ((work.width() * 62) / 100).clamp(960, 2100);
-    let init_h = ((work.height() * 72) / 100).clamp(640, 1400);
+    let sys_dpi = unsafe { GetDpiForSystem() }.max(96);
+    let dip_sys = |v: i32| dip_px(sys_dpi, v);
+    let init_w = ((work.width() * 64) / 100)
+        .max(dip_sys(960))
+        .min((work.width() - dip_sys(40)).max(dip_sys(880)));
+    let init_h = ((work.height() * 76) / 100)
+        .max(dip_sys(680))
+        .min((work.height() - dip_sys(40)).max(dip_sys(580)));
     let init_x = work.left + (work.width() - init_w) / 2;
     let init_y = work.top + (work.height() - init_h) / 2;
 
@@ -16702,7 +19019,7 @@ fn main() {
 
     // Allow unelevated callers (rustwin-bar / CLI) to send WM_COPYDATA tab switches if elevated,
     // and accept Explorer Drag & Drop files for File Locksmith (WM_DROPFILES).
-    unsafe {
+    let window_icon = unsafe {
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, null_mut());
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, null_mut());
@@ -16738,15 +19055,18 @@ fn main() {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
+        let mut loaded_icon: isize = 0;
         if let Some(ico) = rustwin_vram::window_identity::resolve_os_icon_path() {
             let ico_w = to_wide_nul(&ico.to_string_lossy());
             let hico = LoadImageW(0, ico_w.as_ptr(), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
             if hico != 0 {
                 let _ = SendMessageW(hwnd, WM_SETICON, 0, hico);
                 let _ = SendMessageW(hwnd, WM_SETICON, 1, hico);
+                loaded_icon = hico;
             }
         }
-    }
+        loaded_icon
+    };
 
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let mut cr = Rect::default();
@@ -16756,6 +19076,7 @@ fn main() {
 
     let app = Box::new(RefCell::new(HubApp {
         hwnd,
+        window_icon,
         dpi,
         width: cr.width(),
         height: cr.height(),
@@ -16766,7 +19087,9 @@ fn main() {
         theme: initial_theme,
         theme_locked,
         onboarding_active: initial_onboarding,
+        updated_banner_visible: opts.just_updated,
         tab: initial_tab,
+        overflow_tabs: Vec::new(),
         sort_col: SortCol::Cpu,
         sort_asc: false,
         tree_view: false,
@@ -16783,12 +19106,14 @@ fn main() {
         selected_startup_id: None,
         startup_scroll: 0,
         last_startup_vis_rows: 12,
+        startup_bg: Arc::new(Mutex::new(None)),
         audio_scroll: 0,
         about_scroll: 0,
         settings_scroll: 0,
         settings_max_scroll: 0,
         system_scroll: 0,
         system_max_scroll: 0,
+        basis_expanded: false,
         paint_clip: None,
         display_cli: DisplayCliQueue::spawn(hwnd),
         display_cli_error: None,
@@ -16802,6 +19127,11 @@ fn main() {
         toast_is_err: false,
         toast_until: None,
         hits: Vec::with_capacity(128),
+        tips: Vec::with_capacity(64),
+        hovered_tip: None,
+        pinned_tip: None,
+        tip_visible: false,
+        active_tip_rect: None,
         shared: Arc::clone(&shared),
         snap: None,
         history: TelemetryHistory::default(),
@@ -16819,22 +19149,36 @@ fn main() {
         look_revert_secs_left: None,
         look_switch_until: None,
         apps: Vec::new(),
+        installed_catalog_ids: HashSet::new(),
         apps_loading: false,
         apps_loaded: false,
         apps_search: String::new(),
         apps_sort: AppSortCol::Name,
         apps_sort_asc: true,
+        apps_scope_filter: AppsScopeFilter::All,
         selected_app_id: None,
         apps_scroll: 0,
         last_apps_vis_rows: 12,
         apps_bg: Arc::new(Mutex::new(None)),
         apps_subtab: initial_apps_subtab,
         suite_pack: None,
+        suite_status_filter: SuiteStatusFilter::All,
         suite_search: String::new(),
         suite_scroll: 0,
         last_suite_vis_rows: 10,
         suite_busy_id: None,
         pack_queue: Arc::new(Mutex::new(dream_suite::PackQueueState::default())),
+        modules_state: RustWinModulesState::default(),
+        modules_loaded: false,
+        modules_loading: false,
+        modules_bg: Arc::new(Mutex::new(None)),
+        modules_scroll: 0,
+        modules_max_scroll: 0,
+        custom_plugins: None,
+        custom_plugins_loading: false,
+        custom_plugins_bg: Arc::new(Mutex::new(None)),
+        custom_plugins_scroll: 0,
+        custom_plugins_max_scroll: 0,
         notifs: notifs::NotifState::default(),
         notifs_loading: false,
         notifs_loaded: false,
@@ -16932,11 +19276,15 @@ fn main() {
         }
     } else if initial_tab == HubTab::Apps {
         app.borrow_mut().start_apps_scan_bg();
+        app.borrow_mut().start_modules_scan_bg();
     } else if initial_tab == HubTab::Notifications {
         app.borrow_mut().start_notifs_scan_bg();
     } else if initial_tab == HubTab::Settings {
         app.borrow_mut().start_hw_controls_scan_bg();
         app.borrow_mut().start_autopilot_scan_bg();
+    }
+    if opts.check_updates {
+        app.borrow_mut().start_update_check_bg();
     }
     if !startup_merged_packs.is_empty() {
         app.borrow_mut().start_pack_install_queue(&startup_merged_packs);
@@ -17363,5 +19711,32 @@ mod tests {
         assert!(opts_eq.apply_packs);
         let merged_eq = dream_suite::merge_allowlisted_pack_ids(&opts_eq.pack_ids, &[]);
         assert_eq!(merged_eq, vec!["uv", "zed"]);
+    }
+
+    #[test]
+    fn v22_launch_flags_and_apps_subtabs_work() {
+        let chk = parse_launch_args(&["--check-updates".into()]);
+        assert_eq!(chk.tab, HubTab::About);
+        assert!(chk.check_updates);
+        assert!(!chk.just_updated);
+
+        let upd = parse_launch_args(&["--updated".into()]);
+        assert!(upd.just_updated);
+        assert!(!upd.check_updates);
+
+        let both = parse_launch_args(&["--about".into(), "--updated".into()]);
+        assert_eq!(both.tab, HubTab::About);
+        assert!(both.just_updated);
+
+        assert_eq!(AppsSubTab::default(), AppsSubTab::Modules);
+        assert_ne!(AppsSubTab::Modules, AppsSubTab::CustomPlugins);
+        assert_eq!(HubTab::parse("plugins"), HubTab::Apps);
+        assert_eq!(HubTab::parse("модули"), HubTab::Apps);
+        assert_eq!(HubTab::parse("плагины"), HubTab::Apps);
+
+        // 48 Cyrillic characters (96 UTF-8 bytes) must stay cleanly allowed
+        let cyr_48: String = "абвгдеёжзийклмнопрстуфхцчшщъыьэюяабвгдеёжзийклмн".into();
+        assert_eq!(cyr_48.chars().count(), 48);
+        assert!(cyr_48.len() > 48);
     }
 }

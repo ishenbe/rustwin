@@ -56,6 +56,10 @@ const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const TME_LEAVE: u32 = 0x0000_0002;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
 const IDC_ARROW: usize = 32512;
 const IDC_HAND: usize = 32649;
 const MF_STRING: u32 = 0x0000;
@@ -91,9 +95,17 @@ const FW_SEMIBOLD: i32 = 600;
 const FW_BOLD: i32 = 700;
 const PS_SOLID: i32 = 0;
 
-const BASE_W: i32 = 396;
-const BASE_H: i32 = 598;
+const BASE_W: i32 = 412;
+const BASE_H: i32 = 626;
 const QS_CLASS: &str = "RustWinQuickSettingsClass";
+
+#[repr(C)]
+struct TrackMouseEvent {
+    cb_size: u32,
+    dw_flags: u32,
+    hwnd_track: isize,
+    dw_hover_time: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -184,6 +196,7 @@ unsafe extern "system" {
     fn GetKeyState(nVirtKey: i32) -> i16;
     fn LoadCursorW(hInstance: isize, lpCursorName: *const u16) -> isize;
     fn SetCursor(hCursor: isize) -> isize;
+    fn TrackMouseEvent(lpEventTrack: *mut TrackMouseEvent) -> i32;
     fn CreatePopupMenu() -> isize;
     fn AppendMenuW(hMenu: isize, uFlags: u32, uIDNewItem: usize, lpNewItem: *const u16) -> i32;
     fn TrackPopupMenu(
@@ -306,19 +319,181 @@ fn spawn_helper(exe_name: &str, args: &[&str], hidden: bool) {
     let _ = cmd.spawn();
 }
 
-fn open_hub_settings_or_fallback(fallback_uri: &str) {
-    if sibling_exe("rustwin-hub.exe").is_file() {
-        spawn_helper("rustwin-hub.exe", &["--tab", "settings"], false);
-    } else {
-        open_ms_settings(fallback_uri);
-    }
-}
-
 fn open_ms_settings(uri: &str) {
     let op = to_wide_nul("open");
     let target = to_wide_nul(uri);
     unsafe {
         let _ = ShellExecuteW(0, op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
+    }
+}
+
+fn is_os_mode_active(mode: &str) -> bool {
+    !mode.eq_ignore_ascii_case("stock")
+}
+
+fn is_zone_interactive(zone: HitZone, ddc_supported: bool) -> bool {
+    ddc_supported
+        || !matches!(
+            zone,
+            HitZone::SliderTrack(SliderKind::Brightness)
+                | HitZone::SliderMinus(SliderKind::Brightness)
+                | HitZone::SliderPlus(SliderKind::Brightness)
+        )
+}
+
+fn should_apply_night_now(last: Option<Instant>, now: Instant, commit: bool) -> bool {
+    commit || last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(35))
+}
+
+fn zone_hint_text(zone: Option<HitZone>, ddc_supported: bool, ru: bool) -> String {
+    match zone {
+        Some(HitZone::TileNight) => if ru {
+            "Снижает синий свет вечером для комфорта глаз"
+        } else {
+            "Reduces blue light in the evening for eye comfort"
+        }
+        .into(),
+        Some(HitZone::TileMode) => if ru {
+            "Переключает профиль GPU/CPU (Workstation / Compute / Gaming)"
+        } else {
+            "Cycles GPU/CPU profile (Workstation / Compute / Gaming)"
+        }
+        .into(),
+        Some(HitZone::TileBorder) => if ru {
+            "Включает подсветку активного окна"
+        } else {
+            "Toggles accent glow frame on the active window"
+        }
+        .into(),
+        Some(HitZone::TileAi) => if ru {
+            "Открывает быстрый пуск локальных ИИ-модулей"
+        } else {
+            "Opens quick launch for local AI modules"
+        }
+        .into(),
+        Some(HitZone::AudioOutput) => if ru {
+            "ЛКМ — выбрать вывод · ПКМ — переключить звук"
+        } else {
+            "LMB — pick output · RMB — cycle audio device"
+        }
+        .into(),
+        Some(HitZone::ConnBt) => if ru {
+            "Открывает настройки Bluetooth в Windows"
+        } else {
+            "Opens Windows Bluetooth settings directly"
+        }
+        .into(),
+        Some(HitZone::ConnVpn) => if ru {
+            "Открывает настройки VPN в Windows"
+        } else {
+            "Opens Windows VPN settings directly"
+        }
+        .into(),
+        Some(HitZone::ConnMic) => if ru {
+            "Отключает микрофон по всей системе"
+        } else {
+            "Mutes or unmutes the system microphone globally"
+        }
+        .into(),
+        Some(HitZone::SliderMute) => if ru {
+            "Быстро выключить или включить звук системы"
+        } else {
+            "Mute or unmute system audio immediately"
+        }
+        .into(),
+        Some(
+            HitZone::SliderTrack(SliderKind::Volume)
+            | HitZone::SliderMinus(SliderKind::Volume)
+            | HitZone::SliderPlus(SliderKind::Volume),
+        ) => if ru {
+            "Громкость системы · тяните ползунок или крутите колесо"
+        } else {
+            "System volume · drag slider or scroll wheel"
+        }
+        .into(),
+        Some(
+            HitZone::SliderTrack(SliderKind::Brightness)
+            | HitZone::SliderMinus(SliderKind::Brightness)
+            | HitZone::SliderPlus(SliderKind::Brightness),
+        ) => {
+            if ddc_supported {
+                if ru {
+                    "Аппаратная яркость монитора (DDC/CI)"
+                } else {
+                    "Hardware monitor brightness (DDC/CI)"
+                }
+            } else if ru {
+                "Монитор не поддерживает управление яркостью (DDC/CI)"
+            } else {
+                "Monitor does not support DDC/CI brightness control"
+            }
+            .into()
+        }
+        Some(
+            HitZone::SliderTrack(SliderKind::Night)
+            | HitZone::SliderMinus(SliderKind::Night)
+            | HitZone::SliderPlus(SliderKind::Night),
+        ) => if ru {
+            "Тёплый оттенок экрана (6500K день — 3000K ночь)"
+        } else {
+            "Warm screen color temperature (6500K day — 3000K night)"
+        }
+        .into(),
+        Some(HitZone::ThemePick(theme)) => {
+            if ru {
+                format!("Тема оформления: {}", theme.display_name())
+            } else {
+                format!("UI theme: {}", theme.display_name())
+            }
+        }
+        Some(HitZone::UtilAwake) => if ru {
+            "Не даёт экрану и ПК уснуть, пока режим активен"
+        } else {
+            "Keeps display and PC awake while enabled"
+        }
+        .into(),
+        Some(HitZone::UtilScreenOff) => if ru {
+            "Погасить мониторы в один клик без блокировки ПК"
+        } else {
+            "Turn monitors off in one click without locking"
+        }
+        .into(),
+        Some(HitZone::UtilTools) => if ru {
+            "Открывает инструменты и утилиты RustWin Hub"
+        } else {
+            "Opens RustWin Hub tools and utilities"
+        }
+        .into(),
+        Some(HitZone::FootPalette) => if ru {
+            "Командная палитра (Win+Alt+Space)"
+        } else {
+            "Open Command Palette (Win+Alt+Space)"
+        }
+        .into(),
+        Some(HitZone::FootTaskMgr) => if ru {
+            "Диспетчер задач, процессы и мониторинг VRAM"
+        } else {
+            "Open Task Manager & live VRAM monitor"
+        }
+        .into(),
+        Some(HitZone::FootSnip) => if ru {
+            "Снимок области экрана с аннотациями и OCR"
+        } else {
+            "Capture screen region with annotations & OCR"
+        }
+        .into(),
+        Some(HitZone::FootLock) => if ru {
+            "Заблокировать компьютер (Win+L)"
+        } else {
+            "Lock workstation (Win+L)"
+        }
+        .into(),
+        None => if ru {
+            "Наведите на элемент для подсказки · Tab / Esc"
+        } else {
+            "Hover any control for a hint · Tab / Esc"
+        }
+        .into(),
     }
 }
 
@@ -427,6 +602,9 @@ struct QsInner {
     hover: Option<HitZone>,
     focused: Option<HitZone>,
     dragging: Option<SliderKind>,
+    tracking_mouse: bool,
+    last_night_apply: Option<Instant>,
+    night_dirty_config: bool,
     awake_guard: Option<rustwin_vram::power_tools::AwakeGuard>,
     pending_toast: Option<(String, String, u32)>,
     zones: Vec<ZoneRect>,
@@ -654,12 +832,15 @@ impl QsInner {
         let Some(rc) = self.zone_rect(HitZone::SliderTrack(kind)) else {
             return 0;
         };
-        let span = (rc.right - rc.left).max(1);
-        let rel = (x - rc.left).clamp(0, span);
+        let inset = self.scale(12);
+        let left = rc.left + inset;
+        let right = (rc.right - inset).max(left + 1);
+        let span = (right - left).max(1);
+        let rel = (x - left).clamp(0, span);
         ((rel * 100 + span / 2) / span).clamp(0, 100) as u32
     }
 
-    fn apply_slider_value(&mut self, kind: SliderKind, pct: u32, _force_ddc: bool) {
+    fn apply_slider_value(&mut self, kind: SliderKind, pct: u32, commit: bool) {
         let pct = pct.min(100);
         match kind {
             SliderKind::Volume => {
@@ -673,19 +854,46 @@ impl QsInner {
                 }
             }
             SliderKind::Brightness => {
+                if !self.comfort.ddc_supported {
+                    return;
+                }
                 self.comfort.brightness_pct = pct;
                 self.hw.set_brightness_async(pct);
             }
             SliderKind::Night => {
                 let next_on = pct > 0;
-                if apply_night_light(next_on, pct) {
-                    if pct > 0 {
-                        self.comfort.cfg.night_strength = pct;
-                    }
-                    self.comfort.cfg.night_enabled = next_on;
+                if pct > 0 {
+                    self.comfort.cfg.night_strength = pct;
+                }
+                self.comfort.cfg.night_enabled = next_on;
+                let now = Instant::now();
+                if commit {
+                    let _ = apply_night_light(next_on, pct);
+                    self.last_night_apply = Some(now);
                     save_comfort_config(&self.comfort.cfg);
+                    self.night_dirty_config = false;
+                } else {
+                    self.night_dirty_config = true;
+                    if should_apply_night_now(self.last_night_apply, now, false) {
+                        let _ = apply_night_light(next_on, pct);
+                        self.last_night_apply = Some(now);
+                    }
                 }
             }
+        }
+    }
+
+    fn flush_deferred_night_config(&mut self) {
+        if self.night_dirty_config {
+            let pct = if self.comfort.cfg.night_enabled {
+                self.comfort.cfg.night_strength
+            } else {
+                0
+            };
+            let _ = apply_night_light(self.comfort.cfg.night_enabled, pct);
+            self.last_night_apply = Some(Instant::now());
+            save_comfort_config(&self.comfort.cfg);
+            self.night_dirty_config = false;
         }
     }
 
@@ -700,6 +908,9 @@ impl QsInner {
                 self.hw.adjust_volume_async(delta);
             }
             SliderKind::Brightness => {
+                if !self.comfort.ddc_supported {
+                    return;
+                }
                 let next = (self.comfort.brightness_pct as i32 + delta).clamp(0, 100) as u32;
                 self.apply_slider_value(SliderKind::Brightness, next, true);
             }
@@ -859,8 +1070,6 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
         let br_warm_t = CreateSolidBrush(p.tile_warm);
         let br_ai_t = CreateSolidBrush(p.tile_ai);
         let br_trk = CreateSolidBrush(p.track);
-        let br_f_sec = CreateSolidBrush(p.fill_sec);
-        let br_f_acc = CreateSolidBrush(p.fill_accent);
         let br_f_warm = CreateSolidBrush(p.fill_warm);
         let pen_b = CreatePen(PS_SOLID, 1, p.border);
         let pen_spec = CreatePen(PS_SOLID, 1, p.specular);
@@ -919,7 +1128,17 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
         } else {
             "OFF · 6500K".into()
         };
+        let is_stock = !is_os_mode_active(&st.mode);
         let is_compute = st.mode.eq_ignore_ascii_case("compute");
+        let mode_sub = if is_stock {
+            if ru {
+                "STOCK (БАЗОВЫЙ)".into()
+            } else {
+                "STOCK (DEFAULT)".into()
+            }
+        } else {
+            st.mode.to_ascii_uppercase()
+        };
         struct TileSpec<'a> {
             zone: HitZone,
             icon_id: u8,
@@ -947,8 +1166,8 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 zone: HitZone::TileMode,
                 icon_id: 1,
                 title: if ru { "Режим ОС" } else { "OS Mode" },
-                sub: st.mode.to_ascii_uppercase(),
-                active: true,
+                sub: mode_sub,
+                active: !is_stock,
                 accent: if is_compute { p.secondary } else { p.accent },
                 tile_bg: if is_compute { p.tile_sec } else { p.tile_accent },
                 act_br: if is_compute { br_sec_t } else { br_acc_t },
@@ -1122,10 +1341,10 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             val_str: String,
             pct: u32,
             enabled: bool,
-            fill_br: isize,
             acc_pen: isize,
             val_col: u32,
             knob_col: u32,
+            halo_col: u32,
         }
         let slider_specs = [
             SliderSpec {
@@ -1134,18 +1353,18 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 val_str: if st.audio.muted { "MUTE".into() } else { format!("{}%", st.audio.volume_pct) },
                 pct: if st.audio.muted { 0 } else { st.audio.volume_pct },
                 enabled: true,
-                fill_br: br_f_sec,
                 acc_pen: pen_sec,
                 val_col: if st.audio.muted { p.coral } else { p.val_sec },
                 knob_col: p.secondary,
+                halo_col: p.fill_sec,
             },
             SliderSpec {
                 kind: SliderKind::Brightness,
                 label: match (ru, st.comfort.ddc_supported) {
                     (true, true) => "Яркость",
-                    (true, false) => "Яркость (нет DDC)",
+                    (true, false) => "Яркость (не подд.)",
                     (false, true) => "Brightness",
-                    (false, false) => "Brightness (no DDC)",
+                    (false, false) => "Brightness (N/A)",
                 },
                 val_str: if st.comfort.ddc_supported {
                     format!("{}%", st.comfort.brightness_pct)
@@ -1156,10 +1375,10 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 },
                 pct: if st.comfort.ddc_supported { st.comfort.brightness_pct } else { 0 },
                 enabled: st.comfort.ddc_supported,
-                fill_br: br_f_acc,
                 acc_pen: pen_acc,
                 val_col: if st.comfort.ddc_supported { p.val_accent } else { p.muted },
                 knob_col: p.accent,
+                halo_col: p.fill_accent,
             },
             SliderSpec {
                 kind: SliderKind::Night,
@@ -1173,15 +1392,15 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 },
                 pct: if st.comfort.cfg.night_enabled { st.comfort.cfg.night_strength } else { 0 },
                 enabled: true,
-                fill_br: br_f_warm,
                 acc_pen: pen_warm,
                 val_col: p.val_warm,
                 knob_col: p.warm,
+                halo_col: p.fill_warm,
             },
         ];
 
         for ss in slider_specs {
-            let SliderSpec { kind, label, val_str, pct, enabled, fill_br, acc_pen, val_col, knob_col } = ss;
+            let SliderSpec { kind, label, val_str, pct, enabled, acc_pen, val_col, knob_col, halo_col } = ss;
             if kind == SliderKind::Volume
                 && let Some(mrc) = st.zone_rect(HitZone::SliderMute)
             {
@@ -1224,48 +1443,18 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             let _ = SelectObject(mem_dc, br_trk);
             let _ = RoundRect(mem_dc, trc.left, trc.top, trc.right, trc.bottom, st.scale(11), st.scale(11));
 
-            // Tactile progress bar + visible round glowing thumb pip
-            let inner_span = (trc.right - trc.left - 4).max(0);
-            let fill_w = ((inner_span as u64) * u64::from(pct.min(100)) / 100) as i32;
-            if enabled && fill_w >= st.scale(6) {
-                let _ = SelectObject(mem_dc, acc_pen);
-                let _ = SelectObject(mem_dc, fill_br);
-                let _ = RoundRect(
-                    mem_dc,
-                    trc.left + 2,
-                    trc.top + 2,
-                    trc.left + 2 + fill_w,
-                    trc.bottom - 2,
-                    st.scale(9),
-                    st.scale(9),
-                );
-                // Clean bottom glowing progress accent bar (never crosses label/value text)
-                let bar_h = st.scale(3).max(2);
-                let br_k = CreateSolidBrush(knob_col);
-                let pen_k = CreatePen(PS_SOLID, 1, knob_col);
-                let prev_p = SelectObject(mem_dc, pen_k);
-                let prev_b = SelectObject(mem_dc, br_k);
-                let _ = RoundRect(
-                    mem_dc,
-                    trc.left + st.scale(4),
-                    trc.bottom - bar_h - 2,
-                    (trc.left + 2 + fill_w).max(trc.left + st.scale(8)),
-                    trc.bottom - 2,
-                    bar_h,
-                    bar_h,
-                );
-                let _ = SelectObject(mem_dc, prev_b);
-                let _ = SelectObject(mem_dc, prev_p);
-                let _ = DeleteObject(br_k);
-                let _ = DeleteObject(pen_k);
-            }
-
+            // Top row inside capsule: label (left) + crisp mono readout (right)
             draw_txt(
                 mem_dc,
                 st.font_title,
                 if enabled { p.text } else { p.muted },
                 label,
-                Rect { left: trc.left + st.scale(12), top: trc.top, right: trc.right - st.scale(68), bottom: trc.bottom },
+                Rect {
+                    left: trc.left + st.scale(12),
+                    top: trc.top + st.scale(3),
+                    right: trc.right - st.scale(68),
+                    bottom: trc.top + st.scale(22),
+                },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
             draw_txt(
@@ -1273,9 +1462,104 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 st.font_val,
                 val_col,
                 &val_str,
-                Rect { left: trc.right - st.scale(64), top: trc.top, right: trc.right - st.scale(12), bottom: trc.bottom },
+                Rect {
+                    left: trc.right - st.scale(66),
+                    top: trc.top + st.scale(3),
+                    right: trc.right - st.scale(12),
+                    bottom: trc.top + st.scale(22),
+                },
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
             );
+
+            // Bottom row inside capsule: sleek horizontal rail + active fill + crisp 14-16 DIP circular thumb
+            let rail_inset = st.scale(12);
+            let rail_l = trc.left + rail_inset;
+            let rail_r = (trc.right - rail_inset).max(rail_l + 4);
+            let rail_span = (rail_r - rail_l).max(1);
+            let rail_cy = trc.top + st.scale(33);
+            let rail_half_h = st.scale(3).max(2);
+            let rail_rad = rail_half_h * 2;
+            let _ = SelectObject(mem_dc, pen_b);
+            let _ = SelectObject(mem_dc, br_bg);
+            let _ = RoundRect(
+                mem_dc,
+                rail_l,
+                rail_cy - rail_half_h,
+                rail_r,
+                rail_cy + rail_half_h,
+                rail_rad,
+                rail_rad,
+            );
+
+            if enabled {
+                let thumb_cx = rail_l + ((rail_span as u64) * u64::from(pct.min(100)) / 100) as i32;
+                let br_k = CreateSolidBrush(knob_col);
+                let pen_k = CreatePen(PS_SOLID, 1, knob_col);
+                if thumb_cx > rail_l + 1 {
+                    let prev_p = SelectObject(mem_dc, pen_k);
+                    let prev_b = SelectObject(mem_dc, br_k);
+                    let _ = RoundRect(
+                        mem_dc,
+                        rail_l,
+                        rail_cy - rail_half_h,
+                        thumb_cx.max(rail_l + rail_rad),
+                        rail_cy + rail_half_h,
+                        rail_rad,
+                        rail_rad,
+                    );
+                    let _ = SelectObject(mem_dc, prev_b);
+                    let _ = SelectObject(mem_dc, prev_p);
+                }
+
+                // Crisp circular thumb knob (14 DIP idle, 16 DIP hovered/dragged) with subtle halo
+                let thumb_r = if hov { st.scale(8) } else { st.scale(7) }.max(5);
+                if hov {
+                    let halo_r = thumb_r + st.scale(2).max(2);
+                    let br_halo = CreateSolidBrush(halo_col);
+                    let pen_halo = CreatePen(PS_SOLID, 1, halo_col);
+                    let hp = SelectObject(mem_dc, pen_halo);
+                    let hb = SelectObject(mem_dc, br_halo);
+                    let _ = Ellipse(
+                        mem_dc,
+                        thumb_cx - halo_r,
+                        rail_cy - halo_r,
+                        thumb_cx + halo_r,
+                        rail_cy + halo_r,
+                    );
+                    let _ = SelectObject(mem_dc, hb);
+                    let _ = SelectObject(mem_dc, hp);
+                    let _ = DeleteObject(br_halo);
+                    let _ = DeleteObject(pen_halo);
+                }
+                let br_core = CreateSolidBrush(0x00FF_FFFF);
+                let pen_ring = CreatePen(PS_SOLID, st.scale(2).max(2), knob_col);
+                let prev_p = SelectObject(mem_dc, pen_ring);
+                let prev_b = SelectObject(mem_dc, br_core);
+                let _ = Ellipse(
+                    mem_dc,
+                    thumb_cx - thumb_r,
+                    rail_cy - thumb_r,
+                    thumb_cx + thumb_r,
+                    rail_cy + thumb_r,
+                );
+                // Small center accent dot for tactile depth
+                let inner_r = st.scale(2).max(2);
+                let _ = SelectObject(mem_dc, pen_k);
+                let _ = SelectObject(mem_dc, br_k);
+                let _ = Ellipse(
+                    mem_dc,
+                    thumb_cx - inner_r,
+                    rail_cy - inner_r,
+                    thumb_cx + inner_r,
+                    rail_cy + inner_r,
+                );
+                let _ = SelectObject(mem_dc, prev_b);
+                let _ = SelectObject(mem_dc, prev_p);
+                let _ = DeleteObject(br_core);
+                let _ = DeleteObject(pen_ring);
+                let _ = DeleteObject(br_k);
+                let _ = DeleteObject(pen_k);
+            }
         }
 
         // 5 Live Theme Swatch Pills (including Daylight Studio!)
@@ -1403,20 +1687,21 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             );
         }
 
-        for (zone, label, hov_pen, hov_col) in [
-            (HitZone::UtilScreenOff, if ru { "Экран OFF" } else { "Screen Off" }, pen_sec, p.secondary),
-            (HitZone::UtilTools, if ru { "Инструменты" } else { "Tools" }, pen_acc, p.accent),
+        // Restrained neutral/amber utility pills (no competing rainbow accents)
+        for (zone, label) in [
+            (HitZone::UtilScreenOff, if ru { "Погасить экран" } else { "Screen Off" }),
+            (HitZone::UtilTools, if ru { "Инструменты" } else { "Tools" }),
         ] {
             let Some(urc) = st.zone_rect(zone) else { continue };
             let hov = st.hover == Some(zone) || st.focused == Some(zone);
-            let _ = SelectObject(mem_dc, if hov { hov_pen } else { pen_b });
+            let _ = SelectObject(mem_dc, if hov { pen_acc } else { pen_b });
             let _ = SelectObject(mem_dc, if hov { br_hov } else { br_tile });
             let _ = RoundRect(mem_dc, urc.left, urc.top, urc.right, urc.bottom, st.scale(9), st.scale(9));
-            draw_specular_edge(mem_dc, urc, st.scale(8), if hov { hov_pen } else { pen_spec });
+            draw_specular_edge(mem_dc, urc, st.scale(8), if hov { pen_acc } else { pen_spec });
             draw_txt(
                 mem_dc,
                 st.font_foot,
-                if hov { hov_col } else { p.text },
+                p.text,
                 label,
                 Rect {
                     left: urc.left + st.scale(5),
@@ -1428,14 +1713,16 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             );
         }
 
-        // 4 Sculpted Footer Quick Actions
+        // 4 Neutral Footer Quick Actions (GPT neutral/amber restraint)
+        let mut footer_bottom = h - st.scale(30);
         for (zone, label) in [
             (HitZone::FootPalette, if ru { "Палитра" } else { "Palette" }),
             (HitZone::FootTaskMgr, if ru { "Задачи" } else { "Tasks" }),
             (HitZone::FootSnip, if ru { "Скрин" } else { "Snip" }),
-            (HitZone::FootLock, if ru { "Блок" } else { "Lock" }),
+            (HitZone::FootLock, if ru { "Блокир." } else { "Lock" }),
         ] {
             let Some(frc) = st.zone_rect(zone) else { continue };
+            footer_bottom = frc.bottom;
             let hov = st.hover == Some(zone) || st.focused == Some(zone);
             let _ = SelectObject(mem_dc, if hov { pen_acc } else { pen_b });
             let _ = SelectObject(mem_dc, if hov { br_hov } else { br_tile });
@@ -1444,12 +1731,38 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             draw_txt(
                 mem_dc,
                 st.font_foot,
-                if hov { p.accent } else { p.text },
+                p.text,
                 label,
-                frc,
+                Rect {
+                    left: frc.left + st.scale(4),
+                    top: frc.top,
+                    right: frc.right - st.scale(4),
+                    bottom: frc.bottom,
+                },
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         }
+
+        // 1-line bottom hover-hint bar explaining any hovered/focused tile, pill, or slider
+        let active_zone = st.hover.or(st.focused);
+        let hint_text = zone_hint_text(active_zone, st.comfort.ddc_supported, ru);
+        let sep_y = footer_bottom + st.scale(7);
+        let _ = SelectObject(mem_dc, pen_b);
+        let _ = MoveToEx(mem_dc, pad, sep_y, null_mut());
+        let _ = LineTo(mem_dc, w - pad, sep_y);
+        draw_txt(
+            mem_dc,
+            st.font_sub,
+            if active_zone.is_some() { p.text } else { p.muted },
+            &hint_text,
+            Rect {
+                left: pad,
+                top: sep_y + st.scale(3),
+                right: w - pad,
+                bottom: h - st.scale(4),
+            },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
 
         let _ = SelectObject(mem_dc, old_br);
         let _ = SelectObject(mem_dc, old_pen);
@@ -1471,8 +1784,6 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
         let _ = DeleteObject(br_warm_t);
         let _ = DeleteObject(br_ai_t);
         let _ = DeleteObject(br_trk);
-        let _ = DeleteObject(br_f_sec);
-        let _ = DeleteObject(br_f_acc);
         let _ = DeleteObject(br_f_warm);
         let _ = DeleteObject(pen_b);
         let _ = DeleteObject(pen_spec);
@@ -1556,12 +1867,13 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
                     st.hw.toggle_mic_mute_async();
                 }
                 HitZone::ThemePick(theme) => {
+                    let ru = rustwin_vram::paths::is_ui_russian();
                     st.comfort.cfg.ui_theme = theme;
                     st.pal = theme.palette();
                     save_comfort_config(&st.comfort.cfg);
                     new_border_col = Some(st.pal.accent);
                     st.pending_toast = Some((
-                        "ТЕМА RUSTWIN OS".into(),
+                        if ru { "ТЕМА RUSTWIN OS" } else { "RUSTWIN OS THEME" }.into(),
                         theme.display_name().into(),
                         st.pal.accent,
                     ));
@@ -1644,7 +1956,7 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
             }
         }
         if let Some(uri) = ms_settings_uri {
-            open_hub_settings_or_fallback(uri);
+            open_ms_settings(uri);
         }
         if let Some((outputs, rc)) = audio_menu_req {
             let hmenu = CreatePopupMenu();
@@ -1744,12 +2056,16 @@ unsafe extern "system" fn qs_wnd_proc(
             WM_CAPTURECHANGED => {
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.dragging = None;
+                    st.flush_deferred_night_config();
                 }
                 0
             }
             WM_SETCURSOR => {
-                if (lparam & 0xFFFF) == 1 {
-                    let is_interactive = cell.try_borrow().is_ok_and(|st| st.hover.is_some());
+                if wparam as isize == hwnd && (lparam & 0xFFFF) == 1 {
+                    let is_interactive = cell.try_borrow().is_ok_and(|st| {
+                        st.hover
+                            .is_some_and(|z| is_zone_interactive(z, st.comfort.ddc_supported))
+                    });
                     let cur = if is_interactive { IDC_HAND } else { IDC_ARROW };
                     let _ = SetCursor(LoadCursorW(0, cur as *const u16));
                     return 1;
@@ -1760,6 +2076,7 @@ unsafe extern "system" fn qs_wnd_proc(
                 if (wparam & 0xFFFF) == WA_INACTIVE {
                     let (had_drag, should_hide) = if let Ok(mut st) = cell.try_borrow_mut() {
                         let drag = st.dragging.take().is_some();
+                        st.flush_deferred_night_config();
                         let hide = st.visible
                             && !st.menu_open
                             && st.opened_at.elapsed() > Duration::from_millis(160);
@@ -1786,7 +2103,9 @@ unsafe extern "system" fn qs_wnd_proc(
                         let had_drag = if let Ok(mut st) = cell.try_borrow_mut() {
                             st.visible = false;
                             st.hw.set_qs_visible(false);
-                            st.dragging.take().is_some()
+                            let drag = st.dragging.take().is_some();
+                            st.flush_deferred_night_config();
+                            drag
                         } else {
                             false
                         };
@@ -1834,11 +2153,15 @@ unsafe extern "system" fn qs_wnd_proc(
             WM_MOUSEMOVE => {
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                let repaint = if let Ok(mut st) = cell.try_borrow_mut() {
+                let (need_track, repaint) = if let Ok(mut st) = cell.try_borrow_mut() {
+                    let track = !st.tracking_mouse;
+                    if track {
+                        st.tracking_mouse = true;
+                    }
                     if let Some(kind) = st.dragging {
                         let pct = st.slider_pct_from_x(kind, x);
                         st.apply_slider_value(kind, pct, false);
-                        true
+                        (track, true)
                     } else {
                         let hit = st.hit_test(x, y);
                         if hit.is_some() && st.focused.is_some() {
@@ -1846,11 +2169,32 @@ unsafe extern "system" fn qs_wnd_proc(
                         }
                         if hit != st.hover {
                             st.hover = hit;
-                            true
+                            (track, true)
                         } else {
-                            false
+                            (track, false)
                         }
                     }
+                } else {
+                    (false, false)
+                };
+                if need_track {
+                    let mut tme = TrackMouseEvent {
+                        cb_size: size_of::<TrackMouseEvent>() as u32,
+                        dw_flags: TME_LEAVE,
+                        hwnd_track: hwnd,
+                        dw_hover_time: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                if repaint {
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_MOUSELEAVE => {
+                let repaint = if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.tracking_mouse = false;
+                    st.hover.take().is_some()
                 } else {
                     false
                 };
@@ -1931,6 +2275,7 @@ unsafe extern "system" fn qs_wnd_proc(
                     if let Some(
                         HitZone::SliderTrack(k) | HitZone::SliderMinus(k) | HitZone::SliderPlus(k),
                     ) = st.hover
+                        && (k != SliderKind::Brightness || st.comfort.ddc_supported)
                     {
                         let step = if k == SliderKind::Volume { 5 } else { 10 };
                         st.step_slider(k, dir * step);
@@ -1948,21 +2293,43 @@ unsafe extern "system" fn qs_wnd_proc(
             }
             0x02E0 /* WM_DPICHANGED */ => {
                 let new_dpi = ((wparam & 0xFFFF) as i32).max(96);
-                let changed = if let Ok(mut st) = cell.try_borrow_mut() {
+                let resized = if let Ok(mut st) = cell.try_borrow_mut() {
                     if new_dpi != st.dpi {
                         let f = st.faces;
                         st.rebuild_fonts(new_dpi, f);
                         st.width = st.scale(BASE_W);
                         st.height = st.scale(BASE_H);
                         st.build_zones();
-                        true
+                        Some((st.width, st.height))
                     } else {
-                        false
+                        None
                     }
                 } else {
-                    false
+                    None
                 };
-                if changed {
+                if let Some((w, h)) = resized {
+                    if lparam != 0 {
+                        let suggested = *(lparam as *const Rect);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            suggested.left,
+                            suggested.top,
+                            w,
+                            h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    } else {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            w,
+                            h,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
                     let _ = InvalidateRect(hwnd, null(), 0);
                 }
                 0
@@ -2068,6 +2435,9 @@ impl QuickSettingsFlyout {
                 hover: None,
                 focused: None,
                 dragging: None,
+                tracking_mouse: false,
+                last_night_apply: None,
+                night_dirty_config: false,
                 awake_guard: None,
                 pending_toast: None,
                 zones: Vec::with_capacity(32),
@@ -2161,7 +2531,9 @@ impl QuickSettingsFlyout {
                 let had_drag = if let Ok(mut st) = (*self.inner).try_borrow_mut() {
                     st.visible = false;
                     st.hw.set_qs_visible(false);
-                    st.dragging.take().is_some()
+                    let drag = st.dragging.take().is_some();
+                    st.flush_deferred_night_config();
+                    drag
                 } else {
                     false
                 };
@@ -2332,5 +2704,28 @@ mod tests {
         assert_eq!(screen_off_idx, awake_idx.map(|i| i + 1));
         assert_eq!(tools_idx, screen_off_idx.map(|i| i + 1));
         assert_eq!(foot_first_idx, tools_idx.map(|i| i + 1));
+    }
+
+    #[test]
+    fn disabled_brightness_slider_is_not_interactive_and_night_throttle_works() {
+        assert!(!is_zone_interactive(HitZone::SliderTrack(SliderKind::Brightness), false));
+        assert!(!is_zone_interactive(HitZone::SliderMinus(SliderKind::Brightness), false));
+        assert!(!is_zone_interactive(HitZone::SliderPlus(SliderKind::Brightness), false));
+        assert!(is_zone_interactive(HitZone::SliderTrack(SliderKind::Brightness), true));
+        assert!(is_zone_interactive(HitZone::SliderTrack(SliderKind::Volume), false));
+
+        let t0 = Instant::now();
+        assert!(should_apply_night_now(None, t0, false));
+        assert!(!should_apply_night_now(Some(t0), t0 + Duration::from_millis(10), false));
+        assert!(should_apply_night_now(Some(t0), t0 + Duration::from_millis(10), true));
+        assert!(should_apply_night_now(Some(t0), t0 + Duration::from_millis(40), false));
+
+        assert!(!zone_hint_text(Some(HitZone::ConnMic), false, true).is_empty());
+        assert!(!zone_hint_text(Some(HitZone::ConnBt), false, false).is_empty());
+        assert!(!is_os_mode_active("stock"));
+        assert!(!is_os_mode_active("STOCK"));
+        assert!(is_os_mode_active("workstation"));
+        assert!(is_os_mode_active("compute"));
+        assert!(is_os_mode_active("gaming"));
     }
 }

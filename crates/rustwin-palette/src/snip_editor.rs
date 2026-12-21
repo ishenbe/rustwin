@@ -2580,6 +2580,124 @@ fn action_specs(ru: bool) -> [(EditorAction, &'static str, i32); 9] {
     ]
 }
 
+fn toolbar_tooltip_text(action: EditorAction, ru: bool) -> &'static str {
+    match action {
+        EditorAction::Tool(Tool::Select) => {
+            if ru { "[V] Двигать выделенную область" } else { "[V] Move selection region" }
+        }
+        EditorAction::Tool(Tool::Arrow) => {
+            if ru { "[A] Стрелка (Shift — ровно 45°)" } else { "[A] Arrow (Shift — 45° snap)" }
+        }
+        EditorAction::Tool(Tool::Line) => {
+            if ru { "[L] Линия (Shift — ровно 45°)" } else { "[L] Line (Shift — 45° snap)" }
+        }
+        EditorAction::Tool(Tool::Rect) => {
+            if ru { "[R] Прямоугольник (Shift — квадрат)" } else { "[R] Rectangle (Shift — square)" }
+        }
+        EditorAction::Tool(Tool::Ellipse) => {
+            if ru { "[E] Овал / круг (Shift — круг)" } else { "[E] Ellipse (Shift — circle)" }
+        }
+        EditorAction::Tool(Tool::Pen) => {
+            if ru { "[P] Перо — свободное рисование" } else { "[P] Freehand pen" }
+        }
+        EditorAction::Tool(Tool::Highlighter) => {
+            if ru { "[H] Маркер — полупрозрачное выделение" } else { "[H] Translucent highlighter" }
+        }
+        EditorAction::Tool(Tool::Blur) => {
+            if ru { "[B] Размытие — скрыть приватные данные" } else { "[B] Blur / pixelate redaction" }
+        }
+        EditorAction::Tool(Tool::Text) => {
+            if ru { "[T] Текст на снимке (Enter — готово)" } else { "[T] Inline text (Enter — commit)" }
+        }
+        EditorAction::Tool(Tool::StepBadge) => {
+            if ru { "[N] Нумерованные шаги (1, 2, 3…)" } else { "[N] Numbered step badges (1, 2, 3…)" }
+        }
+        EditorAction::Undo => {
+            if ru { "[Ctrl+Z] Отменить последнее действие" } else { "[Ctrl+Z] Undo last annotation" }
+        }
+        EditorAction::Redo => {
+            if ru { "[Ctrl+Y] Повторить отменённое действие" } else { "[Ctrl+Y] Redo annotation" }
+        }
+        EditorAction::Color(idx) => match (ru, idx) {
+            (true, 0) => "Цвет: Красный",
+            (true, 1) => "Цвет: Янтарный",
+            (true, 2) => "Цвет: Зелёный",
+            (true, 3) => "Цвет: Голубой",
+            (true, 4) => "Цвет: Синий",
+            (true, 5) => "Цвет: Белый",
+            (true, _) => "Цвет: Тёмный",
+            (false, 0) => "Color: Red",
+            (false, 1) => "Color: Amber",
+            (false, 2) => "Color: Green",
+            (false, 3) => "Color: Cyan",
+            (false, 4) => "Color: Blue",
+            (false, 5) => "Color: White",
+            (false, _) => "Color: Dark",
+        },
+        EditorAction::Stroke(idx) => match (ru, idx) {
+            (true, 0) => "Толщина линии: S (тонкая)",
+            (true, 1) => "Толщина линии: M (средняя)",
+            (true, _) => "Толщина линии: L (толстая)",
+            (false, 0) => "Stroke thickness: S (thin)",
+            (false, 1) => "Stroke thickness: M (medium)",
+            (false, _) => "Stroke thickness: L (thick)",
+        },
+        EditorAction::Copy => {
+            if ru { "[Enter / Ctrl+C] Скопировать в буфер обмена" } else { "[Enter / Ctrl+C] Copy snip to clipboard" }
+        }
+        EditorAction::CopyAndSave => {
+            if ru { "[Ctrl+Shift+C] Скопировать и сохранить PNG" } else { "[Ctrl+Shift+C] Copy & save PNG" }
+        }
+        EditorAction::SavePng => {
+            if ru { "[Ctrl+S] Сохранить снимок в PNG" } else { "[Ctrl+S] Save snip as PNG" }
+        }
+        EditorAction::Pin => {
+            if ru { "[Ctrl+P] Закрепить снимок поверх окон" } else { "[Ctrl+P] Pin snip on top of windows" }
+        }
+        EditorAction::Ocr => {
+            if ru { "[O] Распознать текст с картинки (OCR)" } else { "[O] Extract text from region (OCR)" }
+        }
+        EditorAction::ColorPicker => {
+            if ru { "[C] Пипетка цвета (HEX / RGB / HSL)" } else { "[C] Color picker loupe (HEX / RGB / HSL)" }
+        }
+        EditorAction::Delay => {
+            if ru { "[D] Задержка 3 сек перед снимком" } else { "[D] 3-second capture delay" }
+        }
+        EditorAction::OpenSnipsFolder => {
+            if ru {
+                "[F] Открыть папку снимков (Pictures\\RustWin Snips)"
+            } else {
+                "[F] Open snips folder (Pictures\\RustWin Snips)"
+            }
+        }
+        EditorAction::Cancel => {
+            if ru { "[Esc] Отменить и закрыть редактор" } else { "[Esc] Cancel and close editor" }
+        }
+    }
+}
+
+fn compute_tooltip_rect(
+    hit_rc: Rect,
+    bar_rc: Rect,
+    tip_w: i32,
+    tip_h: i32,
+    scr_w: i32,
+    scr_h: i32,
+    dpi: u32,
+) -> Rect {
+    let margin = scale_px(8, dpi);
+    let gap = scale_px(6, dpi);
+    let w = tip_w.min((scr_w - margin * 2).max(80));
+    let center_x = (hit_rc.left + hit_rc.right) / 2;
+    let x = (center_x - w / 2).clamp(margin, (scr_w - w - margin).max(margin));
+    let y = if bar_rc.bottom + gap + tip_h <= scr_h - margin {
+        bar_rc.bottom + gap
+    } else {
+        (bar_rc.top - gap - tip_h).max(margin)
+    };
+    Rect::new(x, y, w, tip_h)
+}
+
 fn compute_toolbar_layout(sel: Rect, scr_w: i32, scr_h: i32, dpi: u32, ru: bool) -> ToolbarLayout {
     let acts = action_specs(ru);
 
@@ -2598,12 +2716,12 @@ fn compute_toolbar_layout(sel: Rect, scr_w: i32, scr_h: i32, dpi: u32, ru: bool)
         let sw_slot = scale_px_fit(28, dpi, fit);
         let sw_gap = scale_px_fit(4, dpi, fit);
         let grp_gap = scale_px_fit(8, dpi, fit);
-        let th_sz = scale_px_fit(30, dpi, fit);
+        let th_w_btn = scale_px_fit(34, dpi, fit);
         let th_gap = scale_px_fit(4, dpi, fit);
         let act_gap = scale_px_fit(5, dpi, fit);
 
         let sw_w = sw_slot * 7 + sw_gap * 6;
-        let th_w = th_sz * 3 + th_gap * 2;
+        let th_w = th_w_btn * 3 + th_gap * 2;
         let r2_left = sw_w + grp_gap + th_w;
         let act_w: i32 = acts.iter().map(|a| scale_px_fit(a.2, dpi, fit)).sum::<i32>()
             + act_gap * (acts.len() as i32 - 1);
@@ -2704,15 +2822,16 @@ fn build_toolbar_layout_with_fit(
     }
     sx = sx - sw_gap + scale_px_fit(8, dpi, fit);
 
-    let th_sz = scale_px_fit(30, dpi, fit);
+    let th_w = scale_px_fit(34, dpi, fit);
+    let th_h = scale_px(38, dpi);
     let th_gap = scale_px_fit(4, dpi, fit);
-    let th_y = row2_y + (row2_h - th_sz) / 2;
+    let th_y = row2_y + (row2_h - th_h) / 2;
     for i in 0..STROKE_SIZES.len() {
         hits.push(ToolbarHit {
-            rect: Rect::new(sx, th_y, th_sz, th_sz),
+            rect: Rect::new(sx, th_y, th_w, th_h),
             action: EditorAction::Stroke(i),
         });
-        sx += th_sz + th_gap;
+        sx += th_w + th_gap;
     }
     let r2_left_right = sx - th_gap;
 
@@ -2893,15 +3012,15 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
                 let dot_col = if active { COL_INK } else { COL_TEXT };
                 draw_box(hdc, rc, fill, border, btn_rad, bw_1);
 
-                // Actual filled circle of diameter 6 / 11 / 16 logical px so thickness is unmistakable
+                // Upper half: filled circle proportional to thickness (`S / M / L`)
                 let logical_d = match idx {
-                    0 => 6,
-                    1 => 11,
-                    _ => 16,
+                    0 => 5,
+                    1 => 9,
+                    _ => 13,
                 };
                 let dot_r = (scale_px_fit(logical_d, dpi, layout.fit_scale) / 2).max(2);
                 let cx = (rc.left + rc.right) / 2;
-                let cy = (rc.top + rc.bottom) / 2;
+                let cy = rc.top + scale_px(12, dpi);
                 unsafe {
                     let br = CreateSolidBrush(dot_col);
                     let pen = CreatePen(PS_SOLID, 1, dot_col);
@@ -2913,6 +3032,15 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
                     let _ = DeleteObject(br);
                     let _ = DeleteObject(pen);
                 }
+
+                // Lower half: crisp `"S"`, `"M"`, `"L"` text label
+                let lbl_rc = Rect {
+                    left: rc.left + 1,
+                    top: rc.top + scale_px(21, dpi),
+                    right: rc.right - 1,
+                    bottom: rc.bottom - scale_px(2, dpi),
+                };
+                draw_label(hdc, st.font_small, dot_col, STROKE_SIZES[idx].1, lbl_rc);
             }
             EditorAction::Copy => {
                 let fill = if hov { COL_GREEN_HOV } else { COL_GREEN };
@@ -2972,6 +3100,41 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
                 draw_label(hdc, st.font_btn, COL_TEXT, lbl, rc);
             }
         }
+    }
+
+    // Lightweight floating hover tooltip pill below/above the toolbar for every tool/button
+    if let Some(hov_hit) = layout
+        .hits
+        .iter()
+        .rev()
+        .find(|h| h.rect.contains(st.hover_pt.x, st.hover_pt.y))
+    {
+        let tip = toolbar_tooltip_text(hov_hit.action, ru);
+        let tip_w_u16 = to_wide_nul(tip);
+        let mut sz = Size::default();
+        unsafe {
+            let old_f = SelectObject(hdc, st.font_small);
+            let _ = GetTextExtentPoint32W(
+                hdc,
+                tip_w_u16.as_ptr(),
+                (tip_w_u16.len().saturating_sub(1)) as i32,
+                &mut sz,
+            );
+            let _ = SelectObject(hdc, old_f);
+        }
+        let tip_w = sz.cx + scale_px(22, dpi);
+        let tip_h = scale_px(28, dpi);
+        let tip_rc = compute_tooltip_rect(hov_hit.rect, bar_rc, tip_w, tip_h, st.width, st.height, dpi);
+        let tip_rad = scale_px(8, dpi);
+        let tip_halo = Rect {
+            left: tip_rc.left - bw_1,
+            top: tip_rc.top - bw_1,
+            right: tip_rc.right + bw_1,
+            bottom: tip_rc.bottom + bw_1,
+        };
+        draw_box(hdc, tip_halo, COL_SHADOW, COL_SHADOW, tip_rad + bw_1, bw_1);
+        draw_box(hdc, tip_rc, COL_BG_BAR, COL_SEL_BORDER, tip_rad, bw_1);
+        draw_label(hdc, st.font_small, COL_TEXT, tip, tip_rc);
     }
 
     st.hits = layout.hits;
@@ -5052,5 +5215,36 @@ mod tests {
             assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
             let _ = fs::remove_file(&out);
         }
+    }
+
+    #[test]
+    fn toolbar_hover_tooltips_cover_all_actions_and_flip_cleanly() {
+        for ru in [true, false] {
+            for tool in TOOLBAR_TOOLS {
+                let tip = toolbar_tooltip_text(EditorAction::Tool(tool), ru);
+                assert!(tip.starts_with('['), "tool tooltip should include hotkey: {tip}");
+            }
+            assert!(toolbar_tooltip_text(EditorAction::Delay, ru).contains('3'));
+            assert!(
+                toolbar_tooltip_text(EditorAction::OpenSnipsFolder, ru)
+                    .contains(r"Pictures\RustWin Snips")
+            );
+            assert!(toolbar_tooltip_text(EditorAction::Cancel, ru).contains("Esc"));
+            assert!(toolbar_tooltip_text(EditorAction::Stroke(0), ru).contains('S'));
+            assert!(toolbar_tooltip_text(EditorAction::Stroke(1), ru).contains('M'));
+            assert!(toolbar_tooltip_text(EditorAction::Stroke(2), ru).contains('L'));
+        }
+
+        // Below toolbar when room exists
+        let bar_mid = Rect::new(200, 400, 900, 128);
+        let hit = Rect::new(220, 410, 62, 52);
+        let below = compute_tooltip_rect(hit, bar_mid, 240, 28, 1920, 1080, 96);
+        assert!(below.top >= bar_mid.bottom);
+
+        // Flips ABOVE toolbar when bar is near bottom edge
+        let bar_low = Rect::new(200, 940, 900, 128);
+        let hit_low = Rect::new(220, 950, 62, 52);
+        let above = compute_tooltip_rect(hit_low, bar_low, 240, 28, 1920, 1080, 96);
+        assert!(above.bottom <= bar_low.top);
     }
 }

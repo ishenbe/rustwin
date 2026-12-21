@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   kani-proofs:
-    name: Amazon Kani — 13 Symbolic Proofs (MCP, Capability Leases, DDC/CI, Verification Atlas)
+    name: Amazon Kani — 14 Symbolic Proofs (MCP, Capability Leases, DDC/CI, Verification Atlas)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

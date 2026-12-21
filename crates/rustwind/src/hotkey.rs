@@ -162,9 +162,63 @@ impl HotkeyProfile {
     }
 }
 
-pub fn read_configured_profile() -> HotkeyProfile {
-    rustwin_vram::paths::read_os_config_value("hotkeys_profile")
-        .map_or(HotkeyProfile::Auto, |v| HotkeyProfile::parse(&v))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeyModuleFlags {
+    pub snip_annotate: bool,
+    pub palette_hotkeys: bool,
+    pub ai_ecosystem: bool,
+}
+
+impl Default for HotkeyModuleFlags {
+    fn default() -> Self {
+        Self {
+            snip_annotate: true,
+            palette_hotkeys: true,
+            ai_ecosystem: false,
+        }
+    }
+}
+
+/// Filters profile hotkey bindings by live module toggles (`snip_annotate`, `palette_hotkeys`, `ai_ecosystem`).
+pub fn filter_bindings_for_modules(
+    bindings: Vec<(i32, &'static str, u32, u32)>,
+    flags: HotkeyModuleFlags,
+) -> Vec<(i32, &'static str, u32, u32)> {
+    bindings
+        .into_iter()
+        .filter(|(id, _, _, _)| {
+            if !flags.snip_annotate
+                && matches!(
+                    *id,
+                    HOTKEY_SNIP_PRIMARY | HOTKEY_SNIP_FALLBACK | HOTKEY_SNIP_PRTSC
+                )
+            {
+                return false;
+            }
+            if !flags.palette_hotkeys
+                && matches!(
+                    *id,
+                    HOTKEY_PALETTE | HOTKEY_WINDOW_SWITCHER | HOTKEY_OCR_SNIP | HOTKEY_SCRATCHPAD
+                )
+            {
+                return false;
+            }
+            if !flags.ai_ecosystem {
+                #[cfg(feature = "ai-ecosystem")]
+                if matches!(
+                    *id,
+                    HOTKEY_ASK_MEI | HOTKEY_VOICE_PTT | HOTKEY_AI_HUB | HOTKEY_AI_PALETTE
+                ) {
+                    return false;
+                }
+                #[cfg(not(feature = "ai-ecosystem"))]
+                if matches!(*id, HOTKEY_AI_HUB | HOTKEY_AI_PALETTE) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
 }
 
 /// Builds the exact hotkey binding table for the effective profile (`Safe`, `Classic`, or `Off`).
@@ -356,6 +410,8 @@ struct HotkeySnapshot {
     configured: HotkeyProfile,
     effective: HotkeyProfile,
     altgr_detected: bool,
+    snip_annotate: bool,
+    palette_hotkeys: bool,
     registered_count: usize,
     failed_count: usize,
     conflicts: Vec<String>,
@@ -369,6 +425,8 @@ impl Default for HotkeySnapshot {
             configured: HotkeyProfile::Auto,
             effective: HotkeyProfile::Auto,
             altgr_detected: false,
+            snip_annotate: true,
+            palette_hotkeys: true,
             registered_count: 0,
             failed_count: 0,
             conflicts: Vec::new(),
@@ -481,27 +539,17 @@ unsafe fn apply_profile_bindings(
             let _ = UnregisterHotKey(0, id);
         }
     }
-    let configured = read_configured_profile();
+    let manifest = crate::read_effective_manifest_config(&rustwin_vram::data_dir());
+    let configured = HotkeyProfile::parse(&manifest.hotkeys_profile);
     let altgr = rustwin_vram::os_native::detect_altgr_keyboard_layout();
     let effective = configured.effective(altgr);
 
-    let eco_on = rustwin_vram::paths::is_ai_ecosystem_enabled();
-    let bindings: Vec<_> = build_bindings(effective)
-        .into_iter()
-        .filter(|(id, _, _, _)| {
-            if eco_on {
-                return true;
-            }
-            #[cfg(feature = "ai-ecosystem")]
-            {
-                !matches!(*id, HOTKEY_ASK_MEI | HOTKEY_VOICE_PTT | HOTKEY_AI_HUB | HOTKEY_AI_PALETTE)
-            }
-            #[cfg(not(feature = "ai-ecosystem"))]
-            {
-                !matches!(*id, HOTKEY_AI_HUB | HOTKEY_AI_PALETTE)
-            }
-        })
-        .collect();
+    let module_flags = HotkeyModuleFlags {
+        snip_annotate: manifest.snip_annotate,
+        palette_hotkeys: manifest.palette_hotkeys,
+        ai_ecosystem: manifest.ai_ecosystem,
+    };
+    let bindings = filter_bindings_for_modules(build_bindings(effective), module_flags);
     let mut status_lines = Vec::with_capacity(bindings.len() + 2);
     let mut optional_notes = Vec::new();
     let mut entries = Vec::with_capacity(bindings.len() + 2);
@@ -533,21 +581,23 @@ unsafe fn apply_profile_bindings(
 
     // Best-effort bare PrintScreen capture binding (non-fatal if Windows Snipping Tool or another app holds it)
     if effective != HotkeyProfile::Off {
-        if unsafe { RegisterHotKey(0, HOTKEY_SNIP_PRTSC, MOD_NOREPEAT, VK_SNAPSHOT) } != 0 {
-            prev_registered.push(HOTKEY_SNIP_PRTSC);
-            let lbl = "PrintScreen (Snip Editor)";
-            status_lines.push(format!("{HOTKEY_SNIP_PRTSC}\t{lbl}\t1\t0"));
-            entries.push(HotkeyEntry {
-                id: HOTKEY_SNIP_PRTSC,
-                label: lbl,
-                ok: true,
-                err: 0,
-            });
-        } else {
-            let err = unsafe { GetLastError() };
-            optional_notes.push(format!(
-                "# optional_skipped={HOTKEY_SNIP_PRTSC}\tPrintScreen (Snip Editor)\terr={err}"
-            ));
+        if module_flags.snip_annotate {
+            if unsafe { RegisterHotKey(0, HOTKEY_SNIP_PRTSC, MOD_NOREPEAT, VK_SNAPSHOT) } != 0 {
+                prev_registered.push(HOTKEY_SNIP_PRTSC);
+                let lbl = "PrintScreen (Snip Editor)";
+                status_lines.push(format!("{HOTKEY_SNIP_PRTSC}\t{lbl}\t1\t0"));
+                entries.push(HotkeyEntry {
+                    id: HOTKEY_SNIP_PRTSC,
+                    label: lbl,
+                    ok: true,
+                    err: 0,
+                });
+            } else {
+                let err = unsafe { GetLastError() };
+                optional_notes.push(format!(
+                    "# optional_skipped={HOTKEY_SNIP_PRTSC}\tPrintScreen (Snip Editor)\terr={err}"
+                ));
+            }
         }
 
         // Best-effort Panic Rescue hotkey (`Ctrl+Win+Esc`): instantly restores stock Windows 11 look
@@ -576,6 +626,8 @@ unsafe fn apply_profile_bindings(
         g.configured = configured;
         g.effective = effective;
         g.altgr_detected = altgr;
+        g.snip_annotate = module_flags.snip_annotate && effective != HotkeyProfile::Off;
+        g.palette_hotkeys = module_flags.palette_hotkeys && effective != HotkeyProfile::Off;
         g.registered_count = prev_registered.len();
         g.failed_count = failed_labels.len();
         g.conflicts = failed_labels.clone();
@@ -826,10 +878,12 @@ impl HotkeyGuard {
             })
             .collect();
         format!(
-            "{{\"ok\":true,\"configured\":\"{}\",\"effective\":\"{}\",\"altgr_detected\":{},\"registered\":{},\"failed\":{},\"conflicts\":[{}],\"entries\":[{}]}}",
+            "{{\"ok\":true,\"configured\":\"{}\",\"effective\":\"{}\",\"altgr_detected\":{},\"snip_annotate\":{},\"palette_hotkeys\":{},\"registered\":{},\"failed\":{},\"conflicts\":[{}],\"entries\":[{}]}}",
             s.configured.as_str(),
             s.effective.as_str(),
             s.altgr_detected,
+            s.snip_annotate,
+            s.palette_hotkeys,
             s.registered_count,
             s.failed_count,
             conflicts_json.join(","),
@@ -965,6 +1019,57 @@ mod tests {
                 "Ctrl+Win+Esc must not collide with {:?} chords",
                 profile
             );
+        }
+    }
+
+    #[test]
+    fn snip_annotate_and_palette_hotkeys_toggles_gate_exact_bindings() {
+        for profile in [HotkeyProfile::Safe, HotkeyProfile::Classic] {
+            let all = filter_bindings_for_modules(
+                build_bindings(profile),
+                HotkeyModuleFlags {
+                    snip_annotate: true,
+                    palette_hotkeys: true,
+                    ai_ecosystem: false,
+                },
+            );
+            assert!(all.iter().any(|&(id, _, _, _)| id == HOTKEY_SNIP_PRIMARY));
+            assert!(all.iter().any(|&(id, _, _, _)| id == HOTKEY_SNIP_FALLBACK));
+            assert!(all.iter().any(|&(id, _, _, _)| id == HOTKEY_PALETTE));
+            assert!(all.iter().any(|&(id, _, _, _)| id == HOTKEY_WINDOW_SWITCHER));
+            assert!(all.iter().any(|&(id, _, _, _)| id == HOTKEY_OCR_SNIP));
+            assert!(all.iter().any(|&(id, _, _, _)| id == HOTKEY_SCRATCHPAD));
+
+            let no_snip = filter_bindings_for_modules(
+                build_bindings(profile),
+                HotkeyModuleFlags {
+                    snip_annotate: false,
+                    palette_hotkeys: true,
+                    ai_ecosystem: false,
+                },
+            );
+            assert!(no_snip.iter().all(|&(id, _, _, _)| {
+                !matches!(id, HOTKEY_SNIP_PRIMARY | HOTKEY_SNIP_FALLBACK | HOTKEY_SNIP_PRTSC)
+            }));
+            assert!(no_snip.iter().any(|&(id, _, _, _)| id == HOTKEY_PALETTE));
+            assert!(no_snip.iter().any(|&(id, _, _, _)| id == HOTKEY_TASKMGR_END));
+
+            let no_palette = filter_bindings_for_modules(
+                build_bindings(profile),
+                HotkeyModuleFlags {
+                    snip_annotate: true,
+                    palette_hotkeys: false,
+                    ai_ecosystem: false,
+                },
+            );
+            assert!(no_palette.iter().all(|&(id, _, _, _)| {
+                !matches!(
+                    id,
+                    HOTKEY_PALETTE | HOTKEY_WINDOW_SWITCHER | HOTKEY_OCR_SNIP | HOTKEY_SCRATCHPAD
+                )
+            }));
+            assert!(no_palette.iter().any(|&(id, _, _, _)| id == HOTKEY_SNIP_PRIMARY));
+            assert!(no_palette.iter().any(|&(id, _, _, _)| id == HOTKEY_TASKMGR_END));
         }
     }
 }

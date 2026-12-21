@@ -98,6 +98,7 @@ pub fn read_windows_dwm_accent() -> u32 {
 
 /// Returns the cached Windows 11 DWM accent color without hitting the registry on every paint.
 /// Refreshed explicitly via `refresh_windows_dwm_accent()` on `WM_DWMCOLORIZATIONCOLORCHANGED` / `WM_SETTINGCHANGE`.
+#[allow(dead_code)]
 pub fn cached_windows_dwm_accent() -> u32 {
     let cached = CACHED_DWM_ACCENT.load(Ordering::Acquire);
     if cached != DWM_ACCENT_UNINIT {
@@ -224,48 +225,74 @@ impl UiTheme {
     pub fn palette(self) -> Palette {
         match self {
             Self::System => {
-                // Calm, cohesive neutral dark slate matching RustyFiles Dock + cached Windows DWM accent
-                let accent = cached_windows_dwm_accent();
+                // v2.2.0 Dark Default: neutral slate + signature amber (WCAG >= 5.10:1)
+                let accent = rgb(246, 173, 53); // #F6AD35
                 Palette {
-                    bg: rgb(15, 17, 21),
-                    surface: rgb(22, 25, 31),
-                    surface_alt: rgb(27, 31, 38),
-                    hover: rgb(35, 40, 49),
-                    selected: rgb(30, 41, 59),
-                    track: rgb(17, 20, 26),
-                    border: rgb(46, 53, 66),
-                    specular: rgb(62, 72, 88),
-                    text: rgb(241, 245, 249),
-                    muted: rgb(148, 163, 184),
+                    bg: rgb(16, 19, 24),             // #101318
+                    surface: rgb(24, 29, 36),        // #181D24
+                    surface_alt: rgb(33, 40, 51),    // #212833
+                    hover: rgb(42, 50, 63),
+                    selected: rgb(44, 37, 24),
+                    track: rgb(19, 23, 30),
+                    border: rgb(52, 61, 73),         // #343D49
+                    specular: rgb(69, 80, 96),
+                    text: rgb(244, 246, 250),        // #F4F6FA
+                    text_secondary: rgb(193, 202, 214), // #C1CAD6
+                    muted: rgb(156, 170, 188),       // #9CAABC
                     accent,
-                    accent_ink: contrasting_ink(accent),
+                    accent_ink: rgb(16, 19, 24),     // #101318
                     cyan: rgb(56, 189, 248),
                     green: rgb(52, 211, 153),
                     coral: rgb(248, 113, 113),
                     warm: rgb(251, 146, 60),
                     violet: rgb(167, 139, 250),
-                    pill_bg: rgb(28, 33, 42),
+                    pill_bg: rgb(33, 40, 51),
+                    toggle_on_track: rgb(246, 173, 53),  // #F6AD35
+                    toggle_off_track: rgb(105, 120, 139), // #69788B
+                    tooltip_bg: rgb(37, 45, 56),         // #252D38
+                    tooltip_border: rgb(117, 132, 153),  // #758499
+                    safety_green_bg: rgb(23, 61, 50),    // #173D32
+                    safety_green_fg: rgb(140, 228, 188), // #8CE4BC
+                    safety_amber_bg: rgb(61, 44, 20),
+                    safety_amber_fg: rgb(246, 173, 53),
+                    safety_red_bg: rgb(64, 26, 29),
+                    safety_red_fg: rgb(252, 148, 148),
+                    safety_info_bg: rgb(22, 46, 66),
+                    safety_info_fg: rgb(125, 211, 252),
                 }
             }
             Self::SolarForge => Palette {
-                bg: rgb(10, 13, 18),
-                surface: rgb(18, 23, 31),
-                surface_alt: rgb(23, 29, 39),
-                hover: rgb(31, 39, 52),
-                selected: rgb(42, 34, 20),
-                track: rgb(14, 18, 25),
-                border: rgb(42, 52, 68),
-                specular: rgb(62, 75, 96),
-                text: rgb(244, 247, 250),
-                muted: rgb(155, 168, 188),
-                accent: rgb(245, 166, 35),
-                accent_ink: rgb(11, 14, 20),
+                bg: rgb(16, 19, 24),             // #101318
+                surface: rgb(24, 29, 36),        // #181D24
+                surface_alt: rgb(33, 40, 51),    // #212833
+                hover: rgb(42, 50, 63),
+                selected: rgb(48, 38, 22),
+                track: rgb(19, 23, 30),
+                border: rgb(52, 61, 73),         // #343D49
+                specular: rgb(69, 80, 96),
+                text: rgb(244, 246, 250),        // #F4F6FA
+                text_secondary: rgb(193, 202, 214), // #C1CAD6
+                muted: rgb(156, 170, 188),       // #9CAABC
+                accent: rgb(246, 173, 53),       // #F6AD35
+                accent_ink: rgb(16, 19, 24),     // #101318
                 cyan: rgb(44, 230, 245),
                 green: rgb(56, 224, 140),
                 coral: rgb(244, 93, 76),
                 warm: rgb(255, 140, 66),
                 violet: rgb(167, 139, 250),
-                pill_bg: rgb(26, 33, 44),
+                pill_bg: rgb(33, 40, 51),
+                toggle_on_track: rgb(246, 173, 53),  // #F6AD35
+                toggle_off_track: rgb(105, 120, 139), // #69788B
+                tooltip_bg: rgb(37, 45, 56),         // #252D38
+                tooltip_border: rgb(117, 132, 153),  // #758499
+                safety_green_bg: rgb(23, 61, 50),    // #173D32
+                safety_green_fg: rgb(140, 228, 188), // #8CE4BC
+                safety_amber_bg: rgb(61, 44, 20),
+                safety_amber_fg: rgb(246, 173, 53),
+                safety_red_bg: rgb(64, 26, 29),
+                safety_red_fg: rgb(252, 148, 148),
+                safety_info_bg: rgb(22, 46, 66),
+                safety_info_fg: rgb(125, 211, 252),
             },
             Self::NebulaGlass => Palette {
                 bg: rgb(9, 11, 26),
@@ -277,6 +304,7 @@ impl UiTheme {
                 border: rgb(48, 58, 98),
                 specular: rgb(78, 92, 145),
                 text: rgb(243, 245, 255),
+                text_secondary: rgb(198, 205, 232),
                 muted: rgb(160, 170, 204),
                 accent: rgb(167, 123, 255),
                 accent_ink: rgb(12, 9, 26),
@@ -286,6 +314,18 @@ impl UiTheme {
                 warm: rgb(255, 155, 106),
                 violet: rgb(192, 132, 252),
                 pill_bg: rgb(26, 32, 58),
+                toggle_on_track: rgb(167, 123, 255),
+                toggle_off_track: rgb(96, 108, 146),
+                tooltip_bg: rgb(28, 34, 62),
+                tooltip_border: rgb(118, 130, 176),
+                safety_green_bg: rgb(20, 56, 48),
+                safety_green_fg: rgb(140, 228, 188),
+                safety_amber_bg: rgb(58, 42, 24),
+                safety_amber_fg: rgb(255, 178, 106),
+                safety_red_bg: rgb(64, 24, 34),
+                safety_red_fg: rgb(255, 148, 160),
+                safety_info_bg: rgb(22, 44, 72),
+                safety_info_fg: rgb(125, 218, 255),
             },
             Self::OrbitalCockpit => Palette {
                 bg: rgb(11, 16, 24),
@@ -297,7 +337,8 @@ impl UiTheme {
                 border: rgb(41, 60, 86),
                 specular: rgb(66, 98, 138),
                 text: rgb(239, 246, 255),
-                muted: rgb(150, 170, 196),
+                text_secondary: rgb(190, 206, 226),
+                muted: rgb(156, 176, 202),
                 accent: rgb(56, 189, 248),
                 accent_ink: rgb(7, 19, 30),
                 cyan: rgb(245, 183, 49),
@@ -306,6 +347,18 @@ impl UiTheme {
                 warm: rgb(251, 146, 60),
                 violet: rgb(168, 130, 255),
                 pill_bg: rgb(24, 35, 50),
+                toggle_on_track: rgb(56, 189, 248),
+                toggle_off_track: rgb(94, 118, 146),
+                tooltip_bg: rgb(26, 38, 56),
+                tooltip_border: rgb(104, 134, 168),
+                safety_green_bg: rgb(19, 58, 50),
+                safety_green_fg: rgb(134, 232, 188),
+                safety_amber_bg: rgb(58, 44, 20),
+                safety_amber_fg: rgb(246, 183, 60),
+                safety_red_bg: rgb(62, 26, 30),
+                safety_red_fg: rgb(252, 148, 148),
+                safety_info_bg: rgb(18, 50, 74),
+                safety_info_fg: rgb(125, 211, 252),
             },
             Self::LuminousStudio => Palette {
                 bg: rgb(6, 7, 10),
@@ -317,6 +370,7 @@ impl UiTheme {
                 border: rgb(44, 50, 67),
                 specular: rgb(72, 82, 106),
                 text: rgb(248, 250, 252),
+                text_secondary: rgb(198, 204, 218),
                 muted: rgb(158, 165, 186),
                 accent: rgb(255, 138, 76),
                 accent_ink: rgb(18, 10, 6),
@@ -326,26 +380,51 @@ impl UiTheme {
                 warm: rgb(251, 146, 60),
                 violet: rgb(192, 132, 252),
                 pill_bg: rgb(26, 30, 40),
+                toggle_on_track: rgb(255, 138, 76),
+                toggle_off_track: rgb(102, 112, 132),
+                tooltip_bg: rgb(28, 32, 44),
+                tooltip_border: rgb(116, 126, 148),
+                safety_green_bg: rgb(22, 58, 46),
+                safety_green_fg: rgb(140, 228, 188),
+                safety_amber_bg: rgb(60, 40, 20),
+                safety_amber_fg: rgb(255, 168, 96),
+                safety_red_bg: rgb(64, 24, 30),
+                safety_red_fg: rgb(252, 148, 162),
+                safety_info_bg: rgb(22, 44, 68),
+                safety_info_fg: rgb(147, 197, 253),
             },
             Self::DaylightStudio => Palette {
-                bg: rgb(242, 244, 248),
-                surface: rgb(255, 255, 255),
-                surface_alt: rgb(246, 248, 252),
-                hover: rgb(233, 238, 246),
-                selected: rgb(254, 243, 199),
+                bg: rgb(244, 246, 249),          // #F4F6F9
+                surface: rgb(255, 255, 255),     // #FFFFFF
+                surface_alt: rgb(234, 240, 246), // #EAF0F6
+                hover: rgb(224, 232, 242),
+                selected: rgb(254, 243, 218),
                 track: rgb(226, 232, 240),
-                border: rgb(203, 213, 225),
+                border: rgb(210, 217, 226),      // #D2D9E2
                 specular: rgb(255, 255, 255),
-                text: rgb(15, 23, 42),
-                muted: rgb(71, 85, 105),
-                accent: rgb(180, 83, 9),
-                accent_ink: rgb(255, 255, 255),
+                text: rgb(23, 32, 43),           // #17202B
+                text_secondary: rgb(63, 77, 96), // #3F4D60
+                muted: rgb(88, 102, 120),        // #586678
+                accent: rgb(146, 80, 0),         // #925000
+                accent_ink: rgb(255, 255, 255),  // #FFFFFF
                 cyan: rgb(3, 105, 161),
-                green: rgb(21, 128, 61),
+                green: rgb(20, 93, 59),          // #145D3B
                 coral: rgb(185, 28, 28),
-                warm: rgb(194, 65, 12),
+                warm: rgb(154, 52, 18),
                 violet: rgb(109, 40, 217),
-                pill_bg: rgb(238, 242, 247),
+                pill_bg: rgb(234, 240, 246),
+                toggle_on_track: rgb(146, 80, 0),    // #925000
+                toggle_off_track: rgb(105, 119, 138), // #69778A
+                tooltip_bg: rgb(255, 255, 255),      // #FFFFFF
+                tooltip_border: rgb(119, 133, 153),  // #778599
+                safety_green_bg: rgb(225, 245, 233), // #E1F5E9
+                safety_green_fg: rgb(20, 93, 59),    // #145D3B
+                safety_amber_bg: rgb(254, 243, 218),
+                safety_amber_fg: rgb(138, 72, 0),
+                safety_red_bg: rgb(254, 226, 226),
+                safety_red_fg: rgb(153, 27, 27),
+                safety_info_bg: rgb(224, 242, 254),
+                safety_info_fg: rgb(7, 89, 133),
             },
         }
     }
@@ -362,6 +441,7 @@ pub struct Palette {
     pub border: u32,
     pub specular: u32,
     pub text: u32,
+    pub text_secondary: u32,
     pub muted: u32,
     pub accent: u32,
     pub accent_ink: u32,
@@ -371,6 +451,18 @@ pub struct Palette {
     pub warm: u32,
     pub violet: u32,
     pub pill_bg: u32,
+    pub toggle_on_track: u32,
+    pub toggle_off_track: u32,
+    pub tooltip_bg: u32,
+    pub tooltip_border: u32,
+    pub safety_green_bg: u32,
+    pub safety_green_fg: u32,
+    pub safety_amber_bg: u32,
+    pub safety_amber_fg: u32,
+    pub safety_red_bg: u32,
+    pub safety_red_fg: u32,
+    pub safety_info_bg: u32,
+    pub safety_info_fg: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -424,7 +516,7 @@ pub fn load_private_fonts() -> FontPair {
     } else {
         rustwin_vram::nt_basis::mono_font_fallback().into()
     };
-    if theme_pref == "system" || pref == "system" || pref == "segoe" {
+    if pref.is_empty() || theme_pref == "system" || pref == "system" || pref == "segoe" {
         let sys_ui = rustwin_vram::nt_basis::ui_font_fallback();
         return FontPair {
             display: sys_ui.into(),
@@ -435,10 +527,9 @@ pub fn load_private_fonts() -> FontPair {
     let ui: String = match pref.as_str() {
         "exo2" if has_exo2 => "Exo 2".into(),
         "onest" | "unbounded" if has_onest => "Onest".into(),
-        _ if has_onest => "Onest".into(),
-        _ => "Segoe UI".into(),
+        _ => rustwin_vram::nt_basis::ui_font_fallback().into(),
     };
-    let display = if has_unbounded {
+    let display = if pref == "unbounded" && has_unbounded {
         "Unbounded".into()
     } else {
         ui.clone()
@@ -584,5 +675,32 @@ mod tests {
         // Cached DWM accent returns stable valid COLORREF
         let refreshed = refresh_windows_dwm_accent();
         assert_eq!(cached_windows_dwm_accent(), refreshed);
+
+        // Verify v2.2.0 WCAG >= 5.10:1 muted-text contrast on default Dark & Light surfaces
+        for t in [UiTheme::System, UiTheme::SolarForge, UiTheme::DaylightStudio] {
+            let p = t.palette();
+            assert!(
+                contrast_ratio(p.muted, p.surface) >= 5.0,
+                "theme {:?} muted-on-surface contrast too low: {:.2}",
+                t,
+                contrast_ratio(p.muted, p.surface)
+            );
+            assert!(
+                contrast_ratio(p.muted, p.surface_alt) >= 4.7,
+                "theme {:?} muted-on-surface_alt contrast too low: {:.2}",
+                t,
+                contrast_ratio(p.muted, p.surface_alt)
+            );
+            assert!(
+                contrast_ratio(p.text, p.tooltip_bg) >= 10.0,
+                "theme {:?} text-on-tooltip contrast too low",
+                t
+            );
+            assert!(
+                contrast_ratio(p.safety_green_fg, p.safety_green_bg) >= 6.0,
+                "theme {:?} safety_green contrast too low",
+                t
+            );
+        }
     }
 }

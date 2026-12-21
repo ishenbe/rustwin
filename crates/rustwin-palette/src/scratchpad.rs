@@ -58,9 +58,12 @@ const HWND_TOPMOST: isize = -1;
 const HWND_NOTOPMOST: isize = -2;
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 
 const IDC_ARROW: usize = 32512;
+const IDC_HAND: usize = 32649;
+const TME_LEAVE: u32 = 0x0000_0002;
 const GWLP_USERDATA: i32 = -21;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
@@ -83,6 +86,7 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_ENDSESSION: u32 = 0x0016;
+const WM_SETCURSOR: u32 = 0x0020;
 const WM_SETFONT: u32 = 0x0030;
 const WM_NCHITTEST: u32 = 0x0084;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -90,7 +94,9 @@ const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
 
 const HTCLIENT: isize = 1;
@@ -131,16 +137,122 @@ const FW_NORMAL: i32 = 400;
 const FW_BOLD: i32 = 700;
 const PS_SOLID: i32 = 0;
 
-// Dark carbon palette
-const COL_BG: u32 = 0x0012_0D0A;
-const COL_HEADER: u32 = 0x001D_1612;
-const COL_BORDER: u32 = 0x0042_3228;
-const COL_TEXT: u32 = 0x00FA_F7F4;
-const COL_MUTED: u32 = 0x00BC_A89B;
-const COL_AMBER: u32 = 0x0023_A6F5;
-const COL_GREEN: u32 = 0x008C_E038;
-const COL_CORAL: u32 = 0x004C_5DF4;
-const COL_PILL: u32 = 0x002A_201A;
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+#[derive(Clone, Copy)]
+struct ScratchPalette {
+    is_light: bool,
+    bg: u32,
+    header: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+    green: u32,
+    coral: u32,
+    pill: u32,
+    pill_hover: u32,
+}
+
+fn scratch_palette_for_theme(theme_name: &str) -> ScratchPalette {
+    match theme_name.trim().to_ascii_lowercase().as_str() {
+        "daylight-studio" | "daylight" | "light" => ScratchPalette {
+            is_light: true,
+            bg: rgb(246, 247, 251),
+            header: rgb(255, 255, 255),
+            border: rgb(203, 213, 225),
+            text: rgb(17, 24, 39),
+            muted: rgb(71, 85, 105),
+            accent: rgb(180, 83, 9),
+            green: rgb(21, 128, 61),
+            coral: rgb(185, 28, 28),
+            pill: rgb(234, 239, 247),
+            pill_hover: rgb(222, 230, 242),
+        },
+        "nebula-glass" => ScratchPalette {
+            is_light: false,
+            bg: rgb(9, 11, 26),
+            header: rgb(19, 23, 43),
+            border: rgb(46, 55, 96),
+            text: rgb(243, 245, 255),
+            muted: rgb(158, 168, 202),
+            accent: rgb(167, 123, 255),
+            green: rgb(59, 227, 138),
+            coral: rgb(255, 107, 122),
+            pill: rgb(26, 31, 58),
+            pill_hover: rgb(38, 46, 84),
+        },
+        "orbital-cockpit" => ScratchPalette {
+            is_light: false,
+            bg: rgb(11, 16, 24),
+            header: rgb(18, 26, 38),
+            border: rgb(39, 57, 82),
+            text: rgb(239, 246, 255),
+            muted: rgb(148, 168, 194),
+            accent: rgb(56, 189, 248),
+            green: rgb(45, 212, 143),
+            coral: rgb(248, 113, 113),
+            pill: rgb(22, 33, 49),
+            pill_hover: rgb(31, 46, 68),
+        },
+        "luminous-studio" => ScratchPalette {
+            is_light: false,
+            bg: rgb(10, 11, 16),
+            header: rgb(18, 20, 27),
+            border: rgb(41, 47, 63),
+            text: rgb(248, 250, 252),
+            muted: rgb(156, 163, 184),
+            accent: rgb(255, 138, 76),
+            green: rgb(74, 222, 128),
+            coral: rgb(251, 90, 101),
+            pill: rgb(24, 27, 36),
+            pill_hover: rgb(35, 40, 54),
+        },
+        _ => ScratchPalette {
+            is_light: false,
+            bg: 0x0012_0D0A,
+            header: 0x001D_1612,
+            border: 0x0042_3228,
+            text: 0x00FA_F7F4,
+            muted: 0x00BC_A89B,
+            accent: 0x0023_A6F5,
+            green: 0x008C_E038,
+            coral: 0x004C_5DF4,
+            pill: 0x002A_201A,
+            pill_hover: 0x003B_2D24,
+        },
+    }
+}
+
+fn load_scratch_palette() -> ScratchPalette {
+    let raw = fs::read_to_string(rustwin_vram::paths::data_dir().join("display-comfort.toml"))
+        .unwrap_or_default();
+    let theme_name = raw
+        .lines()
+        .find_map(|l| {
+            let t = l.split('#').next().unwrap_or("").trim();
+            let (k, v) = t.split_once('=')?;
+            (k.trim() == "ui_theme").then(|| v.trim().trim_matches('"').to_string())
+        })
+        .unwrap_or_else(|| "solar-forge".into());
+    scratch_palette_for_theme(&theme_name)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderBtn {
+    Pin,
+    Close,
+}
+
+#[repr(C)]
+struct TrackMouseEvent {
+    cb_size: u32,
+    dw_flags: u32,
+    hwnd_track: isize,
+    dw_hover_time: u32,
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -267,6 +379,8 @@ unsafe extern "system" {
     fn BeginPaint(hWnd: isize, lpPaint: *mut PaintStruct) -> isize;
     fn EndPaint(hWnd: isize, lpPaint: *const PaintStruct) -> i32;
     fn LoadCursorW(hInstance: isize, lpCursorName: *const u16) -> isize;
+    fn SetCursor(hCursor: isize) -> isize;
+    fn TrackMouseEvent(lpEventTrack: *mut TrackMouseEvent) -> i32;
     fn GetCursorPos(lpPoint: *mut Point) -> i32;
     fn ScreenToClient(hWnd: isize, lpPoint: *mut Point) -> i32;
     fn MonitorFromPoint(pt: Point, dwFlags: u32) -> isize;
@@ -325,6 +439,11 @@ unsafe extern "system" {
         pvAttribute: *const c_void,
         cbAttribute: u32,
     ) -> i32;
+}
+
+#[link(name = "uxtheme")]
+unsafe extern "system" {
+    fn SetWindowTheme(hwnd: isize, pszSubAppName: *const u16, pszSubIdList: *const u16) -> i32;
 }
 
 fn to_wide_nul(s: &str) -> Vec<u16> {
@@ -452,11 +571,15 @@ struct ScratchState {
     editor: isize,
     is_richedit: bool,
     dpi: i32,
+    pal: ScratchPalette,
+    ru: bool,
     topmost: bool,
     dirty: bool,
     loading: bool,
     read_only_blocked: bool,
     save_error: Option<String>,
+    hover_btn: Option<HeaderBtn>,
+    tracking_mouse: bool,
     font_title: isize,
     font_btn: isize,
     font_editor: isize,
@@ -474,7 +597,7 @@ impl ScratchState {
 
     fn pin_btn_rect(&self, client_w: i32) -> Rect {
         let hh = self.header_h();
-        let bw = self.scale(48);
+        let bw = self.scale(if self.ru { 66 } else { 48 });
         let bh = self.scale(22);
         let close_w = self.scale(28);
         let pad = self.scale(8);
@@ -608,16 +731,22 @@ fn read_editor_text(editor: isize) -> String {
     }
 }
 
-fn configure_editor_style(editor: isize, is_richedit: bool, font_editor: isize) {
+fn configure_editor_style(editor: isize, is_richedit: bool, font_editor: isize, pal: ScratchPalette) {
     if editor == 0 {
         return;
     }
     unsafe {
+        let scroll_theme = to_wide_nul(if pal.is_light {
+            "Explorer"
+        } else {
+            "DarkMode_Explorer"
+        });
+        let _ = SetWindowTheme(editor, scroll_theme.as_ptr(), null());
         let margin_lparam = ((10isize) << 16) | 10isize;
         if is_richedit {
             let _ = SendMessageW(editor, EM_SETTEXTMODE, TM_PLAINTEXT, 0);
             let _ = SendMessageW(editor, EM_EXLIMITTEXT, 0, 16 * 1024 * 1024);
-            let _ = SendMessageW(editor, EM_SETBKGNDCOLOR, 0, COL_BG as isize);
+            let _ = SendMessageW(editor, EM_SETBKGNDCOLOR, 0, pal.bg as isize);
             let _ = SendMessageW(editor, EM_SETEVENTMASK, 0, ENM_CHANGE as isize);
             let _ = SendMessageW(
                 editor,
@@ -630,7 +759,7 @@ fn configure_editor_style(editor: isize, is_richedit: bool, font_editor: isize) 
             cf.cb_size = size_of::<CharFormatW>() as u32;
             cf.dw_mask = CFM_COLOR | CFM_FACE | CFM_SIZE;
             cf.y_height = 210; // 10.5 pt in twips
-            cf.cr_text_color = COL_TEXT;
+            cf.cr_text_color = pal.text;
             let face = to_wide_nul(rustwin_vram::nt_basis::mono_font_fallback());
             let n = face.len().min(cf.sz_face_name.len());
             cf.sz_face_name[..n].copy_from_slice(&face[..n]);
@@ -733,6 +862,8 @@ fn flush_if_dirty(hwnd: isize, cell: &RefCell<ScratchState>, force: bool) -> boo
 }
 
 fn paint_header(hwnd: isize, st: &ScratchState) {
+    let pal = st.pal;
+    let ru = st.ru;
     unsafe {
         let mut ps: PaintStruct = zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);
@@ -744,11 +875,29 @@ fn paint_header(hwnd: isize, st: &ScratchState) {
         let cw = (crc.right - crc.left).max(1);
         let hh = st.header_h();
 
-        let br_hdr = CreateSolidBrush(COL_HEADER);
-        let br_bg = CreateSolidBrush(COL_BG);
-        let br_pill = CreateSolidBrush(COL_PILL);
-        let pen_border = CreatePen(PS_SOLID, 1, COL_BORDER);
-        let pen_pin = CreatePen(PS_SOLID, 1, if st.topmost { COL_AMBER } else { COL_BORDER });
+        let br_hdr = CreateSolidBrush(pal.header);
+        let br_bg = CreateSolidBrush(pal.bg);
+        let br_pill = CreateSolidBrush(pal.pill);
+        let br_pill_hov = CreateSolidBrush(pal.pill_hover);
+        let pen_border = CreatePen(PS_SOLID, 1, pal.border);
+        let pen_pin = CreatePen(
+            PS_SOLID,
+            1,
+            if st.topmost || st.hover_btn == Some(HeaderBtn::Pin) {
+                pal.accent
+            } else {
+                pal.border
+            },
+        );
+        let pen_close = CreatePen(
+            PS_SOLID,
+            1,
+            if st.hover_btn == Some(HeaderBtn::Close) {
+                pal.coral
+            } else {
+                pal.border
+            },
+        );
 
         let hdr_rc = Rect { left: 0, top: 0, right: cw, bottom: hh };
         let _ = FillRect(hdc, &hdr_rc, br_hdr);
@@ -764,19 +913,21 @@ fn paint_header(hwnd: isize, st: &ScratchState) {
         let pad = st.scale(10);
         let pin_rc = st.pin_btn_rect(cw);
         let close_rc = st.close_btn_rect(cw);
+        let status_w_px = st.scale(if ru { 132 } else { 96 });
 
         // Title
         let old_f = SelectObject(hdc, st.font_title);
-        SetTextColor(hdc, if st.save_error.is_some() { COL_CORAL } else { COL_TEXT });
+        SetTextColor(hdc, if st.save_error.is_some() { pal.coral } else { pal.text });
+        let app_name = if ru { "Быстрые заметки" } else { "Quick Notes" };
         let title_owned = match &st.save_error {
-            Some(err) => format!("Scratchpad · {err}"),
-            None => "Scratchpad · scratch.md".to_string(),
+            Some(err) => format!("{app_name} · {err}"),
+            None => format!("{app_name} · scratch.md"),
         };
         let title_w = to_wide_nul(&title_owned);
         let mut t_rc = Rect {
             left: pad,
             top: 0,
-            right: (pin_rc.left - st.scale(84)).max(pad + 60),
+            right: (pin_rc.left - status_w_px - st.scale(8)).max(pad + 60),
             bottom: hh,
         };
         let _ = DrawTextW(
@@ -790,18 +941,18 @@ fn paint_header(hwnd: isize, st: &ScratchState) {
         // Save status badge
         let _ = SelectObject(hdc, st.font_btn);
         let (status_txt, status_col) = if st.read_only_blocked {
-            ("Read-Only!", COL_CORAL)
+            (if ru { "Только чтение!" } else { "Read-Only!" }, pal.coral)
         } else if st.save_error.is_some() {
-            ("Save Error!", COL_CORAL)
+            (if ru { "Ошибка сохранения!" } else { "Save Error!" }, pal.coral)
         } else if st.dirty {
-            ("Editing…", COL_AMBER)
+            (if ru { "Редактирование…" } else { "Editing…" }, pal.accent)
         } else {
-            ("Saved", COL_GREEN)
+            (if ru { "Сохранено" } else { "Saved" }, pal.green)
         };
         SetTextColor(hdc, status_col);
         let status_w = to_wide_nul(status_txt);
         let mut s_rc = Rect {
-            left: (pin_rc.left - st.scale(82)).max(pad),
+            left: (pin_rc.left - status_w_px).max(pad),
             top: 0,
             right: pin_rc.left - st.scale(8),
             bottom: hh,
@@ -811,15 +962,31 @@ fn paint_header(hwnd: isize, st: &ScratchState) {
             status_w.as_ptr(),
             (status_w.len().saturating_sub(1)) as i32,
             &mut s_rc,
-            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
-        // [PIN] button
-        let old_b = SelectObject(hdc, br_pill);
+        // [Поверх / Pin] button
+        let pin_hov = st.hover_btn == Some(HeaderBtn::Pin);
+        let old_b = SelectObject(hdc, if pin_hov { br_pill_hov } else { br_pill });
         let old_p = SelectObject(hdc, pen_pin);
         let _ = RoundRect(hdc, pin_rc.left, pin_rc.top, pin_rc.right, pin_rc.bottom, 6, 6);
-        SetTextColor(hdc, if st.topmost { COL_AMBER } else { COL_MUTED });
-        let pin_w = to_wide_nul(if st.topmost { "PIN*" } else { "PIN" });
+        SetTextColor(
+            hdc,
+            if st.topmost {
+                pal.accent
+            } else if pin_hov {
+                pal.text
+            } else {
+                pal.muted
+            },
+        );
+        let pin_lbl = match (ru, st.topmost) {
+            (true, true) => "Поверх*",
+            (true, false) => "Поверх",
+            (false, true) => "Pin*",
+            (false, false) => "Pin",
+        };
+        let pin_w = to_wide_nul(pin_lbl);
         let mut prc = pin_rc;
         let _ = DrawTextW(
             hdc,
@@ -830,7 +997,9 @@ fn paint_header(hwnd: isize, st: &ScratchState) {
         );
 
         // [×] hide button
-        let _ = SelectObject(hdc, pen_border);
+        let close_hov = st.hover_btn == Some(HeaderBtn::Close);
+        let _ = SelectObject(hdc, if close_hov { br_pill_hov } else { br_pill });
+        let _ = SelectObject(hdc, pen_close);
         let _ = RoundRect(
             hdc,
             close_rc.left,
@@ -840,7 +1009,7 @@ fn paint_header(hwnd: isize, st: &ScratchState) {
             6,
             6,
         );
-        SetTextColor(hdc, COL_MUTED);
+        SetTextColor(hdc, if close_hov { pal.coral } else { pal.muted });
         let close_w = to_wide_nul("×");
         let mut clrc = close_rc;
         let _ = DrawTextW(
@@ -855,15 +1024,17 @@ fn paint_header(hwnd: isize, st: &ScratchState) {
         let _ = SelectObject(hdc, old_p);
         let _ = SelectObject(hdc, old_f);
         if !rustwin_vram::nt_basis::is_windows_11() {
-            let br_rim = CreateSolidBrush(COL_AMBER);
+            let br_rim = CreateSolidBrush(pal.accent);
             let _ = FrameRect(hdc, &crc, br_rim);
             let _ = DeleteObject(br_rim);
         }
         let _ = DeleteObject(br_hdr);
         let _ = DeleteObject(br_bg);
         let _ = DeleteObject(br_pill);
+        let _ = DeleteObject(br_pill_hov);
         let _ = DeleteObject(pen_border);
         let _ = DeleteObject(pen_pin);
+        let _ = DeleteObject(pen_close);
         let _ = EndPaint(hwnd, &ps);
     }
 }
@@ -915,9 +1086,70 @@ unsafe extern "system" fn scratch_wnd_proc(
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 if let Ok(st) = cell.try_borrow() {
                     let hdc = wparam as isize;
-                    SetBkColor(hdc, COL_BG);
-                    SetTextColor(hdc, COL_TEXT);
+                    SetBkColor(hdc, st.pal.bg);
+                    SetTextColor(hdc, st.pal.text);
                     return st.brush_bg;
+                }
+                0
+            }
+            WM_SETCURSOR => {
+                if wparam as isize == hwnd && (lparam & 0xFFFF) == 1 {
+                    let over_btn = cell.try_borrow().is_ok_and(|st| st.hover_btn.is_some());
+                    let cur = if over_btn { IDC_HAND } else { IDC_ARROW };
+                    let _ = SetCursor(LoadCursorW(0, cur as *const u16));
+                    return 1;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_MOUSEMOVE => {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let mut crc = Rect::default();
+                let _ = GetClientRect(hwnd, &mut crc);
+                let cw = crc.right - crc.left;
+                let (need_track, changed) = if let Ok(mut st) = cell.try_borrow_mut() {
+                    let track = !st.tracking_mouse;
+                    if track {
+                        st.tracking_mouse = true;
+                    }
+                    let next = if pt_in_rect(st.pin_btn_rect(cw), x, y) {
+                        Some(HeaderBtn::Pin)
+                    } else if pt_in_rect(st.close_btn_rect(cw), x, y) {
+                        Some(HeaderBtn::Close)
+                    } else {
+                        None
+                    };
+                    let diff = next != st.hover_btn;
+                    if diff {
+                        st.hover_btn = next;
+                    }
+                    (track, diff)
+                } else {
+                    (false, false)
+                };
+                if need_track {
+                    let mut tme = TrackMouseEvent {
+                        cb_size: size_of::<TrackMouseEvent>() as u32,
+                        dw_flags: TME_LEAVE,
+                        hwnd_track: hwnd,
+                        dw_hover_time: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                if changed {
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_MOUSELEAVE => {
+                let changed = if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.tracking_mouse = false;
+                    st.hover_btn.take().is_some()
+                } else {
+                    false
+                };
+                if changed {
+                    let _ = InvalidateRect(hwnd, null(), 0);
                 }
                 0
             }
@@ -1064,6 +1296,18 @@ unsafe extern "system" fn scratch_wnd_proc(
                     None
                 };
                 if let Some((editor, is_richedit, font_editor, hh)) = changed {
+                    if lparam != 0 {
+                        let r = *(lparam as *const Rect);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            0,
+                            r.left,
+                            r.top,
+                            (r.right - r.left).max(200),
+                            (r.bottom - r.top).max(160),
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
                     let mut crc = Rect::default();
                     let _ = GetClientRect(hwnd, &mut crc);
                     if editor != 0 {
@@ -1177,7 +1421,13 @@ pub fn run_floating_scratchpad() {
         let x0 = work.right - BASE_W - 36;
         let y0 = work.top + 48;
 
-        let title_w = to_wide_nul("RustWin Scratchpad");
+        let pal = load_scratch_palette();
+        let ru = rustwin_vram::paths::is_ui_russian();
+        let title_w = to_wide_nul(if ru {
+            "RustWin Быстрые заметки"
+        } else {
+            "RustWin Quick Notes"
+        });
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             cls_w.as_ptr(),
@@ -1213,7 +1463,7 @@ pub fn run_floating_scratchpad() {
             (&raw const corner).cast(),
             size_of::<u32>() as u32,
         );
-        let border = COL_AMBER;
+        let border = pal.accent;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
@@ -1227,15 +1477,19 @@ pub fn run_floating_scratchpad() {
             editor: 0,
             is_richedit: true,
             dpi,
+            pal,
+            ru,
             topmost: true,
             dirty: false,
             loading: true,
             read_only_blocked: false,
             save_error: None,
+            hover_btn: None,
+            tracking_mouse: false,
             font_title: 0,
             font_btn: 0,
             font_editor: 0,
-            brush_bg: CreateSolidBrush(COL_BG),
+            brush_bg: CreateSolidBrush(pal.bg),
         };
         st.rebuild_fonts(dpi);
         let hh = st.header_h();
@@ -1293,9 +1547,9 @@ pub fn run_floating_scratchpad() {
         let raw_state = Box::into_raw(Box::new(RefCell::new(st)));
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state as isize);
 
-        // Configure dark plain-text RichEdit50W (or standard Win32 EDIT fallback) and load `<data_dir>\scratch.md`
+        // Configure theme-synced plain-text RichEdit50W (or standard Win32 EDIT fallback) and load `<data_dir>\scratch.md`
         // fail-closed: never treat a non-UTF-8 or unreadable existing file as empty.
-        configure_editor_style(editor, is_richedit, font_editor);
+        configure_editor_style(editor, is_richedit, font_editor, pal);
         match load_scratch_checked(&scratch_path) {
             ScratchLoadOutcome::Loaded(initial) => {
                 if !initial.is_empty() && editor != 0 {
@@ -1311,9 +1565,15 @@ pub fn run_floating_scratchpad() {
             ScratchLoadOutcome::NotFound => {}
             ScratchLoadOutcome::BlockedReadOnly(err_msg) => {
                 if editor != 0 {
-                    let notice = format!(
-                        "[Read-Only Protection] Failed to load scratch.md safely: {err_msg}\r\n\r\nSaving is disabled so the existing file on disk will not be overwritten."
-                    );
+                    let notice = if ru {
+                        format!(
+                            "[Защита только для чтения] Не удалось безопасно загрузить scratch.md: {err_msg}\r\n\r\nСохранение отключено, чтобы не перезаписать существующий файл."
+                        )
+                    } else {
+                        format!(
+                            "[Read-Only Protection] Failed to load scratch.md safely: {err_msg}\r\n\r\nSaving is disabled so the existing file on disk will not be overwritten."
+                        )
+                    };
                     let w_notice = to_wide_nul(&notice);
                     let _ = SendMessageW(editor, WM_SETTEXT, 0, w_notice.as_ptr() as isize);
                     let _ = SendMessageW(editor, EM_SETREADONLY, 1, 0);
@@ -1442,5 +1702,16 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daylight_studio_and_dark_scratch_palettes_sync_properly() {
+        let light = scratch_palette_for_theme("daylight-studio");
+        assert!(light.is_light);
+        assert_ne!(light.bg, light.text);
+
+        let dark = scratch_palette_for_theme("solar-forge");
+        assert!(!dark.is_light);
+        assert_ne!(dark.bg, light.bg);
     }
 }

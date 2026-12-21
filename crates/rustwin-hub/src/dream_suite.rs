@@ -11,11 +11,13 @@
 use std::collections::HashSet;
 
 pub use rustwin_vram::suite_catalog::{
-    SUITE_CATALOG, SuiteApp, SuitePack, WingetInstallOutcome, apps_in_pack, estimate_total_mb,
-    find_app_by_id, find_app_by_winget_id, find_safe_winget_exe, format_est_size,
-    install_suite_app_winget, matches_installed_entry, take_pending_packs,
+    SUITE_CATALOG, SuiteApp, SuitePack, WingetInstallOutcome, apps_in_pack,
+    detect_installed_catalog_ids, estimate_total_mb, find_app_by_id, find_app_by_winget_id,
+    find_safe_winget_exe, format_est_size, install_suite_app_winget, take_pending_packs,
     uninstall_suite_app_winget,
 };
+#[cfg(test)]
+use rustwin_vram::suite_catalog::matches_installed_entry;
 
 use crate::apps::InstalledApp;
 use crate::i18n::{Lang, tr};
@@ -42,7 +44,30 @@ pub fn winget_unavailable_banner(lang: Lang) -> &'static str {
     )
 }
 
+/// Computes cached catalog installation IDs from Hub's loaded `InstalledApp` list (intended off-thread).
+pub fn compute_installed_catalog_ids(installed_apps: &[InstalledApp]) -> HashSet<&'static str> {
+    let pairs: Vec<(String, String)> = installed_apps
+        .iter()
+        .map(|a| (a.display_name.clone(), a.key_name.clone()))
+        .collect();
+    detect_installed_catalog_ids(&pairs)
+}
+
+/// Fast O(pack) version of [`remaining_pack_defaults`] using the pre-computed off-thread cache.
+pub fn remaining_pack_defaults_cached(
+    pack: SuitePack,
+    installed_ids: &HashSet<&'static str>,
+) -> (Vec<&'static str>, u32) {
+    let ids: Vec<&'static str> = apps_in_pack(pack)
+        .filter(|app| app.default_in_pack && !installed_ids.contains(app.id))
+        .map(|app| app.id)
+        .collect();
+    let mb = estimate_total_mb(&ids);
+    (ids, mb)
+}
+
 /// Checks whether a catalog app is already present in Hub's loaded `InstalledApp` registry list.
+#[cfg(test)]
 pub fn is_suite_app_installed(app: &SuiteApp, installed_apps: &[InstalledApp]) -> bool {
     installed_apps
         .iter()
@@ -85,6 +110,7 @@ pub fn merge_allowlisted_pack_ids(cli_ids: &[String], pending_ids: &[String]) ->
 }
 
 /// Returns the `default_in_pack` app IDs of `pack` that are not yet installed, plus their total MiB.
+#[cfg(test)]
 pub fn remaining_pack_defaults(
     pack: SuitePack,
     installed_apps: &[InstalledApp],
@@ -173,6 +199,7 @@ impl PackQueueCounts {
 pub struct PackQueueState {
     pub items: Vec<PackQueueItem>,
     pub running: bool,
+    pub cancel_requested: bool,
     pub winget_unavailable: bool,
     pub visible: bool,
 }
@@ -207,8 +234,22 @@ impl PackQueueState {
         if added > 0 {
             self.visible = true;
             self.winget_unavailable = false;
+            self.cancel_requested = false;
         }
         added
+    }
+
+    /// Cancels all remaining `Pending` items in the queue cleanly (in-flight item finishes safely).
+    pub fn cancel_pending(&mut self) -> usize {
+        self.cancel_requested = true;
+        let mut cancelled = 0usize;
+        for it in &mut self.items {
+            if it.status == PackItemStatus::Pending {
+                it.status = PackItemStatus::Skipped;
+                cancelled += 1;
+            }
+        }
+        cancelled
     }
 
     pub fn counts(&self) -> PackQueueCounts {
@@ -267,6 +308,7 @@ impl PackQueueState {
         if !self.running {
             self.visible = false;
             self.winget_unavailable = false;
+            self.cancel_requested = false;
             self.items.clear();
         }
     }
@@ -337,6 +379,22 @@ mod tests {
         q.dismiss();
         assert!(!q.visible);
         assert!(q.items.is_empty());
+
+        // Cancel pending items marks pending as skipped and sets cancel_requested
+        assert_eq!(q.enqueue_ids(&["git", "vscode", "onlyoffice"]), 3);
+        q.items[0].status = PackItemStatus::Installing;
+        assert_eq!(q.cancel_pending(), 2);
+        assert!(q.cancel_requested);
+        assert_eq!(q.next_pending_index(), None);
+        assert_eq!(q.counts().skipped, 2);
+        assert_eq!(q.counts().installing, 1);
+
+        // Cached pack defaults matches non-cached filter
+        let mut cached = HashSet::new();
+        cached.insert("git");
+        let (rem_ids, _) = remaining_pack_defaults_cached(SuitePack::CodingLite, &cached);
+        assert!(!rem_ids.contains(&"git"));
+        assert!(!rem_ids.is_empty());
     }
 
     #[test]
@@ -369,5 +427,12 @@ mod tests {
             is_user_scope: true,
         }];
         assert!(is_suite_app_installed(zed, &real_apps));
+        let cached_ids = compute_installed_catalog_ids(&real_apps);
+        assert!(cached_ids.contains("zed"));
+        let (reg_only_rem, _) = remaining_pack_defaults(SuitePack::CodingLite, &real_apps);
+        let (cached_rem, _) = remaining_pack_defaults_cached(SuitePack::CodingLite, &cached_ids);
+        // `detect_installed_catalog_ids` is a superset of registry-only detection (also detects PATH/MSIX tools)
+        assert!(cached_rem.iter().all(|id| reg_only_rem.contains(id)));
+        assert!(!cached_rem.contains(&"zed"));
     }
 }

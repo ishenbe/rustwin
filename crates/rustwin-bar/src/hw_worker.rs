@@ -39,7 +39,12 @@ impl Default for HwSnapshot {
         Self {
             audio: AudioInfo::default(),
             mic_muted: None,
-            audio_device_name: "Динамики".into(),
+            audio_device_name: if rustwin_vram::paths::is_ui_russian() {
+                "Динамики"
+            } else {
+                "Speakers"
+            }
+            .into(),
             audio_outputs: Vec::new(),
             ddc_brightness: None,
             bt_available: false,

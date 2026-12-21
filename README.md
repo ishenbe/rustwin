@@ -1,10 +1,10 @@
 <div align="center">
 
-# ⚡ RustWin OS (`v2.1.1`)
+# ⚡ RustWin OS (`v2.2.0`)
 
 ### **1-Click Windows 10 & 11 Control Plane — Keep Familiar Windows or Unlock Full RustWin OS, with 0.0 MiB UI VRAM & Native AI Agent Safety.**
 
-**`0.0 MiB` UI VRAM · `0` External Crates · Static CRT (`0` `VCRUNTIME140.dll`) · `Apache-2.0` · 18-Tool Local MCP Server · 12 Amazon Kani Proofs · Native `atlas/1` Verification · 91 Optional WinGet Packages**
+**`0.0 MiB` UI VRAM · `0` External Crates · Static CRT (`0` `VCRUNTIME140.dll`) · `Apache-2.0` · 18-Tool Local MCP Server · 14 Amazon Kani Proofs · Native `atlas/1` Verification · Unified Modules & Plugins Hub · 91 Optional WinGet Packages**
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-orange.svg)](LICENSE)
 [![External Crates: 0](https://img.shields.io/badge/External%20Crates-0-brightgreen.svg)](Cargo.lock)
@@ -39,7 +39,7 @@ It is a **zero-dependency, pure-Win32 Rust control plane** (`0` external crates 
 
 ## How RustWin Compares
 
-| Capability | Stock Windows 11 | PowerToys / Debloaters | **RustWin OS `v2.1.1`** |
+| Capability | Stock Windows 11 | PowerToys / Debloaters | **RustWin OS `v2.2.0`** |
 |---|---|---|---|
 | **UI GPU VRAM footprint** | 150–400+ MiB (WebView2/WinUI) | 100–500+ MiB (.NET / XAML) | **`0.0 MiB` (Pure Win32 GDI)** |
 | **External dependencies & CRT** | Proprietary stack | Hundreds of NuGet/NPM packages + VC++ Redist | **`0` external crates · `+crt-static` (`0` `VCRUNTIME140.dll`)** |
@@ -47,7 +47,7 @@ It is a **zero-dependency, pure-Win32 Rust control plane** (`0` external crates 
 | **Dev/IDE & Local AI protection** | None (EcoQoS / WDDM spillover) | None | **37 IDEs/compilers shielded · `gpu-lease/1` · 0-crate GGUF fit** |
 | **Native MCP Server for AI Agents** | None / cloud-tied | None | **18 typed tools (`rustwin-mcp.exe`) + `atlas/1` + `mcp-setup`** |
 | **OS-Enforced AI Sandbox & Undo** | None | None | **Win32 AppContainer (`0` caps) + SHA-256 `ai-receipt/1` Undo** |
-| **Formal Mathematical Verification** | None | None | **12 Amazon Kani CBMC proofs (4 suites) in CI** |
+| **Formal Mathematical Verification** | None | None | **14 Amazon Kani CBMC proofs (4 suites) in CI** |
 | **Anti-Cheat & Defender Safety** | Stock | Debloaters break Defender/WU; hooks flag AC | **0 DLL injection, 0 kernel drivers, 1 audited `OpenProcess`** |
 | **Clean Uninstall** | — | Often irreversible / leaves junk | **Owned-manifest `0-diff` Rollback + in-setup `Restore Windows`** |
 
@@ -133,13 +133,13 @@ rustwin mcp-setup --apply
 
 ## Formal Verification & Engineering Honesty (`Verified` vs. `Not Verified`)
 
-- **Amazon Kani Formal Verification (`.github/workflows/formal-verify.yml`):** **13 bounded symbolic CBMC proofs** across 4 suites run in CI on `ubuntu-latest`:
-  - `crates/rustwin-mcp/kani_verify.rs` (4 proofs): Taint-Barrier fail-closed allowlist (including omitted taint = untrusted), Read-Only mode mutation denial, and Immutable Control Plane Guard blocking UNC/device/relative/NTFS-ADS/Startup/`.claude` paths with 0 panics.
+- **Amazon Kani Formal Verification (`.github/workflows/formal-verify.yml`):** **14 bounded symbolic CBMC proofs** across 4 suites run in CI on `ubuntu-latest`:
+  - `crates/rustwin-mcp/kani_verify.rs` (5 proofs): Taint-Barrier fail-closed allowlist (including omitted taint = untrusted), Read-Only mode mutation denial, and Immutable Control Plane Guard blocking UNC/device/relative/NTFS-ADS/Startup/`.claude*`/`RustWin\plugins` paths with 0 panics.
   - `crates/rustwin-vram/src/lease.rs` (4 proofs): `cap-lease/1` expired lease denial, revoked lease denial, untrusted taint (`Voice`/`Web`/`Document`/`ExternalMcp`) mutating denial, and `IrreversibleExternal` human-confirmation gate.
   - `crates/rustwin-vram/src/display.rs` (1 proof): DDC/CI brightness scaling (`0..=u32::MAX`) overflow-freedom and `[0..=100]` / `[0..=max]` bounds.
   - `crates/rustwin-vram/src/atlas.rs` (4 proofs): `atlas/1` strict cross-vendor family separation (`Anthropic != OpenAI != Google != LocalOpenAI`), ambiguous model-name rejection, Lean 4 fail-closed anti-cheat proof scanner, and SHA-256 hash-chain tamper detection.
   - **Honest Scope:** Kani proves sequential pure-Rust policy logic and arithmetic invariants within bounded CBMC unwind — it does **not** prove Win32 kernel/FFI behavior, multithreaded races, or host OS compromise.
-- **Verified Automatically:** `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings, default + `--all-features`), **570 Core / 588 all-features** workspace tests, Gate G1 (`0` external crates, `1` audited `OpenProcess` in `gpu_prio.rs`), Gate G2 (`/Brepro` bit-for-bit reproducibility), Gate G6 (`0` leaked ecosystem strings/paths across all 8 EXEs), **Gate G7 (`0` `VCRUNTIME140.dll` imports via `+crt-static` + PE LoadConfig `DependentLoadFlags == 0x0800`)**, **`win10-compat-smoke` (`windows-2022` NT Build `20348 < 22000`, full tests + Gate G7 + live CLI & Hub/Setup GDI PNG renders)**, live Win32 AppContainer execution, live `rustwin-mcp` stdio JSON-RPC, and automated CI `0-diff` install → upgrade → uninstall E2E.
+- **Verified Automatically:** `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings, default + `--all-features`), **601 Core / 619 all-features** workspace tests, Gate G1 (`0` external crates, `1` audited `OpenProcess` in `gpu_prio.rs`), Gate G2 (`/Brepro` bit-for-bit reproducibility), Gate G6 (`0` leaked ecosystem strings/paths across all 8 EXEs), **Gate G7 (`0` `VCRUNTIME140.dll` imports via `+crt-static` + PE LoadConfig `DependentLoadFlags == 0x0800`)**, **`win10-compat-smoke` (`windows-2022` NT Build `20348 < 22000`, full tests + Gate G7 + live CLI & Hub/Setup GDI PNG renders)**, live Win32 AppContainer execution, live `rustwin-mcp` stdio JSON-RPC, and automated CI `0-diff` install → upgrade → uninstall E2E.
 - **Not Verified in CI:** Hardware-specific monitor DDC/CI firmware quirks, live third-party WinGet network downloads inside CI runners, and `wsb.exe` Windows Sandbox launch (Pro/Enterprise only; unavailable on Windows Home).
 
 ---

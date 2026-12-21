@@ -47,6 +47,7 @@ pub(crate) fn notify_shutdown_wake() {
 fn request_shutdown() {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
     notify_shutdown_wake();
+    tray_icon::close_active_tray_window();
 }
 
 fn wait_for_shutdown_or_timeout(timeout: Duration) -> bool {
@@ -392,7 +393,12 @@ const STANDBY_PURGE_MIN_STANDBY_MIB: u64 = 512;
 const COMPUTE_BOOST_MIN_BYTES: u64 = 128 * 1024 * 1024;
 const PRESSURE_VRAM_PCT: u32 = 80;
 const INVALID_HANDLE_VALUE: isize = -1;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const SDDL_REVISION_1: u32 = 1;
+const HWND_MESSAGE: isize = -3;
 const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_SET_INFORMATION: u32 = 0x0200;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -437,6 +443,13 @@ fn opt_out_eco_qos(pid: u32) -> bool {
 unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(value: isize) -> i32;
     fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> isize;
+    fn FindWindowExW(
+        hwndParent: isize,
+        hwndChildAfter: isize,
+        lpszClass: *const u16,
+        lpszWindow: *const u16,
+    ) -> isize;
+    fn GetWindowThreadProcessId(hWnd: isize, lpdwProcessId: *mut u32) -> u32;
     fn PostMessageW(hWnd: isize, msg: u32, wParam: usize, lParam: isize) -> i32;
 }
 
@@ -574,9 +587,12 @@ unsafe extern "system" {
         bInitialOwner: i32,
         lpName: *const u16,
     ) -> isize;
+    fn OpenMutexW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> isize;
     fn ReleaseMutex(hMutex: isize) -> i32;
     fn GetLastError() -> u32;
     fn CloseHandle(hObject: isize) -> i32;
+    fn LocalFree(hMem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn ProcessIdToSessionId(dwProcessId: u32, pSessionId: *mut u32) -> i32;
     fn TerminateProcess(hProcess: isize, uExitCode: u32) -> i32;
     fn QueryFullProcessImageNameW(
         hProcess: isize,
@@ -598,47 +614,241 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-struct SingleInstanceMutex(isize);
-impl Drop for SingleInstanceMutex {
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: *const u16,
+        string_sd_revision: u32,
+        security_descriptor: *mut *mut std::ffi::c_void,
+        security_descriptor_size: *mut u32,
+    ) -> i32;
+}
+
+const ELEVATED_GLOBAL_INSTANCE_MUTEX: &str = "Global\\RustWinDaemonElevatedInstance";
+const ELEVATED_SESSION_MARKER_MUTEX: &str = "Local\\RustWinDaemonElevatedSession";
+const MEDIUM_SESSION_INSTANCE_MUTEX: &str = "Local\\RustWinDaemonSingleInstance";
+/// Protected DACL allowing ONLY SYSTEM (`SY`) and Builtin Administrators (`BA`) to open the
+/// per-session elevated marker mutex (Medium-IL callers deterministically receive `ERROR_ACCESS_DENIED`).
+const ELEVATED_SESSION_MARKER_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+const TAKEOVER_WINDOW_CLASSES: &[&str] = &[
+    "RustWinShutdownWatcher",
+    "RustWinTrayIconHost",
+    "RustWinDaemonShutdownWnd",
+    "RustWinTrayWnd",
+];
+const TAKEOVER_WAIT_MAX_MS: u64 = 3000;
+const TAKEOVER_POLL_MS: u64 = 50;
+
+struct LocalSecurityDescriptor(*mut std::ffi::c_void);
+impl LocalSecurityDescriptor {
+    fn as_security_attributes(&self) -> rustwin_vram::ipc::SecurityAttributes {
+        rustwin_vram::ipc::SecurityAttributes {
+            n_length: std::mem::size_of::<rustwin_vram::ipc::SecurityAttributes>() as u32,
+            lp_security_descriptor: self.0,
+            b_inherit_handle: 0,
+        }
+    }
+}
+impl Drop for LocalSecurityDescriptor {
     fn drop(&mut self) {
-        if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
-            // SAFETY: Valid owned mutex handle created by CreateMutexW(bInitialOwner=1).
+        if !self.0.is_null() {
+            // SAFETY: Allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW (`LocalAlloc`).
             unsafe {
-                let _ = ReleaseMutex(self.0);
-                let _ = CloseHandle(self.0);
+                let _ = LocalFree(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+fn build_elevated_session_marker_sd() -> Option<LocalSecurityDescriptor> {
+    let w: Vec<u16> = OsStr::new(ELEVATED_SESSION_MARKER_SDDL)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: Valid NUL-terminated UTF-16 SDDL; freed unconditionally via `LocalFree` on Drop.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 && !sd.is_null() {
+        Some(LocalSecurityDescriptor(sd))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ElevatedMarkerProbe {
+    NotFound,
+    OpenedHandle,
+    AccessDenied,
+    OtherError(u32),
+}
+
+fn should_medium_yield_to_elevated(probe: ElevatedMarkerProbe) -> bool {
+    matches!(
+        probe,
+        ElevatedMarkerProbe::OpenedHandle | ElevatedMarkerProbe::AccessDenied
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleInstanceAction {
+    RunElevatedWithTakeover,
+    RunMedium,
+    YieldExitZero,
+}
+
+fn decide_single_instance_action(
+    elevated: bool,
+    elevated_marker_probe: ElevatedMarkerProbe,
+    acquired_own_lock: bool,
+) -> SingleInstanceAction {
+    if elevated {
+        if acquired_own_lock {
+            SingleInstanceAction::RunElevatedWithTakeover
+        } else {
+            SingleInstanceAction::YieldExitZero
+        }
+    } else if should_medium_yield_to_elevated(elevated_marker_probe) || !acquired_own_lock {
+        SingleInstanceAction::YieldExitZero
+    } else {
+        SingleInstanceAction::RunMedium
+    }
+}
+
+fn probe_named_mutex(mutex_name: &str) -> ElevatedMarkerProbe {
+    let name: Vec<u16> = OsStr::new(mutex_name)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: Null-terminated UTF-16 mutex name; handle closed immediately if opened.
+    unsafe {
+        let h = OpenMutexW(SYNCHRONIZE, 0, name.as_ptr());
+        if h != 0 && h != INVALID_HANDLE_VALUE {
+            let _ = CloseHandle(h);
+            return ElevatedMarkerProbe::OpenedHandle;
+        }
+        match GetLastError() {
+            ERROR_ACCESS_DENIED => ElevatedMarkerProbe::AccessDenied,
+            ERROR_FILE_NOT_FOUND => ElevatedMarkerProbe::NotFound,
+            other => ElevatedMarkerProbe::OtherError(other),
+        }
+    }
+}
+
+fn is_medium_instance_mutex_present() -> bool {
+    matches!(
+        probe_named_mutex(MEDIUM_SESSION_INSTANCE_MUTEX),
+        ElevatedMarkerProbe::OpenedHandle | ElevatedMarkerProbe::AccessDenied
+    )
+}
+
+struct OwnedMutexHandle {
+    handle: isize,
+    owns_lock: bool,
+}
+
+impl Drop for OwnedMutexHandle {
+    fn drop(&mut self) {
+        if self.handle != 0 && self.handle != INVALID_HANDLE_VALUE {
+            // SAFETY: Valid mutex handle returned by CreateMutexW.
+            unsafe {
+                if self.owns_lock {
+                    let _ = ReleaseMutex(self.handle);
+                }
+                let _ = CloseHandle(self.handle);
             }
         }
     }
 }
 
+struct SingleInstanceMutex {
+    _handles: Vec<OwnedMutexHandle>,
+    elevated: bool,
+}
+
 fn acquire_single_instance_mutex() -> Option<SingleInstanceMutex> {
     let elevated = nt_basis::is_process_elevated();
-    // Anti-squatting (P0-3): when running elevated as the OS Core Supervisor, claim an
-    // Admin/SYSTEM-only `Global\` mutex so an unprivileged Medium-IL process can never squat
-    // `Local\RustWinDaemonSingleInstance` to DoS the daemon on boot.
-    let mutex_name = if elevated {
-        "Global\\RustWinDaemonElevatedInstance"
-    } else {
-        "Local\\RustWinDaemonSingleInstance"
-    };
-    let name: Vec<u16> = OsStr::new(mutex_name)
+    if elevated {
+        // Rule A (Opus N1 + anti-squatting): claim Admin/SYSTEM-only `Global\` instance mutex
+        // AND hold per-session `Local\RustWinDaemonElevatedSession` with protected DACL
+        // `"D:P(A;;GA;;;SY)(A;;GA;;;BA)"` for the entire daemon lifetime.
+        let global_sd = rustwin_vram::ipc::build_elevated_only_mutex_sd()?;
+        let global_sa = global_sd.as_security_attributes();
+        let global_name: Vec<u16> = OsStr::new(ELEVATED_GLOBAL_INSTANCE_MUTEX)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let global_guard = unsafe {
+            let h = CreateMutexW(
+                (&raw const global_sa).cast(),
+                1,
+                global_name.as_ptr(),
+            );
+            if h == 0 || h == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(h);
+                return None;
+            }
+            OwnedMutexHandle {
+                handle: h,
+                owns_lock: true,
+            }
+        };
+
+        let local_sd = build_elevated_session_marker_sd()?;
+        let local_sa = local_sd.as_security_attributes();
+        let local_name: Vec<u16> = OsStr::new(ELEVATED_SESSION_MARKER_MUTEX)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let local_guard = unsafe {
+            let h = CreateMutexW(
+                (&raw const local_sa).cast(),
+                1,
+                local_name.as_ptr(),
+            );
+            if h == 0 || h == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let already = GetLastError() == ERROR_ALREADY_EXISTS;
+            OwnedMutexHandle {
+                handle: h,
+                owns_lock: !already,
+            }
+        };
+
+        let action = decide_single_instance_action(true, ElevatedMarkerProbe::NotFound, true);
+        debug_assert_eq!(action, SingleInstanceAction::RunElevatedWithTakeover);
+        return Some(SingleInstanceMutex {
+            _handles: vec![local_guard, global_guard],
+            elevated: true,
+        });
+    }
+
+    // Rule B (Opus N1): Medium-IL checks `Local\RustWinDaemonElevatedSession` BEFORE creating
+    // any window, tray icon, pipe, or hotkeys; OpenedHandle or ERROR_ACCESS_DENIED (5) yields immediately.
+    let marker_probe = probe_named_mutex(ELEVATED_SESSION_MARKER_MUTEX);
+    if should_medium_yield_to_elevated(marker_probe) {
+        return None;
+    }
+
+    let name: Vec<u16> = OsStr::new(MEDIUM_SESSION_INSTANCE_MUTEX)
         .encode_wide()
         .chain(Some(0))
         .collect();
-    let sd = if elevated {
-        rustwin_vram::ipc::build_elevated_only_mutex_sd()
-    } else {
-        None
-    };
-    let sa = sd
-        .as_ref()
-        .map(rustwin_vram::ipc::OwnedSecurityDescriptor::as_security_attributes);
-    let sa_ptr = sa.as_ref().map_or(std::ptr::null(), |s| {
-        (s as *const rustwin_vram::ipc::SecurityAttributes).cast()
-    });
     // SAFETY: Valid null-terminated UTF-16 mutex name; released via RAII Drop on exit.
-    unsafe {
-        let h = CreateMutexW(sa_ptr, 1, name.as_ptr());
+    let guard = unsafe {
+        let h = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
         if h == 0 || h == INVALID_HANDLE_VALUE {
             return None;
         }
@@ -646,7 +856,130 @@ fn acquire_single_instance_mutex() -> Option<SingleInstanceMutex> {
             let _ = CloseHandle(h);
             return None;
         }
-        Some(SingleInstanceMutex(h))
+        OwnedMutexHandle {
+            handle: h,
+            owns_lock: true,
+        }
+    };
+    let action = decide_single_instance_action(false, marker_probe, true);
+    if action != SingleInstanceAction::RunMedium {
+        return None;
+    }
+    Some(SingleInstanceMutex {
+        _handles: vec![guard],
+        elevated: false,
+    })
+}
+
+fn query_process_session_id(pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    let mut sid = 0u32;
+    // SAFETY: Kernel32 `ProcessIdToSessionId` requires no `OpenProcess` handle.
+    let ok = unsafe { ProcessIdToSessionId(pid, &mut sid) };
+    (ok != 0).then_some(sid)
+}
+
+fn find_other_daemon_windows(self_pid: u32) -> Vec<(isize, u32)> {
+    let mut out = Vec::new();
+    let mut seen_hwnds = HashSet::new();
+    for &cls in TAKEOVER_WINDOW_CLASSES {
+        let cls_w: Vec<u16> = OsStr::new(cls).encode_wide().chain(Some(0)).collect();
+        for parent in [0isize, HWND_MESSAGE] {
+            let mut after: isize = 0;
+            for _ in 0..64 {
+                // SAFETY: Valid NUL-terminated UTF-16 class name; zero `OpenProcess`.
+                let hwnd = unsafe {
+                    FindWindowExW(parent, after, cls_w.as_ptr(), std::ptr::null())
+                };
+                if hwnd == 0 {
+                    break;
+                }
+                after = hwnd;
+                if !seen_hwnds.insert(hwnd) {
+                    continue;
+                }
+                let mut pid = 0u32;
+                unsafe {
+                    let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+                }
+                if pid != 0 && pid != self_pid {
+                    out.push((hwnd, pid));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Rule C (Opus N1): When `rustwind` starts elevated, gracefully close any pre-existing
+/// Medium-IL `rustwind` in the same session (via `FindWindowExW` + `PostMessageW(WM_CLOSE)`,
+/// ZERO `OpenProcess`) and wait up to `3000 ms` (50 ms poll) for it to release its tray icon,
+/// IPC pipe, and hotkeys before binding ours.
+fn takeover_preexisting_medium_daemon() {
+    let self_pid = std::process::id();
+    let self_session = query_process_session_id(self_pid);
+    let initial_windows = find_other_daemon_windows(self_pid);
+    let initial_mutex = is_medium_instance_mutex_present();
+    if initial_windows.is_empty() && !initial_mutex {
+        return;
+    }
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(TAKEOVER_WAIT_MAX_MS);
+    let mut target_pids: HashSet<u32> = HashSet::new();
+    let mut posted_hwnds: HashSet<isize> = HashSet::new();
+    let mut ipc_stop_tried = false;
+
+    loop {
+        let windows = find_other_daemon_windows(self_pid);
+        for &(hwnd, pid) in &windows {
+            target_pids.insert(pid);
+            if posted_hwnds.insert(hwnd) {
+                // SAFETY: Elevated High-IL posting `WM_CLOSE` to pre-existing Medium-IL daemon window.
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+            }
+        }
+
+        let mutex_alive = is_medium_instance_mutex_present();
+        let any_target_pid_alive = if target_pids.is_empty() {
+            false
+        } else {
+            list_processes_with_parent().into_iter().any(|(pid, _, name)| {
+                pid != self_pid
+                    && target_pids.contains(&pid)
+                    && exe_basename_lower(&name) == "rustwind.exe"
+                    && match (self_session, query_process_session_id(pid)) {
+                        (Some(my_s), Some(p_s)) => my_s == p_s,
+                        _ => true,
+                    }
+            })
+        };
+
+        if windows.is_empty() && !mutex_alive && !any_target_pid_alive {
+            return;
+        }
+
+        if !ipc_stop_tried
+            && mutex_alive
+            && (windows.is_empty() || started.elapsed() >= Duration::from_millis(250))
+        {
+            ipc_stop_tried = true;
+            if rustwin_vram::ipc::is_pipe_available(rustwin_vram::ipc::OS_PIPE_NAME, 25) {
+                let _ = rustwin_vram::ipc::stop_daemon_via_ipc();
+            }
+        }
+
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        if remaining.is_zero() {
+            return;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(TAKEOVER_POLL_MS)));
     }
 }
 
@@ -664,41 +997,52 @@ fn query_c_free_gb() -> f64 {
     avail as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
-#[derive(Debug, Clone)]
-struct ManifestConfig {
-    mode: String,
+const MAX_USER_MANIFEST_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ManifestConfig {
+    pub mode: String,
+    pub look_mode: Option<String>,
+    pub stage_a_floating_wings: bool,
+    pub active_border: bool,
+    pub hotkeys_profile: String,
+    pub snip_annotate: bool,
+    pub palette_hotkeys: bool,
     #[allow(dead_code)]
-    look_mode: Option<String>,
+    pub renderer_policy: String,
+    pub vram_threshold_pct: u32,
+    pub auto_minimize_occluded: bool,
+    pub auto_ws_trim: bool,
+    pub top_bar: bool,
+    pub reap_legacy_xaml: bool,
+    pub intercept_alt_tab: bool,
+    pub intercept_win_key: bool,
+    pub clipboard_history: bool,
+    pub wpn_toast_monitor: bool,
+    pub high_res_timer: bool,
+    pub auto_standby_purge: bool,
+    pub auto_clean: bool,
+    pub gpu_lease_auto_yield: bool,
     #[allow(dead_code)]
-    stage_a_floating_wings: bool,
+    pub auto_restore_mei_full: bool,
     #[allow(dead_code)]
-    active_border: bool,
+    pub supervise_mei_webui: bool,
     #[allow(dead_code)]
-    renderer_policy: String,
-    vram_threshold_pct: u32,
-    auto_minimize_occluded: bool,
-    auto_ws_trim: bool,
-    top_bar: bool,
-    reap_legacy_xaml: bool,
-    intercept_alt_tab: bool,
-    intercept_win_key: bool,
-    clipboard_history: bool,
-    wpn_toast_monitor: bool,
-    high_res_timer: bool,
-    auto_standby_purge: bool,
-    auto_clean: bool,
-    gpu_lease_auto_yield: bool,
-    #[allow(dead_code)]
-    auto_restore_mei_full: bool,
-    #[allow(dead_code)]
-    supervise_mei_webui: bool,
-    #[allow(dead_code)]
-    supervise_ai_universe: bool,
-    #[allow(dead_code)]
-    ai_ecosystem: bool,
-    extra_hogs: Vec<String>,
-    extra_compute: Vec<String>,
-    extra_protected: Vec<String>,
+    pub supervise_ai_universe: bool,
+    pub ai_ecosystem: bool,
+    pub extra_hogs: Vec<String>,
+    pub extra_compute: Vec<String>,
+    pub extra_protected: Vec<String>,
+}
+
+fn parse_strict_bool(val: &str) -> Option<bool> {
+    if val.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if val.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn parse_exe_csv(raw: &str) -> Vec<String> {
@@ -726,6 +1070,9 @@ impl Default for ManifestConfig {
             look_mode: None,
             stage_a_floating_wings: false,
             active_border: true,
+            hotkeys_profile: "auto".into(),
+            snip_annotate: true,
+            palette_hotkeys: true,
             renderer_policy: "auto".into(),
             vram_threshold_pct: PRESSURE_VRAM_PCT,
             auto_minimize_occluded: false,
@@ -774,7 +1121,7 @@ fn parse_manifest_str(text: &str) -> ManifestConfig {
         let key = k.trim();
         let val = v.trim().trim_matches('"').trim_matches('\'').trim();
         match key {
-            "mode" if !val.is_empty() => cfg.mode = val.to_string(),
+            "mode" if !val.is_empty() => cfg.mode = val.to_ascii_lowercase(),
             "look_mode" => {
                 let low = val.to_ascii_lowercase();
                 if matches!(low.as_str(), "classic" | "full") {
@@ -782,17 +1129,29 @@ fn parse_manifest_str(text: &str) -> ManifestConfig {
                 }
             }
             "stage_a_floating_wings" => {
-                if val.eq_ignore_ascii_case("true") {
-                    explicit_wings = Some(true);
-                } else if val.eq_ignore_ascii_case("false") {
-                    explicit_wings = Some(false);
+                if let Some(b) = parse_strict_bool(val) {
+                    explicit_wings = Some(b);
                 }
             }
             "active_border" => {
-                if val.eq_ignore_ascii_case("true") {
-                    explicit_border = Some(true);
-                } else if val.eq_ignore_ascii_case("false") {
-                    explicit_border = Some(false);
+                if let Some(b) = parse_strict_bool(val) {
+                    explicit_border = Some(b);
+                }
+            }
+            "hotkeys_profile" => {
+                let low = val.to_ascii_lowercase();
+                if matches!(low.as_str(), "auto" | "safe" | "classic" | "off") {
+                    cfg.hotkeys_profile = low;
+                }
+            }
+            "snip_annotate" => {
+                if let Some(b) = parse_strict_bool(val) {
+                    cfg.snip_annotate = b;
+                }
+            }
+            "palette_hotkeys" => {
+                if let Some(b) = parse_strict_bool(val) {
+                    cfg.palette_hotkeys = b;
                 }
             }
             "renderer_policy" if !val.is_empty() => {
@@ -880,17 +1239,209 @@ fn parse_manifest_str(text: &str) -> ManifestConfig {
     cfg
 }
 
+/// Opus N2 Safe Per-User Allowlist Overlay: overlays ONLY non-privileged user preference
+/// booleans/enums from `<per_user_data_dir>\rustwin-os.toml` on top of the machine baseline.
+/// NEVER reads executable paths, AI bridges, process lists, or privileged flags (`reap_legacy_xaml`,
+/// `auto_standby_purge`, `auto_clean`, `intercept_*`, `ai_ecosystem`, `[sections]`).
+fn overlay_user_manifest_str(base: &mut ManifestConfig, user_text: &str) {
+    let mut user_look_mode: Option<String> = None;
+    let mut user_explicit_wings: Option<bool> = None;
+    let mut user_explicit_border: Option<bool> = None;
+    let mut in_section = false;
+    for raw_line in user_text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = true;
+            continue;
+        }
+        if in_section {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+        match key {
+            "mode" => {
+                let low = val.to_ascii_lowercase();
+                if matches!(low.as_str(), "workstation" | "compute" | "gaming" | "stock") {
+                    base.mode = low;
+                }
+            }
+            "look_mode" => {
+                let low = val.to_ascii_lowercase();
+                if matches!(low.as_str(), "classic" | "full") {
+                    user_look_mode = Some(low);
+                }
+            }
+            "active_border" => {
+                if let Some(b) = parse_strict_bool(val) {
+                    user_explicit_border = Some(b);
+                }
+            }
+            "stage_a_floating_wings" => {
+                if let Some(b) = parse_strict_bool(val) {
+                    user_explicit_wings = Some(b);
+                }
+            }
+            "top_bar" => {
+                if let Some(b) = parse_strict_bool(val) {
+                    base.top_bar = b;
+                }
+            }
+            "hotkeys_profile" => {
+                let low = val.to_ascii_lowercase();
+                if matches!(low.as_str(), "auto" | "safe" | "classic" | "off") {
+                    base.hotkeys_profile = low;
+                }
+            }
+            "gpu_lease_auto_yield" => {
+                if let Some(b) = parse_strict_bool(val) {
+                    base.gpu_lease_auto_yield = b;
+                }
+            }
+            "clipboard_history" => {
+                if let Some(b) = parse_strict_bool(val) {
+                    base.clipboard_history = b;
+                }
+            }
+            "snip_annotate" => {
+                if let Some(b) = parse_strict_bool(val) {
+                    base.snip_annotate = b;
+                }
+            }
+            "palette_hotkeys" => {
+                if let Some(b) = parse_strict_bool(val) {
+                    base.palette_hotkeys = b;
+                }
+            }
+            "wpn_toast_monitor" => {
+                if let Some(b) = parse_strict_bool(val) {
+                    base.wpn_toast_monitor = b;
+                }
+            }
+            "high_res_timer" => {
+                if let Some(b) = parse_strict_bool(val) {
+                    base.high_res_timer = b;
+                }
+            }
+            "auto_ws_trim" => {
+                if let Some(b) = parse_strict_bool(val) {
+                    base.auto_ws_trim = b;
+                }
+            }
+            _ => {}
+        }
+    }
+    match user_look_mode.as_deref() {
+        Some("classic") => {
+            base.look_mode = Some("classic".into());
+            base.stage_a_floating_wings = false;
+            base.active_border = false;
+        }
+        Some("full") => {
+            base.look_mode = Some("full".into());
+            base.stage_a_floating_wings = user_explicit_wings.unwrap_or(true);
+            base.active_border = user_explicit_border.unwrap_or(true);
+        }
+        _ => {
+            if let Some(w) = user_explicit_wings {
+                base.stage_a_floating_wings = w;
+            }
+            if let Some(b) = user_explicit_border {
+                base.active_border = b;
+            }
+        }
+    }
+}
+
+fn same_path_ci(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+fn read_safe_user_manifest_text(path: &Path) -> Option<String> {
+    use std::io::Read;
+    if !rustwin_vram::paths::has_no_reparse_in_chain(path) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_USER_MANIFEST_BYTES {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_USER_MANIFEST_BYTES as usize));
+    file.take(MAX_USER_MANIFEST_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_USER_MANIFEST_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn read_manifest_config(dir: &Path) -> ManifestConfig {
-    let Ok(text) = fs::read_to_string(dir.join("rustwin-os.toml")) else {
+    let path = dir.join("rustwin-os.toml");
+    if !rustwin_vram::paths::has_no_reparse_in_chain(&path) {
+        return ManifestConfig::default();
+    }
+    let Ok(text) = fs::read_to_string(&path) else {
         return ManifestConfig::default();
     };
     parse_manifest_str(&text)
 }
 
-#[derive(Default)]
-struct ManifestCache {
+fn read_effective_manifest_from_dirs(
+    base_dir: &Path,
+    per_user_dir: Option<&Path>,
+) -> ManifestConfig {
+    let mut cfg = read_manifest_config(base_dir);
+    if let Some(user_dir) = per_user_dir
+        && !same_path_ci(user_dir, base_dir)
+    {
+        let user_path = user_dir.join("rustwin-os.toml");
+        if let Some(user_text) = read_safe_user_manifest_text(&user_path) {
+            overlay_user_manifest_str(&mut cfg, &user_text);
+        }
+    }
+    cfg
+}
+
+pub(crate) fn read_effective_manifest_config(base_dir: &Path) -> ManifestConfig {
+    let per_user = rustwin_vram::paths::per_user_data_dir();
+    read_effective_manifest_from_dirs(base_dir, per_user.as_deref())
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
     mtime: Option<SystemTime>,
     len: u64,
+}
+
+impl FileStamp {
+    fn probe(path: &Path) -> Self {
+        if !rustwin_vram::paths::has_no_reparse_in_chain(path) {
+            return Self::default();
+        }
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => Self {
+                exists: true,
+                mtime: meta.modified().ok(),
+                len: meta.len(),
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ManifestCache {
+    sys_stamp: FileStamp,
+    user_stamp: FileStamp,
     loaded: bool,
     cfg: ManifestConfig,
 }
@@ -898,32 +1449,101 @@ struct ManifestCache {
 impl ManifestCache {
     fn invalidate(&mut self) {
         self.loaded = false;
-        self.mtime = None;
-        self.len = 0;
+        self.sys_stamp = FileStamp::default();
+        self.user_stamp = FileStamp::default();
     }
 
-    fn read(&mut self, dir: &Path) -> ManifestConfig {
-        let path = dir.join("rustwin-os.toml");
-        if let Ok(meta) = fs::metadata(&path) {
-            let mt = meta.modified().ok();
-            let ln = meta.len();
-            if self.loaded && self.mtime == mt && self.len == ln {
-                return self.cfg.clone();
-            }
-            self.cfg = read_manifest_config(dir);
-            self.mtime = mt;
-            self.len = ln;
-            self.loaded = true;
-            return self.cfg.clone();
+    fn probe_stamps(base_dir: &Path, per_user_dir: Option<&Path>) -> (FileStamp, FileStamp) {
+        let sys_stamp = FileStamp::probe(&base_dir.join("rustwin-os.toml"));
+        let user_stamp = match per_user_dir {
+            Some(u) if !same_path_ci(u, base_dir) => FileStamp::probe(&u.join("rustwin-os.toml")),
+            _ => FileStamp::default(),
+        };
+        (sys_stamp, user_stamp)
+    }
+
+    fn has_changed_in(&self, base_dir: &Path, per_user_dir: Option<&Path>) -> bool {
+        if !self.loaded {
+            return true;
         }
-        if self.loaded && self.mtime.is_none() {
-            return self.cfg.clone();
+        let (s, u) = Self::probe_stamps(base_dir, per_user_dir);
+        s != self.sys_stamp || u != self.user_stamp
+    }
+
+    fn has_changed(&self, base_dir: &Path) -> bool {
+        let per_user = rustwin_vram::paths::per_user_data_dir();
+        self.has_changed_in(base_dir, per_user.as_deref())
+    }
+
+    fn read_from_dirs(
+        &mut self,
+        base_dir: &Path,
+        per_user_dir: Option<&Path>,
+    ) -> (ManifestConfig, bool) {
+        let (sys_stamp, user_stamp) = Self::probe_stamps(base_dir, per_user_dir);
+        if self.loaded && self.sys_stamp == sys_stamp && self.user_stamp == user_stamp {
+            return (self.cfg.clone(), false);
         }
-        self.cfg = ManifestConfig::default();
-        self.mtime = None;
-        self.len = 0;
+        self.cfg = read_effective_manifest_from_dirs(base_dir, per_user_dir);
+        self.sys_stamp = sys_stamp;
+        self.user_stamp = user_stamp;
         self.loaded = true;
-        self.cfg.clone()
+        (self.cfg.clone(), true)
+    }
+
+    fn read(&mut self, base_dir: &Path) -> (ManifestConfig, bool) {
+        let per_user = rustwin_vram::paths::per_user_data_dir();
+        self.read_from_dirs(base_dir, per_user.as_deref())
+    }
+}
+
+fn format_daemon_modules_json(cfg: &ManifestConfig, bar_stopped: bool) -> String {
+    let hotkeys_on = !cfg.hotkeys_profile.eq_ignore_ascii_case("off");
+    let not_stock = !cfg.mode.eq_ignore_ascii_case("stock");
+    let snip_annotate = cfg.snip_annotate && hotkeys_on;
+    let palette_hotkeys = cfg.palette_hotkeys && hotkeys_on;
+    let clipboard_history = cfg.clipboard_history && not_stock;
+    let floating_bar = cfg.top_bar && not_stock && !bar_stopped;
+    let active_border = cfg.active_border && not_stock;
+    let gpu_autopilot = cfg.gpu_lease_auto_yield && not_stock;
+    let wpn_toast = cfg.wpn_toast_monitor && not_stock;
+    format!(
+        "{{\"snip_annotate\":{snip_annotate},\"palette_hotkeys\":{palette_hotkeys},\"clipboard_history\":{clipboard_history},\"floating_bar\":{floating_bar},\"active_border\":{active_border},\"gpu_autopilot\":{gpu_autopilot},\"wpn_toast\":{wpn_toast}}}"
+    )
+}
+
+fn format_daemon_status_json(
+    cfg: &ManifestConfig,
+    pid: u32,
+    version: &str,
+    elevated: bool,
+    bar_stopped: bool,
+    include_pong: bool,
+) -> String {
+    let modules = format_daemon_modules_json(cfg, bar_stopped);
+    let look = cfg.look_mode.as_deref().unwrap_or(
+        if cfg.active_border && cfg.stage_a_floating_wings {
+            "full"
+        } else {
+            "classic"
+        },
+    );
+    if include_pong {
+        format!(
+            "{{\"ok\":true,\"pong\":true,\"pid\":{pid},\"version\":\"{}\",\"elevated\":{elevated},\"mode\":\"{}\",\"look_mode\":\"{}\",\"hotkeys_profile\":\"{}\",\"modules\":{modules}}}",
+            json_escape(version),
+            json_escape(&cfg.mode),
+            json_escape(look),
+            json_escape(&cfg.hotkeys_profile),
+        )
+    } else {
+        format!(
+            "{{\"ok\":true,\"pid\":{pid},\"version\":\"{}\",\"elevated\":{elevated},\"mode\":\"{}\",\"look_mode\":\"{}\",\"hotkeys_profile\":\"{}\",\"modules\":{modules}}}",
+            json_escape(version),
+            json_escape(&cfg.mode),
+            json_escape(look),
+            json_escape(&cfg.hotkeys_profile),
+        )
     }
 }
 
@@ -1036,6 +1656,31 @@ fn notify_bar_reload_look_now() {
             let hwnd = FindWindowW(class_w.as_ptr(), std::ptr::null());
             if hwnd != 0 {
                 let _ = PostMessageW(hwnd, msg, 0, 0);
+            }
+        }
+    }
+}
+
+fn notify_bar_look_changed(cfg: &ManifestConfig) {
+    let bar_cls: Vec<u16> = OsStr::new("RustWinBarRightClass")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        let hwnd = FindWindowW(bar_cls.as_ptr(), std::ptr::null());
+        if hwnd != 0 {
+            let _ = PostMessageW(hwnd, WM_RELOAD_LOOK, 0, 0);
+        }
+    }
+    if !cfg.active_border || cfg.mode == "stock" {
+        let brd_cls: Vec<u16> = OsStr::new("RustWinActiveBorderClass")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            let hwnd = FindWindowW(brd_cls.as_ptr(), std::ptr::null());
+            if hwnd != 0 {
+                let _ = PostMessageW(hwnd, WM_BORDER_HIDE, 0, 0);
             }
         }
     }
@@ -2575,7 +3220,7 @@ fn parse_comfort_night_toml(raw: &str) -> (bool, u32, u32) {
     (enabled, strength, kelvin)
 }
 
-fn read_comfort_night_state() -> (bool, u32, u32) {
+pub(crate) fn read_comfort_night_state() -> (bool, u32, u32) {
     let mut best: Option<(Option<SystemTime>, String)> = None;
     for p in rustwin_vram::paths::comfort_config_candidates() {
         if !rustwin_vram::paths::has_no_reparse_in_chain(&p) {
@@ -2829,7 +3474,7 @@ fn main() {
     // `--once` is strictly read-only: collects one live telemetry snapshot and prints to stdout
     // without touching any running process priorities, `rustwind.pid`, or `rustwind-telemetry.json`.
     if once {
-        let cfg = read_manifest_config(&dir);
+        let cfg = read_effective_manifest_config(&dir);
         let state = GovernorState::default();
         let json = format_telemetry_json(
             0,
@@ -2849,6 +3494,9 @@ fn main() {
     let Some(_instance_mutex) = acquire_single_instance_mutex() else {
         return;
     };
+    if _instance_mutex.elevated {
+        takeover_preexisting_medium_daemon();
+    }
     let _ = fs::create_dir_all(&dir);
     rustwin_vram::crash_guard::install("rustwind");
 
@@ -2884,16 +3532,19 @@ fn main() {
         Arc::clone(&osd_queue),
         Arc::clone(&bg_stop),
     );
-    let startup_cfg = read_manifest_config(&dir);
-    if startup_cfg.wpn_toast_monitor {
+    let startup_cfg = read_effective_manifest_config(&dir);
+    let mut wpn_stop: Option<Arc<AtomicBool>> = None;
+    if startup_cfg.wpn_toast_monitor && startup_cfg.mode != "stock" {
+        let s = Arc::new(AtomicBool::new(false));
         rustwin_vram::wpn_toast::spawn_wpn_toast_watcher(
             Arc::clone(&osd_queue),
             Arc::clone(&toast_stats),
-            Arc::clone(&bg_stop),
+            Arc::clone(&s),
         );
+        wpn_stop = Some(s);
     }
 
-    let _tray_icon = tray_icon::TrayIconGuard::spawn(&SHUTDOWN_REQUESTED);
+    let mut tray_icon = Some(tray_icon::TrayIconGuard::spawn(&SHUTDOWN_REQUESTED));
     let fg_hook = fg_hook::FgHookGuard::spawn(topo.is_hybrid, topo.full_mask);
     let boot_epoch = generate_boot_epoch();
     let startup_battery = is_on_battery();
@@ -2938,14 +3589,44 @@ fn main() {
     let ipc_win_ops = Arc::clone(&win_ops_state);
     let ipc_intent_catalog = Arc::clone(&intent_catalog);
     let daemon_is_elevated = nt_basis::is_process_elevated();
+    let ipc_manifest_dir = dir.clone();
+    let ipc_manifest_cache = Mutex::new(ManifestCache::default());
     rustwin_vram::ipc::spawn_ipc_server_with_caller(move |req, caller| {
+        let read_ipc_cfg = || -> ManifestConfig {
+            if let Ok(mut cache) = ipc_manifest_cache.lock() {
+                let (cfg, changed) = cache.read(&ipc_manifest_dir);
+                if changed {
+                    MANIFEST_RELOAD_REQUESTED.store(true, Ordering::Release);
+                }
+                cfg
+            } else {
+                read_effective_manifest_config(&ipc_manifest_dir)
+            }
+        };
         let cmd = rustwin_vram::ipc::ipc_get_str(req, "cmd").unwrap_or_default();
         match cmd.as_str() {
-            "ping" => format!(
-                "{{\"ok\":true,\"pong\":true,\"pid\":{},\"version\":\"{}\"}}",
-                std::process::id(),
-                env!("CARGO_PKG_VERSION")
-            ),
+            "ping" => {
+                let cfg = read_ipc_cfg();
+                format_daemon_status_json(
+                    &cfg,
+                    std::process::id(),
+                    env!("CARGO_PKG_VERSION"),
+                    daemon_is_elevated,
+                    BAR_STOP_REQUESTED.load(Ordering::Acquire),
+                    true,
+                )
+            }
+            "status" | "daemon.status" => {
+                let cfg = read_ipc_cfg();
+                format_daemon_status_json(
+                    &cfg,
+                    std::process::id(),
+                    env!("CARGO_PKG_VERSION"),
+                    daemon_is_elevated,
+                    BAR_STOP_REQUESTED.load(Ordering::Acquire),
+                    false,
+                )
+            }
             "os.hello" => format_os_hello_json(&ipc_epoch),
             "os.snapshot" => match ipc_snapshot.lock() {
                 Ok(mut snap) => {
@@ -3016,7 +3697,7 @@ fn main() {
             "osd.drain" => ipc_osd.format_drain_json(),
             "toast.status" => ipc_toast_stats.to_json(),
             "toast.sync" => {
-                if !read_manifest_config(&data_dir()).wpn_toast_monitor {
+                if !read_ipc_cfg().wpn_toast_monitor {
                     "{\"ok\":false,\"error\":\"wpn_toast_monitor is disabled (opt-in OFF by default)\"}".into()
                 } else {
                     match rustwin_vram::wpn_toast::sync_wpn_toasts_once(
@@ -3047,7 +3728,7 @@ fn main() {
             }
             "kbd.status" => ipc_kbd.status_json(),
             "kbd.reload" => {
-                let c = read_manifest_config(&data_dir());
+                let c = read_ipc_cfg();
                 ipc_kbd.sync_config(c.intercept_alt_tab, c.intercept_win_key, c.mode == "stock");
                 ipc_kbd.status_json()
             }
@@ -3075,7 +3756,7 @@ fn main() {
                 Err(e) => format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
             },
             "autopilot.status" => {
-                let enabled = read_manifest_config(&data_dir()).gpu_lease_auto_yield;
+                let enabled = read_ipc_cfg().gpu_lease_auto_yield;
                 format_autopilot_status_json(enabled)
             }
             "autopilot.set" | "autopilot.on" | "autopilot.off" => {
@@ -3098,6 +3779,7 @@ fn main() {
                 if let Err(e) = rustwin_vram::policy::set_vram_autopilot_enabled(enabled) {
                     return format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e));
                 }
+                MANIFEST_RELOAD_REQUESTED.store(true, Ordering::Release);
                 ipc_osd.push(rustwin_vram::ipc::OsdEvent {
                     title: "VRAM AUTOPILOT".into(),
                     value: if enabled {
@@ -3132,6 +3814,7 @@ fn main() {
                 };
                 match rustwin_vram::profiles::apply_workspace_profile(id) {
                     Ok(detail) => {
+                        MANIFEST_RELOAD_REQUESTED.store(true, Ordering::Release);
                         let spec = id.spec();
                         ipc_osd.push(rustwin_vram::ipc::OsdEvent {
                             title: "WORKSPACE PROFILE".into(),
@@ -3321,7 +4004,7 @@ fn main() {
                     Ok(acq) => {
                         let yield_allowed = want_yield
                             && acq.granted
-                            && read_manifest_config(&data_dir()).mode != "stock"
+                            && read_ipc_cfg().mode != "stock"
                             && !ANTICHEAT_ACTIVE_FLAG.load(Ordering::Acquire);
                         if yield_allowed
                             && LEASE_YIELD_BUSY
@@ -3390,7 +4073,7 @@ fn main() {
             "gpu.lease.yield" => {
                 let dry_run = rustwin_vram::ipc::ipc_get_bool(req, "dry_run") == Some(true);
                 if !dry_run {
-                    let c = read_manifest_config(&data_dir());
+                    let c = read_ipc_cfg();
                     if c.mode == "stock" {
                         return "{\"ok\":false,\"error\":\"yield blocked in stock mode\"}".into();
                     }
@@ -3419,7 +4102,7 @@ fn main() {
             }
             #[cfg(feature = "ai-ecosystem")]
             "ecosystem.status" => {
-                let c = read_manifest_config(&data_dir());
+                let c = read_ipc_cfg();
                 let mei_pipe = rustwin_vram::mei_bridge::is_mei_pipe_online();
                 let mei_up = mei_pipe
                     || rustwin_vram::mei_bridge::is_port_listening(
@@ -3609,13 +4292,57 @@ fn main() {
     let mut last_anticheat = false;
     let mut was_on_battery = startup_battery;
     let mut manifest_cache = ManifestCache::default();
+    let mut last_hotkey_sig = (
+        startup_cfg.hotkeys_profile.clone(),
+        startup_cfg.snip_annotate,
+        startup_cfg.palette_hotkeys,
+        startup_cfg.ai_ecosystem,
+    );
+    let mut last_look_sig = (
+        startup_cfg.look_mode.clone(),
+        startup_cfg.active_border,
+        startup_cfg.stage_a_floating_wings,
+    );
     let call_scene_active = spawn_call_scene_watcher(Arc::clone(&bg_stop));
     let mut auto_scenes = AutoSceneState::default();
     loop {
         if MANIFEST_RELOAD_REQUESTED.swap(false, Ordering::AcqRel) {
             manifest_cache.invalidate();
         }
-        let cfg = manifest_cache.read(&dir);
+        let (cfg, _cfg_reloaded) = manifest_cache.read(&dir);
+        let hotkey_sig = (
+            cfg.hotkeys_profile.clone(),
+            cfg.snip_annotate,
+            cfg.palette_hotkeys,
+            cfg.ai_ecosystem,
+        );
+        if hotkey_sig != last_hotkey_sig {
+            last_hotkey_sig = hotkey_sig;
+            _keep_hotkeys.reload();
+        }
+        let look_sig = (
+            cfg.look_mode.clone(),
+            cfg.active_border,
+            cfg.stage_a_floating_wings,
+        );
+        if look_sig != last_look_sig {
+            last_look_sig = look_sig;
+            notify_bar_look_changed(&cfg);
+        }
+        let want_wpn = cfg.wpn_toast_monitor && cfg.mode != "stock";
+        if want_wpn && wpn_stop.is_none() {
+            let s = Arc::new(AtomicBool::new(false));
+            rustwin_vram::wpn_toast::spawn_wpn_toast_watcher(
+                Arc::clone(&osd_queue),
+                Arc::clone(&toast_stats),
+                Arc::clone(&s),
+            );
+            wpn_stop = Some(s);
+        } else if !want_wpn
+            && let Some(s) = wpn_stop.take()
+        {
+            s.store(true, Ordering::Release);
+        }
         let on_battery = is_on_battery();
         kbd_ctrl.sync_config(
             cfg.intercept_alt_tab && !last_anticheat,
@@ -4008,7 +4735,7 @@ fn main() {
                 stop = true;
                 break;
             }
-            if MANIFEST_RELOAD_REQUESTED.load(Ordering::Acquire) {
+            if MANIFEST_RELOAD_REQUESTED.load(Ordering::Acquire) || manifest_cache.has_changed(&dir) {
                 break;
             }
             let want_hi = match TIMER_OVERRIDE.load(Ordering::Acquire) {
@@ -4024,7 +4751,7 @@ fn main() {
                 stop = true;
                 break;
             }
-            if MANIFEST_RELOAD_REQUESTED.load(Ordering::Acquire) {
+            if MANIFEST_RELOAD_REQUESTED.load(Ordering::Acquire) || manifest_cache.has_changed(&dir) {
                 break;
             }
             if cfg.mode != "stock" && cfg.clipboard_history {
@@ -4034,6 +4761,10 @@ fn main() {
             }
         }
         if stop {
+            drop(tray_icon.take());
+            if let Some(s) = wpn_stop.take() {
+                s.store(true, Ordering::Release);
+            }
             auto_scenes.reset();
             bg_stop.store(true, Ordering::Release);
             fg_hook.set_active(false);
@@ -4976,5 +5707,223 @@ endpoint = \"http://127.0.0.1:8780\"
             "WM_CLOSE wakeup must be immediate, not blocked on full sleep"
         );
         SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn elevated_session_marker_sddl_and_single_instance_takeover_policy() {
+        assert_eq!(ELEVATED_SESSION_MARKER_SDDL, "D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+        let sd = build_elevated_session_marker_sd()
+            .expect("protected SY/BA DACL SDDL must compile cleanly on Win10+");
+        let sa = sd.as_security_attributes();
+        assert!(!sa.lp_security_descriptor.is_null());
+        assert_eq!(sa.b_inherit_handle, 0);
+
+        assert!(should_medium_yield_to_elevated(ElevatedMarkerProbe::OpenedHandle));
+        assert!(should_medium_yield_to_elevated(ElevatedMarkerProbe::AccessDenied));
+        assert!(!should_medium_yield_to_elevated(ElevatedMarkerProbe::NotFound));
+        assert!(!should_medium_yield_to_elevated(ElevatedMarkerProbe::OtherError(6)));
+
+        assert_eq!(
+            decide_single_instance_action(true, ElevatedMarkerProbe::NotFound, true),
+            SingleInstanceAction::RunElevatedWithTakeover
+        );
+        assert_eq!(
+            decide_single_instance_action(true, ElevatedMarkerProbe::NotFound, false),
+            SingleInstanceAction::YieldExitZero
+        );
+        assert_eq!(
+            decide_single_instance_action(false, ElevatedMarkerProbe::AccessDenied, true),
+            SingleInstanceAction::YieldExitZero
+        );
+        assert_eq!(
+            decide_single_instance_action(false, ElevatedMarkerProbe::OpenedHandle, true),
+            SingleInstanceAction::YieldExitZero
+        );
+        assert_eq!(
+            decide_single_instance_action(false, ElevatedMarkerProbe::NotFound, true),
+            SingleInstanceAction::RunMedium
+        );
+        assert_eq!(
+            decide_single_instance_action(false, ElevatedMarkerProbe::NotFound, false),
+            SingleInstanceAction::YieldExitZero
+        );
+
+        assert!(TAKEOVER_WINDOW_CLASSES.contains(&"RustWinShutdownWatcher"));
+        assert!(TAKEOVER_WINDOW_CLASSES.contains(&"RustWinTrayIconHost"));
+        assert!(TAKEOVER_WINDOW_CLASSES.contains(&"RustWinDaemonShutdownWnd"));
+        assert!(TAKEOVER_WINDOW_CLASSES.contains(&"RustWinTrayWnd"));
+    }
+
+    #[test]
+    fn per_user_allowlist_overlay_merges_safe_prefs_and_blocks_privileged_keys() {
+        let def = ManifestConfig::default();
+        assert!(def.snip_annotate, "snip_annotate must default to true");
+        assert!(def.palette_hotkeys, "palette_hotkeys must default to true");
+        assert_eq!(def.hotkeys_profile, "auto");
+
+        let mut cfg = parse_manifest_str(
+            "mode = \"workstation\"\nlook_mode = \"classic\"\ntop_bar = true\nhotkeys_profile = \"safe\"\n",
+        );
+        assert!(!cfg.active_border);
+        assert!(!cfg.stage_a_floating_wings);
+
+        let user_toml = "\
+# Safe allowlisted user preferences
+mode = \"gaming\"
+look_mode = \"full\"
+active_border = true
+stage_a_floating_wings = true
+top_bar = false
+hotkeys_profile = \"classic\"
+gpu_lease_auto_yield = true
+clipboard_history = true
+snip_annotate = false
+palette_hotkeys = false
+wpn_toast_monitor = true
+high_res_timer = true
+auto_ws_trim = true
+
+# Privileged / non-allowlisted keys MUST be strictly ignored!
+reap_legacy_xaml = true
+auto_standby_purge = true
+auto_clean = true
+intercept_alt_tab = true
+intercept_win_key = true
+ai_ecosystem = true
+supervise_mei_webui = true
+supervise_ai_universe = true
+auto_restore_mei_full = true
+auto_minimize_occluded = true
+vram_threshold_pct = 40
+renderer_policy = \"cpu\"
+extra_hogs = \"evil.exe\"
+extra_compute = \"evil.exe\"
+extra_protected = \"evil.exe\"
+mei_exe = \"C:\\\\Temp\\\\evil.exe\"
+
+[paths]
+mode = \"stock\"
+top_bar = true
+";
+        overlay_user_manifest_str(&mut cfg, user_toml);
+
+        // Allowlisted keys applied cleanly
+        assert_eq!(cfg.mode, "gaming");
+        assert_eq!(cfg.look_mode.as_deref(), Some("full"));
+        assert!(cfg.active_border);
+        assert!(cfg.stage_a_floating_wings);
+        assert!(!cfg.top_bar);
+        assert_eq!(cfg.hotkeys_profile, "classic");
+        assert!(cfg.gpu_lease_auto_yield);
+        assert!(cfg.clipboard_history);
+        assert!(!cfg.snip_annotate);
+        assert!(!cfg.palette_hotkeys);
+        assert!(cfg.wpn_toast_monitor);
+        assert!(cfg.high_res_timer);
+        assert!(cfg.auto_ws_trim);
+
+        // Privileged keys remained completely untouched
+        assert!(!cfg.reap_legacy_xaml);
+        assert!(!cfg.auto_standby_purge);
+        assert!(!cfg.auto_clean);
+        assert!(!cfg.intercept_alt_tab);
+        assert!(!cfg.intercept_win_key);
+        assert!(!cfg.supervise_mei_webui);
+        assert!(!cfg.supervise_ai_universe);
+        assert!(!cfg.auto_restore_mei_full);
+        assert!(!cfg.auto_minimize_occluded);
+        assert_eq!(cfg.vram_threshold_pct, PRESSURE_VRAM_PCT);
+        assert_eq!(cfg.renderer_policy, "auto");
+        assert!(cfg.extra_hogs.is_empty());
+        assert!(cfg.extra_compute.is_empty());
+        assert!(cfg.extra_protected.is_empty());
+
+        // Invalid enum values must be rejected without clobbering valid values
+        overlay_user_manifest_str(
+            &mut cfg,
+            "mode = \"rootkit\"\nlook_mode = \"broken\"\nhotkeys_profile = \"evil\"\nsnip_annotate = maybe\n",
+        );
+        assert_eq!(cfg.mode, "gaming");
+        assert_eq!(cfg.look_mode.as_deref(), Some("full"));
+        assert_eq!(cfg.hotkeys_profile, "classic");
+        assert!(!cfg.snip_annotate);
+
+        // Disk-backed ManifestCache watches BOTH system & per-user files and enforces 64 KiB cap
+        let root = std::env::temp_dir().join(format!(
+            "rustwind-manifest-bridge-test-{}",
+            std::process::id()
+        ));
+        let sys_dir = root.join("sys");
+        let usr_dir = root.join("usr");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&sys_dir).expect("create sys dir");
+        fs::create_dir_all(&usr_dir).expect("create usr dir");
+
+        fs::write(
+            sys_dir.join("rustwin-os.toml"),
+            "mode = \"workstation\"\nsnip_annotate = true\n",
+        )
+        .expect("write sys manifest");
+
+        let mut cache = ManifestCache::default();
+        let (c1, changed1) = cache.read_from_dirs(&sys_dir, Some(&usr_dir));
+        assert!(changed1);
+        assert_eq!(c1.mode, "workstation");
+        assert!(c1.snip_annotate);
+        assert!(!cache.has_changed_in(&sys_dir, Some(&usr_dir)));
+
+        // Editing per-user file triggers cache invalidation & overlays immediately
+        fs::write(
+            usr_dir.join("rustwin-os.toml"),
+            "mode = \"compute\"\nsnip_annotate = false\nreap_legacy_xaml = true\n",
+        )
+        .expect("write user manifest");
+        assert!(cache.has_changed_in(&sys_dir, Some(&usr_dir)));
+        let (c2, changed2) = cache.read_from_dirs(&sys_dir, Some(&usr_dir));
+        assert!(changed2);
+        assert_eq!(c2.mode, "compute");
+        assert!(!c2.snip_annotate);
+        assert!(!c2.reap_legacy_xaml);
+
+        // Oversized (> 64 KiB) per-user file is rejected fail-closed
+        let oversized = format!("mode = \"gaming\"\n# {}\n", "a".repeat(70 * 1024));
+        fs::write(usr_dir.join("rustwin-os.toml"), oversized).expect("write oversized");
+        let (c3, changed3) = cache.read_from_dirs(&sys_dir, Some(&usr_dir));
+        assert!(changed3);
+        assert_eq!(c3.mode, "workstation");
+        assert!(c3.snip_annotate);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn daemon_ping_and_status_json_expose_version_pid_and_live_modules() {
+        let cfg = parse_manifest_str(
+            "mode = \"workstation\"\nlook_mode = \"full\"\ntop_bar = true\nactive_border = true\nsnip_annotate = true\npalette_hotkeys = false\nclipboard_history = true\ngpu_lease_auto_yield = true\nwpn_toast_monitor = true\n",
+        );
+        let ping = format_daemon_status_json(&cfg, 4242, env!("CARGO_PKG_VERSION"), true, false, true);
+        assert_eq!(rustwin_vram::ipc::ipc_get_bool(&ping, "ok"), Some(true));
+        assert_eq!(rustwin_vram::ipc::ipc_get_bool(&ping, "pong"), Some(true));
+        assert_eq!(rustwin_vram::ipc::ipc_get_u32(&ping, "pid"), Some(4242));
+        assert_eq!(
+            rustwin_vram::ipc::ipc_get_str(&ping, "version").as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(rustwin_vram::ipc::ipc_get_bool(&ping, "elevated"), Some(true));
+        assert!(ping.contains("\"modules\":{\"snip_annotate\":true,\"palette_hotkeys\":false,\"clipboard_history\":true,\"floating_bar\":true,\"active_border\":true,\"gpu_autopilot\":true,\"wpn_toast\":true}"));
+
+        let status = format_daemon_status_json(&cfg, 4242, env!("CARGO_PKG_VERSION"), false, true, false);
+        assert_eq!(rustwin_vram::ipc::ipc_get_bool(&status, "ok"), Some(true));
+        assert_eq!(rustwin_vram::ipc::ipc_get_bool(&status, "pong"), None);
+        assert_eq!(rustwin_vram::ipc::ipc_get_u32(&status, "pid"), Some(4242));
+        assert!(status.contains("\"floating_bar\":false"));
+
+        // `hotkeys_profile = "off"` disables live snip_annotate & palette_hotkeys reporting;
+        // `mode = "stock"` disables runtime governor/bar/clipboard/wpn modules.
+        let stock_off = parse_manifest_str(
+            "mode = \"stock\"\nhotkeys_profile = \"off\"\nsnip_annotate = true\npalette_hotkeys = true\nclipboard_history = true\ntop_bar = true\nactive_border = true\ngpu_lease_auto_yield = true\nwpn_toast_monitor = true\n",
+        );
+        let stock_json = format_daemon_status_json(&stock_off, 99, env!("CARGO_PKG_VERSION"), false, false, false);
+        assert!(stock_json.contains("\"modules\":{\"snip_annotate\":false,\"palette_hotkeys\":false,\"clipboard_history\":false,\"floating_bar\":false,\"active_border\":false,\"gpu_autopilot\":false,\"wpn_toast\":false}"));
     }
 }

@@ -178,9 +178,9 @@ pub(crate) fn localize_update_stage(stage: &str, lang: Lang) -> String {
     } else if low == "verified" {
         tr(lang, "SHA-256 проверен", "SHA-256 verified").into()
     } else if low.contains("launching") {
-        tr(lang, "Запуск установщика...", "Launching installer...").into()
+        tr(lang, "Перезапуск RustWin...", "Restarting RustWin...").into()
     } else if low.contains("downloading") {
-        tr(lang, "Загрузка установщика...", "Downloading installer...").into()
+        tr(lang, "Скачивание установщика...", "Downloading installer...").into()
     } else {
         let clean = sanitize_single_line(stage, 80);
         if clean.is_empty() {
@@ -229,7 +229,7 @@ pub(crate) fn available_primary_cta(scope: UpdateScope, lang: Lang) -> (&'static
             HitAction::OpenUpdateUrl,
         ),
         UpdateScope::User | UpdateScope::Machine => (
-            tr(lang, "Обновить в 1 клик", "Update in 1 Click"),
+            tr(lang, "Обновить и перезапустить", "Update & Restart"),
             HitAction::ApplyUpdateNow,
         ),
     }
@@ -598,19 +598,19 @@ fn paint_updater_card(ctx: &mut AboutCtx<'_>, top: i32, version: &str) -> Rect {
                 );
                 right_edge = gh_rc.left - dip(dpi, 8);
 
-                let upd_w = (measure_text_width(hdc, ctx.f_small, cta_lbl) + dip(dpi, 24))
-                    .max(dip(dpi, 146));
+                let upd_w = (measure_text_width(hdc, ctx.f_small, cta_lbl) + dip(dpi, 26))
+                    .max(dip(dpi, 184));
                 let u_rc = Rect::new(right_edge - upd_w, hdr_y, upd_w, btn_h);
                 draw_about_btn(
                     ctx,
                     u_rc,
                     cta_lbl,
                     AboutBtnStyle {
-                        bg: p.warm,
-                        hover_bg: p.accent,
-                        border: p.warm,
+                        bg: p.accent,
+                        hover_bg: p.warm,
+                        border: p.accent,
                         hover_border: p.text,
-                        fg: contrasting_ink(p.warm),
+                        fg: p.accent_ink,
                     },
                     cta_action,
                 );
@@ -787,7 +787,27 @@ fn paint_updater_card(ctx: &mut AboutCtx<'_>, top: i32, version: &str) -> Rect {
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         }
-        UpdateUiState::Downloading { done, total, .. } => {
+        UpdateUiState::Downloading { done, total, stage } => {
+            let low = stage.to_ascii_lowercase();
+            let step_trail = if low.contains("launching") {
+                tr(
+                    lang,
+                    "1. Скачивание ✓  →  2. Проверка SHA-256 ✓  →  3. Перезапуск RustWin...",
+                    "1. Download ✓  →  2. SHA-256 Verify ✓  →  3. Restarting RustWin...",
+                )
+            } else if low.contains("verif") || low == "verified" {
+                tr(
+                    lang,
+                    "1. Скачивание ✓  →  2. Проверка SHA-256...  →  3. Перезапуск RustWin",
+                    "1. Download ✓  →  2. SHA-256 Verify...  →  3. Restart RustWin",
+                )
+            } else {
+                tr(
+                    lang,
+                    "1. Скачивание...  →  2. Проверка SHA-256  →  3. Перезапуск RustWin",
+                    "1. Download...  →  2. SHA-256 Verify  →  3. Restart RustWin",
+                )
+            };
             draw_text(
                 hdc,
                 ctx.f_small,
@@ -806,8 +826,8 @@ fn paint_updater_card(ctx: &mut AboutCtx<'_>, top: i32, version: &str) -> Rect {
                     draw_round_box(
                         hdc,
                         Rect::new(bar_rc.left, bar_rc.top, fill_w, bar_h),
-                        p.warm,
-                        p.warm,
+                        p.accent,
+                        p.accent,
                         bar_h / 2,
                     );
                 }
@@ -816,16 +836,16 @@ fn paint_updater_card(ctx: &mut AboutCtx<'_>, top: i32, version: &str) -> Rect {
                 draw_round_box(
                     hdc,
                     Rect::new(bar_rc.left, bar_rc.top, ind_w, bar_h),
-                    p.warm,
-                    p.warm,
+                    p.accent,
+                    p.accent,
                     bar_h / 2,
                 );
             }
             draw_text(
                 hdc,
-                ctx.f_small,
+                ctx.f_mono_s,
                 p.muted,
-                privacy_guarantee_text(lang),
+                step_trail,
                 Rect::new(upd_rc.left + ip, upd_rc.top + dip(dpi, 85), full_w, dip(dpi, 20)),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
@@ -1379,7 +1399,7 @@ mod tests {
         };
         let ru_dl = format_update_headline(&dl, Lang::Ru);
         let en_dl = format_update_headline(&dl, Lang::En);
-        assert!(ru_dl.contains("Загрузка установщика...") && ru_dl.contains("50%"));
+        assert!(ru_dl.contains("Скачивание установщика...") && ru_dl.contains("50%"));
         assert!(en_dl.contains("Downloading installer...") && en_dl.contains("50%"));
         assert!(format_update_toast(&dl, Lang::En).is_none());
 
@@ -1497,9 +1517,11 @@ mod tests {
         assert_eq!(lbl_ru, "Портативная — открыть релиз");
         assert!(matches!(act_ru, HitAction::OpenUpdateUrl));
 
-        let (_, act_user) = available_primary_cta(UpdateScope::User, Lang::En);
+        let (lbl_user_en, act_user) = available_primary_cta(UpdateScope::User, Lang::En);
+        assert_eq!(lbl_user_en, "Update & Restart");
         assert!(matches!(act_user, HitAction::ApplyUpdateNow));
-        let (_, act_mach) = available_primary_cta(UpdateScope::Machine, Lang::En);
+        let (lbl_mach_ru, act_mach) = available_primary_cta(UpdateScope::Machine, Lang::Ru);
+        assert_eq!(lbl_mach_ru, "Обновить и перезапустить");
         assert!(matches!(act_mach, HitAction::ApplyUpdateNow));
 
         assert_eq!(

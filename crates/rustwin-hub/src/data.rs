@@ -925,16 +925,307 @@ pub fn relaunch_as_admin() -> bool {
     unsafe { ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) > 32 }
 }
 
+const SUPERVISOR_TASK_NAME: &str = "RustWin OS Core Supervisor";
+
+/// Pure guard: Hub may only spawn a direct Medium-IL `rustwind.exe` when
+/// BOTH IPC ping fails AND no `RustWin OS Core Supervisor` scheduled task exists.
+pub fn should_spawn_direct_daemon(ping_ok: bool, has_supervisor_task: bool) -> bool {
+    !ping_ok && !has_supervisor_task
+}
+
+fn supervisor_task_exists() -> bool {
+    let schtasks = system32_exe("schtasks.exe");
+    Command::new(&schtasks)
+        .args(["/Query", "/TN", SUPERVISOR_TASK_NAME])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 pub fn ensure_rustwind_running() {
-    if rustwin_vram::ipc::send_request("{\"cmd\":\"ping\"}", 60)
-        .is_ok_and(|r| r.contains("\"pong\":true"))
-    {
+    let ping_ok = rustwin_vram::ipc::send_request("{\"cmd\":\"ping\"}", 60)
+        .is_ok_and(|r| r.contains("\"pong\":true"));
+    if ping_ok {
+        return;
+    }
+    let has_supervisor = supervisor_task_exists();
+    if !should_spawn_direct_daemon(ping_ok, has_supervisor) {
         return;
     }
     let daemon = rustwin_vram::paths::sibling_exe("rustwind.exe");
     if daemon.is_file() {
         let _ = rustwin_vram::nt_basis::spawn_medium_integrity(&daemon, &[], true);
     }
+}
+
+/// Live state of the 8 built-in RustWin OS modules surfaced in `Плагины -> Модули RustWin`.
+#[derive(Debug, Clone)]
+pub struct RustWinModulesState {
+    pub snip_annotate: bool,
+    pub palette_hotkeys: bool,
+    pub clipboard_history: bool,
+    pub stage_a_floating_wings: bool,
+    pub active_border: bool,
+    pub pad_registered: bool,
+    pub gpu_lease_auto_yield: bool,
+    pub mcp_exe_present: bool,
+    pub daemon_online: bool,
+    pub hotkeys_profile: String,
+    pub snip_shortcut: String,
+    pub palette_shortcut: String,
+    pub bar_shortcut: String,
+}
+
+impl Default for RustWinModulesState {
+    fn default() -> Self {
+        Self {
+            snip_annotate: true,
+            palette_hotkeys: true,
+            clipboard_history: false,
+            stage_a_floating_wings: false,
+            active_border: false,
+            pad_registered: false,
+            gpu_lease_auto_yield: false,
+            mcp_exe_present: false,
+            daemon_online: false,
+            hotkeys_profile: "auto".into(),
+            snip_shortcut: "Ctrl+Shift+S".into(),
+            palette_shortcut: "Win+Alt+Space".into(),
+            bar_shortcut: "Win+Alt+Q".into(),
+        }
+    }
+}
+
+/// Reads `rustwin-os.toml` from canonical user manifest candidates (`per_user_data_dir()` first).
+pub fn read_effective_manifest_raw() -> String {
+    for cand in rustwin_vram::paths::user_manifest_candidates() {
+        if let Ok(raw) = fs::read_to_string(&cand) {
+            return raw;
+        }
+    }
+    fs::read_to_string(rustwin_vram::paths::data_dir().join("rustwin-os.toml")).unwrap_or_default()
+}
+
+/// Checks whether RustWin Pad is currently registered under HKCU (`RustWinPad.File`).
+pub fn is_rustwin_pad_registered() -> bool {
+    let sub = to_wide_nul(r"Software\Classes\RustWinPad.File\shell\open\command");
+    let mut hkey: isize = 0;
+    let ok = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) } == 0
+        && hkey != 0;
+    if ok {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    ok
+}
+
+/// Parses root-level boolean/string module keys from `rustwin-os.toml` cleanly.
+pub fn parse_modules_from_manifest(raw: &str) -> RustWinModulesState {
+    let mut st = RustWinModulesState::default();
+    let mut look_mode: Option<String> = None;
+    let mut explicit_wings: Option<bool> = None;
+    let mut explicit_border: Option<bool> = None;
+    let mut explicit_palette_hk: Option<bool> = None;
+    for line in raw.lines() {
+        let clean = line.split('#').next().unwrap_or("").trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if clean.starts_with('[') && clean.ends_with(']') {
+            break;
+        }
+        let Some((k, v)) = clean.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches('"').trim_matches('\'');
+        let is_true = val.eq_ignore_ascii_case("true");
+        let is_false = val.eq_ignore_ascii_case("false");
+        match key {
+            "snip_annotate" if is_true || is_false => st.snip_annotate = is_true,
+            "palette_hotkeys" if is_true || is_false => explicit_palette_hk = Some(is_true),
+            "clipboard_history" if is_true || is_false => st.clipboard_history = is_true,
+            "stage_a_floating_wings" if is_true || is_false => explicit_wings = Some(is_true),
+            "active_border" if is_true || is_false => explicit_border = Some(is_true),
+            "gpu_lease_auto_yield" if is_true || is_false => st.gpu_lease_auto_yield = is_true,
+            "look_mode" => look_mode = Some(val.to_ascii_lowercase()),
+            "hotkeys_profile" => st.hotkeys_profile = val.to_ascii_lowercase(),
+            _ => {}
+        }
+    }
+    st.palette_hotkeys = explicit_palette_hk.unwrap_or(!st.hotkeys_profile.eq_ignore_ascii_case("off"));
+    match look_mode.as_deref() {
+        Some("classic") => {
+            st.stage_a_floating_wings = explicit_wings.unwrap_or(false);
+            st.active_border = explicit_border.unwrap_or(false);
+        }
+        Some("full") => {
+            st.stage_a_floating_wings = explicit_wings.unwrap_or(true);
+            st.active_border = explicit_border.unwrap_or(true);
+        }
+        _ => {
+            st.stage_a_floating_wings = explicit_wings.unwrap_or(false);
+            st.active_border = explicit_border.unwrap_or(true);
+        }
+    }
+    let classic = st.hotkeys_profile.eq_ignore_ascii_case("classic");
+    let off = st.hotkeys_profile.eq_ignore_ascii_case("off");
+    st.snip_shortcut = if off || !st.snip_annotate {
+        "—".into()
+    } else {
+        "Ctrl+Shift+S".into()
+    };
+    st.palette_shortcut = if off || !st.palette_hotkeys {
+        "—".into()
+    } else if classic {
+        "Ctrl+Shift+Space".into()
+    } else {
+        "Win+Alt+Space".into()
+    };
+    st.bar_shortcut = if off {
+        "—".into()
+    } else if classic {
+        "Ctrl+Alt+Q".into()
+    } else {
+        "Win+Alt+Q".into()
+    };
+    st
+}
+
+/// Collects live module states from `rustwind` IPC (when online) with fallback to `rustwin-os.toml` + HKCU.
+pub fn collect_rustwin_modules_state() -> RustWinModulesState {
+    let raw = read_effective_manifest_raw();
+    let mut st = parse_modules_from_manifest(&raw);
+    st.pad_registered = is_rustwin_pad_registered();
+    st.mcp_exe_present = rustwin_vram::paths::sibling_exe("rustwin-mcp.exe").is_file();
+
+    if let Ok(ap) = rustwin_vram::ipc::query_autopilot_status_via_ipc() {
+        st.daemon_online = true;
+        st.gpu_lease_auto_yield = ap.enabled;
+    } else if rustwin_vram::ipc::send_request("{\"cmd\":\"ping\"}", 60)
+        .is_ok_and(|r| r.contains("\"pong\":true"))
+    {
+        st.daemon_online = true;
+    }
+    // Check live hotkey bindings for exact registered shortcuts (never invent shortcuts!)
+    let bindings = read_hotkey_bindings();
+    for (id, chord, ok) in &bindings {
+        if !*ok {
+            continue;
+        }
+        let key_only = chord.split(" (").next().unwrap_or(chord).trim();
+        let low = chord.to_ascii_lowercase();
+        let id_low = id.to_ascii_lowercase();
+        if (low.contains("palette") && !low.contains("ai")) || id_low == "3" {
+            st.palette_shortcut = key_only.to_string();
+        } else if low.contains("quick settings") || id_low == "9" {
+            st.bar_shortcut = key_only.to_string();
+        } else if low.contains("snip") || id_low == "40" || id_low == "41" {
+            st.snip_shortcut = key_only.to_string();
+        }
+    }
+    st
+}
+
+/// Updates or inserts root-level boolean keys in a TOML manifest string (strictly before any `[section]`).
+pub fn upsert_manifest_bool_keys(raw: &str, updates: &[(&str, bool)]) -> String {
+    let mut remaining: Vec<(&str, bool)> = updates.to_vec();
+    let mut out: Vec<String> = Vec::new();
+    let mut in_section = false;
+    let mut inserted_before_section = false;
+
+    for line in raw.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if !in_section && trimmed.starts_with('[') && trimmed.ends_with(']') {
+            for (k, v) in remaining.drain(..) {
+                out.push(format!("{k} = {v}"));
+            }
+            inserted_before_section = true;
+            in_section = true;
+            out.push(line.to_string());
+            continue;
+        }
+        if !in_section
+            && let Some((k, _)) = trimmed.split_once('=')
+        {
+            let kt = k.trim();
+            if let Some(pos) = remaining.iter().position(|(uk, _)| *uk == kt) {
+                let (uk, uv) = remaining.remove(pos);
+                out.push(format!("{uk} = {uv}"));
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    if !inserted_before_section {
+        for (k, v) in remaining {
+            out.push(format!("{k} = {v}"));
+        }
+    }
+    let mut res = out.join("\n");
+    if !res.ends_with('\n') {
+        res.push('\n');
+    }
+    res
+}
+
+/// Atomically persists boolean module toggles to `%LOCALAPPDATA%\RustWin\data\rustwin-os.toml`
+/// (and active `data_dir()` when different & writable) with reparse-point safety, then notifies `rustwind`.
+pub fn persist_manifest_bool_keys(updates: &[(&str, bool)], reload_hotkeys: bool) -> Result<(), String> {
+    let mut targets: Vec<PathBuf> = Vec::new();
+    if let Some(user_dir) = rustwin_vram::paths::per_user_data_dir() {
+        targets.push(user_dir.join("rustwin-os.toml"));
+    }
+    let active = rustwin_vram::paths::data_dir().join("rustwin-os.toml");
+    if !targets.iter().any(|p| p == &active) && rustwin_vram::paths::has_no_reparse_in_chain(&active) {
+        targets.push(active);
+    }
+    if targets.is_empty() {
+        return Err("No safe manifest directory available".into());
+    }
+    let seed = read_effective_manifest_raw();
+    let base = if seed.trim().is_empty() {
+        "# RustWin OS Declarative State Manifest\nmode = \"workstation\"\n".to_string()
+    } else {
+        seed
+    };
+    let next_body = upsert_manifest_bool_keys(&base, updates);
+    let mut wrote_any = false;
+    let mut last_err = String::new();
+    for path in targets {
+        if !rustwin_vram::paths::has_no_reparse_in_chain(&path) {
+            continue;
+        }
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+            let tmp = dir.join(format!("rustwin-os.mod.{}.tmp", std::process::id()));
+            if !rustwin_vram::paths::has_no_reparse_in_chain(&tmp) {
+                continue;
+            }
+            match fs::write(&tmp, &next_body).and_then(|()| fs::rename(&tmp, &path)) {
+                Ok(()) => wrote_any = true,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    last_err = format!("{}: {e}", path.display());
+                }
+            }
+        }
+    }
+    if !wrote_any {
+        return Err(if last_err.is_empty() {
+            "Failed to write rustwin-os.toml".into()
+        } else {
+            last_err
+        });
+    }
+    if reload_hotkeys {
+        let _ = rustwin_vram::ipc::send_request("{\"cmd\":\"hotkey.reload\"}", 180);
+    }
+    Ok(())
 }
 
 pub fn toggle_process_eco(pid: u32, name: &str, currently_eco: bool, lang: Lang) -> Result<String, String> {
@@ -1271,8 +1562,7 @@ pub fn read_settings_snapshot(
             }
         }
     }
-    let manifest =
-        fs::read_to_string(rustwin_vram::paths::data_dir().join("rustwin-os.toml")).unwrap_or_default();
+    let manifest = read_effective_manifest_raw();
     for line in manifest.lines() {
         let clean = line.split('#').next().unwrap_or("").trim();
         if clean.starts_with('[') && clean.ends_with(']') {
@@ -2305,5 +2595,28 @@ mod tests {
             parse_look_mode_from_manifest("# look_mode = \"full\"\n[section]\nlook_mode = \"full\"\n"),
             "classic"
         );
+    }
+
+    #[test]
+    fn daemon_spawn_guard_and_manifest_module_upserts_work() {
+        // Never spawn Medium-IL rustwind when ping succeeds OR supervisor task exists
+        assert!(!should_spawn_direct_daemon(true, false));
+        assert!(!should_spawn_direct_daemon(false, true));
+        assert!(!should_spawn_direct_daemon(true, true));
+        assert!(should_spawn_direct_daemon(false, false));
+
+        // Module manifest upsert inserts before [section] and preserves existing sections
+        let raw = "mode = \"workstation\"\nsnip_annotate = true\n[extra]\nfoo = 1\n";
+        let updated = upsert_manifest_bool_keys(
+            raw,
+            &[("snip_annotate", false), ("clipboard_history", true)],
+        );
+        assert!(updated.contains("snip_annotate = false\n"));
+        assert!(updated.contains("clipboard_history = true\n[extra]\nfoo = 1"));
+
+        let parsed = parse_modules_from_manifest(&updated);
+        assert!(!parsed.snip_annotate);
+        assert!(parsed.clipboard_history);
+        assert_eq!(parsed.snip_shortcut, "—");
     }
 }

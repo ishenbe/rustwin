@@ -227,6 +227,7 @@ fn query_exe_name(pid: u32) -> String {
 struct EnumCtx {
     self_pid: u32,
     fg_hwnd: isize,
+    ru: bool,
     items: Vec<PaletteItem>,
 }
 
@@ -272,12 +273,13 @@ unsafe extern "system" fn enum_window_cb(hwnd: isize, lparam: isize) -> i32 {
         let exe = query_exe_name(pid);
         let is_fg = hwnd == ctx.fg_hwnd;
         let minimized = IsIconic(hwnd) != 0;
-        let status = if is_fg {
-            "активное"
-        } else if minimized {
-            "свёрнуто"
-        } else {
-            "открыто"
+        let status = match (ctx.ru, is_fg, minimized) {
+            (true, true, _) => "активное",
+            (true, false, true) => "свёрнуто",
+            (true, false, false) => "открыто",
+            (false, true, _) => "active",
+            (false, false, true) => "minimized",
+            (false, false, false) => "open",
         };
         let subtitle = if exe.is_empty() {
             format!("PID {pid} · {status}")
@@ -309,6 +311,7 @@ pub fn collect_open_windows(fg_hwnd: isize) -> Vec<PaletteItem> {
     let mut ctx = EnumCtx {
         self_pid: std::process::id(),
         fg_hwnd,
+        ru: rustwin_vram::paths::is_ui_russian(),
         items: Vec::with_capacity(32),
     };
     unsafe {
@@ -322,17 +325,24 @@ pub fn current_foreground_window() -> isize {
     unsafe { GetForegroundWindow() }
 }
 
-pub fn collect_ai_actions() -> Vec<PaletteItem> {
+fn collect_ai_actions_for(ru: bool) -> Vec<PaletteItem> {
     let mut out = Vec::new();
     if !rustwin_vram::paths::is_ai_ecosystem_enabled() {
         return out;
     }
-    let mut push_cmd = |title: &str, subtitle: &str, args: &[&str], rank: i32| {
+    let mut push_cmd = |title_ru: &str, sub_ru: &str, title_en: &str, sub_en: &str, args: &[&str], rank: i32| {
+        let (title, subtitle) = if ru { (title_ru, sub_ru) } else { (title_en, sub_en) };
         out.push(PaletteItem {
             kind: ItemKind::AiAction,
             title: title.to_string(),
             subtitle: subtitle.to_string(),
-            search_blob: format!("{} {}", title.to_lowercase(), subtitle.to_lowercase()),
+            search_blob: format!(
+                "{} {} {} {}",
+                title_ru.to_lowercase(),
+                sub_ru.to_lowercase(),
+                title_en.to_lowercase(),
+                sub_en.to_lowercase()
+            ),
             base_rank: rank,
             action: ItemAction::RunRustwin(args.iter().map(|s| (*s).to_string()).collect()),
         });
@@ -340,23 +350,31 @@ pub fn collect_ai_actions() -> Vec<PaletteItem> {
     push_cmd(
         "AI Mission Control (AI Universe · AI-OS · Mei v2)",
         ">ai-ui · GPU VRAM, локальные LLM и агенты",
+        "AI Mission Control (AI Universe · AI-OS · Mei v2)",
+        ">ai-ui · GPU VRAM, local LLMs & agents",
         &["ai-ui"],
         680,
     );
     push_cmd(
         "Подготовить GPU для AI / LLM (освободить VRAM)",
         ">ai prepare-gpu · Сброс десктопной VRAM в WARP / trim",
+        "Prepare GPU for AI / LLM (free VRAM)",
+        ">ai prepare-gpu · Trim desktop VRAM to WARP",
         &["ai", "prepare-gpu"],
         670,
     );
     push_cmd(
         "Запустить AI Universe (hub-rs :8780)",
         ">ai launch universe · Главный оркестратор агентов",
+        "Launch AI Universe (hub-rs :8780)",
+        ">ai launch universe · Primary agent orchestrator",
         &["ai", "launch", "universe"],
         665,
     );
     push_cmd(
         "Запустить AI-OS Daemon + Dashboard (:8765 / :8770)",
+        ">ai launch aios · FastAPI + Next.js Control Plane",
+        "Launch AI-OS Daemon + Dashboard (:8765 / :8770)",
         ">ai launch aios · FastAPI + Next.js Control Plane",
         &["ai", "launch", "aios"],
         660,
@@ -364,32 +382,55 @@ pub fn collect_ai_actions() -> Vec<PaletteItem> {
     push_cmd(
         "Запустить Mei v2 WebUI (0 MiB VRAM)",
         ">ai launch mei webui · Безопасный старт без GPU-конфликта",
+        "Launch Mei v2 WebUI (0 MiB VRAM)",
+        ">ai launch mei webui · Safe launch without GPU contention",
         &["ai", "launch", "mei", "webui"],
         655,
     );
     push_cmd(
         "Запустить Mei v2 Headless LLM (BerryLM / LFM3)",
         ">ai launch mei headless · Локальный инференс на GPU",
+        "Launch Mei v2 Headless LLM (BerryLM / LFM3)",
+        ">ai launch mei headless · Local GPU inference",
         &["ai", "launch", "mei", "headless"],
         653,
     );
     push_cmd(
         "Запустить Ishenbe Browser MCP Daemon (:9333)",
         ">ai launch ishenbe-daemon · Brave fast-path + 0-VRAM auto",
+        "Launch Ishenbe Browser MCP Daemon (:9333)",
+        ">ai launch ishenbe-daemon · Fast-path browser + 0-VRAM auto",
         &["ai", "launch", "ishenbe-daemon"],
         650,
     );
     out
 }
 
-pub fn collect_curated_actions() -> Vec<PaletteItem> {
-    let mut out = collect_ai_actions();
-    let mut push_cmd = |kind: ItemKind, title: &str, subtitle: &str, args: &[&str], rank: i32| {
+pub fn collect_ai_actions() -> Vec<PaletteItem> {
+    collect_ai_actions_for(rustwin_vram::paths::is_ui_russian())
+}
+
+fn collect_curated_actions_core(ru: bool) -> Vec<PaletteItem> {
+    let mut out = collect_ai_actions_for(ru);
+    let mut push_cmd = |kind: ItemKind,
+                        title_ru: &str,
+                        sub_ru: &str,
+                        title_en: &str,
+                        sub_en: &str,
+                        args: &[&str],
+                        rank: i32| {
+        let (title, subtitle) = if ru { (title_ru, sub_ru) } else { (title_en, sub_en) };
         out.push(PaletteItem {
             kind,
             title: title.to_string(),
             subtitle: subtitle.to_string(),
-            search_blob: format!("{} {}", title.to_lowercase(), subtitle.to_lowercase()),
+            search_blob: format!(
+                "{} {} {} {}",
+                title_ru.to_lowercase(),
+                sub_ru.to_lowercase(),
+                title_en.to_lowercase(),
+                sub_en.to_lowercase()
+            ),
             base_rank: rank,
             action: ItemAction::RunRustwin(args.iter().map(|s| (*s).to_string()).collect()),
         });
@@ -398,6 +439,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Тайлинг окна: Левая половина",
         ">tile left · Выровнять активное окно по левой половине экрана",
+        "Tile Window: Left Half",
+        ">tile left · Snap active window to left half of screen",
         &["tile", "left"],
         604,
     );
@@ -405,6 +448,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Тайлинг окна: Правая половина",
         ">tile right · Выровнять активное окно по правой половине экрана",
+        "Tile Window: Right Half",
+        ">tile right · Snap active window to right half of screen",
         &["tile", "right"],
         603,
     );
@@ -412,6 +457,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Тайлинг окна: По центру",
         ">tile center · Компактное центрирование 78% × 84%",
+        "Tile Window: Center",
+        ">tile center · Compact centered layout 78% × 84%",
         &["tile", "center"],
         602,
     );
@@ -419,13 +466,17 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Пульт управления (яркость, ночной режим, звук)",
         ">qs · Win+Alt+Q · Наглядный пульт в стиле смартфона (0 VRAM)",
+        "Quick Settings Flyout (brightness, night light, volume)",
+        ">qs · Win+Alt+Q · Native 0-VRAM quick controls",
         &["bar", "qs"],
         638,
     );
     push_cmd(
         ItemKind::OsAction,
-        "Ночной режим: Включить тёплый свет (45% / 5015K)",
+        "Ночной режим: Включить тёплый свет (45% / 4925K)",
         ">night on · Защита глаз без потери производительности",
+        "Night Light: Turn On Warm Light (45% / 4925K)",
+        ">night on · Eye comfort gamma LUT with zero GPU cost",
         &["night", "on"],
         636,
     );
@@ -433,6 +484,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Ночной режим: Выключить (6500K дневной свет)",
         ">night off · Вернуть нейтральный цветовой профиль",
+        "Night Light: Turn Off (6500K daylight)",
+        ">night off · Restore neutral display color profile",
         &["night", "off"],
         634,
     );
@@ -440,6 +493,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Тема оформления: Solar Forge (Обсидиан + Янтарь)",
         ">style solar-forge · Скульптурный карбон и золотые акценты",
+        "UI Theme: Solar Forge (Obsidian + Amber)",
+        ">style solar-forge · Sculpted dark slate with amber accents",
         &["style", "solar-forge"],
         632,
     );
@@ -447,6 +502,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Тема оформления: Nebula Glass (Космическое стекло + Фиолет)",
         ">style nebula-glass · Глубокий индиго и неоновое стекло",
+        "UI Theme: Nebula Glass (Midnight Indigo + Violet)",
+        ">style nebula-glass · Deep indigo glass surfaces",
         &["style", "nebula-glass"],
         631,
     );
@@ -454,6 +511,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Тема оформления: Orbital Cockpit (Орбитальный кокпит + Циан)",
         ">style orbital-cockpit · Высококонтрастный аэрокосмический интерфейс",
+        "UI Theme: Orbital Cockpit (Aerospace Slate + Cyan)",
+        ">style orbital-cockpit · High-contrast aerospace telemetry UI",
         &["style", "orbital-cockpit"],
         630,
     );
@@ -461,6 +520,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Тема оформления: Luminous Studio (OLED Чёрный + Коралл)",
         ">style luminous-studio · Глубокий чёрный OLED и мягкий свет",
+        "UI Theme: Luminous Studio (OLED Black + Coral)",
+        ">style luminous-studio · Deep OLED velvet with warm coral",
         &["style", "luminous-studio"],
         629,
     );
@@ -468,13 +529,17 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Тема оформления: Daylight Studio (Светлая студийная)",
         ">style daylight-studio · Высококонтрастная светлая тема",
+        "UI Theme: Daylight Studio (Light Mode)",
+        ">style daylight-studio · High-contrast daylight studio theme",
         &["style", "daylight-studio"],
         628,
     );
     push_cmd(
         ItemKind::OsAction,
-        "Верхняя панель Top Status Bar: Старт / Стоп",
-        ">bar start · Включить нулевую по VRAM верхнюю панель Stage B",
+        "Панель RustWin Bar: Старт / Перезапуск",
+        ">bar start · Включить нулевую по VRAM панель крыльев",
+        "RustWin Bar: Start / Restart",
+        ">bar start · Launch zero-VRAM taskbar wings",
         &["bar", "start"],
         601,
     );
@@ -484,6 +549,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "RustWin Task Manager (Диспетчер задач)",
         ">taskmgr · Ctrl+Alt+End · Процессы, VRAM, SSD, Службы",
+        "RustWin Task Manager",
+        ">taskmgr · Ctrl+Alt+End · Processes, VRAM, SSD, Services",
         &["taskmgr"],
         720,
     );
@@ -491,12 +558,16 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "RustWin Pad (быстрый редактор текста)",
         ">pad · notepad · блокнот · Мгновенная замена Блокноту (<5 мс)",
+        "RustWin Pad (Fast Text Editor)",
+        ">pad · notepad · Instant native Notepad replacement (<5 ms)",
         &["pad"],
         640,
     );
     if rustwin_vram::paths::is_ai_ecosystem_enabled() {
         push_cmd(
             ItemKind::OsAction,
+            "Ishenbe Browser (опциональная экосистема)",
+            ">browser · Профиль Chromium без телеметрии",
             "Ishenbe Browser (optional ecosystem)",
             ">browser · Zero-telemetry Chromium profile",
             &["browser"],
@@ -507,6 +578,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "RustWin Настройки и Темы (Hub Settings)",
         ">desktop · Темы оформления, ночной свет, комфорт и параметры ОС",
+        "RustWin Settings & Themes (Hub Settings)",
+        ">desktop · Themes, night light, comfort & OS preferences",
         &["desktop"],
         635,
     );
@@ -514,6 +587,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Режим ОС: Workstation (сбалансированный)",
         ">mode workstation · P-core shield + умеренный VRAM-контроль",
+        "OS Mode: Workstation (Balanced)",
+        ">mode workstation · P-core shield + balanced VRAM control",
         &["mode", "workstation"],
         620,
     );
@@ -521,6 +596,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "GPU Lease: Освободить VRAM ИИ-рантаймов (Ollama / ComfyUI)",
         ">lease yield · Кооперативно выгрузить модели с GPU без убийства серверов",
+        "GPU Lease: Yield AI Runtime VRAM (Ollama / ComfyUI)",
+        ">lease yield · Cooperatively unload models without killing servers",
         &["lease", "yield"],
         615,
     );
@@ -528,6 +605,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Режим ОС: Compute / AI (максимум VRAM)",
         ">mode compute · Агрессивное освобождение VRAM под LLM/UE5",
+        "OS Mode: Compute / AI (Max VRAM)",
+        ">mode compute · Aggressive VRAM reclaim for LLM / UE5",
         &["mode", "compute"],
         625,
     );
@@ -535,6 +614,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Режим ОС: Gaming (низкая задержка)",
         ">mode gaming · Минимум фоновых вмешательств",
+        "OS Mode: Gaming (Low Latency)",
+        ">mode gaming · Minimal background interference",
         &["mode", "gaming"],
         615,
     );
@@ -542,6 +623,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Освободить VRAM прямо сейчас (Trim + Occlusion)",
         ">vram trim · Свёртывание скрытых окон и сброс буферов",
+        "Trim VRAM Now (Trim + Occlusion)",
+        ">vram trim · Minimize hidden windows & reclaim GPU buffers",
         &["vram", "trim"],
         610,
     );
@@ -549,6 +632,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Звук: Выключить (Mute)",
         ">audio mute · Мгновенный WASAPI mute",
+        "Audio: Mute",
+        ">audio mute · Instant WASAPI mute",
         &["audio", "mute"],
         590,
     );
@@ -556,22 +641,40 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         ItemKind::OsAction,
         "Звук: 100% / Unmute",
         ">audio unmute · Вернуть звук WASAPI",
+        "Audio: Unmute",
+        ">audio unmute · Restore WASAPI sound",
         &["audio", "unmute"],
         585,
     );
     out.push(PaletteItem {
         kind: ItemKind::OsAction,
-        title: "Заблокировать экран (Lock Workstation)".into(),
-        subtitle: ">lock · Мгновенная блокировка Win32 LockWorkStation".into(),
+        title: if ru {
+            "Заблокировать экран (Lock Workstation)"
+        } else {
+            "Lock Workstation"
+        }
+        .into(),
+        subtitle: if ru {
+            ">lock · Мгновенная блокировка Win32 LockWorkStation"
+        } else {
+            ">lock · Instant Win32 LockWorkStation"
+        }
+        .into(),
         search_blob: "заблокировать экран lock workstation >lock".into(),
         base_rank: 570,
         action: ItemAction::LockWorkstation,
     });
+    out
+}
+
+pub fn collect_curated_actions() -> Vec<PaletteItem> {
+    let ru = rustwin_vram::paths::is_ui_russian();
+    let mut out = collect_curated_actions_core(ru);
 
     // Direct sibling companion (installed tools are discovered cleanly via Start Menu / App Paths / Uninstall)
     let direct_apps: Vec<(&str, &str, PathBuf, i32)> = vec![(
-        "RustyFiles (файловый менеджер)",
-        "Быстрый нативный файловый менеджер Rust",
+        if ru { "RustyFiles (файловый менеджер)" } else { "RustyFiles (File Manager)" },
+        if ru { "Быстрый нативный файловый менеджер Rust" } else { "Fast native Rust file manager" },
         rustwin_vram::paths::sibling_exe("rustyfiles.exe"),
         710,
     )];
@@ -591,7 +694,11 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
                 kind: ItemKind::App,
                 title: title.to_string(),
                 subtitle: format!("{sub} · {}", pb.display()),
-                search_blob: format!("{} {} {exe_name} {exe_stem}", title.to_lowercase(), sub.to_lowercase()),
+                search_blob: format!(
+                    "{} {} {exe_name} {exe_stem} files файловый менеджер",
+                    title.to_lowercase(),
+                    sub.to_lowercase()
+                ),
                 base_rank: rank,
                 action: ItemAction::ShellOpen(pb),
             });
@@ -603,8 +710,8 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
             out.push(PaletteItem {
                 kind: ItemKind::App,
                 title: "Windows Terminal".into(),
-                subtitle: "Консоль / PowerShell".into(),
-                search_blob: "windows terminal wt wt.exe консоль powershell".into(),
+                subtitle: if ru { "Консоль / PowerShell" } else { "Console / PowerShell" }.into(),
+                search_blob: "windows terminal wt wt.exe консоль console powershell".into(),
                 base_rank: 612,
                 action: ItemAction::ShellOpen(wt),
             });
@@ -628,6 +735,7 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
     }
 
     // Multi-source registry discovery: SteamExe + HKCU/HKLM App Paths (finds apps without Start Menu .lnk!)
+    let app_lbl = if ru { "Программа" } else { "Application" };
     for (title, exe) in rustwin_vram::os_native::registered_programs() {
         let lower_title = title.to_lowercase();
         let file_name = exe
@@ -646,7 +754,7 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
         out.push(PaletteItem {
             kind: ItemKind::App,
             title,
-            subtitle: format!("Программа · {}", exe.display()),
+            subtitle: format!("{app_lbl} · {}", exe.display()),
             search_blob: format!("{lower_title} {file_name} {file_stem}"),
             base_rank: 460,
             action: ItemAction::ShellOpen(exe),
@@ -781,10 +889,15 @@ fn scan_lnk_dir(
             *shortcut_count += 1;
             // Use `ShellOpen(path)` on validated non-HTTP game `.url` files so Windows Shell launches
             // the URI AND `SHGetFileInfoW` automatically extracts the `.url`'s real `IconFile=` icon!
+            let ru = rustwin_vram::paths::is_ui_russian();
             out.push(PaletteItem {
                 kind: ItemKind::App,
                 title: stem.to_string(),
-                subtitle: format!("Игра / Ярлык · {folder}"),
+                subtitle: if ru {
+                    format!("Игра / Ярлык · {folder}")
+                } else {
+                    format!("Game / Shortcut · {folder}")
+                },
                 search_blob: format!("{lower} {}", folder.to_lowercase()),
                 base_rank: 425,
                 action: ItemAction::ShellOpen(path),
@@ -795,10 +908,15 @@ fn scan_lnk_dir(
             continue;
         }
         *shortcut_count += 1;
+        let ru = rustwin_vram::paths::is_ui_russian();
         out.push(PaletteItem {
             kind: ItemKind::App,
             title: stem.to_string(),
-            subtitle: format!("Ярлык · {folder}"),
+            subtitle: if ru {
+                format!("Ярлык · {folder}")
+            } else {
+                format!("Shortcut · {folder}")
+            },
             search_blob: format!("{lower} {}", folder.to_lowercase()),
             base_rank: 420,
             action: ItemAction::ShellOpen(path),
@@ -1352,6 +1470,7 @@ pub fn resolved_intent_to_palette_item(r: &ResolvedIntent, ai_promoted: bool) ->
         }
     };
 
+    let ru = rustwin_vram::paths::is_ui_russian();
     let mut title = r.item.title.clone();
     let mut subtitle = r.item.subtitle.clone();
     let action = match &r.item.target {
@@ -1368,10 +1487,17 @@ pub fn resolved_intent_to_palette_item(r: &ResolvedIntent, ai_promoted: bool) ->
                     confirmed_args.push("--confirm".into());
                 }
                 ItemAction::ConfirmThenRustwin {
-                    prompt: format!(
-                        "Выполнить системное действие «{}»?\n\nВсе окна виртуальных столов будут предварительно восстановлены.",
-                        r.item.title
-                    ),
+                    prompt: if ru {
+                        format!(
+                            "Выполнить системное действие «{}»?\n\nВсе окна виртуальных столов будут предварительно восстановлены.",
+                            r.item.title
+                        )
+                    } else {
+                        format!(
+                            "Run system action \"{}\"?\n\nAll virtual desktop windows will be restored first.",
+                            r.item.title
+                        )
+                    },
                     args: confirmed_args,
                 }
             } else {
@@ -1381,28 +1507,46 @@ pub fn resolved_intent_to_palette_item(r: &ResolvedIntent, ai_promoted: bool) ->
         IntentTarget::Hardware(op) => match op {
             HardwareOp::Volume => {
                 if let Some(pct) = r.value {
-                    title = format!("Громкость звука -> {pct}%");
-                    subtitle = format!("rustwin audio vol {pct} · Enter -> применить");
+                    title = if ru {
+                        format!("Громкость звука -> {pct}%")
+                    } else {
+                        format!("Audio Volume -> {pct}%")
+                    };
+                    subtitle = if ru {
+                        format!("rustwin audio vol {pct} · Enter -> применить")
+                    } else {
+                        format!("rustwin audio vol {pct} · Enter -> apply")
+                    };
                     ItemAction::RunRustwin(vec!["audio".into(), "vol".into(), pct.to_string()])
                 } else {
                     match r.rel {
                         Some(RelAction::Off) => {
-                            title = "Выключить звук (MUTE)".into();
+                            title = if ru { "Выключить звук (MUTE)" } else { "Mute Audio" }.into();
                             subtitle = "rustwin audio mute".into();
                             ItemAction::RunRustwin(vec!["audio".into(), "mute".into()])
                         }
                         Some(RelAction::On) => {
-                            title = "Включить звук (UNMUTE)".into();
+                            title = if ru { "Включить звук (UNMUTE)" } else { "Unmute Audio" }.into();
                             subtitle = "rustwin audio unmute".into();
                             ItemAction::RunRustwin(vec!["audio".into(), "unmute".into()])
                         }
                         Some(RelAction::Down) => {
-                            title = "Сделать звук тише (-15%)".into();
+                            title = if ru {
+                                "Сделать звук тише (-15%)"
+                            } else {
+                                "Volume Down (-15%)"
+                            }
+                            .into();
                             subtitle = "rustwin audio down 15".into();
                             ItemAction::RunRustwin(vec!["audio".into(), "down".into(), "15".into()])
                         }
                         Some(RelAction::Up) => {
-                            title = "Сделать звук громче (+15%)".into();
+                            title = if ru {
+                                "Сделать звук громче (+15%)"
+                            } else {
+                                "Volume Up (+15%)"
+                            }
+                            .into();
                             subtitle = "rustwin audio up 15".into();
                             ItemAction::RunRustwin(vec!["audio".into(), "up".into(), "15".into()])
                         }
@@ -1412,15 +1556,29 @@ pub fn resolved_intent_to_palette_item(r: &ResolvedIntent, ai_promoted: bool) ->
             }
             HardwareOp::Brightness => {
                 if let Some(pct) = r.value {
-                    title = format!("Яркость монитора -> {pct}%");
+                    title = if ru {
+                        format!("Яркость монитора -> {pct}%")
+                    } else {
+                        format!("Monitor Brightness -> {pct}%")
+                    };
                     subtitle = format!("rustwin brightness set {pct}");
                     ItemAction::RunRustwin(vec!["brightness".into(), "set".into(), pct.to_string()])
                 } else if r.rel == Some(RelAction::Down) {
-                    title = "Сделать экран темнее (-15%)".into();
+                    title = if ru {
+                        "Сделать экран темнее (-15%)"
+                    } else {
+                        "Decrease Brightness (-15%)"
+                    }
+                    .into();
                     subtitle = "rustwin brightness down 15 (DDC/CI)".into();
                     ItemAction::RunRustwin(vec!["brightness".into(), "down".into(), "15".into()])
                 } else if r.rel == Some(RelAction::Up) {
-                    title = "Сделать экран ярче (+15%)".into();
+                    title = if ru {
+                        "Сделать экран ярче (+15%)"
+                    } else {
+                        "Increase Brightness (+15%)"
+                    }
+                    .into();
                     subtitle = "rustwin brightness up 15 (DDC/CI)".into();
                     ItemAction::RunRustwin(vec!["brightness".into(), "up".into(), "15".into()])
                 } else {
@@ -1429,24 +1587,48 @@ pub fn resolved_intent_to_palette_item(r: &ResolvedIntent, ai_promoted: bool) ->
             }
             HardwareOp::NightLight => {
                 if r.rel == Some(RelAction::Off) {
-                    title = "Выключить ночной свет".into();
+                    title = if ru { "Выключить ночной свет" } else { "Turn Off Night Light" }.into();
                     subtitle = "rustwin night off".into();
                     ItemAction::RunRustwin(vec!["night".into(), "off".into()])
                 } else if let Some(pct) = r.value {
                     let k = rustwin_vram::paths::night_strength_to_kelvin(pct);
-                    title = format!("Ночной свет -> {pct}% ({k}K)");
+                    title = if ru {
+                        format!("Ночной свет -> {pct}% ({k}K)")
+                    } else {
+                        format!("Night Light -> {pct}% ({k}K)")
+                    };
                     subtitle = format!("rustwin night {pct}");
                     ItemAction::RunRustwin(vec!["night".into(), pct.to_string()])
                 } else if r.rel == Some(RelAction::Up) {
-                    title = "Сделать экран теплее (Ночной свет +15%)".into();
-                    subtitle = "rustwin night up 15 (гамма без VRAM)".into();
+                    title = if ru {
+                        "Сделать экран теплее (Ночной свет +15%)"
+                    } else {
+                        "Warmer Screen (Night Light +15%)"
+                    }
+                    .into();
+                    subtitle = if ru {
+                        "rustwin night up 15 (гамма без VRAM)"
+                    } else {
+                        "rustwin night up 15 (zero-VRAM gamma)"
+                    }
+                    .into();
                     ItemAction::RunRustwin(vec!["night".into(), "up".into(), "15".into()])
                 } else if r.rel == Some(RelAction::Down) {
-                    title = "Сделать экран холоднее (Ночной свет -15%)".into();
+                    title = if ru {
+                        "Сделать экран холоднее (Ночной свет -15%)"
+                    } else {
+                        "Cooler Screen (Night Light -15%)"
+                    }
+                    .into();
                     subtitle = "rustwin night down 15".into();
                     ItemAction::RunRustwin(vec!["night".into(), "down".into(), "15".into()])
                 } else {
-                    title = "Включить ночной свет (50%)".into();
+                    title = if ru {
+                        "Включить ночной свет (50%)"
+                    } else {
+                        "Enable Night Light (50%)"
+                    }
+                    .into();
                     subtitle = "rustwin night 50".into();
                     ItemAction::RunRustwin(vec!["night".into(), "50".into()])
                 }
@@ -1457,11 +1639,15 @@ pub fn resolved_intent_to_palette_item(r: &ResolvedIntent, ai_promoted: bool) ->
                     Some(RelAction::On) => "unmute",
                     _ => "toggle",
                 };
-                title = match sub_cmd {
-                    "mute" => "Заглушить микрофон (MUTE)".into(),
-                    "unmute" => "Включить микрофон (UNMUTE)".into(),
-                    _ => "Переключить микрофон (Вкл / Мьют)".into(),
-                };
+                title = match (ru, sub_cmd) {
+                    (true, "mute") => "Заглушить микрофон (MUTE)",
+                    (true, "unmute") => "Включить микрофон (UNMUTE)",
+                    (true, _) => "Переключить микрофон (Вкл / Мьют)",
+                    (false, "mute") => "Mute Microphone",
+                    (false, "unmute") => "Unmute Microphone",
+                    (false, _) => "Toggle Microphone Mute",
+                }
+                .into();
                 subtitle = format!("rustwin audio mic {sub_cmd}");
                 ItemAction::RunRustwin(vec!["audio".into(), "mic".into(), sub_cmd.into()])
             }
@@ -1471,17 +1657,25 @@ pub fn resolved_intent_to_palette_item(r: &ResolvedIntent, ai_promoted: bool) ->
                     Some(RelAction::Off) => "off",
                     _ => "toggle",
                 };
-                title = match arg {
-                    "on" => "Включить режим «Не беспокоить»".into(),
-                    "off" => "Выключить режим «Не беспокоить»".into(),
-                    _ => "Переключить режим «Не беспокоить»".into(),
-                };
+                title = match (ru, arg) {
+                    (true, "on") => "Включить режим «Не беспокоить»",
+                    (true, "off") => "Выключить режим «Не беспокоить»",
+                    (true, _) => "Переключить режим «Не беспокоить»",
+                    (false, "on") => "Enable Do Not Disturb",
+                    (false, "off") => "Disable Do Not Disturb",
+                    (false, _) => "Toggle Do Not Disturb",
+                }
+                .into();
                 subtitle = format!("rustwin notify dnd {arg}");
                 ItemAction::RunRustwin(vec!["notify".into(), "dnd".into(), arg.into()])
             }
             HardwareOp::DesktopSwitch => {
                 let d = r.value.unwrap_or(1).clamp(1, 6);
-                title = format!("Переключить на рабочий стол {d}");
+                title = if ru {
+                    format!("Переключить на рабочий стол {d}")
+                } else {
+                    format!("Switch to Desktop {d}")
+                };
                 subtitle = format!("rustwin desk switch {d}");
                 ItemAction::RunRustwin(vec!["desk".into(), "switch".into(), d.to_string()])
             }
@@ -1510,6 +1704,7 @@ pub fn filter_items(
     clip_items: &[PaletteItem],
     intent_catalog: &[IntentItem],
 ) -> Vec<PaletteItem> {
+    let ru = rustwin_vram::paths::is_ui_russian();
     let trimmed = query.trim();
 
     // 1. Deterministic converter: exact IEC/SI data sizes, temperature, length, mass,
@@ -1521,13 +1716,15 @@ pub fn filter_items(
         && let Some(conv) = rustwin_vram::conversion::evaluate(conv_expr)
     {
         matched_conv = true;
-        let sub = if conv.detail.is_empty() {
-            format!("[{}] {conv_expr} · Enter -> скопировать результат", conv.category)
+        let copy_hint = if ru {
+            "Enter -> скопировать результат"
         } else {
-            format!(
-                "[{}] {} · Enter -> скопировать результат",
-                conv.category, conv.detail
-            )
+            "Enter -> copy result"
+        };
+        let sub = if conv.detail.is_empty() {
+            format!("[{}] {conv_expr} · {copy_hint}", conv.category)
+        } else {
+            format!("[{}] {} · {copy_hint}", conv.category, conv.detail)
         };
         scored.push((
             50000,
@@ -1581,7 +1778,11 @@ pub fn filter_items(
             PaletteItem {
                 kind: ItemKind::Calc,
                 title: format!("= {formatted}"),
-                subtitle: format!("{expr}{hex_hint} · Enter -> скопировать результат"),
+                subtitle: if ru {
+                    format!("{expr}{hex_hint} · Enter -> скопировать результат")
+                } else {
+                    format!("{expr}{hex_hint} · Enter -> copy result")
+                },
                 search_blob: String::new(),
                 base_rank: 5000,
                 action: ItemAction::CopyText(formatted),
@@ -1600,8 +1801,17 @@ pub fn filter_items(
                 49800,
                 PaletteItem {
                     kind: ItemKind::OsAction,
-                    title: format!("Открыть URL: {trimmed}"),
-                    subtitle: "Enter -> открыть в браузере по умолчанию".into(),
+                    title: if ru {
+                        format!("Открыть URL: {trimmed}")
+                    } else {
+                        format!("Open URL: {trimmed}")
+                    },
+                    subtitle: if ru {
+                        "Enter -> открыть в браузере по умолчанию"
+                    } else {
+                        "Enter -> open in default browser"
+                    }
+                    .into(),
                     search_blob: String::new(),
                     base_rank: 4980,
                     action: ItemAction::OpenUri(trimmed.to_string()),
@@ -1617,8 +1827,17 @@ pub fn filter_items(
                         49800,
                         PaletteItem {
                             kind: ItemKind::Folder,
-                            title: format!("Открыть папку: {}", p.display()),
-                            subtitle: "Enter -> открыть в RustyFiles / Проводнике".into(),
+                            title: if ru {
+                                format!("Открыть папку: {}", p.display())
+                            } else {
+                                format!("Open folder: {}", p.display())
+                            },
+                            subtitle: if ru {
+                                "Enter -> открыть в RustyFiles / Проводнике"
+                            } else {
+                                "Enter -> open in RustyFiles / Explorer"
+                            }
+                            .into(),
                             search_blob: String::new(),
                             base_rank: 4980,
                             action: ItemAction::OpenFolder(p),
@@ -1629,8 +1848,17 @@ pub fn filter_items(
                         49800,
                         PaletteItem {
                             kind: ItemKind::App,
-                            title: format!("Открыть файл: {}", p.display()),
-                            subtitle: "Enter -> открыть · Ctrl+Enter -> показать в папке".into(),
+                            title: if ru {
+                                format!("Открыть файл: {}", p.display())
+                            } else {
+                                format!("Open file: {}", p.display())
+                            },
+                            subtitle: if ru {
+                                "Enter -> открыть · Ctrl+Enter -> показать в папке"
+                            } else {
+                                "Enter -> open · Ctrl+Enter -> reveal in folder"
+                            }
+                            .into(),
                             search_blob: String::new(),
                             base_rank: 4980,
                             action: ItemAction::ShellOpen(p),
@@ -1650,8 +1878,17 @@ pub fn filter_items(
                 49500,
                 PaletteItem {
                     kind: ItemKind::AiMatch,
-                    title: format!("Умный AI-поиск (0 VRAM): {q}"),
-                    subtitle: "Optional ai-ecosystem · Enter -> выполнить/открыть".into(),
+                    title: if ru {
+                        format!("Умный AI-поиск (0 VRAM): {q}")
+                    } else {
+                        format!("Smart AI search (0 VRAM): {q}")
+                    },
+                    subtitle: if ru {
+                        "Optional ai-ecosystem · Enter -> выполнить/открыть"
+                    } else {
+                        "Optional ai-ecosystem · Enter -> run/open"
+                    }
+                    .into(),
                     search_blob: String::new(),
                     base_rank: 4950,
                     action: ItemAction::RunRustwin(vec!["intent".into(), "--exec".into(), q.into()]),
@@ -1680,7 +1917,12 @@ pub fn filter_items(
             PaletteItem {
                 kind: ItemKind::OsAction,
                 title: format!("GGUF Will It Fit?: {label}"),
-                subtitle: "Enter -> проверить live VRAM (@8k ctx) и скопировать флаги -ngl/-c".into(),
+                subtitle: if ru {
+                    "Enter -> проверить live VRAM (@8k ctx) и скопировать флаги -ngl/-c"
+                } else {
+                    "Enter -> check live VRAM (@8k ctx) & copy -ngl/-c flags"
+                }
+                .into(),
                 search_blob: String::new(),
                 base_rank: 4980,
                 action: ItemAction::InspectGguf(PathBuf::from(gguf_candidate)),
@@ -1697,7 +1939,11 @@ pub fn filter_items(
             48000,
             PaletteItem {
                 kind: ItemKind::OsAction,
-                title: format!("Установить громкость WASAPI: {pct}%"),
+                title: if ru {
+                    format!("Установить громкость WASAPI: {pct}%")
+                } else {
+                    format!("Set WASAPI volume: {pct}%")
+                },
                 subtitle: format!("rustwin audio vol {pct}"),
                 search_blob: String::new(),
                 base_rank: 4800,
@@ -1713,7 +1959,11 @@ pub fn filter_items(
             48000,
             PaletteItem {
                 kind: ItemKind::OsAction,
-                title: format!("Установить яркость монитора DDC/CI: {pct}%"),
+                title: if ru {
+                    format!("Установить яркость монитора DDC/CI: {pct}%")
+                } else {
+                    format!("Set monitor brightness DDC/CI: {pct}%")
+                },
                 subtitle: format!("rustwin brightness set {pct}"),
                 search_blob: String::new(),
                 base_rank: 4800,
@@ -1725,12 +1975,16 @@ pub fn filter_items(
         let arg = rest.trim();
         if let Ok(pct) = arg.parse::<u32>() {
             let pct = pct.min(100);
-            let k = 6500 - pct * 33;
+            let k = rustwin_vram::paths::night_strength_to_kelvin(pct);
             scored.push((
                 48000,
                 PaletteItem {
                     kind: ItemKind::OsAction,
-                    title: format!("Ночной режим: {pct}% ({k}K)"),
+                    title: if ru {
+                        format!("Ночной режим: {pct}% ({k}K)")
+                    } else {
+                        format!("Night Light: {pct}% ({k}K)")
+                    },
                     subtitle: format!("rustwin night {pct}"),
                     search_blob: String::new(),
                     base_rank: 4800,
@@ -1987,8 +2241,13 @@ pub fn execute_action(action: &ItemAction, fg_before: isize) {
             const MB_DEFBUTTON2: u32 = 0x0000_0100;
             const MB_TOPMOST: u32 = 0x0004_0000;
             const IDYES: i32 = 6;
+            let ru = rustwin_vram::paths::is_ui_russian();
             let text_w = to_wide_nul(prompt);
-            let cap_w = to_wide_nul("RustWin OS — Подтверждение");
+            let cap_w = to_wide_nul(if ru {
+                "RustWin OS — Подтверждение"
+            } else {
+                "RustWin OS — Confirmation"
+            });
             let ans = unsafe {
                 MessageBoxW(
                     0,
@@ -2029,9 +2288,14 @@ pub fn execute_action(action: &ItemAction, fg_before: isize) {
                             | rustwin_vram::gguf::FitVerdict::PartialOffload
                     );
                     let flags = format!("-ngl {} -c {}", rep.recommended_ngl, rep.context_tokens);
+                    let ru = rustwin_vram::paths::is_ui_russian();
                     let clip_note = if can_copy {
                         let _ = set_clipboard_text(&flags);
-                        format!("\n\nСкопировано в буфер: {flags}")
+                        if ru {
+                            format!("\n\nСкопировано в буфер: {flags}")
+                        } else {
+                            format!("\n\nCopied to clipboard: {flags}")
+                        }
                     } else {
                         String::new()
                     };
@@ -2321,5 +2585,26 @@ mod tests {
             matches!(hits.first().map(|h| &h.action), Some(ItemAction::InspectGguf(p)) if p == Path::new(&synthetic)),
             "expected zero-IO deferred InspectGguf action for local fixed drive path"
         );
+    }
+
+    #[test]
+    fn curated_actions_localize_cleanly_for_en_and_ru() {
+        let en = collect_curated_actions_core(false);
+        assert!(!en.is_empty());
+        for item in &en {
+            assert!(
+                !item.title.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
+                "EN curated title must not contain Cyrillic: {}",
+                item.title
+            );
+            assert!(
+                !item.subtitle.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
+                "EN curated subtitle must not contain Cyrillic: {}",
+                item.subtitle
+            );
+        }
+        let ru = collect_curated_actions_core(true);
+        assert!(ru.iter().any(|i| i.title.contains("Ночной режим")));
+        assert!(en.iter().any(|i| i.title.contains("Night Light")));
     }
 }

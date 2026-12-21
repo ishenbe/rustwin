@@ -2,6 +2,36 @@
 
 All notable changes to **RustWin** are documented in this file.
 
+## [2.2.0] - 2026-12-22
+
+> **Status:** Major Usability, Design & Reliability Polish Release (`v2.2.0`). Streamlined `0.0 MiB VRAM` native UI with WCAG `>= 5.10:1` contrast and **instant plain-language hover tooltips everywhere**, **1-Click Auto-Restarting Updates** (persistent header `↻ Updates` pill + tray menu + verified single-daemon takeover with zero ghost tray icons), **Unified Modules & Safe Local Plugins Hub**, and **14 Amazon Kani symbolic proofs**.
+
+### Added
+- **Rich Zero-Flicker Hover Tooltips Everywhere (`tooltips.rs`, `rustwin-hub`, `rustwin-bar`, `rustwin-palette`, `rustwin-setup`):**
+  - 49 bilingual RU/EN plain-language tooltips with geometric `ⓘ` indicators (zero font-dependent glyph boxes on Win10), 150 ms row hover / instant `ⓘ` hover, click-to-pin, viewport flip/clamping, and honest 4-tier safety badges (`Reversible`, `Admin / Backup`, `Irreversible`, `Info`).
+  - Added hover tooltips to Snip Editor toolbar icons (with `"S"`/`"M"`/`"L"` stroke labels & `"3s"` delay hint), Quick Settings flyout bottom hint bar, and Setup Screens 1–2.
+- **Unified Plugins & Modules Hub (`Hub → Plugins`, `crates/rustwin-vram/src/plugins.rs`):**
+  - **RustWin Modules (8 cards):** live 1-click `40×22` toggle switches for built-in modules (`Snip & Annotate`, `Command Palette & Clipboard`, `Floating Bar & Quick Settings`, `Active Window Border`, `RustWin Pad`, `GPU Anti-Stutter Shield`) plus live `MCP Server` setup and `Privacy & USB` launcher, synced directly with `rustwind` via IPC.
+  - **Upgraded 91-App WinGet Catalog:** cached off-thread installed detection (including MSIX `WindowsApps`, WinGet Links, `.cargo/bin`, `.local/bin`, and `PATH`), localized Russian `"replaces"` labels, status filters (`All | Missing | Installed | FOSS`), 48-char Unicode search with `×` clear, true 1-click Install, and running queue `Cancel`.
+  - **Safe Local Plugins (`%LOCALAPPDATA%\RustWin\plugins\*.toml`):** 0 external crates, Medium-IL only (disabled when elevated), absolute local `.exe` + args array only (zero shells/scripts/DLLs/URLs/hotkeys), OFF-by-default SHA-256 consent pinning (auto-locks on edit), and protected by `rustwin-mcp` `ImmutableControlPlaneGuard` (**14th Amazon Kani proof**).
+- **1-Click Update Check & Full Automatic Restart:**
+  - Persistent `↻ Updates` pill in the Hub top header (amber dot only when an update exists; strictly 100% opt-in, zero background phone-home), **`Check for Updates...`** in the system tray menu (`rustwin-hub --about --check-updates`), and a dismissible green `--updated` post-restart banner in Hub.
+  - **Single-Daemon-Per-Session Takeover (`rustwind`):** Admin/SYSTEM-only `Local\RustWinDaemonElevatedSession` marker prevents duplicate elevated + Medium-IL daemons and duplicate tray icons; elevated startup gracefully closes any pre-existing Medium-IL daemon via `WM_CLOSE` before binding pipe/tray/hotkeys.
+  - **Verified Auto-Restart (`rustwin-setup`, `rustwin-cli`):** retries `schtasks /Run` + verifies live IPC `ping` (`ok: true`, `pid > 0`, matching version) for up to 20 s on upgrade and rollback, never spawning a duplicate Medium-IL daemon when the Supervisor task exists.
+
+### Improved & Fixed
+- **Visual Design Overhaul (`rustwin-hub`, `rustwin-setup`, `rustwin-bar`):**
+  - Fixed `RoundRect` ellipse diameter (`2 * radius`) across Hub and Setup, adopted WCAG `>= 5.10:1` Dark & Light tokens, removed the redundant Control Panel jump bar, rebuilt `Control` (`Панель`) as a clean 2×2 bento grid with `40×22` pill switches and 16 DIP circular slider thumbs, and made `Install in 1 Click` Setup's sole primary CTA with native confirmation dialogs on `Uninstall` and `Restore Windows`.
+- **Safe Per-User Settings Bridge (`paths.rs`, `rustwind`):**
+  - Elevated `rustwind` and tray now watch and overlay 13 strictly allowlisted non-privileged user preference keys from `%LOCALAPPDATA%\RustWin\data\rustwin-os.toml` (`<= 1 s` reaction) and `hub-lang.txt`, fixing Machine-scope config split-brain across reboots.
+- **Tray, IPC, Performance, DPI & Everyday Ergonomics:**
+  - Added `ChangeWindowMessageFilterEx(TaskbarCreated, MSGFLT_ALLOW)` in `tray_icon.rs` so Explorer restarts recreate the elevated tray icon cleanly, plus immediate `NIM_DELETE` on shutdown.
+  - Removed the `3000 ms` IPC client timeout floor in `ipc.rs` so short `40–150 ms` UI polls never stall Bar/Hub.
+  - Fixed `rustwin-pad` accidental right-35% status bar `CRLF/LF` click trap, added full RU/EN localization, clickable shortcut hints, and fixed `Ctrl+H` Replace caret placement.
+  - Fixed Quick Settings `BT`/`VPN` pills to open `ms-settings:bluetooth`/`network-vpn`, throttled Night Light drag gamma updates + deferred disk writes to mouse-up, fixed `WM_DPICHANGED` `SetWindowPos` in Quick Settings & Palette, fixed OSD compact clipping (`400×64`), deduplicated `ConsentStore` (`Discord.exe ×63` -> 1 row), fixed `USB AutoRun` HKLM-blocked state, disabled Night Light slider under HDR, unified `DND` sync, localized all remaining RU/EN strings across `privacy_panel`, `bar`, `osd`, `palette`, `scratchpad`, and `pad`, and fixed `Hub` DPI-aware initial window sizing & `HICON` cleanup.
+
+---
+
 ## [2.1.1] - 2026-12-22
 
 > **Status:** Full **Windows 10 (22H2 Build 19045+) Compatibility Pass** + **Opt-In 1-Click Fast Updater (`winhttp.dll` + SHA-256)** + live **`windows-2022` (NT Build `20348 < 22000`) CI verification job**.

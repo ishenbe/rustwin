@@ -26,7 +26,7 @@
 
 | Product | Layer | License | Role & Primary Bus |
 |---|---|---|---|
-| **`RustWin`** (Clean Core repo) | **Layer 0 (Clean Core)** | `Apache-2.0` (0 external crates, `0.0 MiB` UI VRAM) | `\\.\pipe\rustwin-os`: `gpu-lease/1`, `cap-lease/1` + **native AppContainer Sandbox**, `ai-receipt/1` OS-Level AI Undo, 15-tool `rustwin-mcp`, Anomaly Radar + Hung Window Killer, 1-Click Win11 Doctor, DDC/CI + Layout Lock, File Locksmith. |
+| **`RustWin`** (Clean Core repo) | **Layer 0 (Clean Core)** | `Apache-2.0` (0 external crates, `0.0 MiB` UI VRAM) | `\\.\pipe\rustwin-os`: `gpu-lease/1`, `cap-lease/1` + **native AppContainer Sandbox**, `ai-receipt/1` OS-Level AI Undo, `atlas/1` Verification Atlas, 18-tool `rustwin-mcp`, Anomaly Radar + Hung Window Killer, 1-Click Win11 Doctor, DDC/CI + Layout Lock, File Locksmith. |
 | **`RustyFiles`** | **Layer 2 (Opt-In Shell)** | `MIT` (permissive, separate process) | Fast MFT File Explorer, Taskbar/Tray, Snip Editor, Timer, Dropover Shelf. Never injects into `explorer.exe`. |
 | **`Mei v2`** (Personal Agent repo) | **Layer 3 (Personal Agent)** | `Apache-2.0` (`0.0 MiB` VRAM `Mei.exe`) | `\\.\pipe\mei-core`: voice, memory, 2D avatar, `desktop.*` UIA hands, background `/queue` + receipts. Voice input is tagged `TaintSource::Voice`. |
 | **`Helio`** (`CallTranslator`) | **Layer 3 (Live Voice Bridge)** | `MIT` / permissive (`Apache-2.0` bus) | Full-duplex local RU↔EN WASAPI/AEC3 translation (0 bytes speech on disk, `zeroize()`). Takes top audio/GPU priority during calls. |
@@ -45,7 +45,7 @@
 3. **OS-Level AI `Diff / Receipt / Undo` (`ai-receipt/1`):** Every AI file mutation supports read-only diff preview before commit, appends a SHA-256 hash-chained receipt (`ai-undo-journal.jsonl`), snapshots prior bytes inside `ai-undo/snapshots/`, and supports 1-click atomic rollback.
 4. **Immutable Control Plane Guard:** Blocks UNC, device/NT paths, relative paths, NTFS ADS (`::$DATA`), trailing `.`/` `, 8.3 short names (via nearest-existing-ancestor canonicalization), `AppData\Local\RustWin`, `ProgramData\RustWin`, `Program Files\RustWin`, `System32`, `\Run`, `.git\hooks`.
 5. **Honest Amazon Kani Scope (`.github/workflows/formal-verify.yml`):**
-   - **Proves** (within bounded CBMC unwind on sequential pure Rust): 0 panics/overflows/OOB in DDC/CI brightness scaling (`display.rs`), Taint-Barrier & Read-Only & Control-Plane Guard invariants (`rustwin-mcp/src/security.rs`), and `cap-lease/1` TTL/revocation/voice-taint/irreversible-gate state machine (`lease.rs`).
+   - **Proves** (within bounded CBMC unwind on sequential pure Rust): 0 panics/overflows/OOB in DDC/CI brightness scaling (`display.rs`), Taint-Barrier & Read-Only & Control-Plane Guard invariants (`rustwin-mcp/src/security.rs`), `cap-lease/1` TTL/revocation/voice-taint/irreversible-gate state machine (`lease.rs`), and `atlas/1` cross-vendor separation / concrete mechanical oracle / SHA-256 hex digest validator (`atlas.rs`).
    - **Does NOT prove:** Win32 kernel/FFI behavior, multithreaded races, or host OS compromise. Always state exact proved properties — never claim "proven 100% secure".
 
 ---
@@ -65,15 +65,18 @@
 
 ---
 
-## 5. Anti-Drift & Release Quality Gates (No Arbitrary Deadlines, No Endless Drift)
+## 5. Doctrine Ishen 3.0 — Frontier Mastery, Cross-Vendor Arbitration & Formal Verification (`atlas/1`)
 
-1. **WIP <= 2 Active Tracks:** Never open a 3rd major track before closing one.
-2. **Every Milestone Ships Independently:** Done = external user can install, run, and verify 0-diff uninstall cleanly.
-3. **Architecture Freeze at 85% Readiness:** Max 2 polish iterations per milestone; new ideas go to the next version.
+1. **Frontier Leadership (Strict `Ship-Lock` / Arbitrary Freezes Removed):** Aim for world-class #1 quality in every direction without artificial 85% freezes or arbitrary 2-iteration polish caps. Replace stagnant tweaking with anti-stagnation: if 2 iterations fail to improve the measured metric or artifact, switch mechanism and hunt counterexamples.
+2. **Native Verification Atlas (`atlas/1`, `rustwin atlas` + `rustwin-mcp`):**
+   - **No model family verifies itself:** `Anthropic` != `OpenAI` != `Google` != `LocalOpenAI` (`SAME_VENDOR_FORBIDDEN`, enforced by zero-crate RustWin core and symbolically proved in Kani Proof Suite 4).
+   - **Neutral mechanical referee above LLM prose:** allowlisted `.verify-oracle.toml` / native `Lean 4` (with nested-comment anti-`sorry`/anti-`axiom` scanner), `Z3`/`SymPy`/`Hypothesis`, `cargo test`/`check`, and Amazon Kani proofs.
+   - **Tamper-evident Dead-End Ledger:** SHA-256 hash-chained `.atlas/entries.jsonl` + atomic `docs/VERIFICATION_ATLAS.md` preserving every `REFUTED` and `DEAD_END` hypothesis.
+3. **Every Milestone Ships Independently:** Done = external user can install, run, and verify 0-diff uninstall cleanly.
 4. **Hard Automated CI Gates:**
    - **G1:** `0` `source =` in `Cargo.lock`, `1` `fn OpenProcess(` (`gpu_prio.rs:148`), `Apache-2.0` license consistency across code/docs/manifests.
    - **G2:** `/Brepro` deterministic builds + `SHA256SUMS.txt` (+ SignPath / Authenticode signing when ready).
    - **G6:** `0` ecosystem strings in Clean Core release EXEs (ASCII + UTF-16LE).
-   - **Kani CI:** All 8 formal proofs green on `ubuntu-latest`.
+   - **Kani CI:** All 12 formal proofs green on `ubuntu-latest` (DDC/CI, `cap-lease/1`, MCP Firewalls, `atlas/1`).
    - **0-Diff E2E:** `Install -> Verify -> Uninstall` leaving 0 orphan files, keys, tasks, or processes.
    - **Multi-Repo Release BOM:** Separate manifest pinning exact git tags + SHA-256 of all 5 products; a red satellite is excluded without blocking Core.

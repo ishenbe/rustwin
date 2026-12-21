@@ -6,6 +6,7 @@
 //! mechanisms to Windows 11 using strictly reversible user-space Win32/HKCU APIs.
 
 pub mod ai_adapters;
+pub mod atlas;
 pub mod clipboard_io;
 pub mod conversion;
 pub mod crash_guard;

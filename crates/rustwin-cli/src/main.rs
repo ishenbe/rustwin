@@ -2,6 +2,7 @@
 
 #[cfg(feature = "ai-ecosystem")]
 mod ai_bridge;
+mod atlas_cmd;
 mod basis;
 mod benchmark;
 #[cfg(feature = "ai-ecosystem")]
@@ -111,6 +112,8 @@ USAGE:
                                          Zero-capability Win32 AppContainer sandbox & Windows Sandbox .wsb generator
   rustwin undo [list|verify|rollback <receipt_id>] [--json]
                                          Inspect, SHA-256 verify, or atomically rollback ai-receipt/1 undo journal
+  rustwin atlas [status|check-family|oracle|audit|record|verify-chain|export] [--json]
+                                         Native zero-crate Verification Atlas (atlas/1): cross-vendor guard, Lean 4/Z3/cargo oracles & hash-chained ledger
   rustwin radar [hung [--timeout <ms>]|top [--limit <n>]|close <hwnd>] [--json]
                                          Read-only NT process radar, <500ms hung-window scanner & graceful WM_CLOSE
   rustwin mcp-setup [status|--apply|--uninstall|--print-rules] [--exe <path>] [--json]
@@ -2243,6 +2246,7 @@ fn main() {
         "breakers" => cmd_breakers(rest),
         "sandbox" => cmd_sandbox(rest),
         "undo" => cmd_undo(rest),
+        "atlas" => atlas_cmd::cmd_atlas(rest),
         "radar" => cmd_radar(rest),
         "mcp-setup" => cmd_mcp_setup(rest),
         "unattend" => cmd_unattend(rest),

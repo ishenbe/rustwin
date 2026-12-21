@@ -208,6 +208,33 @@ const TOOL_CATALOG: &[ToolDef] = &[
         destructive: false,
         schema_fn: schema_radar_hung,
     },
+    ToolDef {
+        name: "rustwin_atlas_status",
+        category: "atlas",
+        keywords: &["atlas", "verify", "cross-vendor", "family", "lean4", "z3", "chain", "formal"],
+        description: "Read-only atlas/1 Verification Atlas status, SHA-256 chain check, redacted formal verifier availability (Lean 4/Lake/Cargo/Python/CLIs), and optional author/critic vendor-family isolation check.",
+        access: ToolAccess::ReadOnly,
+        destructive: false,
+        schema_fn: schema_atlas_status,
+    },
+    ToolDef {
+        name: "rustwin_atlas_oracle",
+        category: "atlas",
+        keywords: &["atlas", "oracle", "lean4", "z3", "pytest", "cargo", "verify", "formal", "proof"],
+        description: "Deterministic allowlisted mechanical oracle (lean4, z3, pytest, python-script, rust-check, rust-test) with fail-closed Lean 4 anti-cheat scanner. dry_run defaults to true (plan + static scan); live execution requires --allow-mutations, clean taint, and a cap-lease/1 ProcessControl lease.",
+        access: ToolAccess::Mutating,
+        destructive: true,
+        schema_fn: schema_atlas_oracle,
+    },
+    ToolDef {
+        name: "rustwin_atlas_record",
+        category: "atlas",
+        keywords: &["atlas", "record", "dead-end", "refuted", "verified", "claim", "markdown", "audit"],
+        description: "Record a length-prefixed SHA-256 hash-chained atlas/1 verification claim (enforcing author_family != critic_family and mechanical oracle invariants) and atomically export docs/VERIFICATION_ATLAS.md. dry_run defaults to true; live write requires --allow-mutations, clean taint, and a cap-lease/1 ReversibleFs lease.",
+        access: ToolAccess::Mutating,
+        destructive: false,
+        schema_fn: schema_atlas_record,
+    },
 ];
 
 fn schema_empty_obj() -> JsonVal {
@@ -235,7 +262,7 @@ fn schema_search_tools() -> JsonVal {
                     "category",
                     JsonVal::obj(vec![
                         ("type", JsonVal::str("string")),
-                        ("description", JsonVal::str("Optional category filter: discovery, gpu, ai, security, profiles.")),
+                        ("description", JsonVal::str("Optional category filter: discovery, gpu, ai, security, profiles, doctor, display, locksmith, sandbox, undo, radar, atlas.")),
                     ]),
                 ),
                 (
@@ -890,6 +917,259 @@ fn schema_radar_hung() -> JsonVal {
     ])
 }
 
+fn schema_atlas_status() -> JsonVal {
+    JsonVal::obj(vec![
+        ("type", JsonVal::str("object")),
+        (
+            "properties",
+            JsonVal::obj(vec![
+                (
+                    "project_dir",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Optional local project root directory to inspect .atlas/entries.jsonl and hash chain.")),
+                    ]),
+                ),
+                (
+                    "author_lane",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Optional author model/lane to validate cross-family isolation against critic_lane.")),
+                    ]),
+                ),
+                (
+                    "critic_lane",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Optional critic model/lane to validate cross-family isolation against author_lane.")),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+}
+
+fn schema_atlas_oracle() -> JsonVal {
+    JsonVal::obj(vec![
+        ("type", JsonVal::str("object")),
+        (
+            "properties",
+            JsonVal::obj(vec![
+                (
+                    "project_dir",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Local project root directory containing the code/proof or .verify-oracle.toml.")),
+                    ]),
+                ),
+                (
+                    "kind",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        (
+                            "enum",
+                            JsonVal::Array(vec![
+                                JsonVal::str("lean4"),
+                                JsonVal::str("z3"),
+                                JsonVal::str("pytest"),
+                                JsonVal::str("python-script"),
+                                JsonVal::str("rust-check"),
+                                JsonVal::str("rust-test"),
+                            ]),
+                        ),
+                        ("description", JsonVal::str("Optional explicit allowlisted oracle kind (auto-detects from .verify-oracle.toml, lakefile, or Cargo.toml when omitted).")),
+                    ]),
+                ),
+                (
+                    "target",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Optional relative file/folder path or safe rust-test filter.")),
+                    ]),
+                ),
+                (
+                    "timeout_secs",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("integer")),
+                        ("description", JsonVal::str("Execution timeout in seconds (5..=600, default: 180).")),
+                    ]),
+                ),
+                (
+                    "lease_id",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("integer")),
+                        ("description", JsonVal::str("Broker-issued cap-lease/1 lease_id required for live (dry_run: false) ProcessControl oracle execution.")),
+                    ]),
+                ),
+                (
+                    "broker_mac",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Broker-issued HMAC-SHA256 MAC hex required for live (dry_run: false) ProcessControl oracle execution.")),
+                    ]),
+                ),
+                (
+                    "dry_run",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("boolean")),
+                        ("description", JsonVal::str("When true (default), builds oracle plan and runs static Lean 4 anti-cheat scan without executing subprocesses.")),
+                    ]),
+                ),
+            ]),
+        ),
+        ("required", JsonVal::Array(vec![JsonVal::str("project_dir")])),
+    ])
+}
+
+fn schema_atlas_record() -> JsonVal {
+    JsonVal::obj(vec![
+        ("type", JsonVal::str("object")),
+        (
+            "properties",
+            JsonVal::obj(vec![
+                (
+                    "project_dir",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Local project root directory where .atlas/entries.jsonl and docs/VERIFICATION_ATLAS.md are maintained.")),
+                    ]),
+                ),
+                (
+                    "claim",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Concrete theorem, invariant, benchmark, or engineering claim being recorded.")),
+                    ]),
+                ),
+                (
+                    "status",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        (
+                            "enum",
+                            JsonVal::Array(vec![
+                                JsonVal::str("OPEN"),
+                                JsonVal::str("CONJECTURED"),
+                                JsonVal::str("SINGLE_FAMILY"),
+                                JsonVal::str("CROSS_FAMILY_AUDITED"),
+                                JsonVal::str("MECHANICALLY_VERIFIED"),
+                                JsonVal::str("REFUTED"),
+                                JsonVal::str("DEAD_END"),
+                            ]),
+                        ),
+                    ]),
+                ),
+                (
+                    "author_lane",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Author lane or model identifier (e.g. claude-opus, gemini-pro).")),
+                    ]),
+                ),
+                (
+                    "author_family",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Optional explicit author vendor family (anthropic|openai|google|local_openai); must not contradict author_lane.")),
+                    ]),
+                ),
+                (
+                    "critic_lane",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Independent critic lane from a different vendor family (e.g. codex, local-qwen).")),
+                    ]),
+                ),
+                (
+                    "critic_family",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Optional explicit critic vendor family; must not contradict critic_lane.")),
+                    ]),
+                ),
+                (
+                    "oracle_kind",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Mechanical oracle kind (none|lean4|z3|pytest|python-script|rust-check|rust-test).")),
+                    ]),
+                ),
+                (
+                    "oracle_passed",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("boolean")),
+                        ("description", JsonVal::str("Required true for MECHANICALLY_VERIFIED.")),
+                    ]),
+                ),
+                (
+                    "oracle_sha256",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("SHA-256 digest of the mechanical oracle output.")),
+                    ]),
+                ),
+                (
+                    "cheat_count",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("integer")),
+                        ("description", JsonVal::str("Count of detected cheat/shortcut flags (must be 0 for MECHANICALLY_VERIFIED).")),
+                    ]),
+                ),
+                (
+                    "reverse_spec_check",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Reverse specification translation summary from the independent critic.")),
+                    ]),
+                ),
+                (
+                    "dead_end_reason",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Exact reason/counterexample for REFUTED or DEAD_END paths.")),
+                    ]),
+                ),
+                (
+                    "repro_cmd",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Exact command reproducing the verification or counterexample.")),
+                    ]),
+                ),
+                (
+                    "lease_id",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("integer")),
+                        ("description", JsonVal::str("Broker-issued cap-lease/1 lease_id required for live (dry_run: false) ReversibleFs atlas writes.")),
+                    ]),
+                ),
+                (
+                    "broker_mac",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Broker-issued HMAC-SHA256 MAC hex required for live (dry_run: false) ReversibleFs atlas writes.")),
+                    ]),
+                ),
+                (
+                    "dry_run",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("boolean")),
+                        ("description", JsonVal::str("Validate invariants and preview record without writing files (default: true).")),
+                    ]),
+                ),
+            ]),
+        ),
+        (
+            "required",
+            JsonVal::Array(vec![
+                JsonVal::str("project_dir"),
+                JsonVal::str("claim"),
+                JsonVal::str("status"),
+            ]),
+        ),
+    ])
+}
+
 fn tool_descriptor_json(tool: &ToolDef) -> JsonVal {
     let read_only = tool.access == ToolAccess::ReadOnly;
     JsonVal::obj(vec![
@@ -1141,6 +1421,9 @@ fn handle_tools_call(state: &ServerState, req_id: &JsonVal, params: &JsonVal) ->
         "rustwin_sandbox_run" => exec_sandbox_run(state, args, exec_mode),
         "rustwin_ai_undo" => exec_ai_undo(state, args, exec_mode),
         "rustwin_radar_hung" => exec_radar_hung(args, exec_mode),
+        "rustwin_atlas_status" => exec_atlas_status(args),
+        "rustwin_atlas_oracle" => exec_atlas_oracle(state, args, exec_mode),
+        "rustwin_atlas_record" => exec_atlas_record(state, args, exec_mode),
         _ => tool_call_result(
             format!("Unimplemented tool: {}", tool.name),
             JsonVal::obj(vec![("ok", JsonVal::Bool(false))]),
@@ -3235,6 +3518,579 @@ fn exec_radar_hung(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
     }
 }
 
+fn validate_atlas_project_dir(raw: &str) -> Result<std::path::PathBuf, JsonVal> {
+    if !is_strict_local_path_no_traversal(raw) {
+        let msg = format!(
+            "INVALID_PROJECT_DIR: rejected '{raw}' (must be a strict local drive path with no UNC/device/ADS/traversal)."
+        );
+        return Err(tool_call_result(
+            msg.clone(),
+            JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(false)),
+                ("denied", JsonVal::Bool(true)),
+                ("code", JsonVal::str("INVALID_PROJECT_DIR")),
+                ("error", JsonVal::str(msg)),
+            ]),
+            true,
+        ));
+    }
+    check_control_plane_raw_and_canonical(raw)?;
+    match rustwin_vram::atlas::validate_local_project_root(Path::new(raw)) {
+        Ok(canon) => Ok(canon),
+        Err(rustwin_vram::atlas::AtlasError::ProtectedPath(p)) => {
+            let msg = format!(
+                "CONTROL_PLANE_PROTECTED: refused operation on protected path '{p}'."
+            );
+            Err(tool_call_result(
+                msg.clone(),
+                JsonVal::obj(vec![
+                    ("ok", JsonVal::Bool(false)),
+                    ("denied", JsonVal::Bool(true)),
+                    ("code", JsonVal::str("CONTROL_PLANE_PROTECTED")),
+                    ("error", JsonVal::str(msg)),
+                ]),
+                true,
+            ))
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            Err(tool_call_result(
+                msg.clone(),
+                JsonVal::obj(vec![
+                    ("ok", JsonVal::Bool(false)),
+                    ("denied", JsonVal::Bool(true)),
+                    ("code", JsonVal::str(e.code())),
+                    ("error", JsonVal::str(msg)),
+                ]),
+                true,
+            ))
+        }
+    }
+}
+
+fn exec_atlas_status(args: &JsonVal) -> JsonVal {
+    let project_path = match args.get("project_dir").and_then(JsonVal::as_str) {
+        Some(raw) if !raw.trim().is_empty() => match validate_atlas_project_dir(raw.trim()) {
+            Ok(p) => Some(p),
+            Err(denied) => return denied,
+        },
+        _ => None,
+    };
+
+    let author_lane = args
+        .get("author_lane")
+        .and_then(JsonVal::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let critic_lane = args
+        .get("critic_lane")
+        .and_then(JsonVal::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let family_check = match (author_lane, critic_lane) {
+        (Some(a), Some(c)) => match rustwin_vram::atlas::check_cross_family_lanes(a, c) {
+            Ok((af, cf)) => Some(JsonVal::obj(vec![
+                ("allowed", JsonVal::Bool(true)),
+                ("author_lane", JsonVal::str(a)),
+                ("author_family", JsonVal::str(af.as_str())),
+                ("critic_lane", JsonVal::str(c)),
+                ("critic_family", JsonVal::str(cf.as_str())),
+            ])),
+            Err(e) => {
+                let msg = e.to_string();
+                return tool_call_result(
+                    msg.clone(),
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("allowed", JsonVal::Bool(false)),
+                        ("code", JsonVal::str(e.code())),
+                        ("author_lane", JsonVal::str(a)),
+                        ("critic_lane", JsonVal::str(c)),
+                        ("error", JsonVal::str(msg)),
+                    ]),
+                    true,
+                );
+            }
+        },
+        (Some(_), None) | (None, Some(_)) => {
+            let msg = "INVALID_INPUT: both author_lane and critic_lane must be supplied together for cross-family validation.".to_string();
+            return tool_call_result(
+                msg.clone(),
+                JsonVal::obj(vec![
+                    ("ok", JsonVal::Bool(false)),
+                    ("code", JsonVal::str("INVALID_INPUT")),
+                    ("error", JsonVal::str(msg)),
+                ]),
+                true,
+            );
+        }
+        (None, None) => None,
+    };
+
+    // Emit availability-only booleans so read-only / tainted callers never see host usernames or paths.
+    let probe = rustwin_vram::atlas::ToolchainProbe::detect();
+    let avail_raw = probe.to_availability_json();
+    let toolchain = parse_json(&avail_raw).unwrap_or_else(|_| JsonVal::str(avail_raw));
+
+    let (total_entries, chain_ok, chain_error, counts_json) = if let Some(ref p) = project_path {
+        match rustwin_vram::atlas::load_atlas_entries(p) {
+            Ok(entries) => {
+                let (c_ok, c_err) = match rustwin_vram::atlas::verify_atlas_chain(&entries) {
+                    Ok(()) => (true, None),
+                    Err(e) => (false, Some(e)),
+                };
+                let mut by_status = Vec::new();
+                for st in rustwin_vram::atlas::AtlasStatus::ALL {
+                    let n = entries.iter().filter(|e| e.status == st).count() as u64;
+                    by_status.push((st.as_str(), JsonVal::uint(n)));
+                }
+                (entries.len() as u64, c_ok, c_err, JsonVal::obj(by_status))
+            }
+            Err(e) => {
+                let msg = format!("Failed to read atlas entries: {e}");
+                return tool_call_result(
+                    msg.clone(),
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("code", JsonVal::str(e.code())),
+                        ("error", JsonVal::str(msg)),
+                    ]),
+                    true,
+                );
+            }
+        }
+    } else {
+        (0, true, None, JsonVal::obj(vec![]))
+    };
+
+    let text = format!(
+        "RustWin Verification Atlas ({}): entries={total_entries} | chain_ok={chain_ok} | lean4={} | cargo={}",
+        rustwin_vram::atlas::ATLAS_PROTOCOL,
+        probe.lean_exe.is_some(),
+        probe.cargo_exe.is_some()
+    );
+    let mut fields = vec![
+        ("ok", JsonVal::Bool(chain_ok)),
+        ("protocol", JsonVal::str(rustwin_vram::atlas::ATLAS_PROTOCOL)),
+        ("total_entries", JsonVal::uint(total_entries)),
+        ("chain_ok", JsonVal::Bool(chain_ok)),
+        ("counts", counts_json),
+        ("toolchain", toolchain),
+    ];
+    if let Some(p) = project_path {
+        fields.push(("project_dir", JsonVal::str(p.to_string_lossy().into_owned())));
+    }
+    if let Some(err) = chain_error {
+        fields.push(("chain_error", JsonVal::str(err)));
+    }
+    if let Some(fc) = family_check {
+        fields.push(("family_check", fc));
+    }
+    tool_call_result(text, JsonVal::obj(fields), !chain_ok)
+}
+
+fn exec_atlas_oracle(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -> JsonVal {
+    let Some(raw_dir) = args.get("project_dir").and_then(JsonVal::as_str) else {
+        return tool_call_result(
+            "Missing required string 'project_dir'.".into(),
+            JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(false)),
+                ("code", JsonVal::str("MISSING_PROJECT_DIR")),
+            ]),
+            true,
+        );
+    };
+    let project_dir = match validate_atlas_project_dir(raw_dir.trim()) {
+        Ok(p) => p,
+        Err(denied) => return denied,
+    };
+    let explicit_kind = match args.get("kind").and_then(JsonVal::as_str) {
+        Some(raw) if !raw.trim().is_empty() => match rustwin_vram::atlas::OracleKind::parse(raw) {
+            Some(k) => Some(k),
+            None => {
+                let msg = format!("INVALID_ORACLE_KIND: unsupported oracle kind '{raw}'.");
+                return tool_call_result(
+                    msg.clone(),
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("code", JsonVal::str("INVALID_ORACLE_KIND")),
+                        ("error", JsonVal::str(msg)),
+                    ]),
+                    true,
+                );
+            }
+        },
+        _ => None,
+    };
+    let target = args
+        .get("target")
+        .and_then(JsonVal::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(JsonVal::as_u64)
+        .unwrap_or(180)
+        .clamp(5, 600);
+
+    let plan = match rustwin_vram::atlas::build_oracle_plan(&project_dir, explicit_kind, target) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return tool_call_result(
+                "No mechanical oracle configured or auto-detected for project_dir.".into(),
+                JsonVal::obj(vec![
+                    ("ok", JsonVal::Bool(true)),
+                    ("mode", JsonVal::str(mode.as_str())),
+                    ("oracle", JsonVal::Null),
+                ]),
+                false,
+            );
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            return tool_call_result(
+                msg.clone(),
+                JsonVal::obj(vec![
+                    ("ok", JsonVal::Bool(false)),
+                    ("code", JsonVal::str(e.code())),
+                    ("error", JsonVal::str(msg)),
+                ]),
+                true,
+            );
+        }
+    };
+
+    if mode == ExecutionMode::DryRun {
+        let static_cheats = match &plan.lean_scan_path {
+            Some(p) if plan.kind == rustwin_vram::atlas::OracleKind::Lean4 => {
+                rustwin_vram::atlas::scan_lean_cheats_with_root(p, Some(&plan.project_root))
+            }
+            _ => Vec::new(),
+        };
+        let cheat_vals: Vec<JsonVal> = static_cheats.iter().map(JsonVal::str).collect();
+        let text = format!(
+            "[dry_run] Planned mechanical oracle '{}' ({}) (static_cheats={}). Pass dry_run:false with --allow-mutations and a ProcessControl cap-lease/1 token to execute.",
+            plan.kind.as_str(),
+            plan.label,
+            static_cheats.len()
+        );
+        let structured = JsonVal::obj(vec![
+            ("ok", JsonVal::Bool(static_cheats.is_empty())),
+            ("mode", JsonVal::str(mode.as_str())),
+            ("dry_run", JsonVal::Bool(true)),
+            ("kind", JsonVal::str(plan.kind.as_str())),
+            ("label", JsonVal::str(plan.label)),
+            ("static_cheat_flags", JsonVal::Array(cheat_vals)),
+        ]);
+        return tool_call_result(text, structured, !static_cheats.is_empty());
+    }
+
+    // Mandatory cap-lease/1 broker authorization for live host oracle process execution.
+    if let Err(denied) = authorize_live_lease(state, args, EffectClass::ProcessControl) {
+        return denied;
+    }
+
+    match rustwin_vram::atlas::run_oracle_plan(&plan, timeout_secs) {
+        Ok(report) => {
+            let parsed = parse_json(&report.to_json())
+                .unwrap_or_else(|_| JsonVal::str(report.to_json()));
+            let text = format!(
+                "Oracle '{}' finished: passed={} exit={} timed_out={} cheats={} sha256={} ({}ms)",
+                report.kind.as_str(),
+                report.passed,
+                report.exit_code,
+                report.timed_out,
+                report.cheat_flags.len(),
+                report.output_sha256,
+                report.elapsed_ms
+            );
+            let structured = JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(report.passed)),
+                ("mode", JsonVal::str(mode.as_str())),
+                ("report", parsed),
+            ]);
+            tool_call_result(text, structured, !report.passed)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            tool_call_result(
+                msg.clone(),
+                JsonVal::obj(vec![
+                    ("ok", JsonVal::Bool(false)),
+                    ("code", JsonVal::str(e.code())),
+                    ("error", JsonVal::str(msg)),
+                ]),
+                true,
+            )
+        }
+    }
+}
+
+fn exec_atlas_record(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -> JsonVal {
+    let Some(raw_dir) = args.get("project_dir").and_then(JsonVal::as_str) else {
+        return tool_call_result(
+            "Missing required string 'project_dir'.".into(),
+            JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(false)),
+                ("code", JsonVal::str("MISSING_PROJECT_DIR")),
+            ]),
+            true,
+        );
+    };
+    let project_dir = match validate_atlas_project_dir(raw_dir.trim()) {
+        Ok(p) => p,
+        Err(denied) => return denied,
+    };
+    let claim = args
+        .get("claim")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if claim.is_empty() {
+        return tool_call_result(
+            "INVALID_INPUT: claim must not be empty.".into(),
+            JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(false)),
+                ("code", JsonVal::str("INVALID_INPUT")),
+            ]),
+            true,
+        );
+    }
+    let status_raw = args.get("status").and_then(JsonVal::as_str).unwrap_or("");
+    let Some(status) = rustwin_vram::atlas::AtlasStatus::parse(status_raw) else {
+        let msg = format!("INVALID_STATUS: unsupported status '{status_raw}'.");
+        return tool_call_result(
+            msg.clone(),
+            JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(false)),
+                ("code", JsonVal::str("INVALID_STATUS")),
+                ("error", JsonVal::str(msg)),
+            ]),
+            true,
+        );
+    };
+
+    let author_lane = args
+        .get("author_lane")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("")
+        .to_string();
+    let author_family_override = args
+        .get("author_family")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("")
+        .to_string();
+    let critic_lane = args
+        .get("critic_lane")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("")
+        .to_string();
+    let critic_family_override = args
+        .get("critic_family")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("")
+        .to_string();
+    let oracle_kind = match args.get("oracle_kind").and_then(JsonVal::as_str) {
+        Some(raw) if !raw.trim().is_empty() => match rustwin_vram::atlas::OracleKind::parse(raw) {
+            Some(k) => k,
+            None => {
+                let msg = format!("INVALID_ORACLE_KIND: unsupported oracle_kind '{raw}'.");
+                return tool_call_result(
+                    msg.clone(),
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("code", JsonVal::str("INVALID_ORACLE_KIND")),
+                        ("error", JsonVal::str(msg)),
+                    ]),
+                    true,
+                );
+            }
+        },
+        _ => rustwin_vram::atlas::OracleKind::None,
+    };
+    let oracle_passed = args.get("oracle_passed").and_then(JsonVal::as_bool);
+    let cheat_count = match args.get("cheat_count") {
+        None | Some(JsonVal::Null) => 0usize,
+        Some(v) => match v.as_u64() {
+            Some(n) => n as usize,
+            None => {
+                let msg = "INVALID_INPUT: 'cheat_count' must be a non-negative integer.".to_string();
+                return tool_call_result(
+                    msg.clone(),
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("denied", JsonVal::Bool(true)),
+                        ("code", JsonVal::str("INVALID_INPUT")),
+                        ("error", JsonVal::str(msg)),
+                    ]),
+                    true,
+                );
+            }
+        },
+    };
+    let oracle_sha256 = args
+        .get("oracle_sha256")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    // Fail-closed constitutional validation BEFORE dry_run or live write!
+    let author_family =
+        match rustwin_vram::atlas::resolve_family_checked(&author_family_override, &author_lane) {
+            Ok(f) => f,
+            Err(e) => {
+                let msg = e.to_string();
+                return tool_call_result(
+                    msg.clone(),
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("denied", JsonVal::Bool(true)),
+                        ("code", JsonVal::str(e.code())),
+                        ("error", JsonVal::str(msg)),
+                    ]),
+                    true,
+                );
+            }
+        };
+    let critic_family =
+        match rustwin_vram::atlas::resolve_family_checked(&critic_family_override, &critic_lane) {
+            Ok(f) => f,
+            Err(e) => {
+                let msg = e.to_string();
+                return tool_call_result(
+                    msg.clone(),
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("denied", JsonVal::Bool(true)),
+                        ("code", JsonVal::str(e.code())),
+                        ("error", JsonVal::str(msg)),
+                    ]),
+                    true,
+                );
+            }
+        };
+    if let Err(e) = rustwin_vram::atlas::validate_transition(
+        status,
+        author_family,
+        critic_family,
+        oracle_kind,
+        oracle_passed,
+        rustwin_vram::atlas::is_valid_oracle_digest(oracle_sha256.trim().as_bytes()),
+        cheat_count,
+    ) {
+        let msg = e.to_string();
+        return tool_call_result(
+            msg.clone(),
+            JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(false)),
+                ("denied", JsonVal::Bool(true)),
+                ("code", JsonVal::str(e.code())),
+                ("error", JsonVal::str(msg)),
+            ]),
+            true,
+        );
+    }
+
+    if mode == ExecutionMode::DryRun {
+        let text = format!(
+            "[dry_run] Validated atlas/1 entry status={} (author={:?}, critic={:?}, oracle_passed={:?}) for '{}'. Pass dry_run:false with --allow-mutations and a ReversibleFs cap-lease/1 token to persist.",
+            status.as_str(),
+            author_family.map(rustwin_vram::atlas::ModelFamily::as_str),
+            critic_family.map(rustwin_vram::atlas::ModelFamily::as_str),
+            oracle_passed,
+            project_dir.display()
+        );
+        let structured = JsonVal::obj(vec![
+            ("ok", JsonVal::Bool(true)),
+            ("mode", JsonVal::str(mode.as_str())),
+            ("dry_run", JsonVal::Bool(true)),
+            ("status", JsonVal::str(status.as_str())),
+            (
+                "author_family",
+                match author_family {
+                    Some(f) => JsonVal::str(f.as_str()),
+                    None => JsonVal::Null,
+                },
+            ),
+            (
+                "critic_family",
+                match critic_family {
+                    Some(f) => JsonVal::str(f.as_str()),
+                    None => JsonVal::Null,
+                },
+            ),
+        ]);
+        return tool_call_result(text, structured, false);
+    }
+
+    // Mandatory cap-lease/1 broker authorization for live atlas filesystem persistence.
+    if let Err(denied) = authorize_live_lease(state, args, EffectClass::ReversibleFs) {
+        return denied;
+    }
+
+    let input = rustwin_vram::atlas::RecordInput {
+        claim,
+        status,
+        author_lane,
+        author_family_override,
+        critic_lane,
+        critic_family_override,
+        reverse_spec_check: args
+            .get("reverse_spec_check")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_string(),
+        oracle_kind,
+        oracle_passed,
+        oracle_sha256,
+        cheat_count,
+        dead_end_reason: args
+            .get("dead_end_reason")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_string(),
+        repro_cmd: args
+            .get("repro_cmd")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_string(),
+    };
+    match rustwin_vram::atlas::record_atlas_entry(&project_dir, input) {
+        Ok((entry, md_path)) => {
+            let parsed_entry = parse_json(&entry.to_json_line())
+                .unwrap_or_else(|_| JsonVal::str(entry.to_json_line()));
+            let text = format!(
+                "Recorded atlas/1 entry '{}' [{}] and exported '{}'.",
+                entry.id,
+                entry.status.as_str(),
+                md_path.display()
+            );
+            let structured = JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(true)),
+                ("mode", JsonVal::str(mode.as_str())),
+                ("entry", parsed_entry),
+                ("atlas_md", JsonVal::str(md_path.to_string_lossy().into_owned())),
+            ]);
+            tool_call_result(text, structured, false)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            tool_call_result(
+                msg.clone(),
+                JsonVal::obj(vec![
+                    ("ok", JsonVal::Bool(false)),
+                    ("denied", JsonVal::Bool(true)),
+                    ("code", JsonVal::str(e.code())),
+                    ("error", JsonVal::str(msg)),
+                ]),
+                true,
+            )
+        }
+    }
+}
+
 fn print_help() {
     println!(
         "{SERVER_NAME} {SERVER_VERSION} -- Zero-Crate Agent-Native OS MCP Server (RustWin OS 2.0)\n\
@@ -3366,7 +4222,7 @@ mod tests {
             res.get("serverInfo")
                 .and_then(|s| s.get("version"))
                 .and_then(JsonVal::as_str),
-            Some("2.0.0")
+            Some(env!("CARGO_PKG_VERSION"))
         );
 
         // Notification MUST NOT produce a response.
@@ -3392,7 +4248,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_and_search_tools_expose_all_15_tools() {
+    fn tools_list_and_search_tools_expose_all_18_tools() {
         let state = ServerState::new(false);
         let list_raw = handle_rpc_line(&state, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .expect("tools/list reply");
@@ -3402,7 +4258,19 @@ mod tests {
             .and_then(|r| r.get("tools"))
             .and_then(JsonVal::as_array)
             .expect("tools array");
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 18);
+
+        let search_atlas = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rustwin_search_tools","arguments":{"category":"atlas"}}}"#;
+        let atlas_res = parse_json(&handle_rpc_line(&state, search_atlas).expect("atlas reply"))
+            .expect("json");
+        assert_eq!(
+            atlas_res
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("count"))
+                .and_then(JsonVal::as_u64),
+            Some(3)
+        );
 
         let search_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rustwin_search_tools","arguments":{"query":"gguf"}}}"#;
         let search = parse_json(&handle_rpc_line(&state, search_req).expect("search reply"))
@@ -4372,5 +5240,176 @@ mod tests {
         assert_eq!(h1, h2);
         assert_eq!(h1.len(), 64);
         assert!(h1.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn atlas_mcp_tools_enforce_taint_control_plane_lease_and_same_vendor_guard() {
+        let ro_state = ServerState::new(false);
+        let mut_state = ServerState::new(true);
+
+        // 1. rustwin_atlas_status rejects same-family pair (Anthropic vs Anthropic).
+        let same_fam = r#"{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"rustwin_atlas_status","arguments":{"author_lane":"claude-opus","critic_lane":"claude-sonnet"}}}"#;
+        let resp_same = parse_json(&handle_rpc_line(&ro_state, same_fam).expect("reply")).expect("json");
+        assert_eq!(
+            resp_same
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonVal::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            resp_same
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("SAME_VENDOR_FORBIDDEN")
+        );
+
+        // 2. rustwin_atlas_status approves true cross-family pair (Anthropic vs OpenAI) & redacts paths.
+        let diff_fam = r#"{"jsonrpc":"2.0","id":202,"method":"tools/call","params":{"name":"rustwin_atlas_status","arguments":{"author_lane":"claude-opus","critic_lane":"codex"}}}"#;
+        let resp_diff = parse_json(&handle_rpc_line(&ro_state, diff_fam).expect("reply")).expect("json");
+        assert_eq!(
+            resp_diff
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonVal::as_bool),
+            Some(false)
+        );
+        assert!(
+            resp_diff
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("toolchain"))
+                .and_then(|t| t.get("cargo"))
+                .and_then(JsonVal::as_bool)
+                .is_some(),
+            "toolchain fields must be redacted booleans, not raw host paths"
+        );
+
+        // 3. rustwin_atlas_oracle blocks BOTH C:\Windows\System32 AND C:\Windows root.
+        for protected in [r"C:\\Windows\\System32", r"C:\\Windows"] {
+            let cp_oracle = format!(
+                r#"{{"jsonrpc":"2.0","id":203,"method":"tools/call","params":{{"name":"rustwin_atlas_oracle","arguments":{{"project_dir":"{protected}"}}}}}}"#
+            );
+            let resp_cp = parse_json(&handle_rpc_line(&ro_state, &cp_oracle).expect("reply")).expect("json");
+            assert_eq!(
+                resp_cp
+                    .get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|s| s.get("code"))
+                    .and_then(JsonVal::as_str),
+                Some("CONTROL_PLANE_PROTECTED")
+            );
+        }
+
+        // 4. rustwin_atlas_oracle blocks untrusted taint on live execution.
+        let tmp_dir = std::env::temp_dir().join(format!("rustwin-mcp-atlas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
+        let tmp_str = tmp_dir.to_string_lossy().replace('\\', "\\\\");
+
+        let tainted_oracle = format!(
+            r#"{{"jsonrpc":"2.0","id":204,"method":"tools/call","params":{{"name":"rustwin_atlas_oracle","arguments":{{"project_dir":"{tmp_str}","dry_run":false,"_taint":"untrusted"}}}}}}"#
+        );
+        let resp_taint = parse_json(&handle_rpc_line(&mut_state, &tainted_oracle).expect("reply")).expect("json");
+        assert_eq!(
+            resp_taint
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("TAINT_BARRIER_BLOCKED")
+        );
+
+        // 5. rustwin_atlas_record blocks non-integer cheat_count (no fail-open to 0) and oracle_kind=none.
+        let bad_cheat = format!(
+            r#"{{"jsonrpc":"2.0","id":205,"method":"tools/call","params":{{"name":"rustwin_atlas_record","arguments":{{"project_dir":"{tmp_str}","claim":"test","status":"OPEN","cheat_count":-1}}}}}}"#
+        );
+        let resp_bad_cheat = parse_json(&handle_rpc_line(&ro_state, &bad_cheat).expect("reply")).expect("json");
+        assert_eq!(
+            resp_bad_cheat
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("INVALID_INPUT")
+        );
+
+        let none_oracle = format!(
+            r#"{{"jsonrpc":"2.0","id":206,"method":"tools/call","params":{{"name":"rustwin_atlas_record","arguments":{{"project_dir":"{tmp_str}","claim":"test","status":"MECHANICALLY_VERIFIED","author_lane":"claude-opus","critic_lane":"codex","oracle_kind":"none","oracle_passed":true,"oracle_sha256":"deadbeef12345678"}}}}}}"#
+        );
+        let resp_none = parse_json(&handle_rpc_line(&ro_state, &none_oracle).expect("reply")).expect("json");
+        assert_eq!(
+            resp_none
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("MECHANICAL_ORACLE_REQUIRED")
+        );
+
+        // 6. Live rustwin_atlas_record without cap-lease/1 token MUST return LEASE_REQUIRED.
+        let live_no_lease = format!(
+            r#"{{"jsonrpc":"2.0","id":207,"method":"tools/call","params":{{"name":"rustwin_atlas_record","arguments":{{"project_dir":"{tmp_str}","claim":"invariant holds","status":"MECHANICALLY_VERIFIED","author_lane":"claude-opus","critic_lane":"codex","oracle_kind":"lean4","oracle_passed":true,"oracle_sha256":"deadbeef12345678","dry_run":false}}}}}}"#
+        );
+        let resp_nl = parse_json(&handle_rpc_line(&mut_state, &live_no_lease).expect("reply")).expect("json");
+        assert_eq!(
+            resp_nl
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("LEASE_REQUIRED")
+        );
+
+        // 7. Mint a valid LocalUser cap-lease/1 token -> live record succeeds and verifies hash chain.
+        let issue_req = r#"{"jsonrpc":"2.0","id":208,"method":"tools/call","params":{"name":"rustwin_policy_check","arguments":{"action":"issue_lease","ttl_secs":120,"max_actions":5,"taint_source":"local_user"}}}"#;
+        let lease_resp = parse_json(&handle_rpc_line(&mut_state, issue_req).expect("reply")).expect("json");
+        let lease_sc = lease_resp
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .expect("lease sc");
+        let lease_id = lease_sc.get("lease_id").and_then(JsonVal::as_u64).expect("lease_id");
+        let broker_mac = lease_sc.get("broker_mac_hex").and_then(JsonVal::as_str).expect("broker_mac");
+
+        let live_rec = format!(
+            r#"{{"jsonrpc":"2.0","id":209,"method":"tools/call","params":{{"name":"rustwin_atlas_record","arguments":{{"project_dir":"{tmp_str}","claim":"invariant holds","status":"MECHANICALLY_VERIFIED","author_lane":"claude-opus","critic_lane":"codex","oracle_kind":"lean4","oracle_passed":true,"oracle_sha256":"deadbeef12345678","dry_run":false,"lease_id":{lease_id},"broker_mac":"{broker_mac}"}}}}}}"#
+        );
+        let resp_live = parse_json(&handle_rpc_line(&mut_state, &live_rec).expect("reply")).expect("json");
+        assert_eq!(
+            resp_live
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonVal::as_bool),
+            Some(false),
+            "live atlas record with valid lease failed: {}",
+            resp_live.to_json()
+        );
+        assert!(tmp_dir.join(".atlas").join("entries.jsonl").is_file());
+        assert!(tmp_dir.join("docs").join("VERIFICATION_ATLAS.md").is_file());
+
+        let status_req = format!(
+            r#"{{"jsonrpc":"2.0","id":210,"method":"tools/call","params":{{"name":"rustwin_atlas_status","arguments":{{"project_dir":"{tmp_str}"}}}}}}"#
+        );
+        let resp_st = parse_json(&handle_rpc_line(&ro_state, &status_req).expect("reply")).expect("json");
+        assert_eq!(
+            resp_st
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("total_entries"))
+                .and_then(JsonVal::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            resp_st
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("chain_ok"))
+                .and_then(JsonVal::as_bool),
+            Some(true)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

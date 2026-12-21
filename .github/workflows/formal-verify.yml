@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   kani-proofs:
-    name: Amazon Kani — 8 Symbolic Proofs (MCP, Capability Leases, DDC/CI)
+    name: Amazon Kani — 12 Symbolic Proofs (MCP, Capability Leases, DDC/CI, Verification Atlas)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -41,3 +41,6 @@ jobs:
 
       - name: Proof Suite 3 — MCP Constitutional Firewalls (Taint-Barrier, Read-Only, Control-Plane Guard)
         run: RUSTFLAGS="--edition=2024" kani crates/rustwin-mcp/kani_verify.rs --output-format=terse
+
+      - name: Proof Suite 4 — Verification Atlas atlas/1 (Strict Cross-Family Isolation & Mechanical Oracle Gate)
+        run: RUSTFLAGS="--edition=2024" kani crates/rustwin-vram/src/atlas.rs --output-format=terse

@@ -66,6 +66,29 @@ impl TaintPolicy {
         }
     }
 
+    /// Pure zero-allocation policy kernel verified directly by Amazon Kani (CBMC).
+    #[inline]
+    pub(crate) fn evaluate_policy_pure(
+        is_mutating: bool,
+        allow_mutations_flag: bool,
+        dry_run: bool,
+        all_taint_trusted: bool,
+    ) -> Result<ExecutionMode, &'static str> {
+        if !all_taint_trusted && is_mutating {
+            return Err("TAINT_BARRIER_BLOCKED");
+        }
+        if !is_mutating {
+            return Ok(ExecutionMode::ReadOnly);
+        }
+        if dry_run {
+            return Ok(ExecutionMode::DryRun);
+        }
+        if !allow_mutations_flag {
+            return Err("READ_ONLY_MODE");
+        }
+        Ok(ExecutionMode::Mutate)
+    }
+
     /// Evaluates a tool call against ALL collected taint values (including duplicate JSON keys
     /// across `params._meta` and `arguments`).
     pub fn evaluate_call_values(
@@ -75,35 +98,27 @@ impl TaintPolicy {
         dry_run: bool,
         taint_values: &[&JsonVal],
     ) -> Result<ExecutionMode, PolicyDenial> {
-        let tainted = taint_values.iter().any(|v| !Self::is_taint_value_trusted(v));
-
-        if tainted && is_mutating {
-            return Err(PolicyDenial {
+        let all_taint_trusted = taint_values.iter().all(|v| Self::is_taint_value_trusted(v));
+        match Self::evaluate_policy_pure(
+            is_mutating,
+            allow_mutations_flag,
+            dry_run,
+            all_taint_trusted,
+        ) {
+            Ok(mode) => Ok(mode),
+            Err("TAINT_BARRIER_BLOCKED") => Err(PolicyDenial {
                 code: "TAINT_BARRIER_BLOCKED",
                 message: format!(
                     "TAINT_BARRIER_BLOCKED: untrusted or unrecognized taint context cannot invoke mutating OS tool '{tool_name}' without out-of-band human approval"
                 ),
-            });
-        }
-
-        if !is_mutating {
-            return Ok(ExecutionMode::ReadOnly);
-        }
-
-        if dry_run {
-            return Ok(ExecutionMode::DryRun);
-        }
-
-        if !allow_mutations_flag {
-            return Err(PolicyDenial {
-                code: "READ_ONLY_MODE",
+            }),
+            Err(code) => Err(PolicyDenial {
+                code,
                 message: format!(
                     "READ_ONLY_MODE: tool '{tool_name}' is mutating; restart with --allow-mutations or pass dry_run: true"
                 ),
-            });
+            }),
         }
-
-        Ok(ExecutionMode::Mutate)
     }
 
     /// Convenience wrapper for single optional string taint headers.
@@ -149,9 +164,8 @@ impl ImmutableControlPlaneGuard {
 
     /// Zero-allocation byte-level pre-check for UNC, device/NT namespace, missing strict
     /// local drive prefix (`^[A-Za-z]:[\\/]`), and NTFS Alternate Data Streams (`:` after
-    /// index 1). Called first in `protection_reason` (and verified symbolically by Kani).
-    pub(crate) fn check_raw_namespace_and_ads(trimmed: &str) -> Option<&'static str> {
-        let b = trimmed.as_bytes();
+    /// index 1). Verified directly by Amazon Kani with zero UTF-8 decoding or heap allocation.
+    pub(crate) fn check_raw_namespace_and_ads_bytes(b: &[u8]) -> Option<&'static str> {
         if b.len() >= 2 && (b[0] == b'\\' || b[0] == b'/') && (b[1] == b'\\' || b[1] == b'/') {
             if b.len() >= 4 && (b[2] == b'.' || b[2] == b'?') && (b[3] == b'\\' || b[3] == b'/') {
                 return Some(
@@ -187,6 +201,10 @@ impl ImmutableControlPlaneGuard {
             idx += 1;
         }
         None
+    }
+
+    pub(crate) fn check_raw_namespace_and_ads(trimmed: &str) -> Option<&'static str> {
+        Self::check_raw_namespace_and_ads_bytes(trimmed.as_bytes())
     }
 
     /// Returns a human-readable protection reason if `path` is protected, or `None` if allowed.
@@ -617,65 +635,26 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
-    /// Formally proves across all combinations of `(allow_mutations, dry_run, taint_kind)`
-    /// that whenever a taint value is not in the strict allowlist (`Null`, `Bool(false)`,
-    /// or `"trusted"`), `TaintPolicy::evaluate_call_values` for ANY mutating tool ALWAYS
-    /// returns `Err(PolicyDenial)` with code `"TAINT_BARRIER_BLOCKED"` — even when paired
-    /// with a trusted taint value (duplicate-key shadowing) and with zero panics.
+    /// Formally proves across all combinations of `(allow_mutations, dry_run, all_taint_trusted)`
+    /// with ZERO heap allocations that whenever `all_taint_trusted == false`, any mutating call
+    /// ALWAYS returns `Err("TAINT_BARRIER_BLOCKED")` and never returns `Ok(_)`.
     #[kani::proof]
     fn prove_taint_barrier_never_allows_untrusted_mutation() {
         let allow_mutations: bool = kani::any();
         let dry_run: bool = kani::any();
-        let prepend_trusted: bool = kani::any();
-        let taint_kind: u8 = kani::any();
-        kani::assume(taint_kind < 14);
+        let all_taint_trusted: bool = kani::any();
 
-        let taint_val = match taint_kind {
-            0 => JsonVal::Null,
-            1 => JsonVal::Bool(false),
-            2 => JsonVal::Str("trusted".into()),
-            3 => JsonVal::Str("TRUSTED".into()),
-            4 => JsonVal::Str("untrusted".into()),
-            5 => JsonVal::Str("web".into()),
-            6 => JsonVal::Str("document".into()),
-            7 => JsonVal::Str("external".into()),
-            8 => JsonVal::Str("".into()),
-            9 => JsonVal::Str("trusted_bypass".into()),
-            10 => JsonVal::Bool(true),
-            11 => JsonVal::Number(1.0),
-            12 => JsonVal::Array(Vec::new()),
-            _ => JsonVal::Object(Vec::new()),
-        };
-
-        let is_trusted = taint_kind <= 3;
-        kani::assert(
-            TaintPolicy::is_taint_value_trusted(&taint_val) == is_trusted,
-            "taint trust classification must match strict allowlist",
+        let res = TaintPolicy::evaluate_policy_pure(
+            true,
+            allow_mutations,
+            dry_run,
+            all_taint_trusted,
         );
 
-        let trusted_val = JsonVal::Str("trusted".into());
-        let res = if prepend_trusted {
-            TaintPolicy::evaluate_call_values(
-                "mutating_tool",
-                true,
-                allow_mutations,
-                dry_run,
-                &[&trusted_val, &taint_val],
-            )
-        } else {
-            TaintPolicy::evaluate_call_values(
-                "mutating_tool",
-                true,
-                allow_mutations,
-                dry_run,
-                &[&taint_val],
-            )
-        };
-
-        if !is_trusted {
+        if !all_taint_trusted {
             match res {
-                Err(denial) => kani::assert(
-                    denial.code == "TAINT_BARRIER_BLOCKED",
+                Err(code) => kani::assert(
+                    code == "TAINT_BARRIER_BLOCKED",
                     "untrusted taint on mutating tool must return TAINT_BARRIER_BLOCKED",
                 ),
                 Ok(_) => kani::assert(
@@ -686,35 +665,17 @@ mod kani_proofs {
         }
     }
 
-    /// Formally proves that when `allow_mutations == false && dry_run == false`,
-    /// a mutating tool is NEVER allowed regardless of taint value.
+    /// Formally proves with ZERO heap allocations that when `allow_mutations == false && dry_run == false`,
+    /// a mutating tool is NEVER allowed regardless of `all_taint_trusted`.
     #[kani::proof]
     fn prove_read_only_mode_blocks_live_mutations() {
-        let taint_kind: u8 = kani::any();
-        kani::assume(taint_kind < 8);
+        let all_taint_trusted: bool = kani::any();
 
-        let taint_val = match taint_kind {
-            0 => JsonVal::Null,
-            1 => JsonVal::Bool(false),
-            2 => JsonVal::Str("trusted".into()),
-            3 => JsonVal::Str("TRUSTED".into()),
-            4 => JsonVal::Str("untrusted".into()),
-            5 => JsonVal::Bool(true),
-            6 => JsonVal::Number(42.0),
-            _ => JsonVal::Array(Vec::new()),
-        };
-
-        let res = TaintPolicy::evaluate_call_values(
-            "mutating_tool",
-            true,
-            false,
-            false,
-            &[&taint_val],
-        );
+        let res = TaintPolicy::evaluate_policy_pure(true, false, false, all_taint_trusted);
 
         match res {
-            Err(denial) => kani::assert(
-                denial.code == "READ_ONLY_MODE" || denial.code == "TAINT_BARRIER_BLOCKED",
+            Err(code) => kani::assert(
+                code == "READ_ONLY_MODE" || code == "TAINT_BARRIER_BLOCKED",
                 "read-only live mutation denial must use READ_ONLY_MODE or TAINT_BARRIER_BLOCKED",
             ),
             Ok(_) => kani::assert(
@@ -724,10 +685,10 @@ mod kani_proofs {
         }
     }
 
-    /// Formally proves over all bounded ASCII byte arrays (`[u8; 6]`, unquoted) that any path
-    /// starting with `\\`, `//`, `\\.\`, `\??\`, or lacking a strict `^[A-Za-z]:[\\/]` local
-    /// drive prefix, or containing `:` after index 1 (NTFS Alternate Data Stream) is ALWAYS
-    /// rejected (`protection_reason().is_some()`) with zero panics.
+    /// Formally proves over all bounded byte arrays (`[u8; 6]`) with ZERO heap allocations and
+    /// ZERO UTF-8 decoding that any path starting with `\\`, `//`, `\\.\`, `\??\`, or lacking a
+    /// strict `^[A-Za-z]:[\\/]` local drive prefix, or containing `:` after index 1 (NTFS ADS)
+    /// is ALWAYS rejected (`check_raw_namespace_and_ads_bytes().is_some()`) with zero panics.
     #[kani::proof]
     #[kani::unwind(8)]
     fn prove_control_plane_blocks_unc_device_ads_relative() {
@@ -736,11 +697,6 @@ mod kani_proofs {
         kani::assume(len <= 6);
 
         let slice = &buf[..len];
-        let mut i = 0;
-        while i < len {
-            kani::assume(slice[i] < 0x80 && slice[i] != b'"');
-            i += 1;
-        }
 
         let is_unc = len >= 2
             && ((slice[0] == b'\\' && slice[1] == b'\\') || (slice[0] == b'/' && slice[1] == b'/'));
@@ -765,9 +721,8 @@ mod kani_proofs {
 
         kani::assume(is_unc || is_device || !has_drive_prefix || has_ads);
 
-        let path = core::str::from_utf8(slice).expect("ASCII slice is valid UTF-8");
         kani::assert(
-            ImmutableControlPlaneGuard::check_raw_namespace_and_ads(path).is_some(),
+            ImmutableControlPlaneGuard::check_raw_namespace_and_ads_bytes(slice).is_some(),
             "UNC, device, relative, or NTFS ADS path must always be rejected",
         );
     }

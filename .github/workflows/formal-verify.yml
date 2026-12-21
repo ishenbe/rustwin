@@ -13,6 +13,7 @@ jobs:
   kani-proofs:
     name: Amazon Kani — 8 Symbolic Proofs (MCP, Capability Leases, DDC/CI)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

@@ -896,7 +896,7 @@ pub fn render_wsb_honeypot_xml(
          \x20\x20<MappedFolders>\n\
          \x20\x20\x20\x20<MappedFolder>\n\
          \x20\x20\x20\x20\x20\x20<HostFolder>{escaped_host}</HostFolder>\n\
-         \x20\x20\x20\x20\x20\x20<SandboxFolder>C:\\Users\\WDAGUtilityAccount\\Desktop\\ro</SandboxFolder>\n\
+         \x20\x20\x20\x20\x20\x20<SandboxFolder>C:\\Sandbox\\ro</SandboxFolder>\n\
          \x20\x20\x20\x20\x20\x20<ReadOnly>true</ReadOnly>\n\
          \x20\x20\x20\x20</MappedFolder>\n\
          \x20\x20</MappedFolders>\n\

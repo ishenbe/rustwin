@@ -13,18 +13,38 @@ mod security;
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use json::{JsonVal, MAX_JSON_BYTES, parse_json};
+use rustwin_vram::lease::{
+    CAP_LEASE_PROTOCOL, EffectClass, EnforcementMode, LeaseBroker, TaintSource,
+};
 use security::{ExecutionMode, ImmutableControlPlaneGuard, TaintPolicy, ToolAccess, sha256_hex};
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 const SERVER_NAME: &str = "rustwin-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Runtime configuration for the stdio MCP server.
-#[derive(Debug, Clone, Copy)]
+/// Runtime configuration & in-memory `cap-lease/1` HMAC-SHA256 broker for the stdio MCP server.
 pub struct ServerState {
     pub allow_mutations: bool,
+    pub broker: Mutex<LeaseBroker>,
+}
+
+impl ServerState {
+    pub fn new(allow_mutations: bool) -> Self {
+        Self {
+            allow_mutations,
+            broker: Mutex::new(LeaseBroker::new()),
+        }
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Static descriptor for a registered MCP tool.
@@ -430,15 +450,80 @@ fn schema_policy_check() -> JsonVal {
         ("type", JsonVal::str("object")),
         (
             "properties",
-            JsonVal::obj(vec![(
-                "path",
-                JsonVal::obj(vec![
-                    ("type", JsonVal::str("string")),
-                    ("description", JsonVal::str("Target filesystem or registry path to evaluate against the Immutable Control Plane Guard.")),
-                ]),
-            )]),
+            JsonVal::obj(vec![
+                (
+                    "action",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        (
+                            "enum",
+                            JsonVal::Array(vec![
+                                JsonVal::str("check"),
+                                JsonVal::str("issue_lease"),
+                                JsonVal::str("revoke_lease"),
+                            ]),
+                        ),
+                        ("description", JsonVal::str("Action: 'check' (default) evaluates path protection; 'issue_lease' mints a cap-lease/1 HMAC-SHA256 lease; 'revoke_lease' revokes an active lease.")),
+                    ]),
+                ),
+                (
+                    "path",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Target filesystem or registry path to evaluate for action='check'.")),
+                    ]),
+                ),
+                (
+                    "ttl_secs",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("integer")),
+                        ("description", JsonVal::str("Lease TTL in seconds for action='issue_lease' (0..=3600, default: 60).")),
+                    ]),
+                ),
+                (
+                    "max_actions",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("integer")),
+                        ("description", JsonVal::str("Maximum authorized actions for action='issue_lease' (1..=100, default: 10).")),
+                    ]),
+                ),
+                (
+                    "taint_source",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Taint origin: local_user, broker, voice, web, document, external_mcp (downgraded to web if caller taint is untrusted).")),
+                    ]),
+                ),
+                (
+                    "enforcement",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        (
+                            "enum",
+                            JsonVal::Array(vec![
+                                JsonVal::str("os_enforced_appcontainer"),
+                                JsonVal::str("advisory"),
+                            ]),
+                        ),
+                    ]),
+                ),
+                (
+                    "allowed_effects",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("array")),
+                        ("items", JsonVal::obj(vec![("type", JsonVal::str("string"))])),
+                        ("description", JsonVal::str("Allowed EffectClass values (default: [read_only, reversible_fs, process_control]).")),
+                    ]),
+                ),
+                (
+                    "lease_id",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("integer")),
+                        ("description", JsonVal::str("Lease ID to revoke for action='revoke_lease'.")),
+                    ]),
+                ),
+            ]),
         ),
-        ("required", JsonVal::Array(vec![JsonVal::str("path")])),
     ])
 }
 
@@ -648,6 +733,20 @@ fn schema_sandbox_run() -> JsonVal {
                     ]),
                 ),
                 (
+                    "lease_id",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("integer")),
+                        ("description", JsonVal::str("Broker-issued cap-lease/1 lease_id required for live (dry_run: false) AppContainer execution.")),
+                    ]),
+                ),
+                (
+                    "broker_mac",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Broker-issued HMAC-SHA256 MAC hex required for live (dry_run: false) AppContainer execution.")),
+                    ]),
+                ),
+                (
                     "dry_run",
                     JsonVal::obj(vec![
                         ("type", JsonVal::str("boolean")),
@@ -707,7 +806,14 @@ fn schema_ai_undo() -> JsonVal {
                     "lease_id",
                     JsonVal::obj(vec![
                         ("type", JsonVal::str("integer")),
-                        ("description", JsonVal::str("Optional lease ID recorded in the ai-receipt/1 entry.")),
+                        ("description", JsonVal::str("Broker-issued cap-lease/1 lease_id required for live (dry_run: false) commit_write and undo.")),
+                    ]),
+                ),
+                (
+                    "broker_mac",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Broker-issued HMAC-SHA256 MAC hex required for live (dry_run: false) commit_write and undo.")),
                     ]),
                 ),
                 (
@@ -1027,13 +1133,13 @@ fn handle_tools_call(state: &ServerState, req_id: &JsonVal, params: &JsonVal) ->
         "rustwin_drift_security" => exec_drift_security(),
         "rustwin_profile" => exec_profile(args, exec_mode),
         "rustwin_autopilot" => exec_autopilot(args, exec_mode),
-        "rustwin_policy_check" => exec_policy_check(args),
+        "rustwin_policy_check" => exec_policy_check(state, params, args),
         "rustwin_circuit_breakers" => exec_circuit_breakers(),
         "rustwin_doctor" => exec_doctor(args, exec_mode),
         "rustwin_display_control" => exec_display_control(args, exec_mode),
         "rustwin_file_locksmith" => exec_file_locksmith(args, exec_mode),
-        "rustwin_sandbox_run" => exec_sandbox_run(args, exec_mode),
-        "rustwin_ai_undo" => exec_ai_undo(args, exec_mode),
+        "rustwin_sandbox_run" => exec_sandbox_run(state, args, exec_mode),
+        "rustwin_ai_undo" => exec_ai_undo(state, args, exec_mode),
         "rustwin_radar_hung" => exec_radar_hung(args, exec_mode),
         _ => tool_call_result(
             format!("Unimplemented tool: {}", tool.name),
@@ -1639,34 +1745,266 @@ fn exec_autopilot(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
     }
 }
 
-fn exec_policy_check(args: &JsonVal) -> JsonVal {
-    let Some(path) = args.get("path").and_then(JsonVal::as_str) else {
-        return tool_call_result(
-            "Missing required string argument 'path'.".into(),
-            JsonVal::obj(vec![("ok", JsonVal::Bool(false)), ("error", JsonVal::str("missing_path"))]),
-            true,
+fn parse_effect_class(s: &str) -> Option<EffectClass> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "read_only" | "readonly" => Some(EffectClass::ReadOnly),
+        "reversible_fs" | "reversiblefs" => Some(EffectClass::ReversibleFs),
+        "reversible_registry" | "reversibleregistry" => Some(EffectClass::ReversibleRegistry),
+        "process_control" | "processcontrol" => Some(EffectClass::ProcessControl),
+        "irreversible_external" | "irreversibleexternal" => Some(EffectClass::IrreversibleExternal),
+        _ => None,
+    }
+}
+
+/// Authorizes a live (`dry_run: false`) OS action against the in-memory HMAC-SHA256 `cap-lease/1`
+/// broker. Returns `Ok((lease_id, verified_taint_str))` or a fail-closed MCP error result.
+fn authorize_live_lease(
+    state: &ServerState,
+    args: &JsonVal,
+    effect: EffectClass,
+) -> Result<(u64, &'static str), JsonVal> {
+    let lease_id = args.get("lease_id").and_then(JsonVal::as_u64);
+    let broker_mac = args
+        .get("broker_mac")
+        .or_else(|| args.get("broker_mac_hex"))
+        .and_then(JsonVal::as_str)
+        .filter(|s| !s.trim().is_empty());
+
+    let (Some(lease_id), Some(mac)) = (lease_id, broker_mac) else {
+        let msg = format!(
+            "LEASE_REQUIRED: live {} operation requires broker-issued cap-lease/1 'lease_id' and 'broker_mac' (mint via rustwin_policy_check action='issue_lease').",
+            effect.as_str()
         );
+        let structured = JsonVal::obj(vec![
+            ("ok", JsonVal::Bool(false)),
+            ("denied", JsonVal::Bool(true)),
+            ("code", JsonVal::str("LEASE_REQUIRED")),
+            ("effect", JsonVal::str(effect.as_str())),
+            ("error", JsonVal::str(&msg)),
+        ]);
+        return Err(tool_call_result(msg, structured, true));
     };
-    let protected = ImmutableControlPlaneGuard::is_protected_path(path);
-    let reason = ImmutableControlPlaneGuard::protection_reason(path);
-    let text = if let Some(why) = reason {
-        format!("PROTECTED: '{path}' -- {why}")
-    } else {
-        format!("ALLOWED: '{path}' is outside the Immutable Control Plane.")
+
+    let Ok(mut broker) = state.broker.lock() else {
+        let msg = "LEASE_BROKER_LOCK_POISONED: internal lease broker lock poisoned.".to_string();
+        let structured = JsonVal::obj(vec![
+            ("ok", JsonVal::Bool(false)),
+            ("denied", JsonVal::Bool(true)),
+            ("code", JsonVal::str("LEASE_BROKER_LOCK_POISONED")),
+            ("error", JsonVal::str(&msg)),
+        ]);
+        return Err(tool_call_result(msg, structured, true));
     };
-    let structured = JsonVal::obj(vec![
-        ("ok", JsonVal::Bool(true)),
-        ("path", JsonVal::str(path)),
-        ("protected", JsonVal::Bool(protected)),
-        (
-            "reason",
-            match reason {
-                Some(r) => JsonVal::str(r),
-                None => JsonVal::Null,
-            },
+
+    match broker.authorize_action(lease_id, mac, now_unix_secs(), effect, false) {
+        Ok(_enforcement) => {
+            let taint_str = broker
+                .get_lease(lease_id)
+                .map_or("broker", |l| l.taint_source.as_str());
+            Ok((lease_id, taint_str))
+        }
+        Err(denial) => {
+            let code = denial.code();
+            let msg = format!(
+                "{code}: cap-lease/1 broker denied live {} operation for lease_id={lease_id}.",
+                effect.as_str()
+            );
+            let structured = JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(false)),
+                ("denied", JsonVal::Bool(true)),
+                ("code", JsonVal::str(code)),
+                ("lease_id", JsonVal::uint(lease_id)),
+                ("effect", JsonVal::str(effect.as_str())),
+                ("error", JsonVal::str(&msg)),
+            ]);
+            Err(tool_call_result(msg, structured, true))
+        }
+    }
+}
+
+fn exec_policy_check(state: &ServerState, params: &JsonVal, args: &JsonVal) -> JsonVal {
+    let action = args
+        .get("action")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("check")
+        .trim()
+        .to_ascii_lowercase();
+
+    match action.as_str() {
+        "check" => {
+            let Some(path) = args.get("path").and_then(JsonVal::as_str) else {
+                return tool_call_result(
+                    "Missing required string argument 'path'.".into(),
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("error", JsonVal::str("missing_path")),
+                    ]),
+                    true,
+                );
+            };
+            let protected = ImmutableControlPlaneGuard::is_protected_path(path);
+            let reason = ImmutableControlPlaneGuard::protection_reason(path);
+            let text = if let Some(why) = reason {
+                format!("PROTECTED: '{path}' -- {why}")
+            } else {
+                format!("ALLOWED: '{path}' is outside the Immutable Control Plane.")
+            };
+            let structured = JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(true)),
+                ("path", JsonVal::str(path)),
+                ("protected", JsonVal::Bool(protected)),
+                (
+                    "reason",
+                    match reason {
+                        Some(r) => JsonVal::str(r),
+                        None => JsonVal::Null,
+                    },
+                ),
+            ]);
+            tool_call_result(text, structured, false)
+        }
+        "issue_lease" => {
+            let ttl_secs = args
+                .get("ttl_secs")
+                .and_then(JsonVal::as_u64)
+                .unwrap_or(60)
+                .min(3600);
+            let max_actions = args
+                .get("max_actions")
+                .and_then(JsonVal::as_u64)
+                .unwrap_or(10)
+                .clamp(1, 100) as u32;
+
+            let mut taint_source = args
+                .get("taint_source")
+                .and_then(JsonVal::as_str)
+                .and_then(TaintSource::parse)
+                .unwrap_or(TaintSource::LocalUser);
+
+            // Downgrade taint_source to Web if ANY caller _meta.taint / _taint / taint is untrusted.
+            let caller_taints = collect_taint_values(params, args);
+            if caller_taints
+                .iter()
+                .any(|v| !TaintPolicy::is_taint_value_trusted(v))
+            {
+                taint_source = TaintSource::Web;
+            }
+
+            let enforcement = match args
+                .get("enforcement")
+                .and_then(JsonVal::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("advisory") => EnforcementMode::Advisory,
+                _ => EnforcementMode::OsEnforcedAppContainer,
+            };
+
+            let allowed_effects = match args.get("allowed_effects").and_then(JsonVal::as_array) {
+                Some(arr) if !arr.is_empty() => {
+                    let parsed: Vec<EffectClass> = arr
+                        .iter()
+                        .filter_map(JsonVal::as_str)
+                        .filter_map(parse_effect_class)
+                        .collect();
+                    if parsed.is_empty() {
+                        vec![
+                            EffectClass::ReadOnly,
+                            EffectClass::ReversibleFs,
+                            EffectClass::ProcessControl,
+                        ]
+                    } else {
+                        parsed
+                    }
+                }
+                _ => vec![
+                    EffectClass::ReadOnly,
+                    EffectClass::ReversibleFs,
+                    EffectClass::ProcessControl,
+                ],
+            };
+
+            let Ok(mut broker) = state.broker.lock() else {
+                return tool_call_result(
+                    "Lease broker lock poisoned.".into(),
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("error", JsonVal::str("broker_lock_poisoned")),
+                    ]),
+                    true,
+                );
+            };
+            let lease = broker.issue_lease(
+                now_unix_secs(),
+                ttl_secs,
+                enforcement,
+                taint_source,
+                allowed_effects,
+                Vec::new(),
+                max_actions,
+            );
+            let text = format!(
+                "Issued {} lease_id={} (enforcement={}, taint_source={}, ttl={}s, max_actions={}).",
+                CAP_LEASE_PROTOCOL,
+                lease.lease_id,
+                lease.enforcement.as_str(),
+                lease.taint_source.as_str(),
+                ttl_secs,
+                lease.max_actions
+            );
+            let structured = JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(true)),
+                ("protocol", JsonVal::str(CAP_LEASE_PROTOCOL)),
+                ("lease_id", JsonVal::uint(lease.lease_id)),
+                ("broker_mac_hex", JsonVal::str(&lease.broker_mac_hex)),
+                ("issued_at", JsonVal::uint(lease.issued_at)),
+                ("expires_at", JsonVal::uint(lease.expires_at)),
+                ("enforcement", JsonVal::str(lease.enforcement.as_str())),
+                ("taint_source", JsonVal::str(lease.taint_source.as_str())),
+            ]);
+            tool_call_result(text, structured, false)
+        }
+        "revoke_lease" => {
+            let Some(lease_id) = args.get("lease_id").and_then(JsonVal::as_u64) else {
+                return tool_call_result(
+                    "Missing required integer 'lease_id' for action='revoke_lease'.".into(),
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("error", JsonVal::str("missing_lease_id")),
+                    ]),
+                    true,
+                );
+            };
+            let Ok(mut broker) = state.broker.lock() else {
+                return tool_call_result(
+                    "Lease broker lock poisoned.".into(),
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("error", JsonVal::str("broker_lock_poisoned")),
+                    ]),
+                    true,
+                );
+            };
+            let revoked = broker.revoke_lease(lease_id);
+            let text = format!("Revoked cap-lease/1 lease_id={lease_id}: revoked={revoked}.");
+            let structured = JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(true)),
+                ("lease_id", JsonVal::uint(lease_id)),
+                ("revoked", JsonVal::Bool(revoked)),
+            ]);
+            tool_call_result(text, structured, false)
+        }
+        other => tool_call_result(
+            format!(
+                "Invalid policy_check action '{other}' (expected check, issue_lease, or revoke_lease)."
+            ),
+            JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(false)),
+                ("error", JsonVal::str("invalid_action")),
+            ]),
+            true,
         ),
-    ]);
-    tool_call_result(text, structured, false)
+    }
 }
 
 fn exec_circuit_breakers() -> JsonVal {
@@ -2235,7 +2573,7 @@ fn is_valid_local_exe_path(path: &str) -> bool {
     path.to_ascii_lowercase().ends_with(".exe")
 }
 
-fn exec_sandbox_run(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
+fn exec_sandbox_run(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -> JsonVal {
     let action = args
         .get("action")
         .and_then(JsonVal::as_str)
@@ -2374,6 +2712,11 @@ fn exec_sandbox_run(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
                 return tool_call_result(text, structured, false);
             }
 
+            // Mandatory cap-lease/1 broker authorization for live AppContainer execution.
+            if let Err(denied) = authorize_live_lease(state, args, EffectClass::ProcessControl) {
+                return denied;
+            }
+
             let spec = rustwin_vram::sandbox::AppContainerSpec {
                 profile_name,
                 exe_path: std::path::PathBuf::from(exe_path),
@@ -2446,7 +2789,7 @@ fn receipt_to_json_val(r: &rustwin_vram::undo::UndoReceipt) -> JsonVal {
     ])
 }
 
-fn exec_ai_undo(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
+fn exec_ai_undo(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -> JsonVal {
     let action = args
         .get("action")
         .and_then(JsonVal::as_str)
@@ -2611,11 +2954,16 @@ fn exec_ai_undo(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
                 return tool_call_result(text, structured, false);
             }
 
-            let lease_id = args.get("lease_id").and_then(JsonVal::as_u64).unwrap_or(0);
+            // Mandatory cap-lease/1 broker authorization for live commit_write.
+            let (lease_id, verified_taint) =
+                match authorize_live_lease(state, args, EffectClass::ReversibleFs) {
+                    Ok(v) => v,
+                    Err(denied) => return denied,
+                };
             match rustwin_vram::undo::commit_write_file_with_receipt(
                 &root,
                 lease_id,
-                "trusted",
+                verified_taint,
                 Path::new(path_str),
                 content.as_bytes(),
             ) {
@@ -2690,6 +3038,10 @@ fn exec_ai_undo(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
                     ("target_path", JsonVal::str(&receipt.target_path)),
                 ]);
                 return tool_call_result(text, structured, false);
+            }
+            // Mandatory cap-lease/1 broker authorization for live undo.
+            if let Err(denied) = authorize_live_lease(state, args, EffectClass::ReversibleFs) {
+                return denied;
             }
             match rustwin_vram::undo::undo_receipt_by_id(&root, receipt_id) {
                 Ok(detail) => {
@@ -2938,7 +3290,7 @@ fn main() {
         }
     }
 
-    let state = ServerState { allow_mutations };
+    let state = ServerState::new(allow_mutations);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -2993,9 +3345,7 @@ mod tests {
 
     #[test]
     fn initialize_and_notifications_and_ping_follow_mcp_spec() {
-        let state = ServerState {
-            allow_mutations: false,
-        };
+        let state = ServerState::new(false);
 
         let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
         let resp = parse_json(&handle_rpc_line(&state, init_req).expect("initialize reply"))
@@ -3043,9 +3393,7 @@ mod tests {
 
     #[test]
     fn tools_list_and_search_tools_expose_all_15_tools() {
-        let state = ServerState {
-            allow_mutations: false,
-        };
+        let state = ServerState::new(false);
         let list_raw = handle_rpc_line(&state, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .expect("tools/list reply");
         let list = parse_json(&list_raw).expect("valid json");
@@ -3087,12 +3435,8 @@ mod tests {
 
     #[test]
     fn doctor_display_and_locksmith_enforce_dry_run_default_taint_and_control_plane() {
-        let ro_state = ServerState {
-            allow_mutations: false,
-        };
-        let mut_state = ServerState {
-            allow_mutations: true,
-        };
+        let ro_state = ServerState::new(false);
+        let mut_state = ServerState::new(true);
 
         // 1. rustwin_display_control set_brightness defaults to dry_run: true when omitted.
         let disp_default = r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"rustwin_display_control","arguments":{"action":"set_brightness","monitor_index":0,"percent":70}}}"#;
@@ -3208,9 +3552,7 @@ mod tests {
 
     #[test]
     fn taint_barrier_hard_denies_untrusted_mutating_calls_via_meta_and_arg() {
-        let state = ServerState {
-            allow_mutations: true,
-        };
+        let state = ServerState::new(true);
 
         // Untrusted via MCP params._meta.taint
         let req_meta = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"rustwin_profile","arguments":{"action":"apply","profile":"gaming"},"_meta":{"taint":"untrusted"}}}"#;
@@ -3279,9 +3621,7 @@ mod tests {
 
     #[test]
     fn read_only_mode_blocks_live_mutation_but_allows_dry_run() {
-        let state = ServerState {
-            allow_mutations: false,
-        };
+        let state = ServerState::new(false);
 
         // Explicit dry_run: false in read-only mode is denied (READ_ONLY_MODE).
         let live_req = r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"rustwin_autopilot","arguments":{"action":"set","enabled":true,"dry_run":false}}}"#;
@@ -3332,9 +3672,7 @@ mod tests {
 
     #[test]
     fn destructive_hint_and_locksmith_bypass_vectors_are_enforced() {
-        let state = ServerState {
-            allow_mutations: true,
-        };
+        let state = ServerState::new(true);
 
         // tools/list marks rustwin_file_locksmith and rustwin_doctor as destructiveHint: true
         let list = parse_json(
@@ -3411,9 +3749,7 @@ mod tests {
 
     #[test]
     fn policy_check_tool_reports_protected_and_allowed_paths() {
-        let state = ServerState {
-            allow_mutations: false,
-        };
+        let state = ServerState::new(false);
         let req_blocked = r#"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"rustwin_policy_check","arguments":{"path":"C:\\Program Files\\RustWin\\rustwin-mcp.exe"}}}"#;
         let resp = parse_json(&handle_rpc_line(&state, req_blocked).expect("reply")).expect("json");
         assert_eq!(
@@ -3438,12 +3774,8 @@ mod tests {
 
     #[test]
     fn sandbox_ai_undo_and_radar_tools_enforce_firewalls_and_dry_run() {
-        let ro_state = ServerState {
-            allow_mutations: false,
-        };
-        let mut_state = ServerState {
-            allow_mutations: true,
-        };
+        let ro_state = ServerState::new(false);
+        let mut_state = ServerState::new(true);
 
         // 1. rustwin_sandbox_run: status & wsb_xml work in read-only mode; appcontainer defaults to dry_run: true and rejects non-.exe paths.
         let sb_status = r#"{"jsonrpc":"2.0","id":60,"method":"tools/call","params":{"name":"rustwin_sandbox_run","arguments":{"action":"status"}}}"#;
@@ -3579,9 +3911,7 @@ mod tests {
 
     #[test]
     fn ancestor_canonicalization_undo_guard_and_sandbox_path_hardening() {
-        let mut_state = ServerState {
-            allow_mutations: true,
-        };
+        let mut_state = ServerState::new(true);
 
         // 1. P0 #1: Non-existent child under 8.3 short name C:\PROGRA~1\RustWin\new.txt
         // walks up to existing ancestor C:\PROGRA~1 -> C:\Program Files -> blocked!
@@ -3678,6 +4008,361 @@ mod tests {
                 .and_then(JsonVal::as_bool),
             Some(true)
         );
+    }
+
+    #[test]
+    fn e2e_mandatory_lease_appcontainer_commit_receipt_and_undo() {
+        let state = ServerState::new(true);
+        let temp_path = std::env::temp_dir().join(format!(
+            "rustwin_mcp_e2e_lease_{}.txt",
+            std::process::id()
+        ));
+        let original_bytes = b"rustwin-e2e-original-payload-v2\n";
+        let updated_str = "rustwin-e2e-mutated-payload-v2\n";
+        std::fs::write(&temp_path, original_bytes).expect("write initial temp file");
+        let path_str = temp_path.to_string_lossy().into_owned();
+
+        let call_tool = |id: i64, name: &str, arguments: JsonVal| -> JsonVal {
+            let req = JsonVal::obj(vec![
+                ("jsonrpc", JsonVal::str("2.0")),
+                ("id", JsonVal::int(id)),
+                ("method", JsonVal::str("tools/call")),
+                (
+                    "params",
+                    JsonVal::obj(vec![
+                        ("name", JsonVal::str(name)),
+                        ("arguments", arguments),
+                    ]),
+                ),
+            ])
+            .to_json();
+            parse_json(&handle_rpc_line(&state, &req).expect("rpc reply")).expect("valid json")
+        };
+
+        // 1. Live commit_write WITHOUT a lease -> LEASE_REQUIRED.
+        let r_no_lease = call_tool(
+            100,
+            "rustwin_ai_undo",
+            JsonVal::obj(vec![
+                ("action", JsonVal::str("commit_write")),
+                ("path", JsonVal::str(&path_str)),
+                ("content", JsonVal::str(updated_str)),
+                ("dry_run", JsonVal::Bool(false)),
+            ]),
+        );
+        assert_eq!(
+            r_no_lease
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("LEASE_REQUIRED")
+        );
+
+        // 2. Live commit_write with EXPIRED lease (backdated in broker) -> LEASE_EXPIRED.
+        let expired = {
+            let mut b = state.broker.lock().expect("broker lock");
+            b.issue_lease(
+                1,
+                0,
+                EnforcementMode::OsEnforcedAppContainer,
+                TaintSource::LocalUser,
+                vec![EffectClass::ReversibleFs],
+                Vec::new(),
+                5,
+            )
+        };
+        let r_exp = call_tool(
+            101,
+            "rustwin_ai_undo",
+            JsonVal::obj(vec![
+                ("action", JsonVal::str("commit_write")),
+                ("path", JsonVal::str(&path_str)),
+                ("content", JsonVal::str(updated_str)),
+                ("dry_run", JsonVal::Bool(false)),
+                ("lease_id", JsonVal::uint(expired.lease_id)),
+                ("broker_mac", JsonVal::str(&expired.broker_mac_hex)),
+            ]),
+        );
+        assert_eq!(
+            r_exp
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("LEASE_EXPIRED")
+        );
+
+        // 3. Issue a lease via rustwin_policy_check(issue_lease), then revoke it -> LEASE_REVOKED.
+        let r_mint_rev = call_tool(
+            102,
+            "rustwin_policy_check",
+            JsonVal::obj(vec![
+                ("action", JsonVal::str("issue_lease")),
+                ("ttl_secs", JsonVal::uint(60)),
+                ("max_actions", JsonVal::uint(5)),
+            ]),
+        );
+        let rev_sc = r_mint_rev
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .expect("issue_lease structuredContent");
+        let rev_id = rev_sc
+            .get("lease_id")
+            .and_then(JsonVal::as_u64)
+            .expect("lease_id");
+        let rev_mac = rev_sc
+            .get("broker_mac_hex")
+            .and_then(JsonVal::as_str)
+            .expect("broker_mac_hex")
+            .to_string();
+        let r_rev = call_tool(
+            103,
+            "rustwin_policy_check",
+            JsonVal::obj(vec![
+                ("action", JsonVal::str("revoke_lease")),
+                ("lease_id", JsonVal::uint(rev_id)),
+            ]),
+        );
+        assert_eq!(
+            r_rev
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("revoked"))
+                .and_then(JsonVal::as_bool),
+            Some(true)
+        );
+        let r_use_rev = call_tool(
+            104,
+            "rustwin_ai_undo",
+            JsonVal::obj(vec![
+                ("action", JsonVal::str("commit_write")),
+                ("path", JsonVal::str(&path_str)),
+                ("content", JsonVal::str(updated_str)),
+                ("dry_run", JsonVal::Bool(false)),
+                ("lease_id", JsonVal::uint(rev_id)),
+                ("broker_mac", JsonVal::str(&rev_mac)),
+            ]),
+        );
+        assert_eq!(
+            r_use_rev
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("LEASE_REVOKED")
+        );
+
+        // 4. Issue a Voice-tainted lease -> TAINT_DENIED on live commit_write!
+        let r_voice = call_tool(
+            105,
+            "rustwin_policy_check",
+            JsonVal::obj(vec![
+                ("action", JsonVal::str("issue_lease")),
+                ("taint_source", JsonVal::str("voice")),
+            ]),
+        );
+        let voice_sc = r_voice
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .expect("voice lease");
+        let voice_id = voice_sc
+            .get("lease_id")
+            .and_then(JsonVal::as_u64)
+            .expect("voice lease_id");
+        let voice_mac = voice_sc
+            .get("broker_mac_hex")
+            .and_then(JsonVal::as_str)
+            .expect("voice mac")
+            .to_string();
+        let r_use_voice = call_tool(
+            106,
+            "rustwin_ai_undo",
+            JsonVal::obj(vec![
+                ("action", JsonVal::str("commit_write")),
+                ("path", JsonVal::str(&path_str)),
+                ("content", JsonVal::str(updated_str)),
+                ("dry_run", JsonVal::Bool(false)),
+                ("lease_id", JsonVal::uint(voice_id)),
+                ("broker_mac", JsonVal::str(&voice_mac)),
+            ]),
+        );
+        assert_eq!(
+            r_use_voice
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("TAINT_DENIED")
+        );
+
+        // 5. Mint a valid LocalUser lease -> live commit_write -> verify chain -> live undo -> byte-for-byte restore!
+        let r_valid = call_tool(
+            107,
+            "rustwin_policy_check",
+            JsonVal::obj(vec![
+                ("action", JsonVal::str("issue_lease")),
+                ("ttl_secs", JsonVal::uint(120)),
+                ("max_actions", JsonVal::uint(10)),
+                ("taint_source", JsonVal::str("local_user")),
+            ]),
+        );
+        let valid_sc = r_valid
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .expect("valid lease");
+        let valid_id = valid_sc
+            .get("lease_id")
+            .and_then(JsonVal::as_u64)
+            .expect("valid lease_id");
+        let valid_mac = valid_sc
+            .get("broker_mac_hex")
+            .and_then(JsonVal::as_str)
+            .expect("valid mac")
+            .to_string();
+
+        let r_commit = call_tool(
+            108,
+            "rustwin_ai_undo",
+            JsonVal::obj(vec![
+                ("action", JsonVal::str("commit_write")),
+                ("path", JsonVal::str(&path_str)),
+                ("content", JsonVal::str(updated_str)),
+                ("dry_run", JsonVal::Bool(false)),
+                ("lease_id", JsonVal::uint(valid_id)),
+                ("broker_mac", JsonVal::str(&valid_mac)),
+            ]),
+        );
+        assert_eq!(
+            r_commit
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonVal::as_bool),
+            Some(false),
+            "live commit_write with valid lease failed: {}",
+            r_commit.to_json()
+        );
+        let receipt_id = r_commit
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("receipt"))
+            .and_then(|r| r.get("receipt_id"))
+            .and_then(JsonVal::as_str)
+            .expect("receipt_id")
+            .to_string();
+        assert_eq!(
+            std::fs::read(&temp_path).expect("read mutated file"),
+            updated_str.as_bytes()
+        );
+
+        let r_verify = call_tool(
+            109,
+            "rustwin_ai_undo",
+            JsonVal::obj(vec![("action", JsonVal::str("verify"))]),
+        );
+        assert_eq!(
+            r_verify
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonVal::as_bool),
+            Some(false)
+        );
+
+        let r_undo = call_tool(
+            110,
+            "rustwin_ai_undo",
+            JsonVal::obj(vec![
+                ("action", JsonVal::str("undo")),
+                ("receipt_id", JsonVal::str(&receipt_id)),
+                ("dry_run", JsonVal::Bool(false)),
+                ("lease_id", JsonVal::uint(valid_id)),
+                ("broker_mac", JsonVal::str(&valid_mac)),
+            ]),
+        );
+        assert_eq!(
+            r_undo
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonVal::as_bool),
+            Some(false),
+            "live undo with valid lease failed: {}",
+            r_undo.to_json()
+        );
+        assert_eq!(
+            std::fs::read(&temp_path).expect("read restored file"),
+            original_bytes,
+            "live undo must restore original file byte-for-byte"
+        );
+
+        // 6. Live rustwin_sandbox_run(appcontainer) without lease -> LEASE_REQUIRED; with valid lease -> runs cmd.exe /C echo ok.
+        let r_sb_no_lease = call_tool(
+            111,
+            "rustwin_sandbox_run",
+            JsonVal::obj(vec![
+                ("action", JsonVal::str("appcontainer")),
+                ("exe_path", JsonVal::str(r"C:\Windows\System32\cmd.exe")),
+                (
+                    "args",
+                    JsonVal::Array(vec![
+                        JsonVal::str("/C"),
+                        JsonVal::str("echo"),
+                        JsonVal::str("ok"),
+                    ]),
+                ),
+                ("dry_run", JsonVal::Bool(false)),
+            ]),
+        );
+        assert_eq!(
+            r_sb_no_lease
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("LEASE_REQUIRED")
+        );
+
+        let r_sb_live = call_tool(
+            112,
+            "rustwin_sandbox_run",
+            JsonVal::obj(vec![
+                ("action", JsonVal::str("appcontainer")),
+                ("exe_path", JsonVal::str(r"C:\Windows\System32\cmd.exe")),
+                (
+                    "args",
+                    JsonVal::Array(vec![
+                        JsonVal::str("/C"),
+                        JsonVal::str("echo"),
+                        JsonVal::str("ok"),
+                    ]),
+                ),
+                ("dry_run", JsonVal::Bool(false)),
+                ("lease_id", JsonVal::uint(valid_id)),
+                ("broker_mac", JsonVal::str(&valid_mac)),
+            ]),
+        );
+        if std::env::var_os("GITHUB_ACTIONS").is_none() {
+            assert_eq!(
+                r_sb_live
+                    .get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(JsonVal::as_bool),
+                Some(false),
+                "live AppContainer cmd.exe /C echo ok failed: {}",
+                r_sb_live.to_json()
+            );
+            let stdout = r_sb_live
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("stdout"))
+                .and_then(JsonVal::as_str)
+                .unwrap_or("");
+            assert!(
+                stdout.to_ascii_lowercase().contains("ok"),
+                "expected AppContainer stdout to contain 'ok', got: {stdout:?}"
+            );
+        }
+
+        let _ = std::fs::remove_file(&temp_path);
     }
 
     #[test]

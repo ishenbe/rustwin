@@ -50,6 +50,48 @@ pub struct PolicyDenial {
     pub message: String,
 }
 
+/// Pure machine-checked denial reason returned by [`TaintPolicy::evaluate_policy_pure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PolicyDenialKind {
+    TaintBarrierBlocked,
+    ReadOnlyMode,
+}
+
+impl PolicyDenialKind {
+    #[inline]
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::TaintBarrierBlocked => "TAINT_BARRIER_BLOCKED",
+            Self::ReadOnlyMode => "READ_ONLY_MODE",
+        }
+    }
+}
+
+/// Pure machine-checked raw path namespace/ADS rejection kind (zero string comparisons in CBMC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RawPathReject {
+    DeviceNamespace,
+    UncNetwork,
+    RelativeOrNonDrive,
+    NtfsAds,
+}
+
+impl RawPathReject {
+    #[inline]
+    pub(crate) const fn reason(self) -> &'static str {
+        match self {
+            Self::DeviceNamespace => {
+                "Windows device or NT namespace path is blocked by Immutable Control Plane Guard"
+            }
+            Self::UncNetwork => "UNC network path is blocked by Immutable Control Plane Guard",
+            Self::RelativeOrNonDrive => {
+                "relative or non-drive-letter path is blocked by Immutable Control Plane Guard"
+            }
+            Self::NtfsAds => "NTFS Alternate Data Stream (':' after drive prefix) is blocked",
+        }
+    }
+}
+
 /// Constitutional Fail-Closed Taint-Barrier & Read-Only Mode Policy evaluator.
 pub struct TaintPolicy;
 
@@ -73,9 +115,9 @@ impl TaintPolicy {
         allow_mutations_flag: bool,
         dry_run: bool,
         all_taint_trusted: bool,
-    ) -> Result<ExecutionMode, &'static str> {
+    ) -> Result<ExecutionMode, PolicyDenialKind> {
         if !all_taint_trusted && is_mutating {
-            return Err("TAINT_BARRIER_BLOCKED");
+            return Err(PolicyDenialKind::TaintBarrierBlocked);
         }
         if !is_mutating {
             return Ok(ExecutionMode::ReadOnly);
@@ -84,7 +126,7 @@ impl TaintPolicy {
             return Ok(ExecutionMode::DryRun);
         }
         if !allow_mutations_flag {
-            return Err("READ_ONLY_MODE");
+            return Err(PolicyDenialKind::ReadOnlyMode);
         }
         Ok(ExecutionMode::Mutate)
     }
@@ -106,14 +148,14 @@ impl TaintPolicy {
             all_taint_trusted,
         ) {
             Ok(mode) => Ok(mode),
-            Err("TAINT_BARRIER_BLOCKED") => Err(PolicyDenial {
-                code: "TAINT_BARRIER_BLOCKED",
+            Err(PolicyDenialKind::TaintBarrierBlocked) => Err(PolicyDenial {
+                code: PolicyDenialKind::TaintBarrierBlocked.code(),
                 message: format!(
                     "TAINT_BARRIER_BLOCKED: untrusted or unrecognized taint context cannot invoke mutating OS tool '{tool_name}' without out-of-band human approval"
                 ),
             }),
-            Err(code) => Err(PolicyDenial {
-                code,
+            Err(PolicyDenialKind::ReadOnlyMode) => Err(PolicyDenial {
+                code: PolicyDenialKind::ReadOnlyMode.code(),
                 message: format!(
                     "READ_ONLY_MODE: tool '{tool_name}' is mutating; restart with --allow-mutations or pass dry_run: true"
                 ),
@@ -165,14 +207,12 @@ impl ImmutableControlPlaneGuard {
     /// Zero-allocation byte-level pre-check for UNC, device/NT namespace, missing strict
     /// local drive prefix (`^[A-Za-z]:[\\/]`), and NTFS Alternate Data Streams (`:` after
     /// index 1). Verified directly by Amazon Kani with zero UTF-8 decoding or heap allocation.
-    pub(crate) fn check_raw_namespace_and_ads_bytes(b: &[u8]) -> Option<&'static str> {
+    pub(crate) fn check_raw_namespace_and_ads_bytes(b: &[u8]) -> Option<RawPathReject> {
         if b.len() >= 2 && (b[0] == b'\\' || b[0] == b'/') && (b[1] == b'\\' || b[1] == b'/') {
             if b.len() >= 4 && (b[2] == b'.' || b[2] == b'?') && (b[3] == b'\\' || b[3] == b'/') {
-                return Some(
-                    "Windows device or NT namespace path is blocked by Immutable Control Plane Guard",
-                );
+                return Some(RawPathReject::DeviceNamespace);
             }
-            return Some("UNC network path is blocked by Immutable Control Plane Guard");
+            return Some(RawPathReject::UncNetwork);
         }
         if b.len() >= 4
             && (b[0] == b'\\' || b[0] == b'/')
@@ -180,23 +220,19 @@ impl ImmutableControlPlaneGuard {
             && b[2] == b'?'
             && (b[3] == b'\\' || b[3] == b'/')
         {
-            return Some(
-                "Windows device or NT namespace path is blocked by Immutable Control Plane Guard",
-            );
+            return Some(RawPathReject::DeviceNamespace);
         }
         if b.len() < 3
             || !b[0].is_ascii_alphabetic()
             || b[1] != b':'
             || (b[2] != b'\\' && b[2] != b'/')
         {
-            return Some(
-                "relative or non-drive-letter path is blocked by Immutable Control Plane Guard",
-            );
+            return Some(RawPathReject::RelativeOrNonDrive);
         }
         let mut idx = 2;
         while idx < b.len() {
             if b[idx] == b':' {
-                return Some("NTFS Alternate Data Stream (':' after drive prefix) is blocked");
+                return Some(RawPathReject::NtfsAds);
             }
             idx += 1;
         }
@@ -204,7 +240,7 @@ impl ImmutableControlPlaneGuard {
     }
 
     pub(crate) fn check_raw_namespace_and_ads(trimmed: &str) -> Option<&'static str> {
-        Self::check_raw_namespace_and_ads_bytes(trimmed.as_bytes())
+        Self::check_raw_namespace_and_ads_bytes(trimmed.as_bytes()).map(RawPathReject::reason)
     }
 
     /// Returns a human-readable protection reason if `path` is protected, or `None` if allowed.
@@ -652,16 +688,10 @@ mod kani_proofs {
         );
 
         if !all_taint_trusted {
-            match res {
-                Err(code) => kani::assert(
-                    code == "TAINT_BARRIER_BLOCKED",
-                    "untrusted taint on mutating tool must return TAINT_BARRIER_BLOCKED",
-                ),
-                Ok(_) => kani::assert(
-                    false,
-                    "untrusted taint must never be allowed to execute a mutating tool",
-                ),
-            }
+            kani::assert(
+                res == Err(PolicyDenialKind::TaintBarrierBlocked),
+                "untrusted taint on mutating tool must return TaintBarrierBlocked",
+            );
         }
     }
 
@@ -673,16 +703,13 @@ mod kani_proofs {
 
         let res = TaintPolicy::evaluate_policy_pure(true, false, false, all_taint_trusted);
 
-        match res {
-            Err(code) => kani::assert(
-                code == "READ_ONLY_MODE" || code == "TAINT_BARRIER_BLOCKED",
-                "read-only live mutation denial must use READ_ONLY_MODE or TAINT_BARRIER_BLOCKED",
+        kani::assert(
+            matches!(
+                res,
+                Err(PolicyDenialKind::ReadOnlyMode | PolicyDenialKind::TaintBarrierBlocked)
             ),
-            Ok(_) => kani::assert(
-                false,
-                "live mutation must never succeed when allow_mutations=false and dry_run=false",
-            ),
-        }
+            "live mutation must never succeed when allow_mutations=false and dry_run=false",
+        );
     }
 
     /// Formally proves over all bounded byte arrays (`[u8; 6]`) with ZERO heap allocations and

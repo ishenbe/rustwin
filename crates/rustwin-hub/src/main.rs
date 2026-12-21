@@ -61,6 +61,7 @@ const HUB_COPYDATA_MAGIC: usize = 0x5257_4855; // "RWHU"
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
+const WM_ACTIVATE: u32 = 0x0006;
 const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SETTINGCHANGE: u32 = 0x001A;
@@ -883,6 +884,7 @@ struct HubApp {
     tracking_mouse: bool,
     dragging_slider: Option<(SliderKind, Rect)>,
     last_slider_apply: Instant,
+    last_activate_refresh: Instant,
     toast_msg: String,
     toast_is_err: bool,
     toast_until: Option<Instant>,
@@ -1035,6 +1037,62 @@ impl HubApp {
         ));
         unsafe {
             let _ = SetWindowTextW(self.hwnd, title.as_ptr());
+        }
+    }
+
+    /// Lightweight debounced background refresh when the Hub window is activated or clicked
+    /// from the taskbar/dock (`WM_ACTIVATE` / `WM_COPYDATA`). Zero UI-thread blocking and 0 VRAM.
+    fn refresh_active_tab_quiet(&mut self) {
+        const ACTIVATE_DEBOUNCE: Duration = Duration::from_secs(2);
+        if self.last_activate_refresh.elapsed() < ACTIVATE_DEBOUNCE {
+            return;
+        }
+        self.last_activate_refresh = Instant::now();
+        if let Ok(g) = self.shared.lock() {
+            g.force_refresh.store(true, Ordering::Release);
+        }
+        match self.tab {
+            HubTab::Processes | HubTab::Audio | HubTab::Startup | HubTab::About => {}
+            HubTab::Apps => {
+                if !self.apps_loading {
+                    self.start_apps_scan_bg();
+                }
+            }
+            HubTab::Notifications => {
+                if !self.notifs_loading {
+                    self.start_notifs_scan_bg();
+                }
+            }
+            HubTab::Settings => {
+                self.start_autopilot_scan_bg();
+                if !self.hw_controls_loading {
+                    self.start_hw_controls_scan_bg();
+                }
+            }
+            HubTab::System => {
+                let can_scan_cache = self
+                    .cache_state
+                    .lock()
+                    .is_ok_and(|g| !g.scanning && !g.cleaning);
+                if can_scan_cache {
+                    self.start_cache_scan_bg();
+                }
+                match self.system_subtab {
+                    SystemSubTab::Overview if !self.drift_loading => self.start_drift_scan_bg(),
+                    SystemSubTab::Services if !self.services_loading => {
+                        self.start_services_scan_bg();
+                    }
+                    SystemSubTab::Tasks if !self.tasks_loading => self.start_tasks_scan_bg(),
+                    SystemSubTab::NetDisk if !self.net_disk_loading => {
+                        self.start_net_disk_scan_bg(None);
+                    }
+                    SystemSubTab::Crashes if !self.events_loading => self.start_events_scan_bg(),
+                    SystemSubTab::Doctor if !self.doctor_v2_loading => {
+                        self.start_doctor_v2_scan_bg();
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -11066,6 +11124,17 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             }
             0
         }
+        WM_ACTIVATE => {
+            let state = (wp & 0xFFFF) as u16;
+            let minimized = ((wp >> 16) & 0xFFFF) != 0;
+            if state != 0
+                && !minimized
+                && let Ok(mut app) = cell.try_borrow_mut()
+            {
+                app.refresh_active_tab_quiet();
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
         WM_COPYDATA => {
             let cds = lp as *const CopyDataStruct;
             let mut activate_tab: Option<u8> = None;
@@ -11078,6 +11147,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             if let Some(tab_id) = activate_tab {
                 if let Ok(mut app) = cell.try_borrow_mut() {
                     app.trigger_action(HitAction::Tab(HubTab::from_u8(tab_id)));
+                    app.refresh_active_tab_quiet();
                 }
                 // Release RefMut BEFORE ShowWindow/SetForegroundWindow
                 unsafe {
@@ -12636,6 +12706,7 @@ fn maybe_run_diagnostic_cli() -> bool {
                 tracking_mouse: false,
                 dragging_slider: None,
                 last_slider_apply: Instant::now(),
+                last_activate_refresh: Instant::now() - Duration::from_secs(5),
                 toast_msg: String::new(),
                 toast_is_err: false,
                 toast_until: None,
@@ -12941,6 +13012,7 @@ fn main() {
         tracking_mouse: false,
         dragging_slider: None,
         last_slider_apply: Instant::now() - Duration::from_secs(1),
+        last_activate_refresh: Instant::now() - Duration::from_secs(5),
         toast_msg: String::new(),
         toast_is_err: false,
         toast_until: None,

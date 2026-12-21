@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::journal::record_before_mutation;
 use crate::json_escape;
-use crate::nt_basis::{is_process_elevated, query_global_memory_status};
+use crate::nt_basis::{is_process_elevated, is_windows_11, query_global_memory_status};
 use crate::paths::{
     has_no_reparse_in_chain, local_appdata_root, program_data_recovery_dir, system_drive_letter,
     user_profile_dir,
@@ -1031,6 +1031,26 @@ fn parse_wslconfig_flags(raw: &str) -> (bool, bool) {
     (has_memory, has_reclaim)
 }
 
+const WIN10_WSL_RECLAIM_NOTE: &str = "Windows 10 note: [experimental] autoMemoryReclaim=gradual requires Store WSL >= 2.0.0 (run `wsl --update`).";
+
+fn format_mpo_status(disable_overlays: Option<u32>, overlay_test_mode: Option<u32>) -> String {
+    match (disable_overlays, overlay_test_mode) {
+        (Some(1), Some(5)) => {
+            "MPO disabled (DisableOverlays=1, Dwm\\OverlayTestMode=5)".to_string()
+        }
+        (Some(1), _) => "1 (MPO disabled via DisableOverlays=1)".to_string(),
+        (Some(v), Some(5)) => {
+            format!("MPO disabled via Win10 Dwm\\OverlayTestMode=5 (DisableOverlays={v})")
+        }
+        (None, Some(5)) => "MPO disabled via Win10 Dwm\\OverlayTestMode=5".to_string(),
+        (ov, Some(otm)) => format!(
+            "{} (MPO active; Dwm\\OverlayTestMode={otm})",
+            ov.unwrap_or(0)
+        ),
+        (ov, None) => format!("{} (MPO active)", ov.unwrap_or(0)),
+    }
+}
+
 fn triage_wsl_vmmem() -> DoctorTriage {
     let cfg_path = user_profile_dir().join(".wslconfig");
     let rec_gb = recommended_wsl_memory_gb();
@@ -1067,6 +1087,9 @@ fn triage_wsl_vmmem() -> DoctorTriage {
         ));
         ("warn", "No .wslconfig found (vmmem may consume up to 50% RAM)".into())
     };
+    if !is_windows_11() {
+        details.push(WIN10_WSL_RECLAIM_NOTE.into());
+    }
 
     DoctorTriage {
         id: DoctorCardId::WslVmmem,
@@ -1091,6 +1114,11 @@ fn triage_gaming_focus() -> DoctorTriage {
         r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
         "DisableOverlays",
     );
+    let mpo_overlay_test = read_reg_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows\Dwm",
+        "OverlayTestMode",
+    );
     let d3d_cache = d3d_cache_dir();
     let (bytes, files) = dir_size_bounded(&d3d_cache, 4000);
     let mib = bytes as f64 / (1024.0 * 1024.0);
@@ -1101,8 +1129,8 @@ fn triage_gaming_focus() -> DoctorTriage {
             app_capture.map_or_else(|| "unset".into(), |v| v.to_string())
         ),
         format!(
-            "HKLM GraphicsDrivers\\DisableOverlays (MPO): {}",
-            mpo_disable.map_or_else(|| "0 (MPO active)".into(), |v| v.to_string())
+            "HKLM MPO (GraphicsDrivers\\DisableOverlays / Dwm\\OverlayTestMode): {}",
+            format_mpo_status(mpo_disable, mpo_overlay_test)
         ),
         format!("D3DSCache: {files} files ({mib:.1} MiB)"),
     ];
@@ -1528,6 +1556,9 @@ fn repair_wsl_vmmem() -> DoctorRepairResult {
         }
         if !has_reclaim {
             actions.push("Added autoMemoryReclaim=gradual under [experimental]".into());
+            if !is_windows_11() {
+                actions.push(WIN10_WSL_RECLAIM_NOTE.into());
+            }
         }
         let tmp_path = cfg_path.with_file_name(format!(".wslconfig.{}.tmp", std::process::id()));
         if !has_no_reparse_in_chain(&tmp_path) {
@@ -1563,13 +1594,19 @@ fn repair_wsl_vmmem() -> DoctorRepairResult {
         }
     }
 
+    let message = if is_windows_11() {
+        "WSL2 .wslconfig guardrails applied".into()
+    } else {
+        format!("WSL2 .wslconfig guardrails applied ({WIN10_WSL_RECLAIM_NOTE})")
+    };
+
     DoctorRepairResult {
         ok: true,
         card_id: DoctorCardId::WslVmmem.as_str().into(),
         dry_run: false,
         actions_taken: actions,
         backup_paths: backups,
-        message: "WSL2 .wslconfig guardrails applied".into(),
+        message,
     }
 }
 
@@ -2392,5 +2429,21 @@ mod tests {
         assert!(fresh.contains("[wsl2]\nmemory=5GB\n"));
         assert!(fresh.contains("[experimental]\nautoMemoryReclaim=gradual\n"));
         assert_eq!(parse_wslconfig_flags(&fresh), (true, true));
+    }
+
+    #[test]
+    fn mpo_status_recognizes_both_disable_overlays_and_win10_overlay_test_mode() {
+        assert!(format_mpo_status(None, None).contains("MPO active"));
+        assert!(format_mpo_status(Some(0), None).contains("MPO active"));
+        assert!(format_mpo_status(Some(1), None).contains("MPO disabled"));
+        let win10_off = format_mpo_status(None, Some(5));
+        assert!(win10_off.contains("MPO disabled"));
+        assert!(win10_off.contains("OverlayTestMode=5"));
+        let win10_off_with_zero = format_mpo_status(Some(0), Some(5));
+        assert!(win10_off_with_zero.contains("MPO disabled"));
+        assert!(!win10_off_with_zero.contains("MPO active"));
+        let both_off = format_mpo_status(Some(1), Some(5));
+        assert!(both_off.contains("DisableOverlays=1"));
+        assert!(both_off.contains("OverlayTestMode=5"));
     }
 }

@@ -44,6 +44,7 @@ const STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY: u32 = 50;
 const STORAGE_PROTOCOL_TYPE_NVME: u32 = 3;
 const NVME_DATA_TYPE_LOG_PAGE: u32 = 2;
 const NVME_LOG_PAGE_HEALTH_INFO: u32 = 0x02;
+const NVME_NAMESPACE_ALL: u32 = 0xFFFF_FFFF;
 const NVME_SMART_LOG_LEN: usize = 512;
 
 const HKEY_LOCAL_MACHINE: isize = -2147483646isize;
@@ -576,11 +577,12 @@ pub fn parse_nvme_smart_log_page(log: &[u8]) -> Option<NvmeSmartHealth> {
 
 /// Queries the NVMe SMART / Health Information Log Page (`0x02`) for `\\.\PhysicalDrive{disk_index}`.
 ///
-/// Opens with `GENERIC_READ` first and falls back to `desired_access = 0` (which Windows 11
+/// Opens with `GENERIC_READ` first and falls back to `desired_access = 0` (which Windows 10/11
 /// `stornvme.sys` permits for read-only health log queries even without elevation). Tries
 /// `StorageAdapterProtocolSpecificProperty (49)` first and falls back to
-/// `StorageDeviceProtocolSpecificProperty (50)`. Returns `None` cleanly on access denied,
-/// non-NVMe drives, or unsupported controllers.
+/// `StorageDeviceProtocolSpecificProperty (50)`, probing `ProtocolDataRequestSubValue = 0` and
+/// retrying with `NVME_NAMESPACE_ALL (0xFFFF_FFFF)` for stricter Windows 10 `stornvme.sys`
+/// controllers. Returns `None` cleanly on access denied, non-NVMe drives, or unsupported controllers.
 pub fn query_nvme_smart_for_physical_drive(disk_index: u32) -> Option<NvmeSmartHealth> {
     let dev_path = format!(r"\\.\PhysicalDrive{disk_index}");
     let handle = open_device_handle(&dev_path, GENERIC_READ)
@@ -597,79 +599,85 @@ pub fn query_nvme_smart_for_physical_drive(disk_index: u32) -> Option<NvmeSmartH
         STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY,
         STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY,
     ] {
-        in_buf.fill(0);
-        out_buf.fill(0);
+        for sub_value in [0u32, NVME_NAMESPACE_ALL] {
+            in_buf.fill(0);
+            out_buf.fill(0);
 
-        let prefix = StorageProtocolQueryPrefix {
-            header: StoragePropertyQueryHeader {
-                property_id,
-                query_type: PROPERTY_STANDARD_QUERY,
-            },
-            protocol_specific_data: StorageProtocolSpecificData {
-                protocol_type: STORAGE_PROTOCOL_TYPE_NVME,
-                data_type: NVME_DATA_TYPE_LOG_PAGE,
-                protocol_data_request_value: NVME_LOG_PAGE_HEALTH_INFO,
-                protocol_data_request_sub_value: 0,
-                protocol_data_offset: size_of::<StorageProtocolSpecificData>() as u32,
-                protocol_data_length: NVME_SMART_LOG_LEN as u32,
-                fixed_protocol_return_data: 0,
-                protocol_data_request_sub_value2: 0,
-                protocol_data_request_sub_value3: 0,
-                protocol_data_request_sub_value4: 0,
-            },
-        };
-        unsafe {
-            std::ptr::write(in_buf.as_mut_ptr().cast::<StorageProtocolQueryPrefix>(), prefix);
-        }
+            let prefix = StorageProtocolQueryPrefix {
+                header: StoragePropertyQueryHeader {
+                    property_id,
+                    query_type: PROPERTY_STANDARD_QUERY,
+                },
+                protocol_specific_data: StorageProtocolSpecificData {
+                    protocol_type: STORAGE_PROTOCOL_TYPE_NVME,
+                    data_type: NVME_DATA_TYPE_LOG_PAGE,
+                    protocol_data_request_value: NVME_LOG_PAGE_HEALTH_INFO,
+                    protocol_data_request_sub_value: sub_value,
+                    protocol_data_offset: size_of::<StorageProtocolSpecificData>() as u32,
+                    protocol_data_length: NVME_SMART_LOG_LEN as u32,
+                    fixed_protocol_return_data: 0,
+                    protocol_data_request_sub_value2: 0,
+                    protocol_data_request_sub_value3: 0,
+                    protocol_data_request_sub_value4: 0,
+                },
+            };
+            unsafe {
+                std::ptr::write(in_buf.as_mut_ptr().cast::<StorageProtocolQueryPrefix>(), prefix);
+            }
 
-        let mut returned: u32 = 0;
-        let ok = unsafe {
-            DeviceIoControl(
-                handle.0,
-                IOCTL_STORAGE_QUERY_PROPERTY,
-                in_buf.as_ptr().cast::<c_void>(),
-                buf_bytes_len as u32,
-                out_buf.as_mut_ptr().cast::<c_void>(),
-                buf_bytes_len as u32,
-                &raw mut returned,
-                null_mut(),
-            )
-        } != 0;
+            let mut returned: u32 = 0;
+            let ok = unsafe {
+                DeviceIoControl(
+                    handle.0,
+                    IOCTL_STORAGE_QUERY_PROPERTY,
+                    in_buf.as_ptr().cast::<c_void>(),
+                    buf_bytes_len as u32,
+                    out_buf.as_mut_ptr().cast::<c_void>(),
+                    buf_bytes_len as u32,
+                    &raw mut returned,
+                    null_mut(),
+                )
+            } != 0;
 
-        let returned_len = returned as usize;
-        if !ok
-            || returned_len < size_of::<StorageProtocolDataDescriptor>()
-            || returned_len > buf_bytes_len
-        {
-            continue;
-        }
+            let returned_len = returned as usize;
+            if !ok
+                || returned_len < size_of::<StorageProtocolDataDescriptor>()
+                || returned_len > buf_bytes_len
+            {
+                continue;
+            }
 
-        let desc = unsafe { std::ptr::read(out_buf.as_ptr().cast::<StorageProtocolDataDescriptor>()) };
-        let out_proto = desc.protocol_specific_data;
-        if out_proto.protocol_type != STORAGE_PROTOCOL_TYPE_NVME
-            || out_proto.data_type != NVME_DATA_TYPE_LOG_PAGE
-        {
-            continue;
-        }
-        let data_offset = out_proto.protocol_data_offset as usize;
-        let data_len = out_proto.protocol_data_length as usize;
-        if data_offset < size_of::<StorageProtocolSpecificData>() || data_len < NVME_SMART_LOG_LEN {
-            continue;
-        }
-        let Some(payload_start) = proto_base.checked_add(data_offset) else {
-            continue;
-        };
-        let Some(payload_end) = payload_start.checked_add(data_len) else {
-            continue;
-        };
-        if payload_end > returned_len {
-            continue;
-        }
+            let desc =
+                unsafe { std::ptr::read(out_buf.as_ptr().cast::<StorageProtocolDataDescriptor>()) };
+            let out_proto = desc.protocol_specific_data;
+            if out_proto.protocol_type != STORAGE_PROTOCOL_TYPE_NVME
+                || out_proto.data_type != NVME_DATA_TYPE_LOG_PAGE
+            {
+                continue;
+            }
+            let data_offset = out_proto.protocol_data_offset as usize;
+            let data_len = out_proto.protocol_data_length as usize;
+            if data_offset < size_of::<StorageProtocolSpecificData>()
+                || data_len < NVME_SMART_LOG_LEN
+            {
+                continue;
+            }
+            let Some(payload_start) = proto_base.checked_add(data_offset) else {
+                continue;
+            };
+            let Some(payload_end) = payload_start.checked_add(data_len) else {
+                continue;
+            };
+            if payload_end > returned_len {
+                continue;
+            }
 
-        let out_bytes =
-            unsafe { std::slice::from_raw_parts(out_buf.as_ptr().cast::<u8>(), returned_len) };
-        if let Some(health) = parse_nvme_smart_log_page(&out_bytes[payload_start..payload_end]) {
-            return Some(health);
+            let out_bytes =
+                unsafe { std::slice::from_raw_parts(out_buf.as_ptr().cast::<u8>(), returned_len) };
+            if let Some(health) = parse_nvme_smart_log_page(&out_bytes[payload_start..payload_end])
+            {
+                return Some(health);
+            }
         }
     }
 

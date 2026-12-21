@@ -1,6 +1,6 @@
 <div align="center">
 
-# ⚡ RustWin OS (`v2.1.0`)
+# ⚡ RustWin OS (`v2.1.1`)
 
 ### **1-Click Windows 10 & 11 Control Plane — Keep Familiar Windows or Unlock Full RustWin OS, with 0.0 MiB UI VRAM & Native AI Agent Safety.**
 
@@ -39,7 +39,7 @@ It is a **zero-dependency, pure-Win32 Rust control plane** (`0` external crates 
 
 ## How RustWin Compares
 
-| Capability | Stock Windows 11 | PowerToys / Debloaters | **RustWin OS `v2.1.0`** |
+| Capability | Stock Windows 11 | PowerToys / Debloaters | **RustWin OS `v2.1.1`** |
 |---|---|---|---|
 | **UI GPU VRAM footprint** | 150–400+ MiB (WebView2/WinUI) | 100–500+ MiB (.NET / XAML) | **`0.0 MiB` (Pure Win32 GDI)** |
 | **External dependencies & CRT** | Proprietary stack | Hundreds of NuGet/NPM packages + VC++ Redist | **`0` external crates · `+crt-static` (`0` `VCRUNTIME140.dll`)** |
@@ -53,7 +53,7 @@ It is a **zero-dependency, pure-Win32 Rust control plane** (`0` external crates 
 
 ---
 
-## What's Inside `v2.1.0`
+## What's Inside `v2.1.1`
 
 ### 1. 🪟 1-Click Dual-Look Installer & 6 Optional Software Packs (`rustwin-setup.exe`)
 - **Visual Look Picker on Screen 1:** Choose **Familiar Windows** (default — zero taskbar/theme changes) or **Full RustWin OS** (floating telemetry wings, Solar Forge dark theme, active window border), switchable live anytime in Hub (`15s` auto-revert guard) or CLI (`rustwin look classic|full`), with instant **`Ctrl+Win+Esc`** panic rollback.
@@ -88,9 +88,14 @@ It is a **zero-dependency, pure-Win32 Rust control plane** (`0` external crates 
 
 ```powershell
 # Option 1: 1-File Standalone Installer (no ZIP, no VC++ Redist, no Admin required, 0-diff uninstall)
-# Download RustWin-Setup-v2.1.0-win64.exe from GitHub Releases and double-click.
+# Download RustWin-Setup-v2.1.1-win64.exe from GitHub Releases and double-click.
 
-# Option 2: Build from source in ~25 seconds (0 external crates!)
+# Option 2: Fast Opt-In 1-Click Update (0 background telemetry · HTTPS + SHA-256 verified):
+rustwin update --check-online
+rustwin update --apply
+# (or open RustWin Hub -> About -> "Check for Updates" -> "Update in 1 Click")
+
+# Option 3: Build from source in ~25 seconds (0 external crates!)
 cargo build --release --workspace --locked
 .\target\release\rustwin-setup.exe
 
@@ -102,10 +107,10 @@ rustwin look full
 rustwin mcp-setup --apply
 ```
 
-### Windows 10 x64 Compatibility
-- **Core Compatibility (~95%):** All 8 pure-Win32 `+crt-static` binaries (`0` `VCRUNTIME140.dll` imports) run cleanly on fresh Windows 10 22H2+ (`10.0.19045.0+`) and Windows 11 using standard Win32 APIs (`DXGI`, `PDH`, `WASAPI`, `Dxva2` DDC/CI, `rstrtmgr.dll`, `cfgmgr32.dll`, `userenv.dll` AppContainer, `Job Objects`, `Named Pipes`).
-- **Graceful Degradation:** Win11-only cosmetics (`DWMWA_BORDER_COLOR` Build 22000+) and full Win11 `EcoQoS` degrade cleanly on Windows 10 without crashes.
-- **Honest Note:** Automated CI runs on `windows-latest` (Windows Server / Win11); Windows 10 22H2+ is best-effort community-tested.
+### Windows 10 x64 Compatibility (22H2 Build `19045+`)
+- **Verified Zero Win11-Only PE Imports:** All 8 pure-Win32 `+crt-static` binaries (`0` `VCRUNTIME140.dll` imports, `0` Win11-only DLL/symbol imports in IAT) run cleanly on Windows 10 22H2+ (`10.0.19045.0+`) and Windows 11 (`RtlGetVersion` build gating).
+- **Native Win10 Adaptations Built In:** Top/Left/Right taskbar workarea & wing anchoring (`Shell_TrayWnd`/`Shell_SecondaryTrayWnd`), square 90° active borders + 1px GDI popup rims on `< 22000`, `Segoe UI` / `Consolas` font fallbacks, pre-show dark titlebar (`DWMWA 20 -> 19`), Win10 `SearchApp.exe` + `InputApp\TextInputHost.exe` + `OverlayTestMode=5` MPO + `ShellFeedsTaskbarViewMode=2` + `LxssManager` protection + kernel BSOD `PAGEDU64` parsing + WinGet `< 1.4` flag gating.
+- **Automated CI Coverage:** In addition to `windows-latest`, CI runs a dedicated parallel `win10-compat-smoke` job on **`windows-2022` (NT 10.0 Build `20348 < 22000`, Windows 10 kernel/UI/DWM codebase)** verifying full workspace tests, `+crt-static` Gate G7, CLI smoke, and live offscreen GDI rendering of Hub & Setup. *(Note: `windows-2022` proves non-Win11 NT kernel/DWM compatibility; consumer Windows 10 22H2 interactive desktop audio/Store flows remain best-effort community-tested.)*
 
 > **Code Signing Note:** Community builds are currently unsigned while open-source Authenticode signing (SignPath Foundation) is being provisioned ([CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)). Verify every binary against `SHA256SUMS.txt` (`rustwin update --verify <file> <sha256>`) or compile directly from source with **0 external crates**.
 
@@ -122,7 +127,7 @@ rustwin mcp-setup --apply
 | `rustwin-palette.exe` | **0.0 MiB** | ShareX-Grade Snip & Annotate Editor (`--snip`, `Ctrl+Shift+S`), Command Palette, DWM Window Switcher, DPAPI Clipboard, WinRT OCR, GGUF Fit |
 | `rustwin-bar.exe` | **0.0 MiB** | Dual-Look Aware Floating OSD & Quick Settings Flyout (`\\.\LCD` + DDC/CI + Night Light + Audio Switcher + Awake/Display-Off, 6 WCAG themes) |
 | `rustwin-pad.exe` | **0.0 MiB** | Instant Win32 Plain-Text Notepad Replacement (RichEdit, O(1) cursor telemetry, UTF-8/UTF-16 & LF/CRLF toggle; protected from force-kill during updates) |
-| `rustwin.exe` | **0.0 MiB** | Unified Native CLI (`look`, `doctor`, `fix`, `privacy`, `atlas`, `display`, `locksmith`, `sandbox`, `undo`, `radar`, `mcp-setup`, `lease`, `vram fit`, `profile`, `drift`, `sovereignty`, `path-audit`, `breakers`, `prove`) |
+| `rustwin.exe` | **0.0 MiB** | Unified Native CLI (`look`, `update`, `doctor`, `fix`, `privacy`, `atlas`, `display`, `locksmith`, `sandbox`, `undo`, `radar`, `mcp-setup`, `lease`, `vram fit`, `profile`, `drift`, `sovereignty`, `path-audit`, `breakers`, `prove`) |
 
 ---
 
@@ -134,7 +139,7 @@ rustwin mcp-setup --apply
   - `crates/rustwin-vram/src/display.rs` (1 proof): DDC/CI brightness scaling (`0..=u32::MAX`) overflow-freedom and `[0..=100]` / `[0..=max]` bounds.
   - `crates/rustwin-vram/src/atlas.rs` (4 proofs): `atlas/1` strict cross-vendor family separation (`Anthropic != OpenAI != Google != LocalOpenAI`), ambiguous model-name rejection, Lean 4 fail-closed anti-cheat proof scanner, and SHA-256 hash-chain tamper detection.
   - **Honest Scope:** Kani proves sequential pure-Rust policy logic and arithmetic invariants within bounded CBMC unwind — it does **not** prove Win32 kernel/FFI behavior, multithreaded races, or host OS compromise.
-- **Verified Automatically:** `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings, default + `--all-features`), **523 Core / 541 all-features** workspace tests, Gate G1 (`0` external crates, `1` audited `OpenProcess` in `gpu_prio.rs`), Gate G2 (`/Brepro` bit-for-bit reproducibility), Gate G6 (`0` leaked ecosystem strings/paths across all 8 EXEs), **Gate G7 (`0` `VCRUNTIME140.dll` imports via `+crt-static`)**, live Win32 AppContainer execution, live `rustwin-mcp` stdio JSON-RPC, and automated CI `0-diff` install/uninstall E2E.
+- **Verified Automatically:** `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings, default + `--all-features`), **551 Core / 569 all-features** workspace tests, Gate G1 (`0` external crates, `1` audited `OpenProcess` in `gpu_prio.rs`), Gate G2 (`/Brepro` bit-for-bit reproducibility), Gate G6 (`0` leaked ecosystem strings/paths across all 8 EXEs), **Gate G7 (`0` `VCRUNTIME140.dll` imports via `+crt-static`)**, **`win10-compat-smoke` (`windows-2022` NT Build `20348 < 22000`, full tests + Gate G7 + live CLI & Hub/Setup GDI PNG renders)**, live Win32 AppContainer execution, live `rustwin-mcp` stdio JSON-RPC, and automated CI `0-diff` install/uninstall E2E.
 - **Not Verified in CI:** Hardware-specific monitor DDC/CI firmware quirks, live third-party WinGet network downloads inside CI runners, and `wsb.exe` Windows Sandbox launch (Pro/Enterprise only; unavailable on Windows Home).
 
 ---

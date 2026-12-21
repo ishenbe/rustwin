@@ -304,9 +304,8 @@ fn find_webview2_version() -> Option<String> {
     None
 }
 
-fn locate_text_input_host() -> (Option<bool>, Option<String>) {
-    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let sysapps = Path::new(&sysroot).join("SystemApps");
+fn locate_text_input_host_in(sysroot: &Path) -> (Option<bool>, Option<String>) {
+    let sysapps = sysroot.join("SystemApps");
     let mut dir_read_ok = false;
 
     if let Ok(entries) = fs::read_dir(&sysapps) {
@@ -317,15 +316,22 @@ fn locate_text_input_host() -> (Option<bool>, Option<String>) {
                 .to_ascii_lowercase()
                 .starts_with("microsoftwindows.client.cbs_")
             {
-                let candidate = entry.path().join("TextInputHost.exe");
-                if candidate.is_file() {
-                    return (Some(true), Some(candidate.display().to_string()));
+                let base = entry.path();
+                // Win11: <Client.CBS>\TextInputHost.exe
+                // Win10 2004-22H2 (Builds 19041-19045): <Client.CBS>\InputApp\TextInputHost.exe
+                for candidate in [
+                    base.join("TextInputHost.exe"),
+                    base.join("InputApp").join("TextInputHost.exe"),
+                ] {
+                    if candidate.is_file() {
+                        return (Some(true), Some(candidate.display().to_string()));
+                    }
                 }
             }
         }
     }
 
-    let fallback = Path::new(&sysroot).join(r"System32\TextInputHost.exe");
+    let fallback = sysroot.join(r"System32\TextInputHost.exe");
     if fallback.is_file() {
         return (Some(true), Some(fallback.display().to_string()));
     }
@@ -334,6 +340,11 @@ fn locate_text_input_host() -> (Option<bool>, Option<String>) {
     } else {
         (None, None)
     }
+}
+
+fn locate_text_input_host() -> (Option<bool>, Option<String>) {
+    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    locate_text_input_host_in(Path::new(&sysroot))
 }
 
 fn lookup_env_ci(name: &str) -> Option<String> {
@@ -533,5 +544,46 @@ mod tests {
 
         let other = evaluate_hw_safety_guard("Core i7-13700K", &RegReadState::OtherType(1));
         assert_eq!(other.status, GuardStatus::Warn);
+    }
+
+    #[test]
+    fn locate_text_input_host_supports_win10_inputapp_and_win11_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "rustwin-tih-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. Windows 10 2004-22H2 layout: SystemApps\MicrosoftWindows.Client.CBS_*\InputApp\TextInputHost.exe
+        let win10_root = base.join("win10");
+        let win10_dir = win10_root
+            .join("SystemApps")
+            .join("MicrosoftWindows.Client.CBS_cw5n1h2txyewy")
+            .join("InputApp");
+        fs::create_dir_all(&win10_dir).unwrap();
+        let win10_exe = win10_dir.join("TextInputHost.exe");
+        fs::write(&win10_exe, b"MZ").unwrap();
+        let (found10, path10) = locate_text_input_host_in(&win10_root);
+        assert_eq!(found10, Some(true));
+        assert_eq!(path10.as_deref(), Some(win10_exe.to_string_lossy().as_ref()));
+
+        // 2. Windows 11 layout: SystemApps\MicrosoftWindows.Client.CBS_*\TextInputHost.exe
+        let win11_root = base.join("win11");
+        let win11_dir = win11_root
+            .join("SystemApps")
+            .join("MicrosoftWindows.Client.CBS_cw5n1h2txyewy");
+        fs::create_dir_all(&win11_dir).unwrap();
+        let win11_exe = win11_dir.join("TextInputHost.exe");
+        fs::write(&win11_exe, b"MZ").unwrap();
+        let (found11, path11) = locate_text_input_host_in(&win11_root);
+        assert_eq!(found11, Some(true));
+        assert_eq!(path11.as_deref(), Some(win11_exe.to_string_lossy().as_ref()));
+
+        // 3. Present SystemApps without binary -> Some(false)
+        let empty_root = base.join("empty");
+        fs::create_dir_all(empty_root.join("SystemApps")).unwrap();
+        assert_eq!(locate_text_input_host_in(&empty_root), (Some(false), None));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

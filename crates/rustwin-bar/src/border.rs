@@ -603,6 +603,14 @@ unsafe fn sync_border_now(hwnd: isize, cell: &RefCell<BorderInner>) {
     }
 }
 
+fn border_corner_radius(dpi: i32, is_win11: bool) -> i32 {
+    if is_win11 {
+        ((16 * dpi.max(96)) + 48) / 96
+    } else {
+        0
+    }
+}
+
 unsafe extern "system" fn border_wnd_proc(
     hwnd: isize,
     msg: u32,
@@ -667,7 +675,7 @@ unsafe extern "system" fn border_wnd_proc(
                     let old_pen = SelectObject(mem_dc, pen);
                     let old_br = SelectObject(mem_dc, br_key);
                     let inset = (pen_w / 2).max(1);
-                    let rad = ((16 * dpi) + 48) / 96;
+                    let rad = border_corner_radius(dpi, rustwin_vram::nt_basis::is_windows_11());
                     let _ = RoundRect(
                         mem_dc,
                         inset,
@@ -895,5 +903,13 @@ mod tests {
             "CustomGameWindow",
             &with_eac
         ));
+    }
+
+    #[test]
+    fn border_uses_square_corners_on_win10_and_rounded_on_win11() {
+        assert_eq!(border_corner_radius(96, false), 0);
+        assert_eq!(border_corner_radius(168, false), 0);
+        assert_eq!(border_corner_radius(96, true), 16);
+        assert_eq!(border_corner_radius(168, true), 28);
     }
 }

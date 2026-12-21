@@ -741,10 +741,14 @@ pub fn save_persistence_baseline() -> Result<usize, String> {
     write_persistence_baseline_at(&persistence_baseline_path(), &entries)
 }
 
+fn is_printscreen_snipping_off(val: Option<u32>) -> bool {
+    matches!(val, None | Some(0))
+}
+
 fn scan_os_policies() -> Vec<PolicyDriftItem> {
     let mut items = Vec::with_capacity(5);
 
-    // 1. PrintScreenKeyForSnippingEnabled == 0
+    // 1. PrintScreenKeyForSnippingEnabled == 0 or absent (default on clean Win10/11 is off)
     let prtscr = query_dword(
         HKEY_CURRENT_USER,
         r"Control Panel\Keyboard",
@@ -755,9 +759,9 @@ fn scan_os_policies() -> Vec<PolicyDriftItem> {
         scope: "hkcu",
         path: r"HKCU\Control Panel\Keyboard",
         value_name: "PrintScreenKeyForSnippingEnabled",
-        expected: "0",
+        expected: "0 (or absent)",
         current: prtscr.map_or_else(|| VALUE_ABSENT.into(), |v| v.to_string()),
-        ok: prtscr == Some(0),
+        ok: is_printscreen_snipping_off(prtscr),
         auto_fixable: true,
     });
 
@@ -916,7 +920,10 @@ pub fn remediate_hkcu_drift() -> Result<usize, String> {
     let mut fixed = 0usize;
     for &(subkey, val_name, desired) in SAFE_HKCU_POLICIES {
         let cur = query_dword(HKEY_CURRENT_USER, subkey, val_name);
-        if cur == Some(desired) {
+        if cur == Some(desired)
+            || (val_name == "PrintScreenKeyForSnippingEnabled"
+                && is_printscreen_snipping_off(cur))
+        {
             continue;
         }
         let target = format!(r"HKCU\{subkey}\{val_name}");
@@ -1105,5 +1112,12 @@ mod tests {
 
         let _ = fs::remove_file(&base_path);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn absent_printscreen_snipping_value_matches_zero_default() {
+        assert!(is_printscreen_snipping_off(None));
+        assert!(is_printscreen_snipping_off(Some(0)));
+        assert!(!is_printscreen_snipping_off(Some(1)));
     }
 }

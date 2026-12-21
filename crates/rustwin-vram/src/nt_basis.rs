@@ -194,8 +194,19 @@ struct ProcessInformation {
     dw_thread_id: u32,
 }
 
+#[repr(C)]
+struct RtlOsVersionInfoW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+}
+
 #[link(name = "ntdll")]
 unsafe extern "system" {
+    fn RtlGetVersion(lp_version_information: *mut RtlOsVersionInfoW) -> i32;
     fn NtQueryTimerResolution(
         minimum_resolution: *mut u32,
         maximum_resolution: *mut u32,
@@ -226,6 +237,53 @@ unsafe extern "system" {
 }
 
 const INFINITE: u32 = 0xFFFF_FFFF;
+
+/// Returns the true unshimmed Windows NT build number via `ntdll.dll!RtlGetVersion`
+/// (e.g., `19045` on Windows 10 22H2, `20348` on Windows Server 2022, `22000+` on Windows 11,
+/// `26100+` on Windows 11 24H2), cached once per process.
+pub fn windows_build_number() -> u32 {
+    static BUILD: OnceLock<u32> = OnceLock::new();
+    *BUILD.get_or_init(|| {
+        // SAFETY: `RtlOsVersionInfoW` is a plain C POD struct with `dw_os_version_info_size` initialized.
+        let mut info: RtlOsVersionInfoW = unsafe { zeroed() };
+        info.dw_os_version_info_size = size_of::<RtlOsVersionInfoW>() as u32;
+        let status = unsafe { RtlGetVersion(&raw mut info) };
+        if status == 0 && info.dw_build_number > 0 {
+            info.dw_build_number
+        } else {
+            // Conservative fallback to Windows 10 22H2 if query unexpectedly fails
+            19045
+        }
+    })
+}
+
+/// Returns `true` strictly on Windows 11 (NT build `>= 22000`).
+pub fn is_windows_11() -> bool {
+    windows_build_number() >= 22_000
+}
+
+/// Returns `true` strictly on Windows 11 24H2+ (NT build `>= 26100`).
+pub fn is_windows_11_24h2_or_newer() -> bool {
+    windows_build_number() >= 26_100
+}
+
+/// OS-appropriate system UI font fallback (`Segoe UI Variable Text` on Win11, `Segoe UI` on Win10).
+pub fn ui_font_fallback() -> &'static str {
+    if is_windows_11() {
+        "Segoe UI Variable Text"
+    } else {
+        "Segoe UI"
+    }
+}
+
+/// OS-appropriate monospace font fallback (`Cascadia Mono` on Win11, `Consolas` on Win10).
+pub fn mono_font_fallback() -> &'static str {
+    if is_windows_11() {
+        "Cascadia Mono"
+    } else {
+        "Consolas"
+    }
+}
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -873,6 +931,26 @@ pub fn has_ifeo_notepad_hijack() -> bool {
     is_ifeo_notepad_hijack_values(np_dbg.as_deref(), np_filter)
 }
 
+fn evaluate_global_timer_check(
+    build: u32,
+    gtr: Option<u32>,
+    live_ms: f64,
+) -> (bool, String, &'static str) {
+    if build < 22_000 {
+        (true, "N/A (Win10 < 22000)".to_string(), "Win11 22000+ only")
+    } else {
+        (
+            gtr == Some(1),
+            format!(
+                "GlobalTimerResolutionRequests={} | live {:.3} мс",
+                gtr.map_or_else(|| "unset".into(), |v| v.to_string()),
+                live_ms
+            ),
+            "1 (Global 0.500 ms tick)",
+        )
+    }
+}
+
 /// Audits all 9 Windows NT OS-Basis invariants purely via Win32/NT APIs (0 subprocesses).
 /// Every check reflects verified safety & real kernel/binary state (zero registry theater).
 pub fn audit_nt_basis() -> NtBasisAudit {
@@ -914,13 +992,18 @@ pub fn audit_nt_basis() -> NtBasisAudit {
     .is_some_and(|s| is_valid_pad_file_command(&s));
     let np_ok = !np_ifeo_hijack;
 
-    // 3. GlobalTimerResolutionRequests = 1 (Windows 11 24H2 system-wide 0.5ms timer)
-    let gtr = reg_read_dword(
-        HKEY_LOCAL_MACHINE,
-        r"SYSTEM\CurrentControlSet\Control\Session Manager\kernel",
-        "GlobalTimerResolutionRequests",
-    );
-    let gtr_ok = gtr == Some(1);
+    // 3. GlobalTimerResolutionRequests = 1 (Windows 11 22000+ system-wide 0.5ms timer; N/A on Win10)
+    let gtr = if is_windows_11() {
+        reg_read_dword(
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\kernel",
+            "GlobalTimerResolutionRequests",
+        )
+    } else {
+        None
+    };
+    let (gtr_ok, gtr_current, gtr_target) =
+        evaluate_global_timer_check(windows_build_number(), gtr, timer.current_ms());
 
     // 4. MMCSS Scheduler (MS-documented min 10% background reserve; 0 is clamped by mmcss.sys)
     let mm_resp = reg_read_dword(
@@ -1032,13 +1115,9 @@ pub fn audit_nt_basis() -> NtBasisAudit {
             title: "Глобальный таймер ядра NT 0.5 мс",
             layer: "NT Kernel",
             applied: gtr_ok,
-            current: format!(
-                "GlobalTimerResolutionRequests={} | live {:.3} мс",
-                gtr.map_or_else(|| "unset".into(), |v| v.to_string()),
-                timer.current_ms()
-            ),
-            target: "1 (Global 0.500 ms tick)",
-            impact: "Снимает лимит Win11 24H2 на точность таймера (полный эффект после ребута)",
+            current: gtr_current,
+            target: gtr_target,
+            impact: "Снимает лимит Win11 на точность таймера (на Win10 < 22000 не требуется)",
         },
         BasisCheck {
             id: "mmcss_responsiveness",
@@ -2013,5 +2092,37 @@ mod tests {
         assert_eq!(wpn_services_state_from_values(Some(2), Some(3)), Some(true));
         assert_eq!(read_service_start(""), None);
         assert_eq!(read_service_start(r"foo\bar"), None);
+    }
+
+    #[test]
+    fn windows_build_number_fonts_and_win10_global_timer_audit() {
+        let build = windows_build_number();
+        assert!(
+            build >= 19041,
+            "expected supported Windows 10/11 build >= 19041, got {build}"
+        );
+        if is_windows_11() {
+            assert_eq!(ui_font_fallback(), "Segoe UI Variable Text");
+            assert_eq!(mono_font_fallback(), "Cascadia Mono");
+        } else {
+            assert_eq!(ui_font_fallback(), "Segoe UI");
+            assert_eq!(mono_font_fallback(), "Consolas");
+        }
+
+        // Win10 (< 22000) must treat GlobalTimerResolutionRequests as N/A / applied (no false red)
+        let (ok10, cur10, tgt10) = evaluate_global_timer_check(19045, None, 0.500);
+        assert!(ok10);
+        assert_eq!(cur10, "N/A (Win10 < 22000)");
+        assert_eq!(tgt10, "Win11 22000+ only");
+
+        // Win11 (>= 22000) checks registry key == 1
+        let (ok11_unset, cur11_unset, tgt11) = evaluate_global_timer_check(26100, None, 15.625);
+        assert!(!ok11_unset);
+        assert!(cur11_unset.contains("unset"));
+        assert_eq!(tgt11, "1 (Global 0.500 ms tick)");
+
+        let (ok11_set, cur11_set, _) = evaluate_global_timer_check(26100, Some(1), 0.500);
+        assert!(ok11_set);
+        assert!(cur11_set.contains("GlobalTimerResolutionRequests=1"));
     }
 }

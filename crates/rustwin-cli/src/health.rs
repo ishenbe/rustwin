@@ -50,6 +50,40 @@ fn boot_utc_string() -> String {
     format_utc_timestamp(now.saturating_sub(up_secs))
 }
 
+fn format_hmb_policy_label(
+    effective: Option<&str>,
+    io_timeout: Option<u32>,
+    is_win11_24h2: bool,
+    build: u32,
+) -> String {
+    let parse_num = |raw: &str| {
+        let t = raw.trim();
+        t.strip_prefix("0x")
+            .or_else(|| t.strip_prefix("0X"))
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .or_else(|| t.parse::<u32>().ok())
+    };
+    let timeout_suffix = io_timeout
+        .map(|s| format!(" | IoTimeout={s}s"))
+        .unwrap_or_default();
+
+    match effective {
+        Some(raw) => match parse_num(raw) {
+            Some(0) => format!("0 (Disabled — monitor System Event 129{timeout_suffix})"),
+            Some(1) => format!("1 (Device minimum HMB / HMMIN{timeout_suffix})"),
+            Some(2) => format!("2 (64 MB cap — monitor System Event 129{timeout_suffix})"),
+            Some(v) => format!("{v}{timeout_suffix}"),
+            None => format!("{raw}{timeout_suffix}"),
+        },
+        None if is_win11_24h2 => {
+            format!("Unset (Win11 24H2 default — risky on DRAM-less NVMe{timeout_suffix})")
+        }
+        None => {
+            format!("Unset (OS default on Build {build} — Win11 24H2 HMB 200 MB bug N/A{timeout_suffix})")
+        }
+    }
+}
+
 pub fn read_hmb_policy_label() -> String {
     let parse_num = |raw: &str| {
         let t = raw.trim();
@@ -71,21 +105,14 @@ pub fn read_hmb_policy_label() -> String {
         Some("IoTimeoutValue"),
     )
     .and_then(|s| parse_num(&s));
-    let timeout_suffix = io_timeout
-        .map(|s| format!(" | IoTimeout={s}s"))
-        .unwrap_or_default();
 
     let effective = stornvme.as_deref().or(storport.as_deref());
-    match effective {
-        Some(raw) => match parse_num(raw) {
-            Some(0) => format!("0 (Disabled — monitor System Event 129{timeout_suffix})"),
-            Some(1) => format!("1 (Device minimum HMB / HMMIN{timeout_suffix})"),
-            Some(2) => format!("2 (64 MB cap — monitor System Event 129{timeout_suffix})"),
-            Some(v) => format!("{v}{timeout_suffix}"),
-            None => format!("{raw}{timeout_suffix}"),
-        },
-        None => format!("Unset (Win11 24H2 default — risky on DRAM-less NVMe{timeout_suffix})"),
-    }
+    format_hmb_policy_label(
+        effective,
+        io_timeout,
+        rustwin_vram::nt_basis::is_windows_11_24h2_or_newer(),
+        rustwin_vram::nt_basis::windows_build_number(),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -100,11 +127,18 @@ pub struct DiskSmartRow {
     pub risk_flag: Option<&'static str>,
 }
 
-pub fn detect_nvme_risk_flag(model: &str) -> Option<&'static str> {
+pub(crate) fn detect_nvme_risk_flag_for_os(model: &str, is_win11_24h2: bool) -> Option<&'static str> {
     let up = model.to_ascii_uppercase();
     if up.contains("S70Q") {
-        return Some("ADATA_S70Q_HMB_APST_RISK: XPG GAMMIX S70Q (Maxio MAP1602 DRAM-less HMB) on Win11 24H2 can trigger stornvme 129 resets & 0x154/0x7a BSODs. Cap HmbAllocationPolicy=2 (64MB) or 0, disable NVMe APST, and check ADATA SSD Toolbox firmware.");
+        // Maxio MAP1602 DRAM-less HMB drive: affected specifically by Win11 24H2 HMB 200 MB bug.
+        // Return early even on < 26100 so "GAMMIX S70Q" never falls through to InnoGrit IG5236.
+        return if is_win11_24h2 {
+            Some("ADATA_S70Q_HMB_APST_RISK: XPG GAMMIX S70Q (Maxio MAP1602 DRAM-less HMB) on Win11 24H2 can trigger stornvme 129 resets & 0x154/0x7a BSODs. Cap HmbAllocationPolicy=2 (64MB) or 0, disable NVMe APST, and check ADATA SSD Toolbox firmware.")
+        } else {
+            None
+        };
     }
+    // Generic InnoGrit IG5236 SSD firmware advisory is OS-independent (Win10 & Win11).
     if up.contains("GAMMIX S70")
         || up.contains("S70 BLADE")
         || up.contains("IG5236")
@@ -112,10 +146,19 @@ pub fn detect_nvme_risk_flag(model: &str) -> Option<&'static str> {
     {
         return Some("INNOGRIT_IG5236_FW_RISK: InnoGrit IG5236 DRAM controller (e.g. XPG GAMMIX S70 / S70 Blade) has known firmware disconnect / stornvme 129 issues on older firmware. Update firmware via ADATA SSD Toolbox and verify NVMe APST / IoTimeoutValue.");
     }
+    // DRAM-less WD HMB 200 MB allocation bug applies strictly on Win11 24H2+ (Build >= 26100).
     if up.contains("SN770") || up.contains("SN580") || up.contains("SN5000") {
-        return Some("WD_HMB_24H2_RISK: DRAM-less HMB WD NVMe on Win11 24H2 — update WD Dashboard firmware or cap HmbAllocationPolicy=2 (64 MB) to prevent 0x154 BSODs.");
+        return if is_win11_24h2 {
+            Some("WD_HMB_24H2_RISK: DRAM-less HMB WD NVMe on Win11 24H2 — update WD Dashboard firmware or cap HmbAllocationPolicy=2 (64 MB) to prevent 0x154 BSODs.")
+        } else {
+            None
+        };
     }
     None
+}
+
+pub fn detect_nvme_risk_flag(model: &str) -> Option<&'static str> {
+    detect_nvme_risk_flag_for_os(model, rustwin_vram::nt_basis::is_windows_11_24h2_or_newer())
 }
 
 /// Pure native Win32 Registry disk enumeration (~0.3 ms vs ~4,600 ms PowerShell `Get-PhysicalDisk`).
@@ -443,9 +486,31 @@ mod tests {
 
     #[test]
     fn flags_innogrit_s70q_and_wd_hmb_drives() {
-        assert!(detect_nvme_risk_flag("XPG GAMMIX S70Q").is_some());
-        assert!(detect_nvme_risk_flag("WD_BLACK SN770 1TB").is_some());
+        // Win11 24H2+ flags DRAM-less HMB drives AND InnoGrit firmware advisory
+        assert!(detect_nvme_risk_flag_for_os("XPG GAMMIX S70Q", true).is_some());
+        assert!(detect_nvme_risk_flag_for_os("WD_BLACK SN770 1TB", true).is_some());
+        assert!(detect_nvme_risk_flag_for_os("XPG GAMMIX S70 Blade", true).is_some());
+        assert!(detect_nvme_risk_flag_for_os("Samsung SSD 990 PRO 2TB", true).is_none());
+
+        // Win10 / pre-24H2 suppresses Win11 24H2 HMB 200 MB warnings while keeping OS-independent InnoGrit advisory
+        assert!(detect_nvme_risk_flag_for_os("XPG GAMMIX S70Q", false).is_none());
+        assert!(detect_nvme_risk_flag_for_os("WD_BLACK SN770 1TB", false).is_none());
+        let ig = detect_nvme_risk_flag_for_os("XPG GAMMIX S70 Blade", false)
+            .expect("InnoGrit firmware advisory must remain OS-independent");
+        assert!(ig.starts_with("INNOGRIT_IG5236_FW_RISK"));
+
+        // Live wrapper matches runtime OS build gate
+        let is_24h2 = rustwin_vram::nt_basis::is_windows_11_24h2_or_newer();
+        assert_eq!(detect_nvme_risk_flag("WD_BLACK SN770 1TB").is_some(), is_24h2);
+        assert!(detect_nvme_risk_flag("XPG GAMMIX S70 Blade").is_some());
         assert!(detect_nvme_risk_flag("Samsung SSD 990 PRO 2TB").is_none());
+
+        // Unset HmbAllocationPolicy label does not mislead pre-24H2 / Win10 users
+        let win10_lbl = format_hmb_policy_label(None, None, false, 19045);
+        assert!(!win10_lbl.contains("risky on DRAM-less"));
+        assert!(win10_lbl.contains("N/A"));
+        let win24_lbl = format_hmb_policy_label(None, None, true, 26100);
+        assert!(win24_lbl.contains("Win11 24H2 default"));
     }
 
     #[test]

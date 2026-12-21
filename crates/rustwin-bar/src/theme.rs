@@ -283,8 +283,8 @@ pub fn register_private_fonts() -> LoadedFonts {
 }
 
 pub fn resolve_fonts(pack: &str, loaded: LoadedFonts) -> FontFaces {
-    let fallback_ui = "Segoe UI Variable Text";
-    let fallback_mono = "Cascadia Mono";
+    let fallback_ui = rustwin_vram::nt_basis::ui_font_fallback();
+    let fallback_mono = rustwin_vram::nt_basis::mono_font_fallback();
     match pack.trim().to_ascii_lowercase().as_str() {
         "exo2" => FontFaces {
             display: if loaded.exo2 { "Exo 2" } else { fallback_ui },

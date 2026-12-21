@@ -931,6 +931,28 @@ fn read_privacy_entry(
     })
 }
 
+fn combine_global_consent(
+    root_allowed: Option<bool>,
+    nonpackaged_allowed: Option<bool>,
+) -> Option<bool> {
+    match (root_allowed, nonpackaged_allowed) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (None, None) => None,
+    }
+}
+
+fn effective_nonpackaged_entry_allowed(
+    entry_val: Option<bool>,
+    effective_global: Option<bool>,
+) -> Option<bool> {
+    if effective_global == Some(false) {
+        Some(false)
+    } else {
+        entry_val.or(effective_global)
+    }
+}
+
 fn scan_device_consent(
     device: PrivacyDevice,
     now_secs: i64,
@@ -939,19 +961,23 @@ fn scan_device_consent(
     let root_subkey = device.consent_root_subkey();
     let root_key = reg_open_hkcu_read(&root_subkey)?;
     let global_val = reg_query_sz(root_key.0, "Value");
-    let global_allowed = parse_consent_value(global_val.as_deref());
+    let root_allowed = parse_consent_value(global_val.as_deref());
+    let mut nonpackaged_allowed: Option<bool> = None;
 
     let children = reg_enum_subkeys(root_key.0);
     for child in children {
         if child.eq_ignore_ascii_case("NonPackaged") {
             let np_root_subkey = format!(r"{root_subkey}\{child}");
             if let Some(np_key) = reg_open_hkcu_read(&np_root_subkey) {
+                let np_val = reg_query_sz(np_key.0, "Value");
+                nonpackaged_allowed = parse_consent_value(np_val.as_deref());
+                let effective_np = combine_global_consent(root_allowed, nonpackaged_allowed);
                 for np_child in reg_enum_subkeys(np_key.0) {
                     let full_reg = format!(r"{np_root_subkey}\{np_child}");
                     let app_key = format!(r"NonPackaged\{np_child}");
                     let display_name = unescape_consent_nonpackaged_path(&np_child);
                     let full_path = np_child.replace('#', "\\");
-                    if let Some(entry) = read_privacy_entry(
+                    if let Some(mut entry) = read_privacy_entry(
                         device,
                         &full_reg,
                         app_key,
@@ -960,6 +986,8 @@ fn scan_device_consent(
                         true,
                         now_secs,
                     ) {
+                        entry.allowed =
+                            effective_nonpackaged_entry_allowed(entry.allowed, effective_np);
                         entries.push(entry);
                     }
                 }
@@ -981,7 +1009,7 @@ fn scan_device_consent(
         }
     }
 
-    global_allowed
+    combine_global_consent(root_allowed, nonpackaged_allowed)
 }
 
 /// 100% read-only, non-elevated scan of Windows HKCU `CapabilityAccessManager\ConsentStore`
@@ -1311,5 +1339,32 @@ mod tests {
                 assert!(entry.active_now, "stale_active_hint requires active_now=true");
             }
         }
+    }
+
+    #[test]
+    fn nonpackaged_deny_overrides_root_allow_for_global_and_desktop_entries() {
+        assert_eq!(combine_global_consent(Some(true), Some(true)), Some(true));
+        assert_eq!(combine_global_consent(Some(true), None), Some(true));
+        assert_eq!(combine_global_consent(Some(true), Some(false)), Some(false));
+        assert_eq!(combine_global_consent(Some(false), Some(true)), Some(false));
+        assert_eq!(combine_global_consent(None, Some(false)), Some(false));
+        assert_eq!(combine_global_consent(None, None), None);
+
+        assert_eq!(
+            effective_nonpackaged_entry_allowed(None, Some(false)),
+            Some(false)
+        );
+        assert_eq!(
+            effective_nonpackaged_entry_allowed(Some(true), Some(false)),
+            Some(false)
+        );
+        assert_eq!(
+            effective_nonpackaged_entry_allowed(None, Some(true)),
+            Some(true)
+        );
+        assert_eq!(
+            effective_nonpackaged_entry_allowed(Some(false), Some(true)),
+            Some(false)
+        );
     }
 }

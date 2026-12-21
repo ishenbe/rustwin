@@ -1,4 +1,4 @@
-//! Verified, reversible Windows 11 OS Fix Engine (`rustwin fix --audit | --apply | --rollback`).
+//! Verified, reversible Windows 10/11 OS Fix Engine (`rustwin fix --audit | --apply | --rollback`).
 //! Strictly HKCU-only for all registry writes; HKLM system settings (`LongPathsEnabled`,
 //! `NtfsDisableLastAccessUpdate`) are read-only audits so rollback can never break system paths.
 //! Persists a pre-apply snapshot of original values before first mutation.
@@ -42,6 +42,7 @@ fn system32_reg_exe() -> String {
 pub enum FixScope {
     Hkcu,
     AuditOnly,
+    NotApplicable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,7 @@ pub struct WinFix {
     pub problem: &'static str,
     pub scope: FixScope,
     pub ops: Vec<RegOp>,
+    pub na_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,20 +101,11 @@ fn reg_op(
 }
 
 pub fn catalog() -> Vec<WinFix> {
-    vec![
-        WinFix {
-            id: "explorer-folder-type",
-            title: "Disable Automatic Folder Type Sniffing",
-            problem: "Fixes Explorer green loading bar & massive folder freeze on media/download folders",
-            scope: FixScope::Hkcu,
-            ops: vec![reg_op(
-                r"HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell",
-                Some("FolderType"),
-                RegKind::Sz,
-                "NotSpecified",
-                None,
-            )],
-        },
+    catalog_for_os(rustwin_vram::nt_basis::is_windows_11())
+}
+
+pub(crate) fn catalog_for_os(is_win11: bool) -> Vec<WinFix> {
+    let classic_ctx_fix = if is_win11 {
         WinFix {
             id: "explorer-classic-context",
             title: "Fast Classic Right-Click Context Menu",
@@ -127,7 +120,85 @@ pub fn catalog() -> Vec<WinFix> {
                 rollback_delete_tree: Some(r"HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e83-a5c9-5291105232b9}"),
                 ntfs_bit0_mask: false,
             }],
+            na_reason: None,
+        }
+    } else {
+        WinFix {
+            id: "explorer-classic-context",
+            title: "Fast Classic Right-Click Context Menu",
+            problem: "Windows 10 already uses classic context menu",
+            scope: FixScope::NotApplicable,
+            ops: Vec::new(),
+            na_reason: Some("Windows 10 already uses classic context menu"),
+        }
+    };
+
+    let taskbar_bloat_fix = if is_win11 {
+        WinFix {
+            id: "taskbar-bloat-off",
+            title: "Disable Taskbar Widgets & Sluggish Animations",
+            problem: "Removes Widgets background WebView2 RAM overhead and taskbar delay",
+            scope: FixScope::Hkcu,
+            ops: vec![
+                reg_op(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                    Some("TaskbarDa"),
+                    RegKind::Dword,
+                    "0",
+                    Some("1"),
+                ),
+                reg_op(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                    Some("TaskbarAnimations"),
+                    RegKind::Dword,
+                    "0",
+                    Some("1"),
+                ),
+            ],
+            na_reason: None,
+        }
+    } else {
+        WinFix {
+            id: "taskbar-bloat-off",
+            title: "Disable News & Interests & Taskbar Animations",
+            problem: "Turns off Windows 10 News & Interests taskbar feed and taskbar animation delay",
+            scope: FixScope::Hkcu,
+            ops: vec![
+                reg_op(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Feeds",
+                    Some("ShellFeedsTaskbarViewMode"),
+                    RegKind::Dword,
+                    "2",
+                    Some("0"),
+                ),
+                reg_op(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                    Some("TaskbarAnimations"),
+                    RegKind::Dword,
+                    "0",
+                    Some("1"),
+                ),
+            ],
+            na_reason: None,
+        }
+    };
+
+    vec![
+        WinFix {
+            id: "explorer-folder-type",
+            title: "Disable Automatic Folder Type Sniffing",
+            problem: "Fixes Explorer green loading bar & massive folder freeze on media/download folders",
+            scope: FixScope::Hkcu,
+            ops: vec![reg_op(
+                r"HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell",
+                Some("FolderType"),
+                RegKind::Sz,
+                "NotSpecified",
+                None,
+            )],
+            na_reason: None,
         },
+        classic_ctx_fix,
         WinFix {
             id: "explorer-privacy-hang",
             title: "Disable Explorer Home Recent/Frequent Hang",
@@ -149,6 +220,7 @@ pub fn catalog() -> Vec<WinFix> {
                     Some("1"),
                 ),
             ],
+            na_reason: None,
         },
         WinFix {
             id: "explorer-sync-ads",
@@ -162,6 +234,7 @@ pub fn catalog() -> Vec<WinFix> {
                 "0",
                 Some("1"),
             )],
+            na_reason: None,
         },
         WinFix {
             id: "search-bing-off",
@@ -184,6 +257,7 @@ pub fn catalog() -> Vec<WinFix> {
                     None,
                 ),
             ],
+            na_reason: None,
         },
         WinFix {
             id: "start-ads-off",
@@ -220,11 +294,12 @@ pub fn catalog() -> Vec<WinFix> {
                     Some("1"),
                 ),
             ],
+            na_reason: None,
         },
         WinFix {
             id: "gamedvr-off",
             title: "Disable Background GameDVR Capture Overhead",
-            problem: "Mitigates Win11 24H2/25H2 frame-pacing stutters & GPU capture hooks",
+            problem: "Mitigates Win10/11 frame-pacing stutters & GPU capture hooks",
             scope: FixScope::Hkcu,
             ops: vec![
                 reg_op(
@@ -242,29 +317,9 @@ pub fn catalog() -> Vec<WinFix> {
                     Some("1"),
                 ),
             ],
+            na_reason: None,
         },
-        WinFix {
-            id: "taskbar-bloat-off",
-            title: "Disable Taskbar Widgets & Sluggish Animations",
-            problem: "Removes Widgets background WebView2 RAM overhead and taskbar delay",
-            scope: FixScope::Hkcu,
-            ops: vec![
-                reg_op(
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
-                    Some("TaskbarDa"),
-                    RegKind::Dword,
-                    "0",
-                    Some("1"),
-                ),
-                reg_op(
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
-                    Some("TaskbarAnimations"),
-                    RegKind::Dword,
-                    "0",
-                    Some("1"),
-                ),
-            ],
-        },
+        taskbar_bloat_fix,
         WinFix {
             id: "ui-snappy-cleartype",
             title: "Instant 0ms Menus & Crisp ClearType",
@@ -293,6 +348,7 @@ pub fn catalog() -> Vec<WinFix> {
                     Some("2"),
                 ),
             ],
+            na_reason: None,
         },
         WinFix {
             id: "win-instant-animations",
@@ -306,6 +362,7 @@ pub fn catalog() -> Vec<WinFix> {
                 "0",
                 Some("1"),
             )],
+            na_reason: None,
         },
         WinFix {
             id: "win-snappy-input",
@@ -335,6 +392,7 @@ pub fn catalog() -> Vec<WinFix> {
                     Some("400"),
                 ),
             ],
+            na_reason: None,
         },
         WinFix {
             id: "win-startup-delay-zero",
@@ -348,6 +406,7 @@ pub fn catalog() -> Vec<WinFix> {
                 "0",
                 None,
             )],
+            na_reason: None,
         },
         WinFix {
             id: "win-fast-app-close",
@@ -370,6 +429,7 @@ pub fn catalog() -> Vec<WinFix> {
                     Some("20000"),
                 ),
             ],
+            na_reason: None,
         },
         WinFix {
             id: "ntfs-long-paths-audit",
@@ -383,6 +443,7 @@ pub fn catalog() -> Vec<WinFix> {
                 "1",
                 None,
             )],
+            na_reason: None,
         },
         WinFix {
             id: "ntfs-last-access-audit",
@@ -398,6 +459,7 @@ pub fn catalog() -> Vec<WinFix> {
                 rollback_delete_tree: None,
                 ntfs_bit0_mask: true,
             }],
+            na_reason: None,
         },
     ]
 }
@@ -580,9 +642,23 @@ fn load_snapshot() -> HashMap<String, Option<String>> {
     map
 }
 
-pub fn audit_all() -> Vec<FixStatus> {
+fn audit_catalog(items: &[WinFix]) -> Vec<FixStatus> {
     let mut results = Vec::new();
-    for fix in catalog() {
+    for fix in items {
+        if fix.scope == FixScope::NotApplicable {
+            results.push(FixStatus {
+                id: fix.id,
+                title: fix.title,
+                problem: fix.problem,
+                scope: fix.scope,
+                applied: true,
+                detail: fix
+                    .na_reason
+                    .unwrap_or("Not applicable on this Windows version")
+                    .to_string(),
+            });
+            continue;
+        }
         let mut ok_count = 0usize;
         let mut details = Vec::new();
         for op in &fix.ops {
@@ -608,6 +684,10 @@ pub fn audit_all() -> Vec<FixStatus> {
         });
     }
     results
+}
+
+pub fn audit_all() -> Vec<FixStatus> {
+    audit_catalog(&catalog())
 }
 
 fn normalize_snapshot_value(kind: RegKind, raw: &str) -> Option<String> {
@@ -749,20 +829,27 @@ pub fn print_audit_report() {
     let statuses = audit_all();
     let passed = statuses.iter().filter(|s| s.applied).count();
     let total = statuses.len();
-    println!("=== RustWin Windows 11 OS Fix Engine ({passed}/{total} active) ===");
+    println!("=== RustWin Windows 10/11 OS Fix Engine ({passed}/{total} active) ===");
     println!("{:<6} {:<5} {:<24}  {:<40}  CURRENT", "STATE", "SCOPE", "FIX ID", "TITLE");
     println!("{}", "-".repeat(114));
     for st in &statuses {
-        let badge = if st.applied { "OK" } else { "NEED" };
+        let badge = if st.scope == FixScope::NotApplicable {
+            "N/A"
+        } else if st.applied {
+            "OK"
+        } else {
+            "NEED"
+        };
         let scope_tag = match st.scope {
             FixScope::Hkcu => "HKCU",
             FixScope::AuditOnly => "AUDIT",
+            FixScope::NotApplicable => "N/A",
         };
         let short_title: String = st.title.chars().take(40).collect();
         let short_det: String = if st.applied {
-            st.detail.chars().take(36).collect()
+            st.detail.chars().take(48).collect()
         } else {
-            st.problem.chars().take(36).collect()
+            st.problem.chars().take(48).collect()
         };
         println!("[{badge:<4}] {scope_tag:<5} {:<24}  {short_title:<40}  {short_det}", st.id);
     }
@@ -792,26 +879,71 @@ mod tests {
 
     #[test]
     fn catalog_ids_are_unique_and_only_hkcu_mutates() {
-        let items = catalog();
-        assert!(items.len() >= 10);
-        let mut ids = std::collections::HashSet::new();
-        for f in &items {
-            assert!(!f.ops.is_empty(), "{} has no ops", f.id);
-            assert!(ids.insert(f.id), "duplicate fix id: {}", f.id);
-            assert_ne!(f.id, "win-alttab-classic-fast", "classic Alt+Tab must never be forced");
-            for op in &f.ops {
-                assert_ne!(
-                    op.value_name,
-                    Some("AltTabSettings"),
-                    "catalog must not force AltTabSettings"
-                );
-            }
-            if f.scope == FixScope::Hkcu {
+        for is_win11 in [false, true] {
+            let items = catalog_for_os(is_win11);
+            assert!(items.len() >= 10);
+            let mut ids = std::collections::HashSet::new();
+            for f in &items {
+                if f.scope == FixScope::NotApplicable {
+                    assert!(f.ops.is_empty(), "N/A fix {} must not carry mutating ops", f.id);
+                } else {
+                    assert!(!f.ops.is_empty(), "{} has no ops", f.id);
+                }
+                assert!(ids.insert(f.id), "duplicate fix id: {}", f.id);
+                assert_ne!(f.id, "win-alttab-classic-fast", "classic Alt+Tab must never be forced");
                 for op in &f.ops {
-                    assert!(op.key.starts_with(r"HKCU\"), "mutating fix {} must be HKCU-only", f.id);
+                    assert_ne!(
+                        op.value_name,
+                        Some("AltTabSettings"),
+                        "catalog must not force AltTabSettings"
+                    );
+                }
+                if f.scope == FixScope::Hkcu {
+                    for op in &f.ops {
+                        assert!(op.key.starts_with(r"HKCU\"), "mutating fix {} must be HKCU-only", f.id);
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn win10_gates_classic_context_menu_and_uses_feeds_view_mode() {
+        // Windows 10: explorer-classic-context is N/A (satisfied, zero HKCU ops), taskbar-bloat-off uses ShellFeedsTaskbarViewMode=2
+        let win10 = catalog_for_os(false);
+        let ctx10 = win10.iter().find(|f| f.id == "explorer-classic-context").unwrap();
+        assert_eq!(ctx10.scope, FixScope::NotApplicable);
+        assert!(ctx10.ops.is_empty());
+        let st10 = audit_catalog(std::slice::from_ref(ctx10));
+        assert!(st10[0].applied);
+        assert!(st10[0].detail.contains("Windows 10 already uses classic context menu"));
+
+        let tb10 = win10.iter().find(|f| f.id == "taskbar-bloat-off").unwrap();
+        assert_eq!(tb10.scope, FixScope::Hkcu);
+        assert!(tb10.ops.iter().all(|o| o.value_name != Some("TaskbarDa")));
+        let feeds = tb10
+            .ops
+            .iter()
+            .find(|o| o.value_name == Some("ShellFeedsTaskbarViewMode"))
+            .expect("Win10 taskbar-bloat-off must manage ShellFeedsTaskbarViewMode");
+        assert_eq!(feeds.key, r"HKCU\Software\Microsoft\Windows\CurrentVersion\Feeds");
+        assert_eq!(feeds.target, "2");
+        assert_eq!(feeds.stock, Some("0"));
+
+        // Windows 11: explorer-classic-context manages CLSID, taskbar-bloat-off manages TaskbarDa=0
+        let win11 = catalog_for_os(true);
+        let ctx11 = win11.iter().find(|f| f.id == "explorer-classic-context").unwrap();
+        assert_eq!(ctx11.scope, FixScope::Hkcu);
+        assert_eq!(ctx11.ops.len(), 1);
+        assert!(ctx11.ops[0].key.contains("86ca1aa0-34aa-4e83-a5c9-5291105232b9"));
+
+        let tb11 = win11.iter().find(|f| f.id == "taskbar-bloat-off").unwrap();
+        let da = tb11
+            .ops
+            .iter()
+            .find(|o| o.value_name == Some("TaskbarDa"))
+            .expect("Win11 taskbar-bloat-off must manage TaskbarDa");
+        assert_eq!(da.target, "0");
     }
 
     #[test]

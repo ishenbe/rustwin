@@ -256,10 +256,15 @@ unsafe extern "system" {
     fn SetTimer(hWnd: isize, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
     fn KillTimer(hWnd: isize, uIDEvent: usize) -> i32;
     fn FillRect(hDC: isize, lprc: *const Rect, hbr: isize) -> i32;
+    fn FrameRect(hDC: isize, lprc: *const Rect, hbr: isize) -> i32;
     fn DrawTextW(hdc: isize, lpchText: *const u16, cchText: i32, lprc: *mut Rect, format: u32) -> i32;
     fn TrackMouseEvent(lpEventTrack: *mut TrackMouseEvent) -> i32;
     fn SystemParametersInfoW(uiAction: u32, uiParam: u32, pvParam: *mut c_void, fWinIni: u32) -> i32;
     fn GetForegroundWindow() -> isize;
+    fn EnumWindows(
+        lpEnumFunc: unsafe extern "system" fn(isize, isize) -> i32,
+        lParam: isize,
+    ) -> i32;
     fn GetWindowRect(hWnd: isize, lpRect: *mut Rect) -> i32;
     fn GetClassNameW(hWnd: isize, lpClassName: *mut u16, nMaxCount: i32) -> i32;
     fn EnumDisplayMonitors(
@@ -417,23 +422,72 @@ fn is_stage_b_rustyfiles_shell_active() -> bool {
     should_skip_top_workarea_cleanup(owner.as_ref().map(|o| o.exe.as_str()))
 }
 
-/// Ensures NO top workarea strip remains reserved on ANY monitor, AND unconditionally re-fits
-/// any already-maximized window stuck with a stale top gap (`ext.top > rc_work.top + 4`) or
-/// bottom overflow (`ext.bottom > rc_work.bottom + 8`), e.g. Qt5 AyuGram or Electron windows.
+/// Returns `true` when `tray` is a visible Explorer taskbar docked along the TOP edge of `mon`.
+/// Protects Windows 10 users with a top-docked `Shell_TrayWnd` or `Shell_SecondaryTrayWnd` so
+/// `release_legacy_top_workarea()` NEVER clobbers Explorer's top workarea reservation.
+fn is_top_docked_tray_on_monitor(tray: Rect, mon: Rect) -> bool {
+    let mon_h = mon.bottom - mon.top;
+    if mon_h <= 0 || tray.right <= tray.left || tray.bottom <= tray.top {
+        return false;
+    }
+    let horiz_overlap = tray.left < mon.right && tray.right > mon.left;
+    horiz_overlap
+        && tray.top <= mon.top + 4
+        && tray.bottom > mon.top
+        && tray.bottom < mon.top + mon_h / 3
+}
+
+fn collect_visible_shell_tray_rects() -> Vec<Rect> {
+    unsafe extern "system" fn enum_cb(hwnd: isize, lparam: isize) -> i32 {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut cls = [0u16; 64];
+            let len = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+            if len > 0 {
+                let name = String::from_utf16_lossy(&cls[..(len as usize).min(cls.len())]);
+                if name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd" {
+                    let mut rc: Rect = zeroed();
+                    if GetWindowRect(hwnd, &mut rc) != 0 {
+                        let out = &mut *(lparam as *mut Vec<Rect>);
+                        out.push(rc);
+                    }
+                }
+            }
+        }
+        1
+    }
+    let mut rects = Vec::with_capacity(4);
+    unsafe {
+        let _ = EnumWindows(enum_cb, (&raw mut rects) as isize);
+    }
+    rects
+}
+
+/// Ensures NO stale legacy top-bar workarea strip remains reserved on ANY monitor, while strictly
+/// preserving Windows 10 top-docked Explorer taskbars (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`).
 fn release_legacy_top_workarea() {
     if is_stage_b_rustyfiles_shell_active() {
         return;
     }
+    let tray_rects = collect_visible_shell_tray_rects();
     unsafe extern "system" fn mon_cb(
         hmon: isize,
         _hdc: isize,
         _rc: *const c_void,
-        _lparam: isize,
+        lparam: isize,
     ) -> i32 {
         unsafe {
+            let trays = &*(lparam as *const Vec<Rect>);
             let mut mi: MonitorInfo = zeroed();
             mi.cb_size = size_of::<MonitorInfo>() as u32;
-            if GetMonitorInfoW(hmon, &mut mi) != 0 && mi.rc_work.top > mi.rc_monitor.top {
+            if GetMonitorInfoW(hmon, &mut mi) != 0
+                && mi.rc_work.top > mi.rc_monitor.top
+                && !trays
+                    .iter()
+                    .any(|&t| is_top_docked_tray_on_monitor(t, mi.rc_monitor))
+            {
                 let mut next = mi.rc_work;
                 next.top = mi.rc_monitor.top;
                 let _ = SystemParametersInfoW(
@@ -448,7 +502,7 @@ fn release_legacy_top_workarea() {
     }
 
     unsafe {
-        let _ = EnumDisplayMonitors(0, null(), mon_cb, 0);
+        let _ = EnumDisplayMonitors(0, null(), mon_cb, (&raw const tray_rects) as isize);
     }
     // Single-owner workarea enforcement lives inside `rustwind` with a persistent per-HWND cap.
 }
@@ -1049,6 +1103,7 @@ fn compute_fullscreen_yield(hwnd_r: isize, hwnd_l: isize, state: &mut BarState) 
                         "Progman"
                             | "WorkerW"
                             | "Shell_TrayWnd"
+                            | "Shell_SecondaryTrayWnd"
                             | "RustWinBarRightClass"
                             | "RustWinTopBarClass"
                             | "RustWinBarLeftClass"
@@ -1225,6 +1280,11 @@ fn paint_wing(hwnd: isize, state: &mut BarState, is_left: bool) {
         }
 
         let _ = SelectObject(mem_dc, old_pen);
+        if !dock_attached && !rustwin_vram::nt_basis::is_windows_11() {
+            let br_rim = CreateSolidBrush(pal.border);
+            let _ = FrameRect(mem_dc, &full_rc, br_rim);
+            let _ = DeleteObject(br_rim);
+        }
         let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
         let _ = DeleteObject(br_bg);
         let _ = DeleteObject(br_pill);
@@ -2007,7 +2067,32 @@ mod tests {
     }
 
     #[test]
+    fn preserves_win10_top_docked_taskbar_workarea() {
+        let mon1 = Rect { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let mon2 = Rect { left: 1920, top: 0, right: 3840, bottom: 1080 };
+
+        // Top-docked primary taskbar on mon1 -> preserve mon1, do not block mon2
+        let top_tray1 = Rect { left: 0, top: 0, right: 1920, bottom: 40 };
+        assert!(is_top_docked_tray_on_monitor(top_tray1, mon1));
+        assert!(!is_top_docked_tray_on_monitor(top_tray1, mon2));
+
+        // Top-docked secondary taskbar on mon2 -> preserve mon2, do not block mon1
+        let top_tray2 = Rect { left: 1920, top: 0, right: 3840, bottom: 40 };
+        assert!(is_top_docked_tray_on_monitor(top_tray2, mon2));
+        assert!(!is_top_docked_tray_on_monitor(top_tray2, mon1));
+
+        // Bottom, Left, Right taskbars must NOT be misclassified as top-docked
+        let bottom_tray = Rect { left: 0, top: 1040, right: 1920, bottom: 1080 };
+        let left_tray = Rect { left: 0, top: 0, right: 62, bottom: 1080 };
+        let right_tray = Rect { left: 1858, top: 0, right: 1920, bottom: 1080 };
+        assert!(!is_top_docked_tray_on_monitor(bottom_tray, mon1));
+        assert!(!is_top_docked_tray_on_monitor(left_tray, mon1));
+        assert!(!is_top_docked_tray_on_monitor(right_tray, mon1));
+    }
+
+    #[test]
     fn dual_look_mode_controls_stage_a_wings_and_active_border() {
+        let work = SlotRect { left: 0, top: 0, right: 1920, bottom: 1032 };
         let classic = telemetry::parse_look_settings(
             "mode = \"workstation\"\nlook_mode = \"classic\"\nstage_a_floating_wings = true\nactive_border = true\n",
         );
@@ -2017,7 +2102,7 @@ mod tests {
         let lay_classic = dock_slots::solve_bottom_slots(
             1920,
             1080,
-            1032,
+            work,
             96,
             &[],
             classic.stage_a_floating_wings,
@@ -2031,7 +2116,7 @@ mod tests {
         let lay_full = dock_slots::solve_bottom_slots(
             1920,
             1080,
-            1032,
+            work,
             96,
             &[],
             full.stage_a_floating_wings,

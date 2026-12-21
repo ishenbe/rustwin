@@ -20,7 +20,7 @@ use std::ptr::{null, null_mut};
 
 use crate::journal::{self, VALUE_ABSENT};
 use crate::json_escape;
-use crate::nt_basis::is_process_elevated;
+use crate::nt_basis::{is_process_elevated, is_windows_11_24h2_or_newer};
 use crate::paths::has_no_reparse_in_chain;
 
 // ============================================================================
@@ -323,7 +323,7 @@ pub fn generate_autounattend_xml(opts: &UnattendOptions) -> Result<String, Strin
         ),
         (
             "Disable auto-hiding DynamicScrollbars",
-            r#"reg.exe add "HKCU\Control Panel\Desktop" /v DynamicScrollbars /t REG_DWORD /d 0 /f"#.into(),
+            r#"reg.exe add "HKCU\Control Panel\Accessibility" /v DynamicScrollbars /t REG_DWORD /d 0 /f"#.into(),
         ),
     ];
 
@@ -930,18 +930,41 @@ fn specs_for_preset(preset: DebloatPreset) -> Vec<&'static DebloatSpec> {
         .collect()
 }
 
+fn evaluate_debloat_item_state(
+    spec_id: &str,
+    is_win11_24h2: bool,
+    current: Option<u32>,
+    desired: u32,
+) -> (bool, bool) {
+    if spec_id == "windowsai.recall_off" && !is_win11_24h2 {
+        return (false, true);
+    }
+    (true, current == Some(desired))
+}
+
 /// Strictly read-only audit of a declarative debloat preset, showing exact diff before applying.
 pub fn audit_debloat_preset(preset: DebloatPreset) -> Vec<DebloatItem> {
+    let win11_24h2 = is_windows_11_24h2_or_newer();
     specs_for_preset(preset)
         .into_iter()
         .map(|s| {
-            let applied = read_reg_dword(s.root, s.subkey, s.value_name) == Some(s.desired_dword);
+            let current = if s.id == "windowsai.recall_off" && !win11_24h2 {
+                None
+            } else {
+                read_reg_dword(s.root, s.subkey, s.value_name)
+            };
+            let (applicable, applied) =
+                evaluate_debloat_item_state(s.id, win11_24h2, current, s.desired_dword);
             DebloatItem {
                 id: s.id,
                 scope: s.scope,
                 description: s.description,
                 target: s.target,
-                desired_value: s.desired_str,
+                desired_value: if applicable {
+                    s.desired_str
+                } else {
+                    "N/A (Win11 24H2+ only)"
+                },
                 applied,
             }
         })
@@ -956,10 +979,18 @@ pub fn audit_debloat_preset(preset: DebloatPreset) -> Vec<DebloatItem> {
 ///   never failing HKCU policies.
 pub fn apply_debloat_preset(preset: DebloatPreset, dry_run: bool) -> Result<Vec<String>, String> {
     let elevated = is_process_elevated();
+    let win11_24h2 = is_windows_11_24h2_or_newer();
     let specs = specs_for_preset(preset);
     let mut actions = Vec::with_capacity(specs.len());
 
     for spec in specs {
+        if spec.id == "windowsai.recall_off" && !win11_24h2 {
+            actions.push(format!(
+                "[N/A] skipped on Windows < 11 24H2: {} ({})",
+                spec.id, spec.target
+            ));
+            continue;
+        }
         let current = read_reg_dword(spec.root, spec.subkey, spec.value_name);
         if current == Some(spec.desired_dword) {
             actions.push(format!(
@@ -1227,5 +1258,37 @@ mod tests {
         assert_eq!(apply_plan.len(), priv_items.len());
         let rb_plan = rollback_debloat_hkcu(true).expect("dry-run rollback");
         assert!(!rb_plan.is_empty());
+    }
+
+    #[test]
+    fn dynamic_scrollbars_targets_accessibility_and_recall_gates_on_24h2() {
+        let opts = UnattendOptions::for_preset(UnattendPreset::Workstation, "Win10User", "en-US");
+        let xml = generate_autounattend_xml(&opts).expect("valid xml");
+        assert!(
+            xml.contains(r"HKCU\Control Panel\Accessibility&quot; /v DynamicScrollbars"),
+            "DynamicScrollbars must target HKCU\\Control Panel\\Accessibility"
+        );
+        assert!(
+            !xml.contains(r"HKCU\Control Panel\Desktop&quot; /v DynamicScrollbars"),
+            "DynamicScrollbars must NOT target HKCU\\Control Panel\\Desktop"
+        );
+
+        // Recall policy is N/A (applied=true) on Win10 / Win11 < 24H2, enforced on Win11 24H2+
+        assert_eq!(
+            evaluate_debloat_item_state("windowsai.recall_off", false, None, 1),
+            (false, true)
+        );
+        assert_eq!(
+            evaluate_debloat_item_state("windowsai.recall_off", true, None, 1),
+            (true, false)
+        );
+        assert_eq!(
+            evaluate_debloat_item_state("windowsai.recall_off", true, Some(1), 1),
+            (true, true)
+        );
+        assert_eq!(
+            evaluate_debloat_item_state("do.p2p_off", false, None, 0),
+            (true, false)
+        );
     }
 }

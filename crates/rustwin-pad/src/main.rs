@@ -609,7 +609,7 @@ fn apply_editor_style() {
             cf.dw_effects = 0;
             cf.y_height = font_pt * 20;
             cf.cr_text_color = pal.text;
-            let face = wide("Cascadia Mono");
+            let face = wide(rustwin_vram::nt_basis::mono_font_fallback());
             for (dst, &src) in cf.sz_face_name.iter_mut().zip(face.iter()) {
                 *dst = src;
             }
@@ -622,7 +622,7 @@ fn apply_editor_style() {
             SendMessageW(h.edit, EM_SETTARGETDEVICE, 0, if word_wrap { 0 } else { 1 });
         }
     } else {
-        let new_font = make_font("Cascadia Mono", (font_pt * 4) / 3, 400);
+        let new_font = make_font(rustwin_vram::nt_basis::mono_font_fallback(), (font_pt * 4) / 3, 400);
         unsafe {
             SendMessageW(h.edit, WM_SETFONT, new_font as usize, 1);
             if old_fallback != 0 {
@@ -1489,7 +1489,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
         }
         WM_DPICHANGED => {
             let new_dpi = ((wparam & 0xFFFF) as u32).max(96);
-            let new_font_ui = make_font("Cascadia Mono", dip(new_dpi, 11), 600);
+            let new_font_ui = make_font(rustwin_vram::nt_basis::mono_font_fallback(), dip(new_dpi, 11), 600);
             let old_and_bar = STATE.with(|c| {
                 c.borrow_mut().as_mut().map(|st| {
                     st.dpi = new_dpi;
@@ -1761,7 +1761,7 @@ fn main() {
         }
 
         let dpi = GetDpiForWindow(hwnd_main).max(96);
-        let font_ui = make_font("Cascadia Mono", dip(dpi, 11), 600);
+        let font_ui = make_font(rustwin_vram::nt_basis::mono_font_fallback(), dip(dpi, 11), 600);
         apply_dwm_cosmic_frame(hwnd_main, pal);
         if h_icon != 0 {
             SendMessageW(hwnd_main, WM_SETICON, ICON_BIG, h_icon);

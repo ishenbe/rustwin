@@ -143,6 +143,7 @@ unsafe extern "system" {
     fn MonitorFromWindow(hwnd: isize, dwFlags: u32) -> isize;
     fn GetMonitorInfoW(hMonitor: isize, lpmi: *mut OsdMonitorInfo) -> i32;
     fn FillRect(hDC: isize, lprc: *const Rect, hbr: isize) -> i32;
+    fn FrameRect(hDC: isize, lprc: *const Rect, hbr: isize) -> i32;
     fn DrawTextW(hdc: isize, lpchText: *const u16, cchText: i32, lprc: *mut Rect, format: u32) -> i32;
 }
 
@@ -372,6 +373,9 @@ unsafe extern "system" fn osd_wnd_proc(
                         let mut rc_v = Rect { left: pad, top: st.scale(34), right: w - pad, bottom: h - st.scale(8) };
                         let _ = DrawTextW(mem_dc, wv.as_ptr(), (wv.len().saturating_sub(1)) as i32, &mut rc_v, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                         let _ = SelectObject(mem_dc, old_f);
+                    }
+                    if !rustwin_vram::nt_basis::is_windows_11() {
+                        let _ = FrameRect(mem_dc, &full, br_acc);
                     }
                     let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
 

@@ -83,10 +83,12 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_ENDSESSION: u32 = 0x0016;
+const WM_SETFONT: u32 = 0x0030;
 const WM_NCHITTEST: u32 = 0x0084;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_DPICHANGED: u32 = 0x02E0;
 
@@ -97,6 +99,7 @@ const VK_CONTROL: i32 = 0x11;
 const VK_ESCAPE: usize = 0x1B;
 const VK_S: usize = 0x53;
 
+const EM_SETLIMITTEXT: u32 = 0x00C5;
 const EM_SETMARGINS: u32 = 0x00D3;
 const EM_EXLIMITTEXT: u32 = 0x0435;
 const EM_SETBKGNDCOLOR: u32 = 0x0443;
@@ -288,6 +291,7 @@ unsafe extern "system" {
     fn SetTimer(hWnd: isize, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
     fn KillTimer(hWnd: isize, uIDEvent: usize) -> i32;
     fn FillRect(hDC: isize, lprc: *const Rect, hbr: isize) -> i32;
+    fn FrameRect(hDC: isize, lprc: *const Rect, hbr: isize) -> i32;
     fn DrawTextW(hdc: isize, lpchText: *const u16, cchText: i32, lprc: *mut Rect, format: u32) -> i32;
 }
 
@@ -301,6 +305,7 @@ unsafe extern "system" {
     fn MoveToEx(hdc: isize, x: i32, y: i32, lppt: *mut Point) -> i32;
     fn LineTo(hdc: isize, x: i32, y: i32) -> i32;
     fn SetBkMode(hdc: isize, mode: i32) -> i32;
+    fn SetBkColor(hdc: isize, color: u32) -> u32;
     fn SetTextColor(hdc: isize, color: u32) -> u32;
     fn CreateFontW(
         cHeight: i32, cWidth: i32, cEscapement: i32, cOrientation: i32, cWeight: i32,
@@ -390,9 +395,14 @@ pub fn write_scratch_atomic(target: &Path, content: &str) -> Result<(), String> 
     Ok(())
 }
 
+fn scratch_border_inset(is_win11: bool) -> i32 {
+    if is_win11 { 0 } else { 1 }
+}
+
 struct ScratchState {
     path: PathBuf,
     editor: isize,
+    is_richedit: bool,
     dpi: i32,
     topmost: bool,
     dirty: bool,
@@ -400,6 +410,8 @@ struct ScratchState {
     save_error: Option<String>,
     font_title: isize,
     font_btn: isize,
+    font_editor: isize,
+    brush_bg: isize,
 }
 
 impl ScratchState {
@@ -445,8 +457,8 @@ impl ScratchState {
     fn rebuild_fonts(&mut self, dpi: i32) {
         self.destroy_fonts();
         self.dpi = dpi.max(96);
-        let ui = to_wide_nul("Segoe UI Variable Text");
-        let mono = to_wide_nul("Cascadia Mono");
+        let ui = to_wide_nul(rustwin_vram::nt_basis::ui_font_fallback());
+        let mono = to_wide_nul(rustwin_vram::nt_basis::mono_font_fallback());
         unsafe {
             self.font_title = CreateFontW(
                 -((13 * self.dpi + 48) / 96),
@@ -480,12 +492,28 @@ impl ScratchState {
                 0,
                 mono.as_ptr(),
             );
+            self.font_editor = CreateFontW(
+                -((14 * self.dpi + 48) / 96),
+                0,
+                0,
+                0,
+                FW_NORMAL,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                CLEARTYPE_QUALITY,
+                0,
+                mono.as_ptr(),
+            );
         }
     }
 
     fn destroy_fonts(&mut self) {
         unsafe {
-            for f in [&mut self.font_title, &mut self.font_btn] {
+            for f in [&mut self.font_title, &mut self.font_btn, &mut self.font_editor] {
                 if *f != 0 {
                     let _ = DeleteObject(*f);
                     *f = 0;
@@ -498,6 +526,12 @@ impl ScratchState {
 impl Drop for ScratchState {
     fn drop(&mut self) {
         self.destroy_fonts();
+        if self.brush_bg != 0 {
+            unsafe {
+                let _ = DeleteObject(self.brush_bg);
+            }
+            self.brush_bg = 0;
+        }
     }
 }
 
@@ -525,32 +559,45 @@ fn read_editor_text(editor: isize) -> String {
     }
 }
 
-fn configure_richedit_style(editor: isize) {
+fn configure_editor_style(editor: isize, is_richedit: bool, font_editor: isize) {
     if editor == 0 {
         return;
     }
     unsafe {
-        let _ = SendMessageW(editor, EM_SETTEXTMODE, TM_PLAINTEXT, 0);
-        let _ = SendMessageW(editor, EM_EXLIMITTEXT, 0, 16 * 1024 * 1024);
-        let _ = SendMessageW(editor, EM_SETBKGNDCOLOR, 0, COL_BG as isize);
-        let _ = SendMessageW(editor, EM_SETEVENTMASK, 0, ENM_CHANGE as isize);
         let margin_lparam = ((10isize) << 16) | 10isize;
-        let _ = SendMessageW(
-            editor,
-            EM_SETMARGINS,
-            EC_LEFTMARGIN | EC_RIGHTMARGIN,
-            margin_lparam,
-        );
+        if is_richedit {
+            let _ = SendMessageW(editor, EM_SETTEXTMODE, TM_PLAINTEXT, 0);
+            let _ = SendMessageW(editor, EM_EXLIMITTEXT, 0, 16 * 1024 * 1024);
+            let _ = SendMessageW(editor, EM_SETBKGNDCOLOR, 0, COL_BG as isize);
+            let _ = SendMessageW(editor, EM_SETEVENTMASK, 0, ENM_CHANGE as isize);
+            let _ = SendMessageW(
+                editor,
+                EM_SETMARGINS,
+                EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                margin_lparam,
+            );
 
-        let mut cf: CharFormatW = zeroed();
-        cf.cb_size = size_of::<CharFormatW>() as u32;
-        cf.dw_mask = CFM_COLOR | CFM_FACE | CFM_SIZE;
-        cf.y_height = 210; // 10.5 pt in twips
-        cf.cr_text_color = COL_TEXT;
-        let face = to_wide_nul("Cascadia Mono");
-        let n = face.len().min(cf.sz_face_name.len());
-        cf.sz_face_name[..n].copy_from_slice(&face[..n]);
-        let _ = SendMessageW(editor, EM_SETCHARFORMAT, SCF_ALL, (&raw const cf) as isize);
+            let mut cf: CharFormatW = zeroed();
+            cf.cb_size = size_of::<CharFormatW>() as u32;
+            cf.dw_mask = CFM_COLOR | CFM_FACE | CFM_SIZE;
+            cf.y_height = 210; // 10.5 pt in twips
+            cf.cr_text_color = COL_TEXT;
+            let face = to_wide_nul(rustwin_vram::nt_basis::mono_font_fallback());
+            let n = face.len().min(cf.sz_face_name.len());
+            cf.sz_face_name[..n].copy_from_slice(&face[..n]);
+            let _ = SendMessageW(editor, EM_SETCHARFORMAT, SCF_ALL, (&raw const cf) as isize);
+        } else {
+            let _ = SendMessageW(editor, EM_SETLIMITTEXT, 16 * 1024 * 1024, 0);
+            let _ = SendMessageW(
+                editor,
+                EM_SETMARGINS,
+                EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                margin_lparam,
+            );
+            if font_editor != 0 {
+                let _ = SendMessageW(editor, WM_SETFONT, font_editor as usize, 1);
+            }
+        }
     }
 }
 
@@ -733,6 +780,11 @@ fn paint_header(hwnd: isize, st: &ScratchState) {
         let _ = SelectObject(hdc, old_b);
         let _ = SelectObject(hdc, old_p);
         let _ = SelectObject(hdc, old_f);
+        if !rustwin_vram::nt_basis::is_windows_11() {
+            let br_rim = CreateSolidBrush(COL_AMBER);
+            let _ = FrameRect(hdc, &crc, br_rim);
+            let _ = DeleteObject(br_rim);
+        }
         let _ = DeleteObject(br_hdr);
         let _ = DeleteObject(br_bg);
         let _ = DeleteObject(br_pill);
@@ -771,11 +823,28 @@ unsafe extern "system" fn scratch_wnd_proc(
                 if let Some((editor, hh)) = layout
                     && editor != 0
                 {
+                    let inset = scratch_border_inset(rustwin_vram::nt_basis::is_windows_11());
                     let cw = (lparam & 0xFFFF) as i16 as i32;
                     let ch = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                    let _ = MoveWindow(editor, 0, hh, cw.max(1), (ch - hh).max(1), 1);
+                    let _ = MoveWindow(
+                        editor,
+                        inset,
+                        hh,
+                        (cw - inset * 2).max(1),
+                        (ch - hh - inset).max(1),
+                        1,
+                    );
                 }
                 let _ = InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            WM_CTLCOLOREDIT => {
+                if let Ok(st) = cell.try_borrow() {
+                    let hdc = wparam as isize;
+                    SetBkColor(hdc, COL_BG);
+                    SetTextColor(hdc, COL_TEXT);
+                    return st.brush_bg;
+                }
                 0
             }
             WM_SETFOCUS => {
@@ -910,23 +979,27 @@ unsafe extern "system" fn scratch_wnd_proc(
                 let changed = if let Ok(mut st) = cell.try_borrow_mut() {
                     if new_dpi != st.dpi {
                         st.rebuild_fonts(new_dpi);
-                        Some((st.editor, st.header_h()))
+                        Some((st.editor, st.is_richedit, st.font_editor, st.header_h()))
                     } else {
                         None
                     }
                 } else {
                     None
                 };
-                if let Some((editor, hh)) = changed {
+                if let Some((editor, is_richedit, font_editor, hh)) = changed {
                     let mut crc = Rect::default();
                     let _ = GetClientRect(hwnd, &mut crc);
                     if editor != 0 {
+                        if !is_richedit && font_editor != 0 {
+                            let _ = SendMessageW(editor, WM_SETFONT, font_editor as usize, 1);
+                        }
+                        let inset = scratch_border_inset(rustwin_vram::nt_basis::is_windows_11());
                         let _ = MoveWindow(
                             editor,
-                            0,
+                            inset,
                             hh,
-                            (crc.right - crc.left).max(1),
-                            (crc.bottom - crc.top - hh).max(1),
+                            (crc.right - crc.left - inset * 2).max(1),
+                            (crc.bottom - crc.top - hh - inset).max(1),
                             1,
                         );
                     }
@@ -1070,6 +1143,7 @@ pub fn run_floating_scratchpad() {
         let mut st = ScratchState {
             path: scratch_path.clone(),
             editor: 0,
+            is_richedit: true,
             dpi,
             topmost: true,
             dirty: false,
@@ -1077,45 +1151,77 @@ pub fn run_floating_scratchpad() {
             save_error: None,
             font_title: 0,
             font_btn: 0,
+            font_editor: 0,
+            brush_bg: CreateSolidBrush(COL_BG),
         };
         st.rebuild_fonts(dpi);
         let hh = st.header_h();
+        let font_editor = st.font_editor;
 
         let mut crc = Rect::default();
         let _ = GetClientRect(hwnd, &mut crc);
+        let inset = scratch_border_inset(rustwin_vram::nt_basis::is_windows_11());
+        let ed_w = (crc.right - crc.left - inset * 2).max(1);
+        let ed_h = (crc.bottom - crc.top - hh - inset).max(1);
+        let edit_style = WS_CHILD
+            | WS_VISIBLE
+            | WS_VSCROLL
+            | ES_MULTILINE
+            | ES_AUTOVSCROLL
+            | ES_NOHIDESEL
+            | ES_WANTRETURN;
         let re_cls = to_wide_nul("RICHEDIT50W");
-        let editor = CreateWindowExW(
+        let mut is_richedit = true;
+        let mut editor = CreateWindowExW(
             0,
             re_cls.as_ptr(),
             null(),
-            WS_CHILD
-                | WS_VISIBLE
-                | WS_VSCROLL
-                | ES_MULTILINE
-                | ES_AUTOVSCROLL
-                | ES_NOHIDESEL
-                | ES_WANTRETURN,
-            0,
+            edit_style,
+            inset,
             hh,
-            (crc.right - crc.left).max(1),
-            (crc.bottom - crc.top - hh).max(1),
+            ed_w,
+            ed_h,
             hwnd,
             ID_EDITOR as isize,
             hinst,
             null(),
         );
+        if editor == 0 {
+            is_richedit = false;
+            let edit_cls = to_wide_nul("EDIT");
+            editor = CreateWindowExW(
+                0,
+                edit_cls.as_ptr(),
+                null(),
+                edit_style,
+                inset,
+                hh,
+                ed_w,
+                ed_h,
+                hwnd,
+                ID_EDITOR as isize,
+                hinst,
+                null(),
+            );
+        }
         st.editor = editor;
+        st.is_richedit = is_richedit;
 
         let raw_state = Box::into_raw(Box::new(RefCell::new(st)));
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state as isize);
 
-        // Configure dark plain-text RichEdit50W and load existing `<data_dir>\scratch.md`
-        configure_richedit_style(editor);
+        // Configure dark plain-text RichEdit50W (or standard Win32 EDIT fallback) and load `<data_dir>\scratch.md`
+        configure_editor_style(editor, is_richedit, font_editor);
         if let Ok(initial) = fs::read_to_string(&scratch_path)
             && !initial.is_empty()
             && editor != 0
         {
-            let w_init = to_wide_nul(&initial);
+            let load_txt = if is_richedit {
+                initial
+            } else {
+                normalize_richedit_text(&initial).replace('\n', "\r\n")
+            };
+            let w_init = to_wide_nul(&load_txt);
             let _ = SendMessageW(editor, WM_SETTEXT, 0, w_init.as_ptr() as isize);
         }
         if let Ok(mut s) = (*raw_state).try_borrow_mut() {
@@ -1188,6 +1294,8 @@ mod tests {
     #[test]
     fn richedit_text_normalizer_and_abi_sizes_are_valid() {
         assert_eq!(normalize_richedit_text("a\r\nb\rc\n"), "a\nb\nc\n");
+        assert_eq!(scratch_border_inset(true), 0);
+        assert_eq!(scratch_border_inset(false), 1);
         assert_eq!(size_of::<CharFormatW>(), 92);
         assert_eq!(size_of::<WndClassExW>(), 80);
         assert_eq!(size_of::<MonitorInfo>(), 40);

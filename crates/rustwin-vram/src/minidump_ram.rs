@@ -49,6 +49,20 @@ const MINIDUMP_MAGIC: &[u8; 4] = b"MDMP";
 const MINIDUMP_HEADER_SIZE: usize = 32;
 const MINIDUMP_DIRECTORY_SIZE: usize = 12;
 const MINIDUMP_MODULE_SIZE: usize = 108;
+
+// Official Windows x64 kernel crash dump (`DUMP_HEADER64`, `ntdddump.h`) binary layout constants:
+// Real `%SystemRoot%\Minidump\*.dmp` kernel BSOD dumps on Windows 10 & Windows 11 start with
+// Signature `"PAGE"` (+0x00) + ValidDump `"DU64"` (+0x04).
+const PAGEDU64_MAGIC: &[u8; 8] = b"PAGEDU64";
+const PAGEDU64_MIN_HEADER_SIZE: usize = 0x100;
+const PAGEDU64_MAJOR_VERSION_OFFSET: usize = 0x08;
+const PAGEDU64_MINOR_BUILD_OFFSET: usize = 0x0C;
+const PAGEDU64_BUGCHECK_CODE_OFFSET: usize = 0x38;
+const PAGEDU64_PARAM1_OFFSET: usize = 0x40;
+const PAGEDU64_EXCEPTION_ADDR_OFFSET: usize = 0xF10;
+const PAGEDU64_SYSTEM_TIME_OFFSET: usize = 0xFA8;
+const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+const TICKS_PER_SECOND: u64 = 10_000_000;
 // `MINIDUMP_MODULE` (`#pragma pack(4)`):
 //   +0  BaseOfImage:   u64
 //   +8  SizeOfImage:   u32
@@ -375,10 +389,78 @@ fn extract_module_basename(full_path: &str) -> Option<String> {
     }
 }
 
-/// Strictly bounds-checked pure-Rust binary parser for Windows `MDMP` minidump buffers.
+fn filetime_to_unix_u32(ft: u64) -> u32 {
+    if ft < FILETIME_UNIX_EPOCH_TICKS {
+        return 0;
+    }
+    let secs = (ft - FILETIME_UNIX_EPOCH_TICKS) / TICKS_PER_SECOND;
+    u32::try_from(secs).unwrap_or(0)
+}
+
+/// Strictly bounds-checked pure-Rust binary parser for Windows x64 kernel BSOD dumps (`PAGEDU64` /
+/// `DUMP_HEADER64`, used by `%SystemRoot%\Minidump\*.dmp` on both Windows 10 and Windows 11).
+fn parse_pagedu64_bytes(bytes: &[u8], file_name: &str) -> Result<MinidumpReport, String> {
+    if bytes.len() < PAGEDU64_MIN_HEADER_SIZE {
+        return Err(format!(
+            "PAGEDU64 kernel dump header truncated: expected at least {PAGEDU64_MIN_HEADER_SIZE} bytes, got {}",
+            bytes.len()
+        ));
+    }
+
+    let major_version =
+        read_u32_le(bytes, PAGEDU64_MAJOR_VERSION_OFFSET).ok_or("missing DUMP_HEADER64.MajorVersion")?;
+    let minor_build =
+        read_u32_le(bytes, PAGEDU64_MINOR_BUILD_OFFSET).ok_or("missing DUMP_HEADER64.MinorVersion")?;
+    let bugcheck_code =
+        read_u32_le(bytes, PAGEDU64_BUGCHECK_CODE_OFFSET).ok_or("missing DUMP_HEADER64.BugCheckCode")?;
+    let param1 =
+        read_u64_le(bytes, PAGEDU64_PARAM1_OFFSET).ok_or("missing DUMP_HEADER64.BugCheckParameter1")?;
+
+    // Standard full 8192-byte DUMP_HEADER64 stores EXCEPTION_RECORD64.ExceptionAddress at +0xF10
+    // and SystemTime (Windows FILETIME) at +0xFA8; read them only when safely in-bounds.
+    let exception_address = read_u64_le(bytes, PAGEDU64_EXCEPTION_ADDR_OFFSET)
+        .filter(|&addr| addr != 0)
+        .unwrap_or(param1);
+    let timestamp_unix = read_u64_le(bytes, PAGEDU64_SYSTEM_TIME_OFFSET)
+        .map(filetime_to_unix_u32)
+        .unwrap_or(0);
+
+    // In DUMP_HEADER64, MajorVersion is 15 (Free) or 12 (Checked) and MinorVersion is the OS build
+    // (e.g. 19045 on Win10 22H2, 26100 on Win11 24H2). Normalize NT major/minor for Win10/11 builds.
+    let (os_major, os_minor, os_build) = if minor_build >= 10_000 {
+        (10, 0, minor_build)
+    } else {
+        (major_version, 0, minor_build)
+    };
+
+    let (bugcheck_name, explanation_ru, explanation_en) = decode_bugcheck_code(bugcheck_code);
+
+    Ok(MinidumpReport {
+        file_name: file_name.to_string(),
+        file_size_bytes: bytes.len() as u64,
+        timestamp_unix,
+        os_major,
+        os_minor,
+        os_build,
+        exception_code: bugcheck_code,
+        exception_address,
+        faulting_module: None,
+        bugcheck_name: bugcheck_name.to_string(),
+        explanation_ru: explanation_ru.to_string(),
+        explanation_en: explanation_en.to_string(),
+        module_count: 0,
+    })
+}
+
+/// Strictly bounds-checked pure-Rust binary parser for Windows crash dumps:
+/// supports BOTH user-mode `MDMP` minidumps AND x64 kernel BSOD `PAGEDU64` dumps
+/// (`%SystemRoot%\Minidump\*.dmp` on Windows 10 and Windows 11).
 ///
 /// Uses zero `unsafe` pointer casts and never panics on truncated, malformed, or oversized inputs.
 pub fn parse_minidump_bytes(bytes: &[u8], file_name: &str) -> Result<MinidumpReport, String> {
+    if bytes.get(0..8) == Some(PAGEDU64_MAGIC.as_slice()) {
+        return parse_pagedu64_bytes(bytes, file_name);
+    }
     if bytes.len() < MINIDUMP_HEADER_SIZE {
         return Err(format!(
             "minidump header truncated: expected at least {MINIDUMP_HEADER_SIZE} bytes, got {}",
@@ -386,7 +468,7 @@ pub fn parse_minidump_bytes(bytes: &[u8], file_name: &str) -> Result<MinidumpRep
         ));
     }
     if bytes.get(0..4) != Some(MINIDUMP_MAGIC.as_slice()) {
-        return Err("invalid minidump magic (expected MDMP)".to_string());
+        return Err("invalid minidump magic (expected MDMP or PAGEDU64)".to_string());
     }
 
     let number_of_streams = read_u32_le(bytes, 8).ok_or("missing number_of_streams")?;
@@ -583,9 +665,9 @@ fn is_regular_non_reparse_file(path: &Path) -> Option<(SystemTime, u64)> {
 
 /// Scans `%SystemRoot%\Minidump` (resolved dynamically via `GetSystemWindowsDirectoryW`),
 /// validates the path chain against NTFS reparse points, reads up to `4 MiB` per `.dmp` file
-/// sorted newest-first, and parses up to `max_dumps` valid `MDMP` reports.
+/// sorted newest-first, and parses up to `max_dumps` valid `MDMP` or kernel `PAGEDU64` reports.
 ///
-/// Missing directories, non-elevated access-denied files, and non-`MDMP` / corrupt dumps are
+/// Missing directories, non-elevated access-denied files, and corrupt/unsupported dumps are
 /// skipped gracefully without panicking.
 pub fn scan_system_minidumps(max_dumps: usize) -> Vec<MinidumpReport> {
     if max_dumps == 0 {
@@ -620,7 +702,7 @@ pub fn scan_system_minidumps(max_dumps: usize) -> Vec<MinidumpReport> {
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
 
     let mut reports = Vec::with_capacity(max_dumps.min(candidates.len()));
-    for (_modified, file_len, file_name, path) in candidates {
+    for (modified, file_len, file_name, path) in candidates {
         if reports.len() >= max_dumps {
             break;
         }
@@ -638,6 +720,13 @@ pub fn scan_system_minidumps(max_dumps: usize) -> Vec<MinidumpReport> {
         }
         if let Ok(mut report) = parse_minidump_bytes(&buf, &file_name) {
             report.file_size_bytes = file_len;
+            if report.timestamp_unix == 0 {
+                report.timestamp_unix = modified
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| u32::try_from(d.as_secs()).ok())
+                    .unwrap_or(0);
+            }
             reports.push(report);
         }
     }
@@ -1197,8 +1286,17 @@ mod tests {
         assert!(parse_minidump_bytes(b"MDMP\x93\xA7\0\0", "short.dmp").is_err());
 
         let mut bad_magic = vec![0u8; 64];
-        bad_magic[0..4].copy_from_slice(b"PAGE");
+        bad_magic[0..4].copy_from_slice(b"BAD!");
         assert!(parse_minidump_bytes(&bad_magic, "bad_magic.dmp").is_err());
+
+        // Partial PAGE without DU64 and truncated PAGEDU64 headers must still fail closed.
+        let mut partial_page = vec![0u8; 64];
+        partial_page[0..4].copy_from_slice(b"PAGE");
+        assert!(parse_minidump_bytes(&partial_page, "partial_page.dmp").is_err());
+        assert!(parse_minidump_bytes(b"PAGEDU64", "short_pagedu64.dmp").is_err());
+        let mut trunc_pagedu64 = vec![0u8; PAGEDU64_MIN_HEADER_SIZE - 1];
+        trunc_pagedu64[0..8].copy_from_slice(PAGEDU64_MAGIC);
+        assert!(parse_minidump_bytes(&trunc_pagedu64, "trunc_pagedu64.dmp").is_err());
 
         // Oversized stream count (> 4096)
         let mut oversized_streams = vec![0u8; 64];
@@ -1246,6 +1344,54 @@ mod tests {
             let _ = parse_minidump_bytes(&valid[..cut], "trunc.dmp");
         }
         assert!(parse_minidump_bytes(&valid[..valid.len() - 10], "trunc.dmp").is_err());
+    }
+
+    #[test]
+    fn parse_minidump_bytes_decodes_kernel_pagedu64_bsod_dumps() {
+        // Full 8192-byte x64 Windows 10 22H2 kernel triage dump header (`DUMP_HEADER64`)
+        let mut full_hdr = vec![0u8; 0x2000];
+        full_hdr[0..8].copy_from_slice(PAGEDU64_MAGIC);
+        full_hdr[0x08..0x0C].copy_from_slice(&15u32.to_le_bytes()); // Free build
+        full_hdr[0x0C..0x10].copy_from_slice(&19045u32.to_le_bytes()); // Win10 22H2 build
+        full_hdr[0x38..0x3C].copy_from_slice(&0x0000_00EFu32.to_le_bytes()); // CRITICAL_PROCESS_DIED
+        full_hdr[0x40..0x48].copy_from_slice(&0xFFFF_AA00_0000_1234u64.to_le_bytes());
+        full_hdr[0xF10..0xF18].copy_from_slice(&0xFFFF_F801_2345_6789u64.to_le_bytes()); // ExceptionAddress
+        full_hdr[0xF98..0xF9C].copy_from_slice(&4u32.to_le_bytes()); // DUMP_TYPE_TRIAGE
+        let unix_ts: u64 = 1_735_689_600;
+        let ft: u64 = FILETIME_UNIX_EPOCH_TICKS + unix_ts * TICKS_PER_SECOND;
+        full_hdr[0xFA8..0xFB0].copy_from_slice(&ft.to_le_bytes());
+
+        let rep = parse_minidump_bytes(&full_hdr, "010226-9876-01.dmp")
+            .expect("full PAGEDU64 kernel dump must parse");
+        assert_eq!(rep.file_name, "010226-9876-01.dmp");
+        assert_eq!(rep.file_size_bytes, 0x2000);
+        assert_eq!(rep.timestamp_unix, unix_ts as u32);
+        assert_eq!(rep.os_major, 10);
+        assert_eq!(rep.os_minor, 0);
+        assert_eq!(rep.os_build, 19045);
+        assert_eq!(rep.exception_code, 0x0000_00EF);
+        assert_eq!(rep.exception_address, 0xFFFF_F801_2345_6789);
+        assert_eq!(rep.bugcheck_name, "CRITICAL_PROCESS_DIED");
+        assert_eq!(rep.faulting_module, None);
+        assert!(!rep.explanation_ru.is_empty());
+        assert!(!rep.explanation_en.is_empty());
+
+        // Compact 256-byte PAGEDU64 header without optional 0xF10/0xFA8 fields falls back cleanly to Param1
+        let mut compact = vec![0u8; PAGEDU64_MIN_HEADER_SIZE];
+        compact[0..8].copy_from_slice(PAGEDU64_MAGIC);
+        compact[0x08..0x0C].copy_from_slice(&15u32.to_le_bytes());
+        compact[0x0C..0x10].copy_from_slice(&26100u32.to_le_bytes());
+        compact[0x38..0x3C].copy_from_slice(&0x0000_0116u32.to_le_bytes()); // VIDEO_TDR_FAILURE
+        compact[0x40..0x48].copy_from_slice(&0xFFFF_F804_DEAD_BEEFu64.to_le_bytes());
+
+        let rep2 = parse_minidump_bytes(&compact, "010326-5555-01.dmp")
+            .expect("compact PAGEDU64 kernel dump must parse");
+        assert_eq!(rep2.os_major, 10);
+        assert_eq!(rep2.os_build, 26100);
+        assert_eq!(rep2.timestamp_unix, 0);
+        assert_eq!(rep2.exception_code, 0x0000_0116);
+        assert_eq!(rep2.exception_address, 0xFFFF_F804_DEAD_BEEF);
+        assert_eq!(rep2.bugcheck_name, "VIDEO_TDR_FAILURE");
     }
 
     #[test]

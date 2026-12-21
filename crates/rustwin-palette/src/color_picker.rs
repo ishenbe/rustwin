@@ -899,8 +899,8 @@ pub fn run_with_frozen_frame(vx: i32, vy: i32, vw: i32, vh: i32, bright_bgra: Ve
         let dpi = if raw_dpi == 0 { 96 } else { raw_dpi.max(96) };
         let ru = rustwin_vram::paths::is_ui_russian();
 
-        let ui_face = to_wide_nul("Segoe UI Variable Text");
-        let mono_face = to_wide_nul("Cascadia Mono");
+        let ui_face = to_wide_nul(rustwin_vram::nt_basis::ui_font_fallback());
+        let mono_face = to_wide_nul(rustwin_vram::nt_basis::mono_font_fallback());
         let font_bold = CreateFontW(
             -scale_px(13, dpi), 0, 0, 0, FW_BOLD, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, ui_face.as_ptr(),
         );

@@ -2,7 +2,7 @@
 
 > Zero-VRAM (`0.0 MiB`), zero-dependency (`0` external Rust crates), static-CRT (`+crt-static`) agent-native Windows 10/11 workstation control plane (`Apache-2.0`).
 > Repository: https://github.com/ishenbe/rustwin
-> Current release: `v2.1.0` (`Apache-2.0`, 1-Click Dual-Look Setup, 91 optional WinGet apps in 6 packs, 18-tool `rustwin-mcp`, native `atlas/1` verification, native AppContainer sandbox, OS-level AI Undo, Waves 1–2.5 OS/FS privacy tools, 12 Amazon Kani proofs in CI)
+> Current release: `v2.1.1` (`Apache-2.0`, full Windows 10 22H2 + Windows 11 support, Opt-In 1-Click WinHTTP + SHA-256 Fast Updater, 1-Click Dual-Look Setup, 91 optional WinGet apps in 6 packs, 18-tool `rustwin-mcp`, native `atlas/1` verification, native AppContainer sandbox, OS-level AI Undo, Waves 1–2.5 OS/FS privacy tools, 12 Amazon Kani proofs + `windows-2022` CI smoke)
 
 ## Problems RustWin Solves
 - **1-Click Dual-Look Setup & 6 Optional Software Packs (`rustwin-setup.exe`, `suite_catalog.rs`, `rustwin-hub --apply-packs`):** Choose Familiar Windows (default, zero visual changes) or Full RustWin OS (`15s` auto-revert + `Ctrl+Win+Esc` panic rescue), optionally install from **91 curated WinGet packages** (Coding Lite, Coding Heavy incl. Visual Studio 2022/2026, Office/PDF, Creative/3D, Gaming/HW, Privacy — all unchecked by default), with owned-manifest `0-diff` uninstall and in-setup `Restore Windows`.

@@ -160,7 +160,8 @@ USAGE:
   rustwin prove --process <exe> [--presentmon-a a.csv --presentmon-b b.csv ...] [--out card.md] [--json card.json]
                                          Self-falsifying Gate G3 receipt (0-VRAM, IPC, Handle Ledger, >=4 PresentMon pairs)
   rustwin bench [--card [path]]          Run paired ABAB scan card & export Markdown receipt
-  rustwin update [--check|--verify <file> <sha256>] Print SHA-256 hashes or verify release checksum (0 telemetry)
+  rustwin update [--check|--check-online|--apply [--dry-run] [--wizard]|--verify <file> <sha256>] [--json]
+                                         Offline SHA-256 check/verify or opt-in 1-click SHA-256 verified update (0 telemetry)
   rustwin ui                             Open native 0-VRAM RustWin Hub (legacy :8777 HTTP server removed)
   rustwin net [--ports]                  Probe public anycast TCP:443 latency or live iphlpapi TCP/UDP sockets
   rustwin startup                        Audit HKCU/HKLM/WOW6432Node Run, Startup folders & Logon Tasks
@@ -453,7 +454,10 @@ fn cmd_doctor() -> i32 {
 
     let hmb = health::read_hmb_policy_label();
     check(
-        !is_stage_b || hmb.starts_with('2') || hmb.starts_with('0'),
+        !is_stage_b
+            || !rustwin_vram::nt_basis::is_windows_11_24h2_or_newer()
+            || hmb.starts_with('2')
+            || hmb.starts_with('0'),
         "NVMe HmbAllocationPolicy",
         hmb,
         &mut warns,
@@ -1656,6 +1660,15 @@ fn cmd_usb(rest: &[String]) -> i32 {
     }
 }
 
+fn resolve_safe_winget_or_warn() -> Option<PathBuf> {
+    if let Some(exe) = rustwin_vram::suite_catalog::find_safe_winget_exe() {
+        return Some(exe);
+    }
+    eprintln!("ERROR: WinGet (winget.exe) was not found in WindowsApps on this Windows 10/11 system.");
+    eprintln!("Install or update Microsoft 'App Installer' from the Microsoft Store (or https://aka.ms/getwinget), then retry.");
+    None
+}
+
 fn cmd_apps(rest: &[String]) -> i32 {
     use rustwin_vram::os_native::list_installed_apps;
     match rest.first().map(String::as_str).unwrap_or("list") {
@@ -1666,13 +1679,16 @@ fn cmd_apps(rest: &[String]) -> i32 {
                 eprintln!("Usage: rustwin apps install <winget-id>");
                 return 2;
             }
-            match Command::new("winget.exe")
+            let Some(winget_exe) = resolve_safe_winget_or_warn() else {
+                return 1;
+            };
+            match Command::new(&winget_exe)
                 .args(["install", "--id", trimmed, "-e", "--accept-package-agreements", "--accept-source-agreements"])
                 .status()
             {
                 Ok(s) => s.code().unwrap_or(1),
                 Err(e) => {
-                    eprintln!("ERROR launching winget: {e}");
+                    eprintln!("ERROR launching winget ({}): {e}", winget_exe.display());
                     1
                 }
             }
@@ -1684,13 +1700,16 @@ fn cmd_apps(rest: &[String]) -> i32 {
                 eprintln!("Usage: rustwin apps uninstall <name-or-id>");
                 return 2;
             }
-            match Command::new("winget.exe")
+            let Some(winget_exe) = resolve_safe_winget_or_warn() else {
+                return 1;
+            };
+            match Command::new(&winget_exe)
                 .args(["uninstall", "--name", trimmed])
                 .status()
             {
                 Ok(s) => s.code().unwrap_or(1),
                 Err(e) => {
-                    eprintln!("ERROR launching winget: {e}");
+                    eprintln!("ERROR launching winget ({}): {e}", winget_exe.display());
                     1
                 }
             }

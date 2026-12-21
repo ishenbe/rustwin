@@ -342,7 +342,7 @@ Write-Host '  [OK] GlobalTimerResolutionRequests = 1 | SystemResponsiveness = 10
 
 Write-Host '[5/8] Ensuring Safe RAM/TCP/Notifications Defaults (no DisablePagingExecutive/MaxUserPort/BBR2 risk, WPN alive)...' -ForegroundColor Cyan
 & reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management' /v DisablePagingExecutive /t REG_DWORD /d 0 /f | Out-Null
-& fsutil.exe behavior set memoryusage 0 | Out-Null
+& fsutil.exe behavior set memoryusage 1 | Out-Null
 & reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' /v TcpTimedWaitDelay /t REG_DWORD /d 30 /f | Out-Null
 & reg.exe delete 'HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' /v MaxUserPort /f 2>$null | Out-Null
 & reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Services\WpnService' /v Start /t REG_DWORD /d 2 /f | Out-Null
@@ -387,9 +387,22 @@ Write-Host "  [OK] '$taskName' hardened, ACL-locked, and started elevated." -For
     )
 }
 
-pub fn build_restore_basis_ps1(install_dir: &Path, _ddir: &Path) -> String {
+pub fn build_restore_basis_ps1(install_dir: &Path, ddir: &Path) -> String {
+    build_restore_basis_ps1_for_os(install_dir, ddir, nt_basis::is_windows_11())
+}
+
+pub(crate) fn build_restore_basis_ps1_for_os(
+    install_dir: &Path,
+    _ddir: &Path,
+    is_win11: bool,
+) -> String {
     let inst = ps_single_quote(&install_dir.to_string_lossy());
     let ver = env!("CARGO_PKG_VERSION");
+    let notepad_fallback = if is_win11 {
+        "elseif ([Environment]::OSVersion.Version.Build -ge 22000) {\n    Restore-DwordOrDel 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\notepad.exe' 'UseFilter' 1\n}"
+    } else {
+        "else {\n    $npPath = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\notepad.exe'\n    if (Test-Path -LiteralPath $npPath) {\n        $npProps = (Get-Item -LiteralPath $npPath -ErrorAction SilentlyContinue).Property\n        if (-not $npProps -or $npProps.Count -eq 0) {\n            Remove-Item -LiteralPath $npPath -ErrorAction SilentlyContinue\n        }\n    }\n}"
+    };
     format!(
         r#"# RustWin v{ver} — Verified Byte-Exact Rollback of Windows NT Kernel & Loader Basis (PS 5.1 safe)
 $ErrorActionPreference = 'Continue'
@@ -455,11 +468,9 @@ Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Im
 if (Test-Path -LiteralPath $BackupNotepad) {{
     & reg.exe import $BackupNotepad 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) {{ $errCount++; Write-Warning "reg import failed for $BackupNotepad" }}
-}} else {{
-    Restore-DwordOrDel 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe' 'UseFilter' 1
-}}
+}} {notepad_fallback}
 
-Write-Host '[3/6] Restoring WpnService & WpnUserService (Windows 11 Notifications)...' -ForegroundColor Cyan
+Write-Host '[3/6] Restoring WpnService & WpnUserService (Windows Notifications)...' -ForegroundColor Cyan
 Restore-DwordOrDel 'HKLM:\SYSTEM\CurrentControlSet\Services\WpnService' 'Start' 2
 Restore-DwordOrDel 'HKLM:\SYSTEM\CurrentControlSet\Services\WpnUserService' 'Start' 2
 
@@ -490,10 +501,10 @@ if (Test-Path -LiteralPath $BackupJson) {{
         & netsh.exe int tcp set supplemental template=$tpl congestionprovider=$orig 2>$null | Out-Null
     }}
 }} else {{
-    Write-Host '[4/6] No backup JSON found; restoring Windows 11 stock defaults...' -ForegroundColor Yellow
+    Write-Host '[4/6] No backup JSON found; restoring Windows stock defaults...' -ForegroundColor Yellow
     Restore-DwordOrDel 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\kernel' 'GlobalTimerResolutionRequests' $null
     Restore-DwordOrDel 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management' 'DisablePagingExecutive' 0
-    & fsutil.exe behavior set memoryusage 0 | Out-Null
+    & fsutil.exe behavior set memoryusage 1 | Out-Null
     Restore-DwordOrDel 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' 'NtfsDisableLastAccessUpdate' 2147483649
     Restore-DwordOrDel 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile' 'SystemResponsiveness' 20
     Restore-DwordOrDel 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile' 'NetworkThrottlingIndex' 10
@@ -670,11 +681,25 @@ mod tests {
         assert!(apply.contains("WpnUserService"));
         assert!(apply.contains("RustWin OS Core Supervisor"));
         assert!(apply.contains("-DontStopOnIdleEnd"));
+        assert!(apply.contains("fsutil.exe behavior set memoryusage 1"));
+        assert!(!apply.contains("memoryusage 0"));
+        assert!(restore.contains("fsutil.exe behavior set memoryusage 1"));
+        assert!(!restore.contains("memoryusage 0"));
         assert!(restore.contains("ifeo-notepad-backup.reg"));
         assert!(restore.contains("Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\notepad.exe' -Name 'Debugger'"));
         assert!(restore.contains("reg.exe add"));
         assert!(restore.contains("Stop-Process -Force"));
         assert!(restore.contains("Unregister-ScheduledTask"));
+
+        // Win10 rollback MUST NOT write IFEO\notepad.exe UseFilter=1 unless backup existed
+        let restore_win10 = build_restore_basis_ps1_for_os(inst, data, false);
+        assert!(!restore_win10.contains("'UseFilter' 1"));
+        assert!(restore_win10.contains("ifeo-notepad-backup.reg"));
+
+        // Win11 rollback gates fallback UseFilter=1 on Build >= 22000 as well
+        let restore_win11 = build_restore_basis_ps1_for_os(inst, data, true);
+        assert!(restore_win11.contains("'UseFilter' 1"));
+        assert!(restore_win11.contains("Build -ge 22000"));
     }
 
     #[test]

@@ -1860,7 +1860,7 @@ struct EditorFonts {
 
 fn create_editor_fonts(dpi: u32) -> EditorFonts {
     let face = to_wide_nul("Segoe UI");
-    let mono_face = to_wide_nul("Cascadia Mono");
+    let mono_face = to_wide_nul(rustwin_vram::nt_basis::mono_font_fallback());
     let mk = |f: &[u16], logical_px: i32, weight: i32| unsafe {
         CreateFontW(
             -scale_px(logical_px, dpi),

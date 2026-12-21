@@ -1933,7 +1933,10 @@ fn run_governor_pass(
             let base = exe_basename_lower(name);
             if matches!(
                 base.as_str(),
-                "startmenuexperiencehost.exe" | "searchhost.exe" | "shellexperiencehost.exe"
+                "startmenuexperiencehost.exe"
+                    | "searchhost.exe"
+                    | "searchapp.exe"
+                    | "shellexperiencehost.exe"
             ) {
                 // Security (Fable P1-3): open TERMINATE | QUERY_LIMITED on a single handle and
                 // verify the live image basename on THAT SAME HANDLE before TerminateProcess
@@ -1956,6 +1959,7 @@ fn run_governor_pass(
                                     live_base.as_str(),
                                     "startmenuexperiencehost.exe"
                                         | "searchhost.exe"
+                                        | "searchapp.exe"
                                         | "shellexperiencehost.exe"
                                 )
                             };

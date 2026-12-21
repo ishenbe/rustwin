@@ -392,6 +392,7 @@ unsafe extern "system" {
     fn GetWindowThreadProcessId(hWnd: isize, lpdwProcessId: *mut u32) -> u32;
     fn AttachThreadInput(idAttach: u32, idAttachTo: u32, fAttach: i32) -> i32;
     fn FillRect(hDC: isize, lprc: *const Rect, hbr: isize) -> i32;
+    fn FrameRect(hDC: isize, lprc: *const Rect, hbr: isize) -> i32;
     fn DrawTextW(hdc: isize, lpchText: *const u16, cchText: i32, lprc: *mut Rect, format: u32) -> i32;
     fn MoveWindow(hWnd: isize, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
     fn SetTimer(hWnd: isize, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
@@ -1212,6 +1213,9 @@ fn paint_palette(hwnd: isize, state: &AppState) {
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
 
+        if !rustwin_vram::nt_basis::is_windows_11() {
+            let _ = FrameRect(mem_dc, &full_rc, br_amber);
+        }
         let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
 
         // Strict GDI handle cleanup
@@ -1761,8 +1765,8 @@ fn main() {
             }
             false
         };
-        let fallback_ui = "Segoe UI Variable Text";
-        let fallback_mono = "Cascadia Mono";
+        let fallback_ui = rustwin_vram::nt_basis::ui_font_fallback();
+        let fallback_mono = rustwin_vram::nt_basis::mono_font_fallback();
         // Load ONLY the TTF files needed by the active font pack (cuts cold-start GDI font parsing!)
         let (display_face, ui_face, mono_face) = match font_pack.trim().to_ascii_lowercase().as_str() {
             "exo2" => {

@@ -2,6 +2,31 @@
 
 All notable changes to **RustWin** are documented in this file.
 
+## [2.1.1] - 2026-12-22
+
+> **Status:** Full **Windows 10 (22H2 Build 19045+) Compatibility Pass** + **Opt-In 1-Click Fast Updater (`winhttp.dll` + SHA-256)** + live **`windows-2022` (NT Build `20348 < 22000`) CI verification job**.
+
+### Added
+- **Opt-In 1-Click Fast Updater (`updater.rs`, `rustwin update --check-online / --apply`, `Hub → About → Fast Updates`):**
+  - **0 external crates, 0 background telemetry:** native `winhttp.dll` HTTPS client (TLS 1.2/1.3 with Win10 Schannel fallback, automatic/default system proxy, strict host allowlist `api.github.com` / `github.com` / `*.githubusercontent.com`, manual redirect validation max 5 hops).
+  - **Mandatory Fail-Closed SHA-256 Verification:** downloads `SHA256SUMS.txt` + `RustWin-Setup-v*-win64.exe` into an exclusive non-reparse temp directory (`share_mode(0)`, `FILE_FLAG_OPEN_REPARSE_POINT`), verifies constant-time FIPS 180-4 SHA-256 and PE `"MZ"` header before launching in-place (`User` Medium-IL or `Machine` UAC `runas`), updating all 8 binaries in ~3 seconds.
+  - Preserves 100% offline behavior for `rustwin update --check` and `rustwin update --verify`.
+- **Real Windows 10-Kernel CI Job (`win10-compat-smoke` on `windows-2022`, NT Build `20348 < 22000`):**
+  - Verifies full workspace unit tests, `+crt-static` Gate G7, live CLI smoke, and offscreen Hub/Setup GDI rendering on a non-Win11 kernel/DWM codebase in parallel with `windows-latest`.
+- **Kernel BSOD `PAGEDU64` Parser (`minidump_ram.rs`):**
+  - Parses real `%SystemRoot%\Minidump\*.dmp` x64 kernel BSOD headers (`BugCheckCode` decoding + parameters + OS build) alongside user-mode `MDMP` minidumps.
+
+### Fixed (Full Windows 10 22H2 Compatibility Audit)
+- **Win10 Top / Left / Right Taskbar Protection (`os_native.rs`, `rustwin-bar/src/main.rs`, `dock_slots.rs`):**
+  - `release_top_workarea_all_monitors()` and `release_legacy_top_workarea()` now detect visible top-docked `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` and never wipe `rc_work.top` behind a Win10 Top taskbar.
+  - `dock_slots.rs` uses full `MonitorInfo.rc_work` (`left`, `top`, `right`, `bottom`) so Stage-A wings never overlap Win10 Left/Right/Top taskbars.
+- **Win10 Visual Polish (`nt_basis::windows_build_number()` via unshimmed `RtlGetVersion`):**
+  - OS-aware font fallbacks (`Segoe UI` / `Consolas` on Win10 instead of missing Win11 `Segoe UI Variable Text` / `Cascadia Mono`), square 90° `ActiveWindowBorder` corners on Win10, 1px GDI perimeter rims on borderless `WS_POPUP` windows when `DWMWA_BORDER_COLOR (34)` is unavailable, hidden-create + `DWMWA_USE_IMMERSIVE_DARK_MODE (20 -> 19)` + `SWP_FRAMECHANGED` before `ShowWindow` (eliminating Win10 white-titlebar flash), and `"EDIT"` fallback in `scratchpad.rs`.
+- **Win10 OS Internals & CLI Accuracy:**
+  - Probed Win10's `SystemApps\MicrosoftWindows.Client.CBS_*\InputApp\TextInputHost.exe` in `doctor_guard.rs`; added Win10 `SearchApp.exe` to governed/WARP/reap lists without writing dead Win11 `ForceWARP` keys; checked Win10 `OverlayTestMode=5` MPO in `doctor.rs`; gated `GlobalTimerResolutionRequests`, `explorer-classic-context`, `TaskbarDa` (using Win10 `ShellFeedsTaskbarViewMode=2`), Win11 24H2 HMB warnings, and `windowsai.recall_off` by true `RtlGetVersion` build; fixed `DynamicScrollbars` key to `HKCU\Control Panel\Accessibility`; read `NonPackaged\Value` desktop mic/cam kill-switch; added `LxssManager` to Protected services; added `NVME_NAMESPACE_ALL` fallback in `storage_smart.rs`; added WinGet `< 1.4` `--disable-interactivity` gating and safe `find_safe_winget_exe()` in `rustwin apps`; updated WinGet locale with `windows-10`.
+
+---
+
 ## [2.1.0] - 2026-12-21
 
 > **Status:** Major User-Ready Release (`v2.1.0`). Adds the **1-Click Dual-Look Setup Wizard** (`Familiar Windows` default vs `Full RustWin OS`), **91 optional curated WinGet apps across 6 packs** (including Visual Studio 2022/2026), **Static CRT (`+crt-static`, `0` `VCRUNTIME140.dll`)**, **37-app IDE/Compiler Shield**, **Auto-Scenes v0**, **Waves 1–2.5 Native OS & High-Confidentiality FS/USB Privacy Tools**, and **native `atlas/1` cross-vendor verification** (**18 MCP tools**, **12 Amazon Kani proofs**).

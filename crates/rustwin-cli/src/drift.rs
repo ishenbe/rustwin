@@ -64,14 +64,16 @@ pub fn audit_drift() -> DriftReport {
         remediation: "rustwin shell --status",
     });
 
-    // 2-4. NVMe HMB / IoTimeout invariants: ONLY enforce when a known Win11 24H2 HMB-risk NVMe
-    //      controller (XPG S70Q / InnoGrit IG5236 / WD SN580/SN770) is actually detected on this PC.
-    let has_hmb_risk_drive = crate::health::query_storage_health()
+    // 2-4. NVMe HMB / IoTimeout invariants: HMB 200 MB bug is strictly Win11 24H2+ (Build >= 26100);
+    //      generic InnoGrit IG5236 firmware/IoTimeout advisories remain OS-independent.
+    let is_win11_24h2 = rustwin_vram::nt_basis::is_windows_11_24h2_or_newer();
+    let has_nvme_risk_drive = crate::health::query_storage_health()
         .0
         .iter()
         .any(|d| d.risk_flag.is_some());
+    let has_hmb_risk_drive = is_win11_24h2 && has_nvme_risk_drive;
 
-    // 2. NVMe HMB Policy (StorPort)
+    // 2. NVMe HMB Policy (StorPort) — Win11 24H2+ HMB 200 MB guard
     let hmb_sp = parse_reg_dword(reg_query_value(
         r"HKLM\SYSTEM\CurrentControlSet\Control\StorPort",
         Some("HmbAllocationPolicy"),
@@ -81,7 +83,9 @@ pub fn audit_drift() -> DriftReport {
         label: "NVMe HMB StorPort (защита от 0x154 BSOD)",
         scope: "hklm",
         ok: !has_hmb_risk_drive || matches!(hmb_sp, Some(0 | 2)),
-        current: if !has_hmb_risk_drive && hmb_sp.is_none() {
+        current: if !is_win11_24h2 && hmb_sp.is_none() {
+            "N/A (Win11 24H2+)".into()
+        } else if !has_hmb_risk_drive && hmb_sp.is_none() {
             "N/A (не затронутый SSD)".into()
         } else {
             hmb_sp.map_or_else(|| "Не задан (риск 24H2)".into(), |v| v.to_string())
@@ -90,7 +94,7 @@ pub fn audit_drift() -> DriftReport {
         remediation: "rustwin health --fix-script (Admin)",
     });
 
-    // 3. NVMe HMB Policy (stornvme)
+    // 3. NVMe HMB Policy (stornvme) — Win11 24H2+ HMB 200 MB guard
     let hmb_nv = parse_reg_dword(reg_query_value(
         r"HKLM\SYSTEM\CurrentControlSet\Services\stornvme\Parameters\Device",
         Some("HmbAllocationPolicy"),
@@ -100,7 +104,9 @@ pub fn audit_drift() -> DriftReport {
         label: "NVMe HMB stornvme\\Device",
         scope: "hklm",
         ok: !has_hmb_risk_drive || matches!(hmb_nv, Some(0 | 2)),
-        current: if !has_hmb_risk_drive && hmb_nv.is_none() {
+        current: if !is_win11_24h2 && hmb_nv.is_none() {
+            "N/A (Win11 24H2+)".into()
+        } else if !has_hmb_risk_drive && hmb_nv.is_none() {
             "N/A (не затронутый SSD)".into()
         } else {
             hmb_nv.map_or_else(|| "Не задан".into(), |v| v.to_string())
@@ -109,7 +115,7 @@ pub fn audit_drift() -> DriftReport {
         remediation: "rustwin health --fix-script (Admin)",
     });
 
-    // 4. NVMe IoTimeout >= 30s (only required on HMB-risk QLC controllers)
+    // 4. NVMe IoTimeout >= 30s (required on flagged NVMe controllers)
     let io_to = parse_reg_dword(reg_query_value(
         r"HKLM\SYSTEM\CurrentControlSet\Services\stornvme\Parameters",
         Some("IoTimeoutValue"),
@@ -118,18 +124,18 @@ pub fn audit_drift() -> DriftReport {
         id: "nvme_io_timeout",
         label: "NVMe stornvme IoTimeoutValue",
         scope: "hklm",
-        ok: !has_hmb_risk_drive || io_to.is_some_and(|v| v >= 30),
-        current: if !has_hmb_risk_drive && io_to.is_none() {
+        ok: !has_nvme_risk_drive || io_to.is_some_and(|v| v >= 30),
+        current: if !has_nvme_risk_drive && io_to.is_none() {
             "N/A (10s сток)".into()
         } else {
             io_to.map_or_else(|| "10s (сток)".into(), |v| format!("{v}s"))
         },
-        expected: if has_hmb_risk_drive { ">= 30s" } else { "N/A | >= 30s" },
+        expected: if has_nvme_risk_drive { ">= 30s" } else { "N/A | >= 30s" },
         remediation: "rustwin health --fix-script (Admin)",
     });
 
     // Detect whether optional RustWin service migration / HKCU fix baselines were ever opted into
-    // on this machine so clean stock Windows 11 foreign PCs never get false red DRIFT warnings.
+    // on this machine so clean stock Windows 10/11 foreign PCs never get false red DRIFT warnings.
     let ddir = rustwin_vram::paths::data_dir();
     let rec_dir = rustwin_vram::paths::program_data_recovery_dir();
     let services_migrated = ddir.join("services-backup.json").is_file()
@@ -137,7 +143,7 @@ pub fn audit_drift() -> DriftReport {
         || rec_dir.join("services-backup.json").is_file()
         || rec_dir.join("services-backup-v2.json").is_file();
 
-    // 5. Fast Startup OFF (required only on HMB-risk NVMe drives; N/A on clean stock PCs)
+    // 5. Fast Startup OFF (required only on flagged NVMe drives; N/A on clean stock PCs)
     let hiber = parse_reg_dword(reg_query_value(
         r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power",
         Some("HiberbootEnabled"),
@@ -146,15 +152,15 @@ pub fn audit_drift() -> DriftReport {
         id: "fast_startup_off",
         label: "Быстрый запуск Windows (Fast Startup)",
         scope: "hklm",
-        ok: !has_hmb_risk_drive || hiber == Some(0),
+        ok: !has_nvme_risk_drive || hiber == Some(0),
         current: match hiber {
             Some(0) => "Выключен (0)".into(),
-            Some(v) if !has_hmb_risk_drive => format!("N/A (сток: {v})"),
+            Some(v) if !has_nvme_risk_drive => format!("N/A (сток: {v})"),
             Some(v) => format!("Включён ({v})"),
-            None if !has_hmb_risk_drive => "N/A (сток)".into(),
+            None if !has_nvme_risk_drive => "N/A (сток)".into(),
             None => "Не задан".into(),
         },
-        expected: if has_hmb_risk_drive { "0 (OFF)" } else { "N/A | 0 (OFF)" },
+        expected: if has_nvme_risk_drive { "0 (OFF)" } else { "N/A | 0 (OFF)" },
         remediation: "rustwin health --fix-script (Admin)",
     });
 

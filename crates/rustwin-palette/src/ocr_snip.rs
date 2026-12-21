@@ -758,7 +758,7 @@ pub fn run_interactive_ocr_snip(lang: Option<&str>) {
 
         let raw_dpi = GetDpiForWindow(hwnd);
         let dpi = if raw_dpi == 0 { 96 } else { raw_dpi.max(96) };
-        let face = to_wide_nul("Segoe UI Variable Text");
+        let face = to_wide_nul(rustwin_vram::nt_basis::ui_font_fallback());
         let font = CreateFontW(
             -scale_px(17, dpi), 0, 0, 0, FW_BOLD, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr(),
         );

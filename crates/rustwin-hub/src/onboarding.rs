@@ -93,8 +93,8 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
         p.muted,
         tr(
             lang,
-            "Нативный ускоритель Windows 11 · 0.0 MiB VRAM · 0 телеметрии · мгновенный откат в Stock",
-            "Native Windows 11 companion · 0.0 MiB VRAM · 0 telemetry · instant 1-click Stock rollback",
+            "Нативный ускоритель Windows 10/11 · 0.0 MiB VRAM · 0 телеметрии · мгновенный откат в Stock",
+            "Native Windows 10/11 companion · 0.0 MiB VRAM · 0 telemetry · instant 1-click Stock rollback",
         ),
         Rect::new(hero_rc.left + ip, hero_rc.top + d(42), hero_rc.width() - ip * 2, d(22)),
         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,

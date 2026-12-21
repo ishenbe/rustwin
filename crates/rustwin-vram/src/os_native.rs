@@ -111,6 +111,14 @@ unsafe extern "system" {
     ) -> i32;
     fn GetMonitorInfoW(hMonitor: isize, lpmi: *mut OsMonitorInfo) -> i32;
     fn SystemParametersInfoW(uiAction: u32, uiParam: u32, pvParam: *mut c_void, fWinIni: u32) -> i32;
+    fn FindWindowExW(
+        hWndParent: isize,
+        hWndChildAfter: isize,
+        lpszClass: *const u16,
+        lpszWindow: *const u16,
+    ) -> isize;
+    fn IsWindowVisible(hWnd: isize) -> i32;
+    fn GetWindowRect(hWnd: isize, lpRect: *mut OsRect) -> i32;
     fn GetDisplayConfigBufferSizes(
         flags: u32,
         numPathArrayElements: *mut u32,
@@ -1637,12 +1645,76 @@ pub fn apply_night_light_all_monitors(enabled: bool, strength: u32) -> (usize, u
     (applied, total)
 }
 
+/// Pure geometry helper checking whether an Explorer taskbar rectangle (`Shell_TrayWnd` or
+/// `Shell_SecondaryTrayWnd`) is docked along the **top** edge of monitor `mon`.
+///
+/// Protects Windows 10 users with a top-docked taskbar from having `SPI_SETWORKAREA` clobber
+/// their reserved `rcWork.top`, while ignoring bottom/left/right taskbars and taskbars belonging
+/// to adjacent or vertically stacked monitors.
+fn is_top_docked_taskbar_on_monitor(mon: OsRect, tray: OsRect) -> bool {
+    let mon_w = i64::from(mon.right) - i64::from(mon.left);
+    let mon_h = i64::from(mon.bottom) - i64::from(mon.top);
+    if mon_w <= 0 || mon_h <= 0 || tray.right <= tray.left || tray.bottom <= tray.top {
+        return false;
+    }
+    // Require substantial horizontal overlap with this monitor so an adjacent monitor's tray
+    // (even with a 1-2px DPI border overhang) never blocks workarea cleanup here.
+    let overlap_x = i64::from(tray.right.min(mon.right)) - i64::from(tray.left.max(mon.left));
+    if overlap_x <= mon_w / 4 {
+        return false;
+    }
+    let mon_top = i64::from(mon.top);
+    let tray_top = i64::from(tray.top);
+    let tray_bottom = i64::from(tray.bottom);
+    let inside_top_height = tray_bottom - tray_top.max(mon_top);
+    tray_top <= mon_top + 4
+        && tray_bottom > mon_top
+        && tray_bottom < mon_top + mon_h / 3
+        && inside_top_height >= (tray_bottom - tray_top) / 2
+}
+
+fn collect_visible_explorer_taskbar_rects() -> Vec<OsRect> {
+    let mut rects = Vec::new();
+    for class_name in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        let class_w = to_wide_nul(class_name);
+        let mut prev: isize = 0;
+        for _ in 0..32 {
+            // SAFETY: `class_w` is NUL-terminated UTF-16; `prev` is 0 or a prior top-level HWND.
+            let hwnd = unsafe { FindWindowExW(0, prev, class_w.as_ptr(), null()) };
+            if hwnd == 0 {
+                break;
+            }
+            prev = hwnd;
+            // SAFETY: `hwnd` is a live top-level window handle returned by `FindWindowExW`.
+            if unsafe { IsWindowVisible(hwnd) } == 0 {
+                continue;
+            }
+            let mut rc = OsRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(hwnd, &mut rc) } != 0 {
+                rects.push(rc);
+            }
+        }
+    }
+    rects
+}
+
 /// Clears any stale top workarea reservation (`rcWork.top > rcMonitor.top`) across EVERY display
-/// monitor so maximized windows always flush to `y == rcMonitor.top` with zero leftover top gap.
+/// monitor so maximized windows always flush to `y == rcMonitor.top` with zero leftover top gap,
+/// while strictly preserving monitors that have an active Top-docked Windows 10 Explorer taskbar.
 /// Returns the number of monitors whose work area was corrected.
 pub fn release_top_workarea_all_monitors() -> usize {
     const SPI_SETWORKAREA: u32 = 0x002F;
     const SPIF_SENDCHANGE: u32 = 0x0002;
+
+    struct MonCtx<'a> {
+        trays: &'a [OsRect],
+        fixed: usize,
+    }
 
     unsafe extern "system" fn mon_cb(
         hmon: isize,
@@ -1651,9 +1723,17 @@ pub fn release_top_workarea_all_monitors() -> usize {
         lparam: isize,
     ) -> i32 {
         unsafe {
+            let ctx = &mut *(lparam as *mut MonCtx<'_>);
             let mut mi: OsMonitorInfo = zeroed();
             mi.cb_size = size_of::<OsMonitorInfo>() as u32;
             if GetMonitorInfoW(hmon, &mut mi) != 0 && mi.rc_work.top > mi.rc_monitor.top {
+                if ctx
+                    .trays
+                    .iter()
+                    .any(|&tray| is_top_docked_taskbar_on_monitor(mi.rc_monitor, tray))
+                {
+                    return 1;
+                }
                 let mut next = mi.rc_work;
                 next.top = mi.rc_monitor.top;
                 if SystemParametersInfoW(
@@ -1663,19 +1743,22 @@ pub fn release_top_workarea_all_monitors() -> usize {
                     SPIF_SENDCHANGE,
                 ) != 0
                 {
-                    let count = &mut *(lparam as *mut usize);
-                    *count += 1;
+                    ctx.fixed += 1;
                 }
             }
         }
         1
     }
 
-    let mut fixed = 0usize;
+    let trays = collect_visible_explorer_taskbar_rects();
+    let mut ctx = MonCtx {
+        trays: &trays,
+        fixed: 0,
+    };
     unsafe {
-        let _ = EnumDisplayMonitors(0, null(), mon_cb, (&raw mut fixed) as isize);
+        let _ = EnumDisplayMonitors(0, null(), mon_cb, (&raw mut ctx) as isize);
     }
-    fixed
+    ctx.fixed
 }
 
 // ============================================================================
@@ -2467,5 +2550,105 @@ mod tests {
         let apps = list_installed_apps();
         assert!(!apps.is_empty(), "Windows machine must report installed apps");
         let _usb = list_removable_usb_drives();
+    }
+
+    #[test]
+    fn top_docked_taskbar_detection_protects_win10_top_bar_only() {
+        let primary = OsRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let secondary_right = OsRect {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let secondary_below = OsRect {
+            left: 0,
+            top: 1080,
+            right: 1920,
+            bottom: 2160,
+        };
+
+        // Standard 1-row and 2-row Windows 10 top-docked taskbars on primary monitor -> protected
+        let top_bar = OsRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 40,
+        };
+        assert!(is_top_docked_taskbar_on_monitor(primary, top_bar));
+        assert!(is_top_docked_taskbar_on_monitor(
+            primary,
+            OsRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 80,
+            }
+        ));
+        // Must NOT match adjacent right monitor (even with 2px overhang)
+        assert!(!is_top_docked_taskbar_on_monitor(secondary_right, top_bar));
+        assert!(!is_top_docked_taskbar_on_monitor(
+            secondary_right,
+            OsRect {
+                left: 0,
+                top: 0,
+                right: 1922,
+                bottom: 40,
+            }
+        ));
+
+        // Bottom-, left-, and right-docked taskbars -> NOT top-docked
+        let bottom_bar = OsRect {
+            left: 0,
+            top: 1040,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert!(!is_top_docked_taskbar_on_monitor(primary, bottom_bar));
+        // Upper monitor's bottom taskbar touching or slightly overhanging lower monitor's top edge -> NOT top-docked on lower monitor
+        assert!(!is_top_docked_taskbar_on_monitor(secondary_below, bottom_bar));
+        assert!(!is_top_docked_taskbar_on_monitor(
+            secondary_below,
+            OsRect {
+                left: 0,
+                top: 1040,
+                right: 1920,
+                bottom: 1082,
+            }
+        ));
+        assert!(!is_top_docked_taskbar_on_monitor(
+            primary,
+            OsRect {
+                left: 0,
+                top: 0,
+                right: 62,
+                bottom: 1080,
+            }
+        ));
+        assert!(!is_top_docked_taskbar_on_monitor(
+            primary,
+            OsRect {
+                left: 1858,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        ));
+
+        // Empty / inverted rects fail closed
+        assert!(!is_top_docked_taskbar_on_monitor(
+            primary,
+            OsRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            }
+        ));
     }
 }

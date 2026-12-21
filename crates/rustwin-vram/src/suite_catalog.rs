@@ -26,6 +26,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 
 use crate::journal::{self, VALUE_ABSENT};
 use crate::paths::has_no_reparse_in_chain;
@@ -589,8 +590,8 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         replaces: "Visual Studio Professional",
         desc_ru: "Новейшее поколение IDE Visual Studio 2026 Community для C++, .NET и AI-разработки",
         desc_en: "Latest-generation Visual Studio 2026 Community IDE for C++, .NET, and native apps",
-        warn_ru: Some("Очень крупная IDE ~20-50 ГБ (VS 2026; бесплатно для физлиц и команд <5 чел.)"),
-        warn_en: Some("Very large IDE ~20-50 GB (VS 2026; free for individuals and teams <5)"),
+        warn_ru: Some("Очень крупная IDE ~20-50 ГБ (VS 2026; Win10 22H2 19045+ / Win11; бесплатно для физлиц и команд <5 чел.)"),
+        warn_en: Some("Very large IDE ~20-50 GB (VS 2026; Win10 22H2 19045+ / Win11; free for individuals and teams <5)"),
         default_in_pack: false,
     },
     SuiteApp {
@@ -669,8 +670,8 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         replaces: "Legacy .NET Framework SDK",
         desc_ru: "Официальный открытый SDK для разработки и сборки приложений C# / F# / .NET 10",
         desc_en: "Official open-source SDK for building C#, F#, and .NET 10 applications",
-        warn_ru: None,
-        warn_en: None,
+        warn_ru: Some("Поддерживается на Windows 10 LTSC и Windows 11"),
+        warn_en: Some("Supported on Windows 10 LTSC and Windows 11"),
         default_in_pack: false,
     },
     SuiteApp {
@@ -701,8 +702,8 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         replaces: "Manual VM container setups",
         desc_ru: "Классическая среда контейнеров Docker и Compose на базе WSL2",
         desc_en: "Standard Docker Engine, Compose, and GUI container environment over WSL2",
-        warn_ru: Some("Платная лицензия для крупных компаний; фоновая ВМ потребляет RAM"),
-        warn_en: Some("Paid license required for larger companies; background VM uses RAM"),
+        warn_ru: Some("Win10 22H2 (19045+) / Win11; платная лицензия для крупных компаний; фоновая ВМ потребляет RAM"),
+        warn_en: Some("Win10 22H2 (19045+) / Win11; paid license for larger companies; background VM uses RAM"),
         default_in_pack: false,
     },
     SuiteApp {
@@ -1043,8 +1044,8 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         replaces: "MS Paint / Photoshop Lite",
         desc_ru: "Быстрый и понятный редактор изображений со слоями и эффектами для Windows",
         desc_en: "Fast, intuitive Windows raster editor with layers, effects, and plugins",
-        warn_ru: Some("Закрытый бесплатный софт (Windows-only)"),
-        warn_en: Some("Closed-source freeware (Windows-only)"),
+        warn_ru: Some("Закрытый бесплатный софт (Windows 10 21H2 19044+ / Windows 11)"),
+        warn_en: Some("Closed-source freeware (Windows 10 21H2 19044+ / Windows 11)"),
         default_in_pack: false,
     },
     SuiteApp {
@@ -1511,8 +1512,8 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 12,
         exclusive_group: Some("archiver"),
         replaces: "WinRAR / WinZip",
-        desc_ru: "Современный форк 7-Zip с поддержкой zstd/brotli и меню Windows 11",
-        desc_en: "Modern 7-Zip fork with zstd/brotli support and native Windows 11 menu",
+        desc_ru: "Современный форк 7-Zip с поддержкой zstd/brotli и меню Windows 10/11",
+        desc_en: "Modern 7-Zip fork with zstd/brotli support and native Windows 10/11 menu",
         warn_ru: None,
         warn_en: None,
         default_in_pack: true,
@@ -2262,6 +2263,64 @@ pub fn find_safe_winget_exe() -> Option<PathBuf> {
     None
 }
 
+/// Parses `winget --version` stdout (e.g. `"v1.3.2691"`, `"v1.9.25180"`, `"1.4.10173-preview"`)
+/// into `(major, minor)`. Returns `None` on empty or malformed output.
+pub fn parse_winget_version(raw: &str) -> Option<(u32, u32)> {
+    let line = raw
+        .trim_start_matches('\u{FEFF}')
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let stripped = line
+        .strip_prefix('v')
+        .or_else(|| line.strip_prefix('V'))
+        .unwrap_or(line);
+    let mut parts = stripped.split('.');
+    let major_s = parts.next()?;
+    let minor_s = parts.next()?;
+    if major_s.is_empty()
+        || minor_s.is_empty()
+        || !major_s.bytes().all(|b| b.is_ascii_digit())
+        || !minor_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    if let Some(patch_s) = parts.next() {
+        let patch_num = patch_s.split(['-', '+']).next().unwrap_or("");
+        if patch_num.is_empty() || !patch_num.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let major = major_s.parse::<u32>().ok()?;
+    let minor = minor_s.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+fn cached_winget_version() -> Option<(u32, u32)> {
+    static WINGET_VERSION: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    *WINGET_VERSION.get_or_init(|| {
+        let winget_exe = find_safe_winget_exe()?;
+        let out = Command::new(&winget_exe)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .arg("--version")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        parse_winget_version(&stdout)
+    })
+}
+
+fn winget_supports_disable_interactivity(version: Option<(u32, u32)>) -> bool {
+    // `--disable-interactivity` was introduced in WinGet 1.4; omit it when WinGet is explicitly < 1.4.
+    !matches!(version, Some(v) if v < (1, 4))
+}
+
 /// Structured outcome of a WinGet package installation attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WingetInstallOutcome {
@@ -2336,23 +2395,29 @@ pub fn install_suite_app_winget(app: &SuiteApp) -> WingetInstallOutcome {
         return WingetInstallOutcome::Failed(format!("journal pre-commit failed: {e}"));
     }
 
+    let mut args = vec![
+        "install",
+        "--id",
+        canonical.winget_id,
+        "--exact",
+        "--source",
+        "winget",
+        "--silent",
+    ];
+    if winget_supports_disable_interactivity(cached_winget_version()) {
+        args.push("--disable-interactivity");
+    }
+    args.extend([
+        "--accept-source-agreements",
+        "--accept-package-agreements",
+    ]);
+
     let mut cmd = Command::new(&winget_exe);
     cmd.creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .args([
-            "install",
-            "--id",
-            canonical.winget_id,
-            "--exact",
-            "--source",
-            "winget",
-            "--silent",
-            "--disable-interactivity",
-            "--accept-source-agreements",
-            "--accept-package-agreements",
-        ]);
+        .args(&args);
     if let Some(override_args) = canonical.winget_override_args {
         cmd.args(["--override", override_args]);
     }
@@ -2388,22 +2453,26 @@ pub fn uninstall_suite_app_winget(app: &SuiteApp) -> Result<(), String> {
     )
     .map_err(|e| format!("journal pre-commit failed: {e}"))?;
 
+    let mut args = vec![
+        "uninstall",
+        "--id",
+        canonical.winget_id,
+        "--exact",
+        "--source",
+        "winget",
+        "--silent",
+    ];
+    if winget_supports_disable_interactivity(cached_winget_version()) {
+        args.push("--disable-interactivity");
+    }
+    args.push("--accept-source-agreements");
+
     let out = Command::new(&winget_exe)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .args([
-            "uninstall",
-            "--id",
-            canonical.winget_id,
-            "--exact",
-            "--source",
-            "winget",
-            "--silent",
-            "--disable-interactivity",
-            "--accept-source-agreements",
-        ])
+        .args(&args)
         .output()
         .map_err(|e| format!("winget.exe spawn failed: {e}"))?;
 
@@ -2747,5 +2816,28 @@ mod tests {
         let fd = find_app_by_id("fd").unwrap();
         assert!(!matches_installed_entry(fd, "SumatraPDF", "SumatraPDF"));
         assert!(matches_installed_entry(fd, "fd 10.2.0", "fd-find"));
+    }
+
+    #[test]
+    fn parse_winget_version_and_interactivity_flag_gate() {
+        assert_eq!(parse_winget_version("v1.3.2691"), Some((1, 3)));
+        assert_eq!(parse_winget_version("v1.4.10173\r\n"), Some((1, 4)));
+        assert_eq!(parse_winget_version("v1.9.25180"), Some((1, 9)));
+        assert_eq!(parse_winget_version("V1.10.340-preview"), Some((1, 10)));
+        assert_eq!(parse_winget_version("1.4"), Some((1, 4)));
+        assert_eq!(parse_winget_version("garbage"), None);
+        assert_eq!(parse_winget_version(""), None);
+        assert_eq!(parse_winget_version("v1.bad.0"), None);
+        assert_eq!(parse_winget_version("v1.4.garbage"), None);
+
+        assert!(!winget_supports_disable_interactivity(Some((1, 3))));
+        assert!(!winget_supports_disable_interactivity(Some((0, 9))));
+        assert!(winget_supports_disable_interactivity(Some((1, 4))));
+        assert!(winget_supports_disable_interactivity(Some((1, 9))));
+        assert!(winget_supports_disable_interactivity(None));
+
+        let nanazip = find_app_by_id("nanazip").unwrap();
+        assert!(nanazip.desc_en.contains("Windows 10/11"));
+        assert!(nanazip.desc_ru.contains("Windows 10/11"));
     }
 }

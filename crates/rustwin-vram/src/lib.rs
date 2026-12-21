@@ -48,6 +48,7 @@ pub mod telemetry;
 pub mod tray_host;
 pub mod unattend;
 pub mod undo;
+pub mod updater;
 pub mod vdesk;
 pub mod window_identity;
 pub mod winrt_ocr;
@@ -299,6 +300,7 @@ pub const GOVERNED_DESKTOP_HOGS: &[&str] = &[
     "widgets.exe",
     "widgetservice.exe",
     "systemsettings.exe",
+    "searchapp.exe",
 ];
 
 /// Tier 1 (`lean`) WARP offload targets: Windows 11 background XAML shell hosts.
@@ -317,6 +319,28 @@ pub const LEAN_WARP_SHELL_APPS: &[&str] = &[
     "PhoneExperienceHost.exe",
     "LockApp.exe",
 ];
+
+/// Tier 1 (`lean`) WARP offload targets for Windows 10 (`< 22000`): omits dead Win11-only
+/// `SearchHost`/`ShellHost`/`Widgets` entries and targets Windows 10's `SearchApp.exe`.
+pub const LEAN_WARP_SHELL_APPS_WIN10: &[&str] = &[
+    "StartMenuExperienceHost.exe",
+    "SearchApp.exe",
+    "ShellExperienceHost.exe",
+    "TextInputHost.exe",
+    "ApplicationFrameHost.exe",
+    "SystemSettings.exe",
+    "LockApp.exe",
+];
+
+/// Returns the OS-appropriate Tier 1 (`lean`) WARP offload shell app list for the running Windows
+/// version (`LEAN_WARP_SHELL_APPS` on Win11 `>= 22000`, `LEAN_WARP_SHELL_APPS_WIN10` on Win10).
+pub fn active_lean_warp_shell_apps() -> &'static [&'static str] {
+    if crate::nt_basis::is_windows_11() {
+        LEAN_WARP_SHELL_APPS
+    } else {
+        LEAN_WARP_SHELL_APPS_WIN10
+    }
+}
 
 /// Tier 2 (`compute`) additional WARP offload targets: browsers and chat helpers.
 pub const COMPUTE_WARP_EXTRA_APPS: &[&str] = &[
@@ -414,6 +438,7 @@ pub fn classify_process(exe_name: &str) -> ProcCategory {
     }
     if LEAN_WARP_SHELL_APPS
         .iter()
+        .chain(LEAN_WARP_SHELL_APPS_WIN10.iter())
         .any(|s| s.eq_ignore_ascii_case(&base))
         || matches!(
             base.as_str(),
@@ -488,8 +513,24 @@ mod tests {
 
     #[test]
     fn no_lean_or_compute_warp_app_is_forbidden() {
-        for app in LEAN_WARP_SHELL_APPS.iter().chain(COMPUTE_WARP_EXTRA_APPS.iter()) {
+        for app in LEAN_WARP_SHELL_APPS
+            .iter()
+            .chain(LEAN_WARP_SHELL_APPS_WIN10.iter())
+            .chain(COMPUTE_WARP_EXTRA_APPS.iter())
+        {
             assert!(!is_warp_forbidden(app), "profile app {app} is in WARP_FORBIDDEN_LIST");
+        }
+        assert!(should_govern_when_background("SearchApp.exe"));
+        assert_eq!(classify_process("SearchApp.exe"), ProcCategory::ShellHost);
+        // Win10 lean list must contain SearchApp.exe and zero dead Win11-only keys
+        assert!(LEAN_WARP_SHELL_APPS_WIN10.contains(&"SearchApp.exe"));
+        assert!(!LEAN_WARP_SHELL_APPS_WIN10.contains(&"SearchHost.exe"));
+        assert!(!LEAN_WARP_SHELL_APPS_WIN10.contains(&"ShellHost.exe"));
+        assert!(!LEAN_WARP_SHELL_APPS_WIN10.contains(&"Widgets.exe"));
+        if crate::nt_basis::is_windows_11() {
+            assert_eq!(active_lean_warp_shell_apps(), LEAN_WARP_SHELL_APPS);
+        } else {
+            assert_eq!(active_lean_warp_shell_apps(), LEAN_WARP_SHELL_APPS_WIN10);
         }
     }
 

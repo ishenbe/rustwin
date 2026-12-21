@@ -178,6 +178,7 @@ unsafe extern "system" {
     fn MonitorFromPoint(pt: QsPoint, dwFlags: u32) -> isize;
     fn GetMonitorInfoW(hMonitor: isize, lpmi: *mut QsMonitorInfo) -> i32;
     fn FillRect(hDC: isize, lprc: *const Rect, hbr: isize) -> i32;
+    fn FrameRect(hDC: isize, lprc: *const Rect, hbr: isize) -> i32;
     fn DrawTextW(hdc: isize, lpchText: *const u16, cchText: i32, lprc: *mut Rect, format: u32) -> i32;
     fn LockWorkStation() -> i32;
     fn GetKeyState(nVirtKey: i32) -> i16;
@@ -1452,6 +1453,11 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
 
         let _ = SelectObject(mem_dc, old_br);
         let _ = SelectObject(mem_dc, old_pen);
+        if !rustwin_vram::nt_basis::is_windows_11() {
+            let br_rim = CreateSolidBrush(p.accent);
+            let _ = FrameRect(mem_dc, &full, br_rim);
+            let _ = DeleteObject(br_rim);
+        }
         let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
 
         let _ = SelectObject(mem_dc, old_bmp);

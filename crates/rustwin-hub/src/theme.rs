@@ -422,12 +422,13 @@ pub fn load_private_fonts() -> FontPair {
     let mono = if has_jbmono {
         "JetBrains Mono".into()
     } else {
-        "Consolas".into()
+        rustwin_vram::nt_basis::mono_font_fallback().into()
     };
     if theme_pref == "system" || pref == "system" || pref == "segoe" {
+        let sys_ui = rustwin_vram::nt_basis::ui_font_fallback();
         return FontPair {
-            display: "Segoe UI Variable Text".into(),
-            ui: "Segoe UI Variable Text".into(),
+            display: sys_ui.into(),
+            ui: sys_ui.into(),
             mono,
         };
     }

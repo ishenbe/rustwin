@@ -259,8 +259,129 @@ jobs:
             dist/RustWin-Core-v*-win64.zip
             dist/SHA256SUMS.txt
 
+  win10-compat-smoke:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify Non-Win11 OS Build (< 22000)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = [Environment]::OSVersion.Version.Build
+          Write-Host "Runner OS: $([Environment]::OSVersion.VersionString) (NT Build $build)"
+          if ($build -ge 22000) {
+            throw "Expected non-Win11 NT build (< 22000) on windows-2022 runner, got Build $build"
+          }
+          Write-Host "Confirmed genuine non-Win11 NT kernel/UI/DWM codebase (Build $build < 22000)."
+
+      - name: Workspace Unit & ABI Tests on Non-Win11 Kernel (< 22000)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Release Build (+crt-static) on Non-Win11 Runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --release --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Gate G7 — Static CRT Verification (0 VCRUNTIME140 Imports Across All 8 EXEs)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $allCoreBins = @('rustwin.exe','rustwind.exe','rustwin-bar.exe','rustwin-hub.exe','rustwin-palette.exe','rustwin-pad.exe','rustwin-setup.exe','rustwin-mcp.exe')
+          foreach ($bin in $allCoreBins) {
+            $path = Join-Path $PWD "target\release\$bin"
+            if (-not (Test-Path $path)) { throw "GATE G7 FAILED: missing release binary $bin" }
+            $bytes = [System.IO.File]::ReadAllBytes($path)
+            $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+            if ($ascii.IndexOf('VCRUNTIME140', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+              throw "GATE G7 FAILED: $bin dynamically references VCRUNTIME140 (+crt-static broken)"
+            }
+          }
+          Write-Host "Gate G7 PASSED on Build $([Environment]::OSVersion.Version.Build): 0 VCRUNTIME140 dynamic VC++ CRT imports across all 8 EXEs."
+
+      - name: Live Non-Win11 CLI, MCP & Offscreen GDI Render Smoke Tests
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rel = Join-Path $PWD 'target\release'
+          $rustwin = Join-Path $rel 'rustwin.exe'
+          $mcp = Join-Path $rel 'rustwin-mcp.exe'
+          $hub = Join-Path $rel 'rustwin-hub.exe'
+          $setup = Join-Path $rel 'rustwin-setup.exe'
+
+          Write-Host "[Smoke 1/7] rustwin.exe status..."
+          & $rustwin status
+          if ($LASTEXITCODE -ne 0) { throw "rustwin.exe status failed (exit $LASTEXITCODE)" }
+
+          Write-Host "[Smoke 2/7] rustwin.exe doctor..."
+          $docOut = (& $rustwin doctor | Out-String)
+          $docCode = $LASTEXITCODE
+          Write-Host $docOut
+          if ($docCode -notin @(0, 1)) { throw "rustwin.exe doctor crashed or panicked (exit $docCode)" }
+          if (-not ($docOut -match '=== RustWin OS' -and $docOut -match 'Summary:')) {
+            throw "rustwin.exe doctor output missing expected header/summary"
+          }
+
+          Write-Host "[Smoke 3/7] rustwin.exe breakers..."
+          & $rustwin breakers
+          if ($LASTEXITCODE -ne 0) { throw "rustwin.exe breakers failed (exit $LASTEXITCODE)" }
+
+          Write-Host "[Smoke 4/7] rustwin.exe look status --json..."
+          $lookJson = (& $rustwin look status --json | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "rustwin.exe look status --json failed (exit $LASTEXITCODE)" }
+          $null = $lookJson | ConvertFrom-Json
+
+          Write-Host "[Smoke 5/7] rustwin-mcp.exe --print-manifest..."
+          $manifestOut = (& $mcp --print-manifest | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "rustwin-mcp.exe --print-manifest failed (exit $LASTEXITCODE)" }
+          if ([string]::IsNullOrWhiteSpace($manifestOut)) { throw "rustwin-mcp.exe --print-manifest produced empty output" }
+
+          $renderDir = Join-Path $env:TEMP "rustwin-win10-render-$PID"
+          New-Item -ItemType Directory -Force -Path $renderDir | Out-Null
+          try {
+            $hubPng = Join-Path $renderDir 'hub-settings-144dpi.png'
+            $setupPng = Join-Path $renderDir 'setup-screen1-144dpi.png'
+
+            Write-Host "[Smoke 6/7] rustwin-hub.exe --test-render settings (144 DPI, en)..."
+            $pHub = Start-Process -FilePath $hub -ArgumentList '--test-render','settings',$hubPng,'--dpi','144','--lang','en' -Wait -PassThru -NoNewWindow
+            if ($pHub.ExitCode -ne 0) { throw "rustwin-hub.exe --test-render failed (exit $($pHub.ExitCode))" }
+
+            Write-Host "[Smoke 7/7] rustwin-setup.exe --test-render-setup screen1 (144 DPI, en)..."
+            $pSetup = Start-Process -FilePath $setup -ArgumentList '--test-render-setup','screen1',$setupPng,'--dpi','144','--lang','en' -Wait -PassThru -NoNewWindow
+            if ($pSetup.ExitCode -ne 0) { throw "rustwin-setup.exe --test-render-setup failed (exit $($pSetup.ExitCode))" }
+
+            $pngMagic = [byte[]](0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+            foreach ($png in @($hubPng, $setupPng)) {
+              if (-not (Test-Path -LiteralPath $png)) { throw "Missing rendered PNG: $png" }
+              $len = (Get-Item -LiteralPath $png).Length
+              if ($len -le 10240) { throw "Rendered PNG too small ($len bytes <= 10240): $png" }
+              $hdr = [System.IO.File]::ReadAllBytes($png)[0..7]
+              for ($i = 0; $i -lt 8; $i++) {
+                if ($hdr[$i] -ne $pngMagic[$i]) { throw "Invalid PNG magic header in $png" }
+              }
+              Write-Host "  [OK] Valid PNG ($len bytes): $(Split-Path $png -Leaf)"
+            }
+          } finally {
+            Remove-Item -Recurse -Force $renderDir -ErrorAction SilentlyContinue
+          }
+          Write-Host "ALL NON-WIN11 (Build $([Environment]::OSVersion.Version.Build)) SMOKE TESTS PASSED!"
+
   publish-release:
-    needs: build-test-verify
+    needs: [build-test-verify, win10-compat-smoke]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     permissions:

@@ -19,9 +19,11 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    COMPUTE_WARP_EXTRA_APPS, LEAN_WARP_SHELL_APPS, VramProfile, data_dir, exe_basename_lower,
-    is_warp_forbidden,
+    COMPUTE_WARP_EXTRA_APPS, VramProfile, active_lean_warp_shell_apps, data_dir,
+    exe_basename_lower, is_warp_forbidden,
 };
+#[cfg(test)]
+use crate::{LEAN_WARP_SHELL_APPS, LEAN_WARP_SHELL_APPS_WIN10};
 
 // Win64 sign-extended HKEY_CURRENT_USER = (HKEY)(ULONG_PTR)((LONG)0x80000001)
 const HKEY_CURRENT_USER: isize = -2147483647i32 as isize;
@@ -940,10 +942,11 @@ pub fn apply_vram_profile(profile: VramProfile) -> Result<PolicyApplyReport, Str
     ensure_vram_snapshot_saved()?;
     let snap = load_vram_snapshot().unwrap_or_default();
 
-    // 1. Direct3D ForceWARP offload list (Linux Mesa llvmpipe equivalent)
+    // 1. Direct3D ForceWARP offload list (Linux Mesa llvmpipe equivalent, OS-version-aware)
+    let lean_apps = active_lean_warp_shell_apps();
     let warp_targets: Vec<&str> = match profile {
-        VramProfile::Lean => LEAN_WARP_SHELL_APPS.to_vec(),
-        VramProfile::Compute => LEAN_WARP_SHELL_APPS
+        VramProfile::Lean => lean_apps.to_vec(),
+        VramProfile::Compute => lean_apps
             .iter()
             .chain(COMPUTE_WARP_EXTRA_APPS.iter())
             .copied()
@@ -1075,7 +1078,7 @@ pub fn read_active_vram_profile() -> VramProfile {
         return p;
     }
     let managed_warp = list_warp_apps().iter().filter(|e| e.rustwin_managed).count();
-    if managed_warp >= LEAN_WARP_SHELL_APPS.len() + 3 {
+    if managed_warp >= active_lean_warp_shell_apps().len() + 3 {
         VramProfile::Compute
     } else if managed_warp > 0 {
         VramProfile::Lean
@@ -1567,6 +1570,7 @@ mod tests {
         assert!(
             !LEAN_WARP_SHELL_APPS
                 .iter()
+                .chain(LEAN_WARP_SHELL_APPS_WIN10.iter())
                 .chain(COMPUTE_WARP_EXTRA_APPS.iter())
                 .any(|app| app.eq_ignore_ascii_case("rustyfiles.exe"))
         );

@@ -103,20 +103,24 @@ const SMTO_ABORTIFHUNG: u32 = 0x0002;
 const COINIT_APARTMENTTHREADED: u32 = 0x2;
 const CLSCTX_INPROC_SERVER: u32 = 0x1;
 const SW_SHOWNORMAL: i32 = 1;
+const SW_SHOW: i32 = 5;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_FRAMECHANGED: u32 = 0x0020;
 
 const WS_OVERLAPPED: u32 = 0x0000_0000;
 const WS_CAPTION: u32 = 0x00C0_0000;
 const WS_SYSMENU: u32 = 0x0008_0000;
 const WS_MINIMIZEBOX: u32 = 0x0002_0000;
-const WS_VISIBLE: u32 = 0x1000_0000;
 const CS_HREDRAW: u32 = 0x0002;
 const CS_VREDRAW: u32 = 0x0001;
 const IDC_ARROW: usize = 32512;
 const IMAGE_ICON: u32 = 1;
 const LR_LOADFROMFILE: u32 = 0x0010;
 const LR_DEFAULTSIZE: u32 = 0x0040;
+const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWCP_ROUND: u32 = 2;
@@ -319,6 +323,7 @@ unsafe extern "system" {
     fn EnumWindows(cb: EnumWindowsProc, lparam: isize) -> i32;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
     fn DestroyWindow(hwnd: isize) -> i32;
     fn RegisterClassExW(wc: *const WndClassExW) -> u16;
     fn CreateWindowExW(
@@ -3368,7 +3373,7 @@ fn main() {
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0);
     }
     let sys_dpi = unsafe { GetDpiForSystem() }.max(96);
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE;
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     let mut win_rc = Rect::new(0, 0, dip(sys_dpi, DEFAULT_W_DIP), dip(sys_dpi, DEFAULT_H_DIP));
     unsafe {
         let _ = AdjustWindowRectExForDpi(&mut win_rc, style, 0, 0, sys_dpi);
@@ -3402,18 +3407,35 @@ fn main() {
 
     unsafe {
         let dark: i32 = 1;
-        let _ = DwmSetWindowAttribute(
+        let hr = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             (&raw const dark).cast(),
             4,
         );
+        if hr < 0 {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                (&raw const dark).cast(),
+                4,
+            );
+        }
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             (&raw const corner).cast(),
             4,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
         if let Some(ico) = rustwin_vram::window_identity::resolve_os_icon_path() {
             let wico = to_wide_nul(&ico.to_string_lossy());
@@ -3454,6 +3476,7 @@ fn main() {
     let app_ptr: *const RefCell<SetupApp> = &*app;
     unsafe {
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+        let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = InvalidateRect(hwnd, null(), 0);
     }
 

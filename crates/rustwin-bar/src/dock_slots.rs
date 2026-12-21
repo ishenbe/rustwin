@@ -91,28 +91,47 @@ fn is_rustyfiles_pid(pid: u32) -> bool {
     }
 }
 
-/// Pure slot solver given screen dimensions, `work.bottom`, DPI, and `(rect, visible)` bottom dock islands.
+/// Pure slot solver given screen dimensions, full workarea `work` (`SPI_GETWORKAREA` / `rc_work`),
+/// DPI, and `(rect, visible)` bottom dock islands.
 /// In Stage A (no `rustyfiles` dock detected), floating topmost wings stay hidden by default
 /// (`stage_a_floating_wings = false`) so Explorer's taskbar and bottom app status bars are never overlapped.
 pub fn solve_bottom_slots(
     sw: i32,
     sh: i32,
-    work_bottom: i32,
+    work: SlotRect,
     dpi: i32,
     islands: &[(SlotRect, bool)],
     stage_a_floating_wings: bool,
 ) -> BottomDockLayout {
     let sc = |px: i32| (px * dpi.max(96) + 48) / 96;
-    let band_top = if work_bottom > sh / 2 && work_bottom < sh - sc(24) {
+    let work_left = work.left.clamp(0, sw);
+    let work_right = work.right.clamp(work_left, sw);
+    let work_top = work.top.clamp(0, sh);
+    let work_bottom = work.bottom.clamp(work_top, sh);
+    let work_w = (work_right - work_left).max(0);
+    // Win10 allows Explorer's taskbar on Left, Right, or Top edges (leaving work.bottom == sh).
+    let taskbar_non_bottom =
+        work_bottom >= sh - sc(4) && (work_top > 0 || work_left > 0 || work_right < sw);
+
+    let dock_band_top = if work_bottom > sh / 2 && work_bottom < sh - sc(24) {
         work_bottom
     } else {
         sh - sc(46)
     };
-    let band_h = (sh - band_top).max(sc(34));
-    // Start 1px below `band_top` so rustyfiles's continuous 1px top hairline runs unbroken across all 3840px.
-    let full_wing_top = (band_top + 1).min(sh.saturating_sub(1));
+    let effective_work_bottom = if taskbar_non_bottom {
+        work_bottom
+    } else {
+        dock_band_top
+    };
+    let band_h = (sh - dock_band_top).max(sc(34));
+    // Start 1px below `dock_band_top` so rustyfiles's continuous 1px top hairline runs unbroken across all 3840px.
+    let full_wing_top = (dock_band_top + 1).min(sh.saturating_sub(1));
     let full_wing_bot = sh;
-    let fb_wing_h = sc(38).min(band_h - sc(6)).max(sc(28));
+    let fb_wing_h = if taskbar_non_bottom {
+        sc(38)
+    } else {
+        sc(38).min(band_h - sc(6)).max(sc(28))
+    };
     let gap = sc(2);
 
     // Classify islands sitting inside the bottom strip (ignoring full-screen desktop host & 1px corner patches)
@@ -145,7 +164,7 @@ pub fn solve_bottom_slots(
             return BottomDockLayout {
                 screen_w: sw,
                 screen_h: sh,
-                work_bottom: band_top,
+                work_bottom: dock_band_top,
                 left_slot: None,
                 right_slot: None,
                 dock_detected: true,
@@ -174,7 +193,7 @@ pub fn solve_bottom_slots(
         return BottomDockLayout {
             screen_w: sw,
             screen_h: sh,
-            work_bottom: band_top,
+            work_bottom: dock_band_top,
             left_slot,
             right_slot,
             dock_detected: true,
@@ -188,7 +207,7 @@ pub fn solve_bottom_slots(
         return BottomDockLayout {
             screen_w: sw,
             screen_h: sh,
-            work_bottom: band_top,
+            work_bottom: effective_work_bottom,
             left_slot: None,
             right_slot: None,
             dock_detected: false,
@@ -196,29 +215,34 @@ pub fn solve_bottom_slots(
         };
     }
 
-    // Opt-in Stage A floating wings: compact pills just above Explorer's taskbar
-    let fb_bot = (band_top - sc(6)).max(fb_wing_h + sc(6));
+    // Opt-in Stage A floating wings: compact pills anchored strictly inside `rc_work` so Win10
+    // Left, Right, and Top taskbars are never overlapped and Top-taskbar mode leaves no phantom bottom gap.
+    let fb_bot = (effective_work_bottom - sc(6)).max(work_top + fb_wing_h + sc(6));
     let fb_top = fb_bot - fb_wing_h;
-    let left_w = sc(316).min(sw / 3);
-    let right_w = sc(250).min(sw / 3);
+    let margin = sc(12);
+    let avail_w = (work_w - margin * 2).max(0);
+    let left_w = sc(316).min(avail_w / 2).min(work_w / 3);
+    let right_w = sc(250).min(avail_w / 2).min(work_w / 3);
+    let left_slot = (left_w >= sc(80)).then_some(SlotRect {
+        left: work_left + margin,
+        top: fb_top,
+        right: work_left + margin + left_w,
+        bottom: fb_bot,
+    });
+    let right_slot = (right_w >= sc(80)).then_some(SlotRect {
+        left: work_right - margin - right_w,
+        top: fb_top,
+        right: work_right - margin,
+        bottom: fb_bot,
+    });
     BottomDockLayout {
         screen_w: sw,
         screen_h: sh,
-        work_bottom: band_top,
-        left_slot: Some(SlotRect {
-            left: sc(12),
-            top: fb_top,
-            right: sc(12) + left_w,
-            bottom: fb_bot,
-        }),
-        right_slot: Some(SlotRect {
-            left: sw - sc(12) - right_w,
-            top: fb_top,
-            right: sw - sc(12),
-            bottom: fb_bot,
-        }),
+        work_bottom: effective_work_bottom,
+        left_slot,
+        right_slot,
         dock_detected: false,
-        dock_visible: true,
+        dock_visible: left_slot.is_some() || right_slot.is_some(),
     }
 }
 
@@ -276,16 +300,19 @@ pub fn discover_bottom_dock_layout(dpi: i32, stage_a_floating_wings: bool) -> Bo
         }
     }
 
-    let (sw, sh, work_bottom) = unsafe {
+    let (sw, sh, work) = unsafe {
         let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
         let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
-        let mut work: SlotRect = zeroed();
-        let wb = if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0) != 0 {
-            work.bottom
+        let mut raw_work: SlotRect = zeroed();
+        let work = if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut raw_work).cast(), 0) != 0
+            && raw_work.right > raw_work.left
+            && raw_work.bottom > raw_work.top
+        {
+            raw_work
         } else {
-            sh - 80
+            SlotRect { left: 0, top: 0, right: sw, bottom: sh - 80 }
         };
-        (sw, sh, wb)
+        (sw, sh, work)
     };
     let mut ctx = Ctx {
         sw,
@@ -298,7 +325,7 @@ pub fn discover_bottom_dock_layout(dpi: i32, stage_a_floating_wings: bool) -> Bo
     unsafe {
         let _ = EnumWindows(cb, (&raw mut ctx) as isize);
     }
-    solve_bottom_slots(sw, sh, work_bottom, dpi, &ctx.islands, stage_a_floating_wings)
+    solve_bottom_slots(sw, sh, work, dpi, &ctx.islands, stage_a_floating_wings)
 }
 
 #[cfg(test)]
@@ -307,6 +334,8 @@ mod tests {
 
     #[test]
     fn solves_exact_4k_bottom_dock_gaps_without_overlap() {
+        let work_4k = SlotRect { left: 0, top: 0, right: 3840, bottom: 2077 };
+        let work_1080 = SlotRect { left: 0, top: 0, right: 1920, bottom: 1032 };
         let islands = [
             (SlotRect { left: 0, top: 2077, right: 447, bottom: 2172 }, true),
             (SlotRect { left: 1060, top: 1996, right: 2779, bottom: 2172 }, true),
@@ -314,7 +343,7 @@ mod tests {
             // Fullscreen desktop host must be ignored
             (SlotRect { left: 0, top: 0, right: 3840, bottom: 2159 }, true),
         ];
-        let lay = solve_bottom_slots(3840, 2160, 2077, 168, &islands, false);
+        let lay = solve_bottom_slots(3840, 2160, work_4k, 168, &islands, false);
         assert!(lay.dock_detected && lay.dock_visible);
         let l = lay.left_slot.expect("left wing");
         let r = lay.right_slot.expect("right wing");
@@ -334,17 +363,56 @@ mod tests {
             (SlotRect { left: 1060, top: 1996, right: 2779, bottom: 2172 }, false),
             (SlotRect { left: 3316, top: 2077, right: 3840, bottom: 2172 }, false),
         ];
-        let lay_hidden = solve_bottom_slots(3840, 2160, 2077, 168, &hidden, false);
+        let lay_hidden = solve_bottom_slots(3840, 2160, work_4k, 168, &hidden, false);
         assert!(lay_hidden.dock_detected && !lay_hidden.dock_visible);
         assert!(lay_hidden.left_slot.is_none() && lay_hidden.right_slot.is_none());
 
         // Stage A (Explorer, no rustyfiles): wings stay cleanly hidden by default, opt-in when enabled
-        let stage_a_clean = solve_bottom_slots(1920, 1080, 1032, 96, &[], false);
+        let stage_a_clean = solve_bottom_slots(1920, 1080, work_1080, 96, &[], false);
         assert!(!stage_a_clean.dock_detected && !stage_a_clean.dock_visible);
         assert!(stage_a_clean.left_slot.is_none() && stage_a_clean.right_slot.is_none());
 
-        let stage_a_optin = solve_bottom_slots(1920, 1080, 1032, 96, &[], true);
+        let stage_a_optin = solve_bottom_slots(1920, 1080, work_1080, 96, &[], true);
         assert!(!stage_a_optin.dock_detected && stage_a_optin.dock_visible);
         assert!(stage_a_optin.left_slot.is_some() && stage_a_optin.right_slot.is_some());
+    }
+
+    #[test]
+    fn stage_a_wings_respect_win10_left_right_and_top_taskbars() {
+        // Win10 Left taskbar (`work.left = 62`)
+        let work_left = SlotRect { left: 62, top: 0, right: 1920, bottom: 1080 };
+        let lay_left = solve_bottom_slots(1920, 1080, work_left, 96, &[], true);
+        let ll = lay_left.left_slot.expect("left wing with left taskbar");
+        let lr = lay_left.right_slot.expect("right wing with left taskbar");
+        assert_eq!(ll.left, 62 + 12, "left wing must stay 12px clear of Win10 Left taskbar");
+        assert!(ll.left >= work_left.left && ll.right < lr.left);
+        assert_eq!(lr.right, 1920 - 12);
+        assert_eq!(ll.bottom, 1080 - 6);
+        assert_eq!(lr.bottom, 1080 - 6);
+
+        // Win10 Right taskbar (`work.right = 1858`)
+        let work_right = SlotRect { left: 0, top: 0, right: 1858, bottom: 1080 };
+        let lay_right = solve_bottom_slots(1920, 1080, work_right, 96, &[], true);
+        let rl = lay_right.left_slot.expect("left wing with right taskbar");
+        let rr = lay_right.right_slot.expect("right wing with right taskbar");
+        assert_eq!(rl.left, 12);
+        assert_eq!(rr.right, 1858 - 12, "right wing must stay 12px clear of Win10 Right taskbar");
+        assert!(rr.right <= work_right.right && rl.right < rr.left);
+        assert_eq!(rr.bottom, 1080 - 6);
+
+        // Win10 Top taskbar (`work.top = 40, work.bottom = 1080`)
+        let work_top = SlotRect { left: 0, top: 40, right: 1920, bottom: 1080 };
+        let lay_top = solve_bottom_slots(1920, 1080, work_top, 96, &[], true);
+        let tl = lay_top.left_slot.expect("left wing with top taskbar");
+        let tr = lay_top.right_slot.expect("right wing with top taskbar");
+        assert!(tl.top >= work_top.top && tr.top >= work_top.top);
+        assert_eq!(
+            tl.bottom,
+            1080 - 6,
+            "top-taskbar layout must anchor cleanly at work.bottom - 6 without phantom sh - 46 gap"
+        );
+        assert_eq!(tr.bottom, 1080 - 6);
+        assert_eq!(tl.left, 12);
+        assert_eq!(tr.right, 1920 - 12);
     }
 }

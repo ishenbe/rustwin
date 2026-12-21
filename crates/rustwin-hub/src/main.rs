@@ -100,6 +100,7 @@ const WM_APP_DISPLAY_CLI_DONE: u32 = 0x8006;
 const WM_APP_SUBSYSTEM_DONE: u32 = 0x8007;
 const WM_APP_SUBSYSTEM_MUTATION_DONE: u32 = 0x8008;
 const WM_APP_PACK_QUEUE_UPDATE: u32 = 0x8009;
+const WM_APP_UPDATE_STATE: u32 = 0x800A;
 const SMTO_BLOCK: u32 = 0x0001;
 const SMTO_ABORTIFHUNG: u32 = 0x0002;
 const WAIT_OBJECT_0: u32 = 0;
@@ -128,17 +129,21 @@ const CTX_ST_TOGGLE: u32 = 2042;
 const CTX_ST_DELETE: u32 = 2043;
 
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
-const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 const CS_HREDRAW: u32 = 0x0002;
 const CS_VREDRAW: u32 = 0x0001;
 const SW_RESTORE: i32 = 9;
 const SW_SHOW: i32 = 5;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_FRAMECHANGED: u32 = 0x0020;
 const IDC_ARROW: usize = 32512;
 const IDC_HAND: usize = 32649;
 const IMAGE_ICON: u32 = 1;
 const LR_LOADFROMFILE: u32 = 0x0010;
 const LR_DEFAULTSIZE: u32 = 0x0040;
+const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWA_BORDER_COLOR: u32 = 34;
@@ -613,6 +618,9 @@ pub(crate) enum HitAction {
     LockPc,
     OpenRecovery,
     OpenDataDir,
+    CheckUpdatesOnline,
+    ApplyUpdateNow,
+    OpenUpdateUrl,
     SelectStartup(String),
     ToggleStartupSelected,
     RequestDeleteStartup,
@@ -1102,6 +1110,9 @@ struct HubApp {
     doctor_max_scroll: i32,
     tools_state: tools_panel::ToolsState,
     subsystem_mutation_result: Arc<Mutex<VecDeque<(String, bool, u8)>>>,
+    update_state: Arc<Mutex<about::UpdateUiState>>,
+    update_busy: Arc<AtomicBool>,
+    install_scope: rustwin_vram::updater::UpdateScope,
 }
 
 impl HubApp {
@@ -1119,12 +1130,20 @@ impl HubApp {
         let dark: i32 = i32::from(self.theme.is_dark());
         let p = self.theme.palette();
         unsafe {
-            let _ = DwmSetWindowAttribute(
+            let hr = DwmSetWindowAttribute(
                 self.hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 (&raw const dark).cast(),
                 size_of::<i32>() as u32,
             );
+            if hr < 0 {
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                    (&raw const dark).cast(),
+                    size_of::<i32>() as u32,
+                );
+            }
             // Match Win11 titlebar & border seamlessly to the active RustWin theme (0.0 MiB VRAM!)
             let _ = DwmSetWindowAttribute(
                 self.hwnd,
@@ -1143,6 +1162,16 @@ impl HubApp {
                 DWMWA_BORDER_COLOR,
                 (&raw const p.border).cast(),
                 size_of::<u32>() as u32,
+            );
+            // Force immediate non-client frame repaint on Win10 after runtime dark/light switch
+            let _ = SetWindowPos(
+                self.hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
             );
         }
     }
@@ -1344,6 +1373,225 @@ impl HubApp {
         }
         self.notifs_loading = true;
         self.notif_queue.enqueue(notifs::NotifJobKind::Refresh);
+    }
+
+    fn start_update_check_bg(&mut self) {
+        if self.hwnd == 0 {
+            return;
+        }
+        if self
+            .update_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.set_toast(
+                tr(
+                    self.lang,
+                    "Операция обновления уже выполняется...",
+                    "Update operation already in progress...",
+                ),
+                false,
+            );
+            return;
+        }
+        if let Ok(mut st) = self.update_state.lock() {
+            *st = about::UpdateUiState::Checking;
+        }
+        let state = Arc::clone(&self.update_state);
+        let busy = Arc::clone(&self.update_busy);
+        let hwnd = self.hwnd;
+        let spawn_res = std::thread::Builder::new()
+            .name("rustwin-hub-updater-check".into())
+            .spawn(move || {
+                struct BusyReset(Arc<AtomicBool>);
+                impl Drop for BusyReset {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = BusyReset(busy);
+                let next_state = match rustwin_vram::updater::check_latest_release(env!(
+                    "CARGO_PKG_VERSION"
+                )) {
+                    Ok(info) if info.update_available => about::UpdateUiState::Available(info),
+                    Ok(info) => {
+                        let latest = if info.latest_tag.is_empty() {
+                            info.latest_version
+                        } else {
+                            info.latest_tag
+                        };
+                        about::UpdateUiState::UpToDate { latest }
+                    }
+                    Err(e) => about::UpdateUiState::Error(e),
+                };
+                if let Ok(mut st) = state.lock() {
+                    *st = next_state;
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_UPDATE_STATE, 1, 0);
+                }
+            });
+        if let Err(e) = spawn_res {
+            self.update_busy.store(false, Ordering::Release);
+            let msg = format!("updater thread spawn failed: {e}");
+            if let Ok(mut st) = self.update_state.lock() {
+                *st = about::UpdateUiState::Error(msg.clone());
+            }
+            self.set_toast(msg, true);
+        }
+    }
+
+    fn start_update_apply_bg(&mut self) {
+        if self.hwnd == 0 {
+            return;
+        }
+        let release = self.update_state.lock().ok().and_then(|st| match &*st {
+            about::UpdateUiState::Available(info) => Some(info.clone()),
+            _ => None,
+        });
+        let Some(info) = release else {
+            return;
+        };
+        if self
+            .update_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.set_toast(
+                tr(
+                    self.lang,
+                    "Загрузка обновления уже выполняется...",
+                    "Update download already in progress...",
+                ),
+                false,
+            );
+            return;
+        }
+        if let Ok(mut st) = self.update_state.lock() {
+            *st = about::UpdateUiState::Downloading {
+                done: 0,
+                total: info.setup_asset_size,
+                stage: "Downloading SHA256SUMS.txt...".into(),
+            };
+        }
+        let state = Arc::clone(&self.update_state);
+        let busy = Arc::clone(&self.update_busy);
+        let hwnd = self.hwnd;
+        let spawn_res = std::thread::Builder::new()
+            .name("rustwin-hub-updater-apply".into())
+            .spawn(move || {
+                struct BusyReset(Arc<AtomicBool>);
+                impl Drop for BusyReset {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = BusyReset(busy);
+                let mut last_post_done = 0u64;
+                let mut last_stage = String::new();
+                let mut last_post_at = Instant::now() - Duration::from_secs(1);
+                let dl = rustwin_vram::updater::download_and_verify_update(
+                    &info,
+                    |done, total, stage| {
+                        let stage_changed = stage != last_stage;
+                        let finished = total > 0 && done >= total;
+                        let byte_step = done.saturating_sub(last_post_done) >= 64 * 1024;
+                        let time_step = last_post_at.elapsed() >= Duration::from_millis(60);
+                        if stage_changed || finished || (byte_step && time_step) {
+                            last_post_done = done;
+                            if stage_changed {
+                                last_stage = stage.to_string();
+                            }
+                            last_post_at = Instant::now();
+                            if let Ok(mut st) = state.lock() {
+                                *st = about::UpdateUiState::Downloading {
+                                    done,
+                                    total,
+                                    stage: stage.to_string(),
+                                };
+                            }
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_UPDATE_STATE, 0, 0);
+                            }
+                        }
+                    },
+                );
+                let final_state = match dl {
+                    Ok(art) => {
+                        if let Ok(mut st) = state.lock() {
+                            *st = about::UpdateUiState::Downloading {
+                                done: art.bytes,
+                                total: art.bytes,
+                                stage: "Launching installer...".into(),
+                            };
+                        }
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_APP_UPDATE_STATE, 0, 0);
+                        }
+                        let scope = rustwin_vram::updater::detect_current_install_scope();
+                        match rustwin_vram::updater::launch_verified_installer(
+                            &art.setup_exe,
+                            scope,
+                            true,
+                        ) {
+                            Ok(()) => about::UpdateUiState::Launched {
+                                tag: art.tag,
+                                sha256_short: about::short_sha256(&art.actual_sha256),
+                            },
+                            Err(e) => about::UpdateUiState::Error(e),
+                        }
+                    }
+                    Err(e) => about::UpdateUiState::Error(e),
+                };
+                if let Ok(mut st) = state.lock() {
+                    *st = final_state;
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_UPDATE_STATE, 1, 0);
+                }
+            });
+        if let Err(e) = spawn_res {
+            self.update_busy.store(false, Ordering::Release);
+            let msg = format!("updater apply thread spawn failed: {e}");
+            if let Ok(mut st) = self.update_state.lock() {
+                *st = about::UpdateUiState::Error(msg.clone());
+            }
+            self.set_toast(msg, true);
+        }
+    }
+
+    fn open_verified_update_url(&mut self) {
+        let raw_url = self.update_state.lock().ok().and_then(|st| match &*st {
+            about::UpdateUiState::Available(info) => Some(info.html_url.clone()),
+            _ => None,
+        });
+        let Some(url) = raw_url else {
+            return;
+        };
+        match about::validate_release_page_url(&url) {
+            Ok(safe_url) => {
+                std::thread::spawn(move || {
+                    let _ = open_shell_target(&safe_url);
+                });
+                self.set_toast(
+                    tr(
+                        self.lang,
+                        "Открывается страница релиза на GitHub...",
+                        "Opening GitHub release page...",
+                    ),
+                    false,
+                );
+            }
+            Err(err) => {
+                self.set_toast(
+                    format!(
+                        "{}: {err}",
+                        tr(self.lang, "URL релиза отклонён", "Release URL rejected")
+                    ),
+                    true,
+                );
+            }
+        }
     }
 
     fn start_services_scan_bg(&mut self) {
@@ -4342,6 +4590,15 @@ impl HubApp {
                     Err(e) => self.set_toast(e, true),
                 }
             }
+            HitAction::CheckUpdatesOnline => {
+                self.start_update_check_bg();
+            }
+            HitAction::ApplyUpdateNow => {
+                self.start_update_apply_bg();
+            }
+            HitAction::OpenUpdateUrl => {
+                self.open_verified_update_url();
+            }
             HitAction::SelectStartup(id) => {
                 self.selected_startup_id = Some(id);
                 self.confirm = None;
@@ -5496,6 +5753,11 @@ impl HubApp {
                 HubTab::System => self.paint_system(mem_dc, content, &p, f_sub, f_body, f_small, f_mono_s),
                 HubTab::About => {
                     let ipc_online = self.snap.as_ref().is_some_and(|s| s.ipc_online);
+                    let update_snap = self
+                        .update_state
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
                     let mut ac = about::AboutCtx {
                         hdc: mem_dc,
                         area: content,
@@ -5504,6 +5766,8 @@ impl HubApp {
                         lang: self.lang,
                         ipc_online,
                         settings: &self.settings,
+                        update_state: &update_snap,
+                        install_scope: self.install_scope,
                         scroll: &mut self.about_scroll,
                         hover_pt: self.hover_pt,
                         f_title,
@@ -8944,7 +9208,7 @@ impl HubApp {
             f_small,
             p,
             q4,
-            tr(lang, "Хоткеи и Справка", "Hotkeys & About"),
+            tr(lang, "Справка и обновления", "About & Updates"),
             p.pill_bg,
             p.violet,
             HitAction::Tab(HubTab::About),
@@ -13854,7 +14118,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
         }
         WM_DPICHANGED => {
             if let Ok(mut app) = cell.try_borrow_mut() {
-                app.dpi = (wp & 0xFFFF) as u32;
+                app.dpi = ((wp & 0xFFFF) as u32).max(96);
             }
             // Release RefMut BEFORE SetWindowPos (which synchronously dispatches WM_SIZE/WM_GETMINMAXINFO)
             let suggested = lp as *const Rect;
@@ -14305,6 +14569,25 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                     }
                 }
                 app.start_apps_scan_bg();
+            }
+            unsafe {
+                let _ = InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_APP_UPDATE_STATE => {
+            if wp == 1
+                && let Ok(mut app) = cell.try_borrow_mut()
+            {
+                let lang = app.lang;
+                let toast = app
+                    .update_state
+                    .lock()
+                    .ok()
+                    .and_then(|st| about::format_update_toast(&st, lang));
+                if let Some((msg, is_err)) = toast {
+                    app.set_toast(msg, is_err);
+                }
             }
             unsafe {
                 let _ = InvalidateRect(hwnd, null(), 0);
@@ -15822,6 +16105,10 @@ fn maybe_run_diagnostic_cli() -> bool {
                 "system-tools" | "system-tools-privacy" | "system-tools-diag" => {
                     (HubTab::System, AppsSubTab::Installed, SystemSubTab::Tools)
                 }
+                "about-update-available"
+                | "about-update-downloading"
+                | "about-update-launched"
+                | "about-update-error" => (HubTab::About, AppsSubTab::Installed, SystemSubTab::Overview),
                 _ => (HubTab::parse(&args[1]), AppsSubTab::Installed, SystemSubTab::Overview),
             };
             let out_path = std::path::PathBuf::from(&args[2]);
@@ -16037,6 +16324,34 @@ fn maybe_run_diagnostic_cli() -> bool {
             } else {
                 None
             };
+            // Strictly offline synthetic updater states for --test-render previews (0 network calls!).
+            let test_update_state = match tab_arg.as_str() {
+                "about-update-available" => about::UpdateUiState::Available(rustwin_vram::updater::ReleaseInfo {
+                    current_version: env!("CARGO_PKG_VERSION").into(),
+                    latest_tag: "v2.2.0".into(),
+                    latest_version: "2.2.0".into(),
+                    update_available: true,
+                    html_url: "https://github.com/ishenbe/rustwin/releases/tag/v2.2.0".into(),
+                    setup_asset_name: "RustWin-Setup-v2.2.0.exe".into(),
+                    setup_asset_url: "https://github.com/ishenbe/rustwin/releases/download/v2.2.0/RustWin-Setup-v2.2.0.exe".into(),
+                    setup_asset_size: 5_976_883,
+                    checksums_asset_url: "https://github.com/ishenbe/rustwin/releases/download/v2.2.0/SHA256SUMS.txt".into(),
+                    notes_summary: "## Highlights\n- 1-Click Opt-In Fast Updater with SHA-256 verification\n- Crisp 216 DPI HiDPI polish".into(),
+                }),
+                "about-update-downloading" => about::UpdateUiState::Downloading {
+                    done: 2_650_000,
+                    total: 5_976_883,
+                    stage: "Downloading installer...".into(),
+                },
+                "about-update-launched" => about::UpdateUiState::Launched {
+                    tag: "v2.2.0".into(),
+                    sha256_short: "a1b2c3d4e5f6".into(),
+                },
+                "about-update-error" => about::UpdateUiState::Error(
+                    "WinHttpSendRequest failed: no network route to api.github.com (12007)".into(),
+                ),
+                _ => about::UpdateUiState::Idle,
+            };
             let selected_app_id = live_apps.first().map(apps::InstalledApp::stable_id);
             let mut app = HubApp {
                 hwnd: 0,
@@ -16190,6 +16505,9 @@ fn maybe_run_diagnostic_cli() -> bool {
                 doctor_max_scroll: 0,
                 tools_state: live_tools_state,
                 subsystem_mutation_result: Arc::new(Mutex::new(VecDeque::new())),
+                update_state: Arc::new(Mutex::new(test_update_state)),
+                update_busy: Arc::new(AtomicBool::new(false)),
+                install_scope: rustwin_vram::updater::detect_current_install_scope(),
             };
 
             app.paint_offscreen();
@@ -16328,7 +16646,7 @@ fn main() {
             0,
             cls_w.as_ptr(),
             title_w.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             init_x,
             init_y,
             init_w,
@@ -16351,18 +16669,35 @@ fn main() {
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, null_mut());
         DragAcceptFiles(hwnd, 1);
         let dark: i32 = i32::from(initial_theme.is_dark());
-        let _ = DwmSetWindowAttribute(
+        let hr = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             (&raw const dark).cast(),
             size_of::<i32>() as u32,
         );
+        if hr < 0 {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                (&raw const dark).cast(),
+                size_of::<i32>() as u32,
+            );
+        }
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             (&raw const corner).cast(),
             size_of::<u32>() as u32,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
         if let Some(ico) = rustwin_vram::window_identity::resolve_os_icon_path() {
             let ico_w = to_wide_nul(&ico.to_string_lossy());
@@ -16537,6 +16872,9 @@ fn main() {
             ..tools_panel::ToolsState::default()
         },
         subsystem_mutation_result: Arc::new(Mutex::new(VecDeque::new())),
+        update_state: Arc::new(Mutex::new(about::UpdateUiState::Idle)),
+        update_busy: Arc::new(AtomicBool::new(false)),
+        install_scope: rustwin_vram::updater::detect_current_install_scope(),
     }));
     app.borrow_mut().apply_dwm_chrome();
     if initial_tab == HubTab::System {

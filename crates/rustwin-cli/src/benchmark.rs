@@ -1111,61 +1111,633 @@ pub fn run_prove_cmd(args: &[String]) -> i32 {
     exit_code
 }
 
-/// Zero-telemetry opt-in release integrity & update command (`rustwin update [--check | --verify <file> <sha256>]`).
-pub fn run_update_cmd(args: &[String]) -> i32 {
-    if args.first().map(String::as_str) == Some("--verify") {
-        let Some(file) = args.get(1) else {
-            eprintln!("Usage: rustwin update --verify <file> <expected_sha256>");
-            return 2;
-        };
-        let Some(expected) = args.get(2) else {
-            eprintln!("Usage: rustwin update --verify <file> <expected_sha256>");
-            return 2;
-        };
-        match sha256_file(Path::new(file)) {
-            Ok(actual) => {
-                let ok = actual.eq_ignore_ascii_case(expected.trim());
-                println!("File:     {file}");
-                println!("SHA-256:  {actual}");
-                println!("Expected: {}", expected.trim().to_ascii_lowercase());
-                println!("Status:   {}", if ok { "VERIFIED OK" } else { "MISMATCH — DO NOT RUN!" });
-                return i32::from(!ok);
+const UPDATE_USAGE: &str = "Usage: rustwin update [--check|--check-online|--apply [--dry-run] [--wizard]|--verify <file> <sha256>] [--json]";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateAction {
+    OfflineCheck {
+        json: bool,
+    },
+    Verify {
+        file: String,
+        expected: String,
+        json: bool,
+    },
+    CheckOnline {
+        json: bool,
+    },
+    Apply {
+        dry_run: bool,
+        wizard: bool,
+        json: bool,
+    },
+    Help,
+}
+
+fn is_update_flag(s: &str) -> bool {
+    matches!(
+        s,
+        "--check"
+            | "--check-online"
+            | "--apply"
+            | "--dry-run"
+            | "--wizard"
+            | "--verify"
+            | "--json"
+            | "-h"
+            | "--help"
+    )
+}
+
+/// Pure CLI argument parser for `rustwin update` (offline by default; online strictly opt-in).
+pub fn parse_update_args(args: &[String]) -> Result<UpdateAction, String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        OfflineCheck,
+        Verify,
+        CheckOnline,
+        Apply,
+    }
+
+    let mut mode: Option<Mode> = None;
+    let mut json = false;
+    let mut dry_run = false;
+    let mut wizard = false;
+    let mut verify_pair: Option<(String, String)> = None;
+
+    let mut set_mode = |next: Mode| -> Result<(), String> {
+        if let Some(prev) = mode
+            && prev != next
+        {
+            return Err(format!("conflicting update mode flags; {UPDATE_USAGE}"));
+        }
+        mode = Some(next);
+        Ok(())
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(UpdateAction::Help),
+            "--json" => {
+                json = true;
+                i += 1;
             }
-            Err(e) => {
-                eprintln!("ERROR: {e}");
-                return 1;
+            "--check" => {
+                set_mode(Mode::OfflineCheck)?;
+                i += 1;
+            }
+            "--check-online" => {
+                set_mode(Mode::CheckOnline)?;
+                i += 1;
+            }
+            "--apply" => {
+                set_mode(Mode::Apply)?;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--wizard" => {
+                wizard = true;
+                i += 1;
+            }
+            "--verify" => {
+                set_mode(Mode::Verify)?;
+                if verify_pair.is_some() {
+                    return Err("duplicate --verify flag; Usage: rustwin update --verify <file> <expected_sha256>".into());
+                }
+                let Some(file) = args.get(i + 1) else {
+                    return Err("Usage: rustwin update --verify <file> <expected_sha256>".into());
+                };
+                let Some(expected) = args.get(i + 2) else {
+                    return Err("Usage: rustwin update --verify <file> <expected_sha256>".into());
+                };
+                if is_update_flag(file) || is_update_flag(expected) {
+                    return Err("Usage: rustwin update --verify <file> <expected_sha256>".into());
+                }
+                verify_pair = Some((file.clone(), expected.clone()));
+                i += 3;
+            }
+            other => {
+                return Err(format!("unknown update argument '{other}'; {UPDATE_USAGE}"));
             }
         }
     }
 
-    println!("=== RustWin OS Update & Integrity Check (v{}, 0 background telemetry) ===", env!("CARGO_PKG_VERSION"));
-    let bins = [
-        "rustwin.exe",
-        "rustwind.exe",
-        "rustwin-bar.exe",
-        "rustwin-hub.exe",
-        "rustwin-palette.exe",
-        "rustwin-pad.exe",
-        "rustwin-setup.exe",
-    ];
-    for b in bins {
-        let p = rustwin_vram::paths::sibling_exe(b);
-        if p.is_file() {
-            match sha256_file(&p) {
-                Ok(h) => println!("  {b:<20}  {h}"),
-                Err(e) => println!("  {b:<20}  ERROR ({e})"),
+    let resolved_mode = mode.unwrap_or(Mode::OfflineCheck);
+    if (dry_run || wizard) && resolved_mode != Mode::Apply {
+        return Err(format!("--dry-run and --wizard require --apply; {UPDATE_USAGE}"));
+    }
+
+    Ok(match resolved_mode {
+        Mode::OfflineCheck => UpdateAction::OfflineCheck { json },
+        Mode::Verify => {
+            let (file, expected) = verify_pair.ok_or_else(|| {
+                "Usage: rustwin update --verify <file> <expected_sha256>".to_string()
+            })?;
+            UpdateAction::Verify {
+                file,
+                expected,
+                json,
             }
         }
+        Mode::CheckOnline => UpdateAction::CheckOnline { json },
+        Mode::Apply => UpdateAction::Apply {
+            dry_run,
+            wizard,
+            json,
+        },
+    })
+}
+
+fn format_version_v(v: &str) -> String {
+    let trimmed = v.trim();
+    let bare = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    format!("v{bare}")
+}
+
+fn format_mib(bytes: u64) -> String {
+    format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn launch_mode_label(wizard: bool) -> &'static str {
+    if wizard { "wizard" } else { "one-click" }
+}
+
+fn launch_args_preview(scope: rustwin_vram::updater::UpdateScope, wizard: bool) -> String {
+    if wizard {
+        format!("--scope {}", scope.as_str())
+    } else {
+        format!("--install --scope {}", scope.as_str())
     }
-    println!("\nUpgrade options (opt-in only, never auto-downloads):");
-    println!("  1. winget upgrade Ishenbe.RustWin");
-    println!("  2. Download release ZIP + SHA256SUMS, then run: rustwin update --verify <zip> <sha256>");
-    0
+}
+
+pub fn format_update_error_json(msg: &str) -> String {
+    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg))
+}
+
+pub fn format_check_online_json(
+    info: &rustwin_vram::updater::ReleaseInfo,
+    scope: rustwin_vram::updater::UpdateScope,
+) -> String {
+    format!(
+        "{{\"ok\":true,\"current_version\":\"{}\",\"latest_tag\":\"{}\",\"latest_version\":\"{}\",\"update_available\":{},\"setup_asset_name\":\"{}\",\"setup_asset_size\":{},\"html_url\":\"{}\",\"scope\":\"{}\",\"notes_summary\":\"{}\"}}",
+        json_escape(&info.current_version),
+        json_escape(&info.latest_tag),
+        json_escape(&info.latest_version),
+        info.update_available,
+        json_escape(&info.setup_asset_name),
+        info.setup_asset_size,
+        json_escape(&info.html_url),
+        scope.as_str(),
+        json_escape(&info.notes_summary),
+    )
+}
+
+fn format_check_online_text(
+    info: &rustwin_vram::updater::ReleaseInfo,
+    scope: rustwin_vram::updater::UpdateScope,
+) -> String {
+    let cur = format_version_v(&info.current_version);
+    let latest = format_version_v(&info.latest_version);
+    let latest_display = if info.latest_tag.eq_ignore_ascii_case(&latest) {
+        info.latest_tag.clone()
+    } else {
+        format!("{} ({latest})", info.latest_tag)
+    };
+    let mut out = format!(
+        "=== RustWin OS Online Update Check (opt-in, WinHTTP TLS 1.2+) ===\n\
+         \x20 Current version: {cur}\n\
+         \x20 Latest release:  {latest_display}\n\
+         \x20 Install scope:   {}\n\
+         \x20 Setup installer: {} ({})\n\
+         \x20 Release URL:     {}\n",
+        scope.as_str(),
+        info.setup_asset_name,
+        format_mib(info.setup_asset_size),
+        info.html_url,
+    );
+    if info.update_available {
+        out.push_str(&format!("  Status:          UPDATE AVAILABLE ({cur} -> {latest})\n"));
+    } else {
+        out.push_str(&format!("  Status:          Up to date ({cur})\n"));
+    }
+    if !info.notes_summary.trim().is_empty() {
+        out.push_str("\nRelease notes:\n");
+        for line in info.notes_summary.lines() {
+            out.push_str("  ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if info.update_available {
+        out.push_str("\nRun: rustwin update --apply\n");
+    }
+    out
+}
+
+fn format_apply_up_to_date_json(
+    info: &rustwin_vram::updater::ReleaseInfo,
+    scope: rustwin_vram::updater::UpdateScope,
+    dry_run: bool,
+    wizard: bool,
+) -> String {
+    format!(
+        "{{\"ok\":true,\"status\":\"up_to_date\",\"dry_run\":{},\"current_version\":\"{}\",\"latest_tag\":\"{}\",\"latest_version\":\"{}\",\"update_available\":false,\"scope\":\"{}\",\"launch_mode\":\"{}\",\"one_click\":{}}}",
+        dry_run,
+        json_escape(&info.current_version),
+        json_escape(&info.latest_tag),
+        json_escape(&info.latest_version),
+        scope.as_str(),
+        launch_mode_label(wizard),
+        !wizard,
+    )
+}
+
+pub fn format_apply_dry_run_json(
+    info: &rustwin_vram::updater::ReleaseInfo,
+    scope: rustwin_vram::updater::UpdateScope,
+    wizard: bool,
+) -> String {
+    format!(
+        "{{\"ok\":true,\"status\":\"dry_run\",\"dry_run\":true,\"current_version\":\"{}\",\"latest_tag\":\"{}\",\"latest_version\":\"{}\",\"update_available\":{},\"setup_asset_name\":\"{}\",\"setup_asset_url\":\"{}\",\"setup_asset_size\":{},\"checksums_asset_url\":\"{}\",\"scope\":\"{}\",\"launch_mode\":\"{}\",\"one_click\":{},\"installer_args\":\"{}\"}}",
+        json_escape(&info.current_version),
+        json_escape(&info.latest_tag),
+        json_escape(&info.latest_version),
+        info.update_available,
+        json_escape(&info.setup_asset_name),
+        json_escape(&info.setup_asset_url),
+        info.setup_asset_size,
+        json_escape(&info.checksums_asset_url),
+        scope.as_str(),
+        launch_mode_label(wizard),
+        !wizard,
+        json_escape(&launch_args_preview(scope, wizard)),
+    )
+}
+
+fn format_apply_dry_run_text(
+    info: &rustwin_vram::updater::ReleaseInfo,
+    scope: rustwin_vram::updater::UpdateScope,
+    wizard: bool,
+) -> String {
+    let cur = format_version_v(&info.current_version);
+    let latest = format_version_v(&info.latest_version);
+    let elev = match scope {
+        rustwin_vram::updater::UpdateScope::User => "Medium-IL (no UAC)",
+        rustwin_vram::updater::UpdateScope::Machine => "Elevated via ShellExecuteW(runas) UAC",
+    };
+    format!(
+        "=== RustWin OS Update Dry-Run (0 bytes downloaded, nothing launched) ===\n\
+         \x20 Transition:      {cur} -> {latest} ({})\n\
+         \x20 Target asset:    {}\n\
+         \x20 Asset URL:       {}\n\
+         \x20 Checksums URL:   {}\n\
+         \x20 Asset size:      {} ({} bytes)\n\
+         \x20 Detected scope:  {} ({elev})\n\
+         \x20 Launch mode:     {} ({})\n",
+        info.latest_tag,
+        info.setup_asset_name,
+        info.setup_asset_url,
+        info.checksums_asset_url,
+        format_mib(info.setup_asset_size),
+        info.setup_asset_size,
+        scope.as_str(),
+        launch_mode_label(wizard),
+        launch_args_preview(scope, wizard),
+    )
+}
+
+fn format_apply_launched_json(
+    info: &rustwin_vram::updater::ReleaseInfo,
+    art: &rustwin_vram::updater::VerifiedUpdateArtifact,
+    scope: rustwin_vram::updater::UpdateScope,
+    wizard: bool,
+) -> String {
+    format!(
+        "{{\"ok\":true,\"status\":\"launched\",\"current_version\":\"{}\",\"latest_tag\":\"{}\",\"latest_version\":\"{}\",\"scope\":\"{}\",\"launch_mode\":\"{}\",\"one_click\":{},\"setup_exe\":\"{}\",\"sha256\":\"{}\",\"bytes\":{},\"verified\":true}}",
+        json_escape(&info.current_version),
+        json_escape(&art.tag),
+        json_escape(&info.latest_version),
+        scope.as_str(),
+        launch_mode_label(wizard),
+        !wizard,
+        json_escape(&art.setup_exe.display().to_string()),
+        json_escape(&art.actual_sha256),
+        art.bytes,
+    )
+}
+
+/// Zero-telemetry release integrity & opt-in 1-click fast updater command:
+/// `rustwin update [--check|--check-online|--apply [--dry-run] [--wizard]|--verify <file> <sha256>] [--json]`.
+pub fn run_update_cmd(args: &[String]) -> i32 {
+    let want_json_on_err = args.iter().any(|a| a == "--json");
+    let action = match parse_update_args(args) {
+        Ok(a) => a,
+        Err(e) => {
+            if want_json_on_err {
+                println!("{}", format_update_error_json(&e));
+            } else {
+                eprintln!("{e}");
+            }
+            return 2;
+        }
+    };
+
+    match action {
+        UpdateAction::Help => {
+            println!("{UPDATE_USAGE}");
+            0
+        }
+        UpdateAction::Verify {
+            file,
+            expected,
+            json,
+        } => match sha256_file(Path::new(&file)) {
+            Ok(actual) => {
+                let ok = actual.eq_ignore_ascii_case(expected.trim());
+                if json {
+                    println!(
+                        "{{\"ok\":{},\"file\":\"{}\",\"sha256\":\"{}\",\"expected\":\"{}\",\"verified\":{}}}",
+                        ok,
+                        json_escape(&file),
+                        json_escape(&actual),
+                        json_escape(&expected.trim().to_ascii_lowercase()),
+                        ok
+                    );
+                } else {
+                    println!("File:     {file}");
+                    println!("SHA-256:  {actual}");
+                    println!("Expected: {}", expected.trim().to_ascii_lowercase());
+                    println!(
+                        "Status:   {}",
+                        if ok {
+                            "VERIFIED OK"
+                        } else {
+                            "MISMATCH — DO NOT RUN!"
+                        }
+                    );
+                }
+                i32::from(!ok)
+            }
+            Err(e) => {
+                if json {
+                    println!("{}", format_update_error_json(&e));
+                } else {
+                    eprintln!("ERROR: {e}");
+                }
+                1
+            }
+        },
+        UpdateAction::OfflineCheck { json } => {
+            let bins = [
+                "rustwin.exe",
+                "rustwind.exe",
+                "rustwin-bar.exe",
+                "rustwin-hub.exe",
+                "rustwin-palette.exe",
+                "rustwin-pad.exe",
+                "rustwin-setup.exe",
+            ];
+            if json {
+                let scope = rustwin_vram::updater::detect_current_install_scope();
+                let mut entries = Vec::new();
+                for b in bins {
+                    let p = rustwin_vram::paths::sibling_exe(b);
+                    if p.is_file() {
+                        match sha256_file(&p) {
+                            Ok(h) => entries.push(format!(
+                                "{{\"name\":\"{}\",\"sha256\":\"{}\"}}",
+                                json_escape(b),
+                                json_escape(&h)
+                            )),
+                            Err(e) => entries.push(format!(
+                                "{{\"name\":\"{}\",\"error\":\"{}\"}}",
+                                json_escape(b),
+                                json_escape(&e)
+                            )),
+                        }
+                    }
+                }
+                println!(
+                    "{{\"ok\":true,\"mode\":\"offline_check\",\"version\":\"{}\",\"scope\":\"{}\",\"binaries\":[{}]}}",
+                    json_escape(env!("CARGO_PKG_VERSION")),
+                    scope.as_str(),
+                    entries.join(",")
+                );
+                return 0;
+            }
+
+            println!(
+                "=== RustWin OS Update & Integrity Check (v{}, 0 background telemetry) ===",
+                env!("CARGO_PKG_VERSION")
+            );
+            for b in bins {
+                let p = rustwin_vram::paths::sibling_exe(b);
+                if p.is_file() {
+                    match sha256_file(&p) {
+                        Ok(h) => println!("  {b:<20}  {h}"),
+                        Err(e) => println!("  {b:<20}  ERROR ({e})"),
+                    }
+                }
+            }
+            println!("\nUpgrade options (opt-in only, never auto-downloads):");
+            println!("  1. rustwin update --check-online   (explicit opt-in GitHub release check)");
+            println!("  2. rustwin update --apply          (opt-in 1-click SHA-256 verified update)");
+            println!("  3. winget upgrade Ishenbe.RustWin");
+            println!("  4. Download release ZIP + SHA256SUMS, then run: rustwin update --verify <zip> <sha256>");
+            0
+        }
+        UpdateAction::CheckOnline { json } => {
+            let scope = rustwin_vram::updater::detect_current_install_scope();
+            match rustwin_vram::updater::check_latest_release(env!("CARGO_PKG_VERSION")) {
+                Ok(info) => {
+                    if json {
+                        println!("{}", format_check_online_json(&info, scope));
+                    } else {
+                        print!("{}", format_check_online_text(&info, scope));
+                    }
+                    0
+                }
+                Err(e) => {
+                    if json {
+                        println!("{}", format_update_error_json(&e));
+                    } else {
+                        eprintln!("ERROR: online update check failed: {e}");
+                    }
+                    1
+                }
+            }
+        }
+        UpdateAction::Apply {
+            dry_run,
+            wizard,
+            json,
+        } => {
+            let info = match rustwin_vram::updater::check_latest_release(env!("CARGO_PKG_VERSION"))
+            {
+                Ok(i) => i,
+                Err(e) => {
+                    if json {
+                        println!("{}", format_update_error_json(&e));
+                    } else {
+                        eprintln!("ERROR: online update check failed: {e}");
+                    }
+                    return 1;
+                }
+            };
+            let scope = rustwin_vram::updater::detect_current_install_scope();
+
+            if !info.update_available {
+                if json {
+                    println!(
+                        "{}",
+                        format_apply_up_to_date_json(&info, scope, dry_run, wizard)
+                    );
+                } else {
+                    println!(
+                        "Already up to date ({})",
+                        format_version_v(&info.current_version)
+                    );
+                }
+                return 0;
+            }
+
+            if dry_run {
+                if json {
+                    println!("{}", format_apply_dry_run_json(&info, scope, wizard));
+                } else {
+                    print!("{}", format_apply_dry_run_text(&info, scope, wizard));
+                }
+                return 0;
+            }
+
+            if !json {
+                println!(
+                    "=== RustWin OS Fast Updater ({} -> {}, scope={}, mode={}) ===",
+                    format_version_v(&info.current_version),
+                    info.latest_tag,
+                    scope.as_str(),
+                    launch_mode_label(wizard)
+                );
+            }
+
+            let mut last_stage = String::new();
+            let mut last_pct: u64 = 0;
+            let art = match rustwin_vram::updater::download_and_verify_update(
+                &info,
+                |done, total, stage| {
+                    if json {
+                        return;
+                    }
+                    if stage != last_stage {
+                        last_stage.clear();
+                        last_stage.push_str(stage);
+                        last_pct = 0;
+                        if done > 0
+                            && let Some(pct) = done.saturating_mul(100).checked_div(total)
+                        {
+                            last_pct = pct;
+                            println!(
+                                "  {stage} {pct}% ({} / {})",
+                                format_mib(done),
+                                format_mib(total)
+                            );
+                        } else if total > 0 && stage.starts_with("Downloading installer") {
+                            println!("  {stage} ({})", format_mib(total));
+                        } else {
+                            println!("  {stage}");
+                        }
+                    } else if let Some(pct) = done.saturating_mul(100).checked_div(total)
+                        && (pct >= last_pct.saturating_add(20)
+                            || (done >= total && last_pct < 100))
+                    {
+                        last_pct = pct;
+                        println!(
+                            "  {stage} {pct}% ({} / {})",
+                            format_mib(done),
+                            format_mib(total)
+                        );
+                    }
+                },
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    if json {
+                        println!("{}", format_update_error_json(&e));
+                    } else {
+                        eprintln!("ERROR: update download/verification failed: {e}");
+                    }
+                    return 1;
+                }
+            };
+
+            if !json {
+                println!(
+                    "OK: SHA-256 verified ({} | {})",
+                    art.actual_sha256,
+                    format_mib(art.bytes)
+                );
+                println!(
+                    "Launching verified installer ({}, scope={}, mode={})...",
+                    art.setup_exe.display(),
+                    scope.as_str(),
+                    launch_mode_label(wizard)
+                );
+            }
+
+            if let Err(e) =
+                rustwin_vram::updater::launch_verified_installer(&art.setup_exe, scope, !wizard)
+            {
+                if json {
+                    println!("{}", format_update_error_json(&e));
+                } else {
+                    eprintln!("ERROR: failed to launch verified installer: {e}");
+                }
+                return 1;
+            }
+
+            if json {
+                println!("{}", format_apply_launched_json(&info, &art, scope, wizard));
+            } else {
+                println!(
+                    "Installer launched ({} -> {}). RustWin will update in place.",
+                    format_version_v(&info.current_version),
+                    art.tag
+                );
+            }
+            0
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn s_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn sample_release(update_available: bool) -> rustwin_vram::updater::ReleaseInfo {
+        rustwin_vram::updater::ReleaseInfo {
+            current_version: "2.1.0".into(),
+            latest_tag: if update_available { "v2.2.0" } else { "v2.1.0" }.into(),
+            latest_version: if update_available { "2.2.0" } else { "2.1.0" }.into(),
+            update_available,
+            html_url: "https://github.com/ishenbe/rustwin/releases/tag/v2.2.0".into(),
+            setup_asset_name: "RustWin-Setup-v2.2.0-win64.exe".into(),
+            setup_asset_url: "https://github.com/ishenbe/rustwin/releases/download/v2.2.0/RustWin-Setup-v2.2.0-win64.exe".into(),
+            setup_asset_size: 2_621_440,
+            checksums_asset_url: "https://github.com/ishenbe/rustwin/releases/download/v2.2.0/SHA256SUMS.txt".into(),
+            notes_summary: "Fast updater \"1-click\"\nLine 2 \\ verified".into(),
+        }
+    }
 
     #[test]
     fn sha256_matches_nist_fips_180_4_vectors() {
@@ -1181,6 +1753,159 @@ mod tests {
             sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn update_cli_arg_parser_preserves_offline_defaults_and_parses_online_flags() {
+        assert_eq!(
+            parse_update_args(&s_args(&[])).unwrap(),
+            UpdateAction::OfflineCheck { json: false }
+        );
+        assert_eq!(
+            parse_update_args(&s_args(&["--check"])).unwrap(),
+            UpdateAction::OfflineCheck { json: false }
+        );
+        assert_eq!(
+            parse_update_args(&s_args(&["--check", "--json"])).unwrap(),
+            UpdateAction::OfflineCheck { json: true }
+        );
+        assert_eq!(
+            parse_update_args(&s_args(&["--verify", "bundle.zip", "deadbeef"])).unwrap(),
+            UpdateAction::Verify {
+                file: "bundle.zip".into(),
+                expected: "deadbeef".into(),
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_update_args(&s_args(&["--verify", "bundle.zip", "deadbeef", "--json"])).unwrap(),
+            UpdateAction::Verify {
+                file: "bundle.zip".into(),
+                expected: "deadbeef".into(),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_update_args(&s_args(&["--check-online"])).unwrap(),
+            UpdateAction::CheckOnline { json: false }
+        );
+        assert_eq!(
+            parse_update_args(&s_args(&["--json", "--check-online"])).unwrap(),
+            UpdateAction::CheckOnline { json: true }
+        );
+        assert_eq!(
+            parse_update_args(&s_args(&["--apply"])).unwrap(),
+            UpdateAction::Apply {
+                dry_run: false,
+                wizard: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_update_args(&s_args(&["--apply", "--dry-run", "--wizard", "--json"])).unwrap(),
+            UpdateAction::Apply {
+                dry_run: true,
+                wizard: true,
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_update_args(&s_args(&["--dry-run", "--apply"])).unwrap(),
+            UpdateAction::Apply {
+                dry_run: true,
+                wizard: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_update_args(&s_args(&["--help"])).unwrap(),
+            UpdateAction::Help
+        );
+
+        // Reject invalid / conflicting combinations without touching network
+        assert!(parse_update_args(&s_args(&["--verify"])).is_err());
+        assert!(parse_update_args(&s_args(&["--verify", "only_file.zip"])).is_err());
+        assert!(parse_update_args(&s_args(&["--verify", "file.zip", "--json"])).is_err());
+        assert!(parse_update_args(&s_args(&["--check", "--check-online"])).is_err());
+        assert!(parse_update_args(&s_args(&["--check-online", "--apply"])).is_err());
+        assert!(parse_update_args(&s_args(&["--dry-run"])).is_err());
+        assert!(parse_update_args(&s_args(&["--wizard"])).is_err());
+        assert!(parse_update_args(&s_args(&["--check-online", "--dry-run"])).is_err());
+        assert!(parse_update_args(&s_args(&["--unknown-flag"])).is_err());
+    }
+
+    #[test]
+    fn update_json_and_text_formatters_emit_expected_fields_without_network() {
+        use rustwin_vram::updater::UpdateScope;
+
+        let rel = sample_release(true);
+        let j = format_check_online_json(&rel, UpdateScope::User);
+        assert!(j.starts_with('{') && j.ends_with('}'));
+        assert!(j.contains("\"ok\":true"));
+        assert!(j.contains("\"current_version\":\"2.1.0\""));
+        assert!(j.contains("\"latest_tag\":\"v2.2.0\""));
+        assert!(j.contains("\"latest_version\":\"2.2.0\""));
+        assert!(j.contains("\"update_available\":true"));
+        assert!(j.contains("\"setup_asset_name\":\"RustWin-Setup-v2.2.0-win64.exe\""));
+        assert!(j.contains("\"setup_asset_size\":2621440"));
+        assert!(j.contains("\"html_url\":\"https://github.com/ishenbe/rustwin/releases/tag/v2.2.0\""));
+        assert!(j.contains("\"scope\":\"user\""));
+        assert!(j.contains("\"notes_summary\":\"Fast updater \\\"1-click\\\"\\nLine 2 \\\\ verified\""));
+
+        let txt = format_check_online_text(&rel, UpdateScope::Machine);
+        assert!(txt.contains("Current version: v2.1.0"));
+        assert!(txt.contains("Latest release:  v2.2.0"));
+        assert!(txt.contains("Install scope:   machine"));
+        assert!(txt.contains("2.50 MiB"));
+        assert!(txt.contains("Run: rustwin update --apply"));
+
+        let up_to_date_txt = format_check_online_text(&sample_release(false), UpdateScope::User);
+        assert!(up_to_date_txt.contains("Up to date (v2.1.0)"));
+        assert!(!up_to_date_txt.contains("Run: rustwin update --apply"));
+
+        let dry_json = format_apply_dry_run_json(&rel, UpdateScope::Machine, true);
+        assert!(dry_json.contains("\"ok\":true"));
+        assert!(dry_json.contains("\"status\":\"dry_run\""));
+        assert!(dry_json.contains("\"dry_run\":true"));
+        assert!(dry_json.contains("\"scope\":\"machine\""));
+        assert!(dry_json.contains("\"launch_mode\":\"wizard\""));
+        assert!(dry_json.contains("\"one_click\":false"));
+        assert!(dry_json.contains("\"installer_args\":\"--scope machine\""));
+        assert!(dry_json.contains("\"checksums_asset_url\":\"https://github.com/ishenbe/rustwin/releases/download/v2.2.0/SHA256SUMS.txt\""));
+
+        let dry_txt = format_apply_dry_run_text(&rel, UpdateScope::User, false);
+        assert!(dry_txt.contains("RustWin-Setup-v2.2.0-win64.exe"));
+        assert!(dry_txt.contains("SHA256SUMS.txt"));
+        assert!(dry_txt.contains("2.50 MiB"));
+        assert!(dry_txt.contains("user"));
+        assert!(dry_txt.contains("one-click (--install --scope user)"));
+
+        let up_to_date_json =
+            format_apply_up_to_date_json(&sample_release(false), UpdateScope::User, true, false);
+        assert!(up_to_date_json.contains("\"ok\":true"));
+        assert!(up_to_date_json.contains("\"status\":\"up_to_date\""));
+        assert!(up_to_date_json.contains("\"dry_run\":true"));
+        assert!(up_to_date_json.contains("\"update_available\":false"));
+        assert!(up_to_date_json.contains("\"scope\":\"user\""));
+        assert!(up_to_date_json.contains("\"launch_mode\":\"one-click\""));
+        assert!(up_to_date_json.contains("\"one_click\":true"));
+
+        let art = rustwin_vram::updater::VerifiedUpdateArtifact {
+            tag: "v2.2.0".into(),
+            setup_exe: PathBuf::from(r"C:\Temp\rustwin-update\RustWin-Setup-v2.2.0-win64.exe"),
+            expected_sha256: "a".repeat(64),
+            actual_sha256: "a".repeat(64),
+            bytes: 2_621_440,
+        };
+        let launched_json = format_apply_launched_json(&rel, &art, UpdateScope::User, false);
+        assert!(launched_json.contains("\"ok\":true"));
+        assert!(launched_json.contains("\"status\":\"launched\""));
+        assert!(launched_json.contains("\"verified\":true"));
+        assert!(launched_json.contains("\"bytes\":2621440"));
+        assert!(launched_json.contains("RustWin-Setup-v2.2.0-win64.exe"));
+
+        let err_json = format_update_error_json("network \"timeout\"");
+        assert_eq!(err_json, "{\"ok\":false,\"error\":\"network \\\"timeout\\\"\"}");
     }
 
     #[test]

@@ -305,6 +305,13 @@ pub const SERVICE_CATALOG: &[ServiceRule] = &[
         caveat: "Required by WSL2 & containers.",
     },
     ServiceRule {
+        prefix: "LxssManager",
+        tier: ServiceTier::Protected,
+        target_start: "Protected",
+        rustwin_replacement: "WSL1 / WSL2 (WIN10 INBOX) — NEVER DISABLE",
+        caveat: "Required by Windows 10 inbox WSL1/WSL2 & containers.",
+    },
+    ServiceRule {
         prefix: "AppXSvc",
         tier: ServiceTier::Protected,
         target_start: "Protected",
@@ -712,6 +719,7 @@ mod tests {
         assert_eq!(match_rule("cbdhsvc_7ba77").map(|r| r.tier), Some(ServiceTier::DemandStart));
         assert_eq!(match_rule("OneSyncSvc_1a2b3").map(|r| r.tier), Some(ServiceTier::Replaceable));
         assert_eq!(match_rule("WinDefend").map(|r| r.tier), Some(ServiceTier::Protected));
+        assert_eq!(match_rule("LxssManager").map(|r| r.tier), Some(ServiceTier::Protected));
         assert_eq!(match_rule("NVDisplay.ContainerLocalSystem").map(|r| r.tier), Some(ServiceTier::Protected));
         assert!(match_rule("RandomUnknownSvc").is_none());
         // Regression: non-ASCII / Cyrillic service names must never panic on UTF-8 slice boundaries
@@ -722,7 +730,7 @@ mod tests {
     #[test]
     fn exported_plan_matches_catalog_and_never_disables_demand_or_protected_services() {
         let plan = build_migration_plan_ps();
-        for protected in ["WinDefend", "wuauserv", "EventLog", "AudioSrv", "AppXSvc"] {
+        for protected in ["WinDefend", "wuauserv", "EventLog", "AudioSrv", "AppXSvc", "WSLService", "LxssManager"] {
             let entry = format!("Prefix='{protected}'");
             assert!(!plan.contains(&entry), "Protected service {protected} leaked into plan!");
         }

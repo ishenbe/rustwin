@@ -475,7 +475,7 @@ fn should_suppress_pin(self_hwnd: isize) -> bool {
             };
             if !matches!(
                 cls_str.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | WINDOW_CLASS
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | WINDOW_CLASS
             ) {
                 let mut wrc = Rect::default();
                 let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);

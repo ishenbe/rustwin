@@ -19,5 +19,14 @@ $setup = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $setup) { throw "rustwin-setup.exe not found for $Scope uninstall." }
 $argsList = @('--uninstall', '--scope', $Scope.ToLowerInvariant())
 if ($Quiet) { $argsList += '--quiet' }
-$p = Start-Process -FilePath $setup -ArgumentList $argsList -Wait -PassThru
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = $setup
+$psi.Arguments = ($argsList -join ' ')
+$psi.UseShellExecute = $false
+$p = [System.Diagnostics.Process]::Start($psi)
+if (-not $p) { throw "Failed to start $setup" }
+if (-not $p.WaitForExit(120000)) {
+  try { $p.Kill() } catch {}
+  throw "rustwin-setup.exe --uninstall timed out after 120 seconds."
+}
 exit $p.ExitCode

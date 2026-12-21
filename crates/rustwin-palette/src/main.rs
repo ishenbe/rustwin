@@ -19,18 +19,22 @@ mod snip_editor;
 mod transforms;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use icons::{PaletteIconStore, WM_APP_ICON_READY};
 use items::{
-    ItemAction, ItemKind, PaletteItem, PaletteMode, build_transform_items, close_window_gracefully,
-    collect_ai_actions, collect_clipboard_items, collect_curated_actions, collect_open_windows,
-    current_foreground_window, delete_clipboard_entry, execute_action, filter_items,
-    resolved_intent_to_palette_item, to_wide_nul, toggle_clipboard_pin,
+    FreqMap, ItemAction, ItemKind, PaletteItem, PaletteMode, build_transform_items,
+    close_window_gracefully, collect_ai_actions, collect_clipboard_items, collect_curated_actions,
+    collect_curated_actions_fast, collect_discovered_apps, collect_local_files,
+    collect_open_windows, current_foreground_window, delete_clipboard_entry, execute_action,
+    filter_items_with_freq, format_timer_duration, load_freq_map, pulse_osd_event,
+    record_item_launch, resolved_intent_to_palette_item, to_wide_nul, toggle_clipboard_pin,
 };
 use rustwin_vram::intent::{IntentItem, build_catalog, resolve_smart};
 
@@ -66,8 +70,10 @@ const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_AI_INTENT: u32 = 0x8011;
+const WM_APP_ITEMS_READY: u32 = 0x8013;
 const TIMER_AI_DEBOUNCE: usize = 9;
 const WA_INACTIVE: usize = 0;
+const MB_ICONASTERISK: u32 = 0x0000_0040;
 
 const VK_BACK: usize = 0x08;
 const VK_TAB: usize = 0x09;
@@ -423,6 +429,7 @@ unsafe extern "system" {
     fn MoveWindow(hWnd: isize, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
     fn SetTimer(hWnd: isize, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
     fn KillTimer(hWnd: isize, uIDEvent: usize) -> i32;
+    fn MessageBeep(uType: u32) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -514,6 +521,19 @@ fn fit_aspect_rect(bounds: Rect, src_w: i32, src_h: i32) -> Rect {
 
 type AiSlot = Arc<Mutex<Option<(u64, String, Vec<PaletteItem>)>>>;
 
+enum BgItemsUpdate {
+    FreqCatalogClip {
+        freq: FreqMap,
+        catalog: Arc<Vec<IntentItem>>,
+        clip_items: Vec<PaletteItem>,
+    },
+    ClipboardOnly(Vec<PaletteItem>),
+    ExtraItems(Vec<PaletteItem>),
+    Done,
+}
+
+type BgSlot = Arc<Mutex<Vec<BgItemsUpdate>>>;
+
 struct AppState {
     mode: PaletteMode,
     pal: PalTheme,
@@ -523,8 +543,12 @@ struct AppState {
     query: String,
     all_items: Vec<PaletteItem>,
     clip_items: Vec<PaletteItem>,
+    freq_map: FreqMap,
     transform_mode: bool,
     intent_catalog: Arc<Vec<IntentItem>>,
+    intent_catalog_shared: Arc<Mutex<Arc<Vec<IntentItem>>>>,
+    bg_slot: BgSlot,
+    bg_cancel: Arc<AtomicBool>,
     filtered: Vec<PaletteItem>,
     ai_tx: Option<mpsc::Sender<(u64, isize, String)>>,
     ai_slot: AiSlot,
@@ -690,12 +714,13 @@ impl AppState {
 
     fn refresh_filter(&mut self) {
         self.transform_mode = false;
-        self.filtered = filter_items(
+        self.filtered = filter_items_with_freq(
             self.mode,
             &self.query,
             &self.all_items,
             &self.clip_items,
             &self.intent_catalog,
+            &self.freq_map,
         );
         if self.filtered.is_empty() {
             self.selected = 0;
@@ -706,6 +731,70 @@ impl AppState {
             }
             self.ensure_visible();
         }
+    }
+
+    fn apply_bg_updates(&mut self) -> bool {
+        let updates = match self.bg_slot.lock() {
+            Ok(mut q) => std::mem::take(&mut *q),
+            Err(_) => return false,
+        };
+        if updates.is_empty() {
+            return false;
+        }
+        let prev_sel_title = (self.selected > 0)
+            .then(|| self.filtered.get(self.selected).map(|i| i.title.clone()))
+            .flatten();
+        let mut changed = false;
+        for upd in updates {
+            match upd {
+                BgItemsUpdate::FreqCatalogClip {
+                    freq,
+                    catalog,
+                    clip_items,
+                } => {
+                    self.freq_map = freq;
+                    self.intent_catalog = Arc::clone(&catalog);
+                    if let Ok(mut shared) = self.intent_catalog_shared.lock() {
+                        *shared = catalog;
+                    }
+                    self.clip_items = clip_items;
+                    changed = true;
+                }
+                BgItemsUpdate::ClipboardOnly(items) => {
+                    self.clip_items = items;
+                    changed = true;
+                }
+                BgItemsUpdate::ExtraItems(items) => {
+                    if !items.is_empty() {
+                        let mut existing_non_files: HashSet<String> = self
+                            .all_items
+                            .iter()
+                            .filter(|i| i.kind != ItemKind::File)
+                            .map(|i| i.title.to_lowercase())
+                            .collect();
+                        for it in items {
+                            if it.kind == ItemKind::File
+                                || existing_non_files.insert(it.title.to_lowercase())
+                            {
+                                self.all_items.push(it);
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                BgItemsUpdate::Done => {}
+            }
+        }
+        if changed && !self.transform_mode {
+            self.refresh_filter();
+            if let Some(ref wanted) = prev_sel_title
+                && let Some(pos) = self.filtered.iter().position(|it| &it.title == wanted)
+            {
+                self.selected = pos;
+                self.ensure_visible();
+            }
+        }
+        changed
     }
 
     fn toggle_clipboard_transforms(&mut self, hwnd: isize) {
@@ -859,7 +948,7 @@ impl Drop for AppState {
 
 fn kind_color(kind: ItemKind, p: PalTheme) -> u32 {
     match kind {
-        ItemKind::Window | ItemKind::AiMatch | ItemKind::Transform => p.col_cyan,
+        ItemKind::Window | ItemKind::File | ItemKind::AiMatch | ItemKind::Transform => p.col_cyan,
         ItemKind::App => p.col_amber,
         ItemKind::Setting | ItemKind::Calc => p.col_violet,
         ItemKind::Folder | ItemKind::Clipboard => p.col_green,
@@ -1525,6 +1614,16 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                 }
                 0
             }
+            WM_APP_ITEMS_READY => {
+                if let Ok(mut state) = cell.try_borrow_mut()
+                    && state.apply_bg_updates()
+                {
+                    state.request_visible_icons(hwnd);
+                    state.sync_thumbnail(hwnd);
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
             WM_SETCURSOR => {
                 if wparam as isize == hwnd && (lparam & 0xFFFF) == 1 {
                     let interactive = cell
@@ -1678,6 +1777,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
             WM_DESTROY => {
                 let _ = KillTimer(hwnd, TIMER_AI_DEBOUNCE);
                 if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.bg_cancel.store(true, Ordering::Release);
                     state.ai_tx = None;
                     state.icons.shutdown();
                     state.clear_thumbnail();
@@ -1711,9 +1811,48 @@ fn parse_delay_secs(args: &[String]) -> u32 {
         .unwrap_or(0)
 }
 
+fn run_detached_timer(secs: u64, label: &str) {
+    let clamped = secs.clamp(1, 24 * 3600);
+    std::thread::sleep(Duration::from_secs(clamped));
+    unsafe {
+        let _ = MessageBeep(MB_ICONASTERISK);
+    }
+    let ru = rustwin_vram::paths::is_ui_russian();
+    let dur = format_timer_duration(clamped, ru);
+    let title = if ru { "ТАЙМЕР ГОТОВ" } else { "TIMER DONE" };
+    let body = if label.trim().is_empty() {
+        dur
+    } else {
+        format!("{dur} — {}", label.trim())
+    };
+    let pushed = rustwin_vram::ipc::push_osd_via_ipc(title, &body, 100, "banner:amber");
+    if !pushed {
+        // Fallback when rustwind IPC pipe is offline: write legacy osd-trigger.tsv for rustwin-bar
+        let dir = rustwin_vram::paths::data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let safe_body = body.replace(['\t', '\r', '\n'], " ");
+        let line = format!("{title}\t{safe_body}\t100\tbanner:amber\n");
+        let _ = std::fs::write(dir.join("osd-trigger.tsv"), line);
+    }
+    pulse_osd_event();
+}
+
 fn main() {
     rustwin_vram::crash_guard::install("rustwin-palette");
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--timer-run") {
+        if let Some(secs) = args.get(1).and_then(|s| s.parse::<u64>().ok())
+            && secs > 0
+        {
+            let label = if args.len() > 2 {
+                args[2..].join(" ")
+            } else {
+                String::new()
+            };
+            run_detached_timer(secs, &label);
+        }
+        return;
+    }
     if args.first().map(String::as_str) == Some("--test-render-snip") {
         let Some(out_path) = args.get(1) else {
             eprintln!(
@@ -1797,43 +1936,53 @@ fn main() {
     }
 
     let fg_before = current_foreground_window();
-    // Mode-gated collection: --windows / --clip / --ai skip Start Menu & catalog I/O completely!
-    let (windows, curated, clip_items, intent_catalog) = match mode {
-        PaletteMode::Unified => (
-            collect_open_windows(fg_before),
-            collect_curated_actions(),
-            collect_clipboard_items(),
-            Arc::new(build_catalog()),
-        ),
-        PaletteMode::Windows => (
-            collect_open_windows(fg_before),
-            Vec::new(),
-            Vec::new(),
-            Arc::new(Vec::new()),
-        ),
-        PaletteMode::Clipboard => (
-            Vec::new(),
-            Vec::new(),
-            collect_clipboard_items(),
-            Arc::new(Vec::new()),
-        ),
-        PaletteMode::Ai => (
-            Vec::new(),
-            collect_ai_actions(),
-            Vec::new(),
-            Arc::new(Vec::new()),
-        ),
-    };
-
     if once_json {
+        // Diagnostic snapshot keeps complete synchronous collection so automated checks see every source.
+        let (windows, curated, clip_items, intent_catalog, freq_map) = match mode {
+            PaletteMode::Unified => (
+                collect_open_windows(fg_before),
+                collect_curated_actions(),
+                collect_clipboard_items(),
+                Arc::new(build_catalog()),
+                load_freq_map(),
+            ),
+            PaletteMode::Windows => (
+                collect_open_windows(fg_before),
+                Vec::new(),
+                Vec::new(),
+                Arc::new(Vec::new()),
+                FreqMap::new(),
+            ),
+            PaletteMode::Clipboard => (
+                Vec::new(),
+                Vec::new(),
+                collect_clipboard_items(),
+                Arc::new(Vec::new()),
+                FreqMap::new(),
+            ),
+            PaletteMode::Ai => (
+                Vec::new(),
+                collect_ai_actions(),
+                Vec::new(),
+                Arc::new(Vec::new()),
+                FreqMap::new(),
+            ),
+        };
         if !initial_query.is_empty() {
             let mut all = windows.clone();
             all.extend(curated.clone());
-            let top: Vec<String> = filter_items(mode, &initial_query, &all, &clip_items, &intent_catalog)
-                .into_iter()
-                .take(8)
-                .map(|it| format!("\"{}\"", it.title.replace('\\', "\\\\").replace('"', "\\\"")))
-                .collect();
+            let top: Vec<String> = filter_items_with_freq(
+                mode,
+                &initial_query,
+                &all,
+                &clip_items,
+                &intent_catalog,
+                &freq_map,
+            )
+            .into_iter()
+            .take(8)
+            .map(|it| format!("\"{}\"", it.title.replace('\\', "\\\\").replace('"', "\\\"")))
+            .collect();
             println!(
                 "{{\"query\":\"{}\",\"windows\":{},\"actions_and_apps\":{},\"top\":[{}],\"vram_mib\":0.0}}",
                 initial_query.replace('\\', "\\\\").replace('"', "\\\""),
@@ -1852,6 +2001,24 @@ fn main() {
         );
         return;
     }
+
+    // Show First, Fill After: only collect ultra-fast open windows + curated core before `ShowWindow`!
+    // Recursive Start Menu scan, registry App Paths, DPAPI clipboard decryption, and local Desktop/
+    // Documents/Downloads indexing all run on the background loader thread posting `WM_APP_ITEMS_READY`.
+    let (windows, fast_curated) = match mode {
+        PaletteMode::Unified => (
+            collect_open_windows(fg_before),
+            collect_curated_actions_fast(),
+        ),
+        PaletteMode::Windows => (collect_open_windows(fg_before), Vec::new()),
+        PaletteMode::Clipboard => (Vec::new(), Vec::new()),
+        PaletteMode::Ai => (Vec::new(), collect_ai_actions()),
+    };
+    let clip_items = Vec::new();
+    let intent_catalog = Arc::new(Vec::new());
+    let intent_catalog_shared = Arc::new(Mutex::new(Arc::clone(&intent_catalog)));
+    let bg_slot: BgSlot = Arc::new(Mutex::new(Vec::with_capacity(4)));
+    let bg_cancel = Arc::new(AtomicBool::new(false));
 
     unsafe {
         // Per-Monitor DPI Awareness v2 (-4)
@@ -1926,13 +2093,15 @@ fn main() {
         };
 
         let mut all_items = windows;
-        all_items.extend(curated);
+        all_items.extend(fast_curated);
+        let initial_titles: HashSet<String> =
+            all_items.iter().map(|i| i.title.to_lowercase()).collect();
 
         // Background non-blocking Tiny-LLM / EmbeddingGemma intent worker (only spawned in Unified mode!)
         let ai_slot: AiSlot = Arc::new(Mutex::new(None));
         let ai_tx = if mode == PaletteMode::Unified {
             let (tx, ai_rx) = mpsc::channel::<(u64, isize, String)>();
-            let worker_cat = Arc::clone(&intent_catalog);
+            let worker_cat = Arc::clone(&intent_catalog_shared);
             let worker_slot = Arc::clone(&ai_slot);
             let _ = std::thread::Builder::new()
                 .name("rustwin-palette-ai".into())
@@ -1943,7 +2112,11 @@ fn main() {
                             latest = newer;
                         }
                         let (req_gen, target_hwnd, q) = latest;
-                        let resp = resolve_smart(&q, &worker_cat, true, Duration::from_millis(1600), 4);
+                        let cat_snap = worker_cat
+                            .lock()
+                            .map(|g| Arc::clone(&*g))
+                            .unwrap_or_else(|_| Arc::new(Vec::new()));
+                        let resp = resolve_smart(&q, &cat_snap, true, Duration::from_millis(1600), 4);
                         if (resp.llm_used || resp.embed_used) && !resp.matches.is_empty() {
                             let items: Vec<PaletteItem> = resp
                                 .matches
@@ -1974,8 +2147,12 @@ fn main() {
             query: initial_query,
             all_items,
             clip_items,
+            freq_map: FreqMap::new(),
             transform_mode: false,
             intent_catalog,
+            intent_catalog_shared: Arc::clone(&intent_catalog_shared),
+            bg_slot: Arc::clone(&bg_slot),
+            bg_cancel: Arc::clone(&bg_cancel),
             filtered: Vec::new(),
             ai_tx,
             ai_slot,
@@ -2085,6 +2262,52 @@ fn main() {
         }
         let _ = UpdateWindow(hwnd);
 
+        // Spawn background loader AFTER the window is painted & focused so first frame is instant!
+        if matches!(mode, PaletteMode::Unified | PaletteMode::Clipboard) {
+            let slot = Arc::clone(&bg_slot);
+            let cancel = Arc::clone(&bg_cancel);
+            let _ = std::thread::Builder::new()
+                .name("rustwin-palette-loader".into())
+                .spawn(move || {
+                    let post = |upd: BgItemsUpdate| {
+                        if cancel.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        if let Ok(mut q) = slot.lock() {
+                            q.push(upd);
+                        }
+                        let _ = PostMessageW(hwnd, WM_APP_ITEMS_READY, 0, 0);
+                        true
+                    };
+                    if mode == PaletteMode::Clipboard {
+                        let clips = collect_clipboard_items();
+                        let _ = post(BgItemsUpdate::ClipboardOnly(clips));
+                        let _ = post(BgItemsUpdate::Done);
+                        return;
+                    }
+                    // Stage 1: Frequency map + Intent catalog + DPAPI clipboard history
+                    let freq = load_freq_map();
+                    let catalog = Arc::new(build_catalog());
+                    let clips = collect_clipboard_items();
+                    if !post(BgItemsUpdate::FreqCatalogClip {
+                        freq,
+                        catalog,
+                        clip_items: clips,
+                    }) {
+                        return;
+                    }
+                    // Stage 2: Start Menu recursive scan + Registry App Paths / Steam discovery
+                    let apps = collect_discovered_apps(&initial_titles);
+                    if !post(BgItemsUpdate::ExtraItems(apps)) {
+                        return;
+                    }
+                    // Stage 3: Bounded local file index (Desktop, Documents, Downloads; depth <= 2; max 400)
+                    let files = collect_local_files();
+                    let _ = post(BgItemsUpdate::ExtraItems(files));
+                    let _ = post(BgItemsUpdate::Done);
+                });
+        }
+
         let mut msg: Msg = zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
             let _ = TranslateMessage(&msg);
@@ -2095,6 +2318,7 @@ fn main() {
         let mut state = state_cell.into_inner();
 
         if let Some(action) = state.pending_action.take() {
+            record_item_launch(&action);
             execute_action(&action, fg_before);
         }
     }

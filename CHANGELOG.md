@@ -2,6 +2,44 @@
 
 All notable changes to **RustWin** are documented in this file.
 
+## [2.3.0] - 2026-12-22
+
+> **Status:** Major Quality, Performance, Hardware Compatibility & Security Release (`v2.3.0`). Driven by a 6-angle adversarial review covering GitHub adoption, latency/zero-idle churn, everyday UX, MCP/plugin security, AMD/Intel/UMA/laptop hardware, and CI/test coverage — shipping **15 Amazon Kani symbolic proofs**, **push-driven OSD & zero-polling keyboard hook**, **instant Show-First Command Palette with file search & countdown timers**, **async Hub icon extraction**, **EXE SHA-256-pinned local plugins**, and **multi-adapter/UMA GPU & idle anti-cheat tray helper fixes**.
+
+### Added
+- **Command Palette Instant Startup, Local File Search, Frequency Learning & Countdown Timer (`rustwin-palette`):**
+  - Show-First-Fill-After startup (`rustwin-palette-loader` thread + `WM_APP_ITEMS_READY`) so the palette paints immediately with zero launch hitch.
+  - Bounded, non-reparse local file search across `Desktop`, `Documents`, and `Downloads` (depth 2, max 400 recent files) + usage frequency ranking (`palette-freq.tsv`).
+  - Inline countdown timer (`timer 10m tea` / `таймер 5м чай`) via `--timer-run`, signaling `Local\RustWinOsdEvent` to surface instant OSD banners on completion.
+- **Upgraded Snip & Annotate Editor (`rustwin-palette/src/snip_editor.rs`):**
+  - Real `S/M/L` text font sizing (`16/24/36 px`), UTF-16 surrogate-safe inline text editing (512 chars, `Ctrl+V` paste, caret navigation, `Delete`, `Shift+Enter` multiline), click-to-select and delete placed annotations in Select mode, clean `PNG` save without overwriting clipboard, and right-click delay cycle (`3s → 5s → 10s`).
+- **Push-Driven OSD & Live Network Throughput (`rustwin-bar`, `rustwin-vram/src/ipc.rs`):**
+  - Cross-IL named event `Local\RustWinOsdEvent` (`OsdPushWatcher`) replaces tight pipe polling in `rustwin-bar` (eliminating 500k+ daily pipe spawns), paired with FNV-1a dirty-only wing repaints and live `GetIfTable` `↓ / ↑` network throughput in Quick Settings & Right Wing.
+- **15th Amazon Kani Symbolic Proof & Expanded MCP / Plugin Security (`rustwin-mcp`, `rustwin-vram`):**
+  - Closed all client-config and persistence bypasses in `ImmutableControlPlaneGuard` (`~/.claude.json`, `.cursor`, `.codex`, `.mei`, `.vscode`, `.cargo`, `.git/config`, `microsoft.powershell_profile.ps1`, `profile.ps1`, `plugins-consent.tsv`) verified by the **15th Amazon Kani CBMC proof** (`prove_client_configs_and_persistence_holes_always_protected`).
+  - Added streaming target `.exe` SHA-256 pinning (`exe_sha256` in 4-column `plugins-consent.tsv`, re-verified before spawn), hardened LOLBin/8.3 short-path denylist (`GetLongPathNameW`), added `+ Create Example` plugin template (`example_calc.toml`, disabled by default) with full command/SHA-256 confirmation dialog in Hub.
+  - Added `validate_local_gguf_path` rejecting UNC (`\\...`), NT device (`\\?\`, `\\.\`), relative, `..`, ADS, and reparse paths before OS open; blocked unsandboxed `python-script` over MCP `atlas_oracle`; expanded `rustwin mcp-setup` to 9 AI clients (`CLAUDE_CONFIG_DIR`, stale-path repair, Windsurf, VS Code, Gemini CLI, inline/dotted TOML).
+- **Live Anti-Cheat Pause Telemetry & Secondary `rustwin-pad` Save-As Chord:**
+  - Exposed `"anti_cheat_paused_by"` in `rustwind` IPC (`ping`/`status`/`os.snapshot`) and added a calm amber status banner on Hub Control & Processes.
+  - Added `Ctrl+Alt+S` secondary Save As shortcut in `rustwin-pad` alongside `Ctrl+Shift+S`, plus opt-out `snip_ctrl_shift_s = false` in `rustwin-os.toml` (keeping `Ctrl+Shift+S` enabled by default).
+
+### Improved & Fixed
+- **Hub P0 Fix & Zero-Freeze UI Responsiveness (`rustwin-hub`):**
+  - Fixed broken Snip button (`rustwin-snip.exe` → `rustwin-palette.exe --snip`, enforced by an 8-EXE allowlist unit test).
+  - Moved icon extraction to a single STA background worker (`rustwin-hub-icons`, zero synchronous `SHGetFileInfoW` in `WM_PAINT`), removed the 100 ms worker startup sleep, staged process snapshots first, stopped DDC/CI probes on `WM_ACTIVATE`, moved `schtasks /Change`, Onboarding `ensure_rustwind_running()`, and `PurgeStandby` off the UI thread, cached theme file mtimes, wired `Ctrl+F` search focus + `Ctrl+V` paste, and added privacy-clean `--test-render system-tools-privacy-demo` & `settings-clean` screenshot modes.
+- **OS Engine, Anti-Cheat, Multi-Adapter/UMA & Laptop Hardware (`rustwind`, `telemetry.rs`, `policy.rs`, `power_tools.rs`, `kbd_hook.rs`):**
+  - Separated idle anti-cheat tray helpers (`vgtray.exe`, `riotclientservices.exe`, `faceitservice.exe`) from active protected games so Valorant/FACEIT installations do not permanently stall the governor.
+  - Excluded browsers, IDEs, chat, and OBS from `>= 256 MiB` game detection and required `SHQueryUserNotificationState` fullscreen/game signals; switched interactive hog dampening from hard CPU affinity pinning to EcoQoS (`BELOW_NORMAL_PRIORITY_CLASS`, restored cleanly on focus); replaced 250 ms polling in `kbd_hook.rs` with blocking `recv()`/`Condvar` (`0` idle wakeups/s).
+  - Added multi-adapter DXGI enumeration + true UMA detection (including 4 GB carve-out AMD 780M/890M/Strix Halo & Intel Arc iGPUs) with `ForceWARP` disabled on UMA-only systems, kept lightweight 5 s VRAM refresh on battery, added HDR guard to daemon Night Light fallback, cached manifest paths in `ManifestCache`, and added `PowerRequestExecutionRequired` to `AwakeGuard` for Modern Standby laptops.
+- **MCP Interop Ergonomics, `rustwin restore`, Scripts, CI & Storefront Docs:**
+  - Upgraded `rustwin-mcp` to 3-state `TaintVerdict` (allowing read-only `dry_run: true` with omitted taint while keeping all live `dry_run: false` mutations fail-closed), emitted `lease_id`/`broker_mac` and sandbox stdout/stderr directly in `content[0].text`, added `broker_mac`/`lease_id` to tool schemas, disambiguated `gpu_lease_id`, added `ReversibleRegistry` to default effects with fail-closed `INVALID_EFFECT`, and fixed `--help`.
+  - Fixed `rustwin restore` to aggregate all sub-step exit codes, archive the journal only on full success, and exit non-zero on real failure.
+  - Replaced Windows PowerShell 5.1 `Start-Process -Wait` descendant-tree hangs with `[System.Diagnostics.Process]::Start` + `WaitForExit(120000)` in `scripts/install-rustwin.ps1` and `scripts/uninstall-rustwin.ps1`.
+  - Pinned `kani-verifier --version 0.68.0` in `.github/workflows/formal-verify.yml`, added `--all-features` workspace tests to `win10-compat-smoke` and `rustwin.exe restore` smoke check in `ci.yml`.
+  - Rebuilt `README.md` hero with direct installer CTA, SmartScreen + pre-install `Get-FileHash` walkthrough, honest `0.0 MiB` process-dedicated UI VRAM phrasing, privacy-clean screenshots, and synced `SECURITY.md`, `CODE_SIGNING_POLICY.md`, `THIRD_PARTY_LICENSES.md`, `CONTRIBUTING.md`, `ROADMAP.md`, `DOCTRINE.md`, `llms.txt`, WinGet manifests, and GitHub issue forms.
+
+---
+
 ## [2.2.0] - 2026-12-22
 
 > **Status:** Major Usability, Design & Reliability Polish Release (`v2.2.0`). Streamlined `0.0 MiB VRAM` native UI with WCAG `>= 5.10:1` contrast and **instant plain-language hover tooltips everywhere**, **1-Click Auto-Restarting Updates** (persistent header `↻ Updates` pill + tray menu + verified single-daemon takeover with zero ghost tray icons), **Unified Modules & Safe Local Plugins Hub**, and **14 Amazon Kani symbolic proofs**.

@@ -47,6 +47,7 @@ pub(crate) fn notify_shutdown_wake() {
 fn request_shutdown() {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
     notify_shutdown_wake();
+    kbd_hook::notify_shutdown();
     tray_icon::close_active_tray_window();
 }
 
@@ -102,7 +103,25 @@ const AUTOPILOT_COOLDOWN_SECS: u64 = 20;
 const AUTOPILOT_EMPTY_BACKOFF_SECS: u64 = 60;
 const AUTOPILOT_PROBE_TTL_SECS: u64 = 15;
 static ANTICHEAT_ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
+static ANTICHEAT_PAUSED_BY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static GLOBAL_WIN_OPS: OnceLock<Arc<win_ops::WinOpsState>> = OnceLock::new();
+
+fn current_anticheat_paused_by() -> Option<String> {
+    ANTICHEAT_PAUSED_BY
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+fn set_anticheat_paused_by(name: Option<&str>) {
+    if let Ok(mut g) = ANTICHEAT_PAUSED_BY
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *g = name.filter(|s| !s.is_empty()).map(ToString::to_string);
+    }
+}
 
 fn autopilot_last_game() -> String {
     AUTOPILOT_LAST_GAME
@@ -253,6 +272,21 @@ unsafe extern "system" {
         handler: Option<unsafe extern "system" fn(u32) -> i32>,
         add: i32,
     ) -> i32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHQueryUserNotificationState(pquns: *mut i32) -> i32;
+}
+
+const QUNS_RUNNING_D3D_FULL_SCREEN: i32 = 3;
+
+/// Returns `true` when Windows reports exclusive Direct3D full-screen mode
+/// (`QUNS_RUNNING_D3D_FULL_SCREEN == 3`, Win Vista+/Win10 22H2+ compatible).
+fn is_d3d_fullscreen_notification_state() -> bool {
+    let mut state: i32 = 0;
+    // SAFETY: Standard Win32 `SHQueryUserNotificationState` writing to stack `i32`.
+    unsafe { SHQueryUserNotificationState(&mut state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN }
 }
 
 /// Returns `true` when running on DC battery power (`ACLineStatus == 0`) so laptops automatically
@@ -1010,6 +1044,7 @@ pub(crate) struct ManifestConfig {
     pub active_border: bool,
     pub hotkeys_profile: String,
     pub snip_annotate: bool,
+    pub snip_ctrl_shift_s: bool,
     pub palette_hotkeys: bool,
     #[allow(dead_code)]
     pub renderer_policy: String,
@@ -1075,6 +1110,7 @@ impl Default for ManifestConfig {
             active_border: true,
             hotkeys_profile: "auto".into(),
             snip_annotate: true,
+            snip_ctrl_shift_s: true,
             palette_hotkeys: true,
             renderer_policy: "auto".into(),
             vram_threshold_pct: PRESSURE_VRAM_PCT,
@@ -1150,6 +1186,11 @@ fn parse_manifest_str(text: &str) -> ManifestConfig {
             "snip_annotate" => {
                 if let Some(b) = parse_strict_bool(val) {
                     cfg.snip_annotate = b;
+                }
+            }
+            "snip_ctrl_shift_s" => {
+                if let Some(b) = parse_strict_bool(val) {
+                    cfg.snip_ctrl_shift_s = b;
                 }
             }
             "palette_hotkeys" => {
@@ -1317,6 +1358,11 @@ fn overlay_user_manifest_str(base: &mut ManifestConfig, user_text: &str) {
                     base.snip_annotate = b;
                 }
             }
+            "snip_ctrl_shift_s" => {
+                if let Some(b) = parse_strict_bool(val) {
+                    base.snip_ctrl_shift_s = b;
+                }
+            }
             "palette_hotkeys" => {
                 if let Some(b) = parse_strict_bool(val) {
                     base.palette_hotkeys = b;
@@ -1430,6 +1476,12 @@ impl FileStamp {
         if !rustwin_vram::paths::has_no_reparse_in_chain(path) {
             return Self::default();
         }
+        Self::probe_fast(path)
+    }
+
+    /// Lightweight metadata-only stamp check used on periodic 1s change polls; full ancestor
+    /// reparse-chain validation runs unconditionally whenever a change triggers an actual read.
+    fn probe_fast(path: &Path) -> Self {
         match fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => Self {
                 exists: true,
@@ -1445,15 +1497,41 @@ impl FileStamp {
 struct ManifestCache {
     sys_stamp: FileStamp,
     user_stamp: FileStamp,
+    cached_per_user_dir: Option<Option<PathBuf>>,
+    cached_sys_path: Option<PathBuf>,
+    cached_user_path: Option<Option<PathBuf>>,
     loaded: bool,
     cfg: ManifestConfig,
 }
 
 impl ManifestCache {
+    /// Constructs a `ManifestCache` with system and per-user manifest paths resolved once on
+    /// startup so 1s poll slices avoid repeated `per_user_data_dir()` & reparse-chain lookups.
+    fn with_base_dir(base_dir: &Path) -> Self {
+        let mut cache = Self::default();
+        cache.refresh_cached_paths(base_dir);
+        cache
+    }
+
+    fn refresh_cached_paths(&mut self, base_dir: &Path) {
+        let per_user = rustwin_vram::paths::per_user_data_dir();
+        let user_path = per_user
+            .as_deref()
+            .filter(|u| !same_path_ci(u, base_dir))
+            .map(|u| u.join("rustwin-os.toml"));
+        self.cached_per_user_dir = Some(per_user);
+        self.cached_sys_path = Some(base_dir.join("rustwin-os.toml"));
+        self.cached_user_path = Some(user_path);
+    }
+
     fn invalidate(&mut self) {
         self.loaded = false;
         self.sys_stamp = FileStamp::default();
         self.user_stamp = FileStamp::default();
+        // Force fresh per_user_data_dir() resolution on the next reload only.
+        self.cached_per_user_dir = None;
+        self.cached_sys_path = None;
+        self.cached_user_path = None;
     }
 
     fn probe_stamps(base_dir: &Path, per_user_dir: Option<&Path>) -> (FileStamp, FileStamp) {
@@ -1474,6 +1552,18 @@ impl ManifestCache {
     }
 
     fn has_changed(&self, base_dir: &Path) -> bool {
+        if !self.loaded {
+            return true;
+        }
+        if let (Some(sys_path), Some(user_path)) =
+            (self.cached_sys_path.as_deref(), self.cached_user_path.as_ref())
+        {
+            let s = FileStamp::probe_fast(sys_path);
+            let u = user_path
+                .as_deref()
+                .map_or_else(FileStamp::default, FileStamp::probe_fast);
+            return s != self.sys_stamp || u != self.user_stamp;
+        }
         let per_user = rustwin_vram::paths::per_user_data_dir();
         self.has_changed_in(base_dir, per_user.as_deref())
     }
@@ -1495,7 +1585,20 @@ impl ManifestCache {
     }
 
     fn read(&mut self, base_dir: &Path) -> (ManifestConfig, bool) {
-        let per_user = rustwin_vram::paths::per_user_data_dir();
+        if self.cached_per_user_dir.is_none()
+            || self
+                .cached_sys_path
+                .as_deref()
+                .and_then(Path::parent)
+                .is_none_or(|p| !same_path_ci(p, base_dir))
+        {
+            self.refresh_cached_paths(base_dir);
+        }
+        let per_user = self
+            .cached_per_user_dir
+            .as_ref()
+            .and_then(|opt| opt.as_deref())
+            .map(Path::to_path_buf);
         self.read_from_dirs(base_dir, per_user.as_deref())
     }
 }
@@ -1521,6 +1624,7 @@ fn format_daemon_status_json(
     version: &str,
     elevated: bool,
     bar_stopped: bool,
+    anti_cheat_paused_by: Option<&str>,
     include_pong: bool,
 ) -> String {
     let modules = format_daemon_modules_json(cfg, bar_stopped);
@@ -1531,9 +1635,12 @@ fn format_daemon_status_json(
             "classic"
         },
     );
+    let ac_paused_json = anti_cheat_paused_by
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| "null".to_string(), |s| format!("\"{}\"", json_escape(s)));
     if include_pong {
         format!(
-            "{{\"ok\":true,\"pong\":true,\"pid\":{pid},\"version\":\"{}\",\"elevated\":{elevated},\"mode\":\"{}\",\"look_mode\":\"{}\",\"hotkeys_profile\":\"{}\",\"modules\":{modules}}}",
+            "{{\"ok\":true,\"pong\":true,\"pid\":{pid},\"version\":\"{}\",\"elevated\":{elevated},\"mode\":\"{}\",\"look_mode\":\"{}\",\"hotkeys_profile\":\"{}\",\"anti_cheat_paused_by\":{ac_paused_json},\"modules\":{modules}}}",
             json_escape(version),
             json_escape(&cfg.mode),
             json_escape(look),
@@ -1541,7 +1648,7 @@ fn format_daemon_status_json(
         )
     } else {
         format!(
-            "{{\"ok\":true,\"pid\":{pid},\"version\":\"{}\",\"elevated\":{elevated},\"mode\":\"{}\",\"look_mode\":\"{}\",\"hotkeys_profile\":\"{}\",\"modules\":{modules}}}",
+            "{{\"ok\":true,\"pid\":{pid},\"version\":\"{}\",\"elevated\":{elevated},\"mode\":\"{}\",\"look_mode\":\"{}\",\"hotkeys_profile\":\"{}\",\"anti_cheat_paused_by\":{ac_paused_json},\"modules\":{modules}}}",
             json_escape(version),
             json_escape(&cfg.mode),
             json_escape(look),
@@ -2011,26 +2118,204 @@ fn should_boost_fg_ui_under_starvation(
         && !matches!(fg, "dwm.exe" | "csrss.exe" | "system" | "registry")
 }
 
-/// Checks if the active foreground process is a non-compute 3D game holding `>= 256 MiB` VRAM.
-fn is_foreground_gpu_game(fg_pid: u32, fg_exe: Option<&str>, fg_vram_bytes: u64) -> bool {
+/// Returns `true` for non-game productivity, chat, browser, IDE, streaming, media, 3D-editor,
+/// launcher, and shell apps that commonly hold `>= 256 MiB` VRAM and MUST NEVER be mistaken for a
+/// 3D game (preventing false VRAM Autopilot AI model unloads on Discord/VS Code/OBS/Chrome/etc.).
+fn is_non_game_app(fg_lower: &str) -> bool {
+    matches!(
+        fg_lower,
+        "dwm.exe"
+            | "explorer.exe"
+            | "rustyfiles.exe"
+            | "rustyfiles-shellguard.exe"
+            | "csrss.exe"
+            | "rustwind.exe"
+            | "rustwin-hub.exe"
+            | "rustwin-bar.exe"
+            | "rustwin-palette.exe"
+            | "rustwin-pad.exe"
+            | "windowsterminal.exe"
+            | "applicationframehost.exe"
+            // Browsers
+            | "brave.exe"
+            | "chrome.exe"
+            | "msedge.exe"
+            | "firefox.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "arc.exe"
+            | "waterfox.exe"
+            | "zen.exe"
+            | "browser.exe"
+            // Chat / comm / music
+            | "discord.exe"
+            | "ayugram.exe"
+            | "telegram.exe"
+            | "slack.exe"
+            | "teams.exe"
+            | "ms-teams.exe"
+            | "spotify.exe"
+            | "zoom.exe"
+            | "whatsapp.exe"
+            | "signal.exe"
+            // IDEs / editors / notes
+            | "code.exe"
+            | "codium.exe"
+            | "vscodium.exe"
+            | "antigravity.exe"
+            | "cursor.exe"
+            | "zed.exe"
+            | "devenv.exe"
+            | "idea64.exe"
+            | "rider64.exe"
+            | "clion64.exe"
+            | "pycharm64.exe"
+            | "webstorm64.exe"
+            | "goland64.exe"
+            | "windsurf.exe"
+            | "sublime_text.exe"
+            | "notepad++.exe"
+            | "obsidian.exe"
+            | "notion.exe"
+            // Streaming / media / 3D / creative
+            | "obs64.exe"
+            | "obs32.exe"
+            | "vlc.exe"
+            | "mpv.exe"
+            | "potplayermini64.exe"
+            | "mpc-hc64.exe"
+            | "blender.exe"
+            | "unrealeditor.exe"
+            | "unity.exe"
+            | "photoshop.exe"
+            | "afterfx.exe"
+            | "premiere pro.exe"
+            | "davinci resolve.exe"
+            | "resolve.exe"
+            | "gimp-3.exe"
+            | "krita.exe"
+            | "figma.exe"
+            // Game launchers themselves (not active games)
+            | "steam.exe"
+            | "steamwebhelper.exe"
+            | "epicgameslauncher.exe"
+            | "battle.net.exe"
+            | "riotclientux.exe"
+            | "riotclientuxrender.exe"
+            | "riotclientservices.exe"
+            | "eaapp.exe"
+            | "eadesktop.exe"
+            | "upc.exe"
+            | "galaxyclient.exe"
+    )
+}
+
+/// Returns `true` when `fg_lower` (or its launching parent) provides a positive game indicator so
+/// windowed/borderless games are recognized while unknown windowed productivity apps are ignored.
+fn is_known_game_indicator(fg_lower: &str, parent_exe_lower: Option<&str>) -> bool {
+    if rustwin_vram::gpu_prio::is_anticheat_protected_game_exe(fg_lower) {
+        return true;
+    }
+    if fg_lower.ends_with("-win64-shipping.exe")
+        || fg_lower.ends_with("-win64-shipping-eos.exe")
+        || fg_lower.ends_with("_shipping.exe")
+    {
+        return true;
+    }
+    if matches!(
+        fg_lower,
+        "dota2.exe"
+            | "csgo.exe"
+            | "hl2.exe"
+            | "tf_win64.exe"
+            | "cyberpunk2077.exe"
+            | "witcher3.exe"
+            | "gta5.exe"
+            | "gta5_enhanced.exe"
+            | "rdr2.exe"
+            | "bg3.exe"
+            | "bg3_dx11.exe"
+            | "starfield.exe"
+            | "skyrimse.exe"
+            | "fallout4.exe"
+            | "overwatch.exe"
+            | "wow.exe"
+            | "wowclassic.exe"
+            | "diablo iv.exe"
+            | "pathofexile.exe"
+            | "pathofexile_x64.exe"
+            | "pathofexilesteam.exe"
+            | "warframe.x64.exe"
+            | "ffxiv_dx11.exe"
+            | "monsterhunterworld.exe"
+            | "monsterhunterwilds.exe"
+            | "hades.exe"
+            | "hades2.exe"
+            | "hollow_knight.exe"
+            | "stardew valley.exe"
+            | "factorio.exe"
+            | "satisfactory.exe"
+            | "palworld-win64-shipping.exe"
+            | "wukong-win64-shipping.exe"
+    ) {
+        return true;
+    }
+    parent_exe_lower.is_some_and(|p| {
+        matches!(
+            p,
+            "steam.exe"
+                | "epicgameslauncher.exe"
+                | "battle.net.exe"
+                | "eadesktop.exe"
+                | "upc.exe"
+                | "galaxyclient.exe"
+                | "riotclientservices.exe"
+                | "playnite.desktopapp.exe"
+                | "playnite.fullscreenapp.exe"
+        )
+    })
+}
+
+/// Checks if the active foreground process is a genuine 3D game holding `>= 256 MiB` VRAM.
+///
+/// Explicitly excludes productivity/chat/browser/IDE/streaming/media/3D-editor apps, and for any
+/// unknown executable requires EITHER active fullscreen / `QUNS_RUNNING_D3D_FULL_SCREEN` OR a
+/// positive known-game indicator (known game exe, UE shipping binary, or game launcher parent).
+fn is_foreground_gpu_game(
+    fg_pid: u32,
+    fg_exe: Option<&str>,
+    fg_vram_bytes: u64,
+    is_fullscreen_or_d3d: bool,
+    parent_exe: Option<&str>,
+) -> bool {
     if fg_pid <= 4 || fg_vram_bytes < FG_GPU_GAME_MIN_BYTES {
         return false;
     }
     let Some(fg) = fg_exe else {
         return false;
     };
-    !is_compute_app(fg)
-        && !matches!(
-            fg,
-            "dwm.exe"
-                | "explorer.exe"
-                | "rustyfiles.exe"
-                | "csrss.exe"
-                | "brave.exe"
-                | "chrome.exe"
-                | "msedge.exe"
-                | "firefox.exe"
-        )
+    if is_compute_app(fg) || is_non_game_app(fg) {
+        return false;
+    }
+    is_fullscreen_or_d3d || is_known_game_indicator(fg, parent_exe)
+}
+
+/// Returns `true` ONLY for headless non-launcher updater/widget daemons where hard E-core CPU
+/// affinity pinning (`SetProcessAffinityMask`) cannot leak onto user-spawned child apps.
+///
+/// Interactive background hogs (Telegram, AyuGram, Discord, browsers, Slack, Teams, Spotify, and
+/// user `extra_hogs`) use Win32 EcoQoS (`ProcessPowerThrottling`) + `BELOW_NORMAL_PRIORITY_CLASS`
+/// WITHOUT hard affinity mask pinning, because Windows `CreateProcess` permanently inherits
+/// parent affinity masks onto child processes (e.g. a browser opened from a Telegram link).
+fn allow_hard_ecore_affinity_pin(base_lower: &str) -> bool {
+    matches!(
+        base_lower,
+        "braveupdate.exe"
+            | "googleupdate.exe"
+            | "googleupdater.exe"
+            | "widgets.exe"
+            | "widgetservice.exe"
+    )
 }
 
 fn is_extreme_oom_pressure(load_pct: u32, avail_mib: u64) -> bool {
@@ -2384,6 +2669,7 @@ struct GovernorPassOutcome {
     fg_pid: u32,
     fg_exe: Option<String>,
     anticheat_active: bool,
+    anticheat_paused_by: Option<String>,
     fg_is_gpu_game: bool,
     stage_b_rustyfiles_active: bool,
     build_process_seen: bool,
@@ -2402,13 +2688,42 @@ fn run_governor_pass(
     let procs = list_processes_with_parent();
     let build_process_seen =
         detect_build_scene_from_names(procs.iter().map(|(_, _, n)| n.as_str()));
-    let anticheat_active = procs
+    let proc_base_by_pid: HashMap<u32, String> = procs
         .iter()
-        .any(|(_, _, n)| is_anticheat_process_name(&exe_basename_lower(n)));
-    let fg_exe = procs
+        .map(|(pid, _, name)| (*pid, exe_basename_lower(name)))
+        .collect();
+    let parent_pid_map: HashMap<u32, u32> = procs
         .iter()
-        .find(|(pid, _, _)| *pid == fg_pid)
-        .map(|(_, _, name)| exe_basename_lower(name));
+        .map(|&(pid, ppid, _)| (pid, ppid))
+        .collect();
+    let fg_exe = proc_base_by_pid.get(&fg_pid).cloned();
+    let fg_parent_exe = parent_pid_map
+        .get(&fg_pid)
+        .and_then(|ppid| proc_base_by_pid.get(ppid))
+        .map(String::as_str);
+    let vram_by_pid: HashMap<u32, u64> = vram
+        .processes
+        .iter()
+        .map(|p| (p.pid, p.local_bytes))
+        .collect();
+    let fg_vram_bytes = vram_by_pid.get(&fg_pid).copied().unwrap_or(0);
+    let fg_fullscreen = if fg_vram_bytes >= FG_GPU_GAME_MIN_BYTES {
+        win_ops::is_foreground_fullscreen() || is_d3d_fullscreen_notification_state()
+    } else {
+        false
+    };
+    let fg_is_gpu_game = is_foreground_gpu_game(
+        fg_pid,
+        fg_exe.as_deref(),
+        fg_vram_bytes,
+        fg_fullscreen,
+        fg_parent_exe,
+    );
+    let anticheat_paused_by = rustwin_vram::gpu_prio::detect_active_anticheat_session(
+        procs.iter().map(|(_, _, n)| n.as_str()),
+        fg_is_gpu_game,
+    );
+    let anticheat_active = anticheat_paused_by.is_some();
     let stage_b_rustyfiles_active = match rustwin_vram::tray_host::shell_tray_window_pid() {
         Some((_, tray_pid)) => procs
             .iter()
@@ -2429,6 +2744,7 @@ fn run_governor_pass(
             fg_pid,
             fg_exe,
             anticheat_active,
+            anticheat_paused_by,
             fg_is_gpu_game: false,
             stage_b_rustyfiles_active,
             build_process_seen,
@@ -2444,22 +2760,6 @@ fn run_governor_pass(
     let live_pids: HashSet<u32> = procs.iter().map(|(pid, _, _)| *pid).collect();
     state.pid_ctime.retain(|pid, _| live_pids.contains(pid));
     state.pid_ctime_denied.retain(|pid, _| live_pids.contains(pid));
-
-    let vram_by_pid: HashMap<u32, u64> = vram
-        .processes
-        .iter()
-        .map(|p| (p.pid, p.local_bytes))
-        .collect();
-    let proc_base_by_pid: HashMap<u32, String> = procs
-        .iter()
-        .map(|(pid, _, name)| (*pid, exe_basename_lower(name)))
-        .collect();
-    let parent_pid_map: HashMap<u32, u32> = procs
-        .iter()
-        .map(|&(pid, ppid, _)| (pid, ppid))
-        .collect();
-    let fg_vram_bytes = vram_by_pid.get(&fg_pid).copied().unwrap_or(0);
-    let fg_is_gpu_game = is_foreground_gpu_game(fg_pid, fg_exe.as_deref(), fg_vram_bytes);
     if on_battery
         && (state.vram_starvation_active
             || !state.starvation_gpu_boosted.is_empty()
@@ -2581,7 +2881,9 @@ fn run_governor_pass(
         }
         let key: ProcKey = (fg_pid, fresh_ct);
         if state.eco_throttled.remove(&key) {
-            let _ = opt_out_eco_qos(fg_pid);
+            // Restore BOTH ProcessPowerThrottling AND NORMAL_PRIORITY_CLASS so foreground hogs
+            // are never left stranded at BELOW_NORMAL_PRIORITY_CLASS.
+            let _ = set_process_eco_qos(fg_pid, false);
         }
         if state.gpu_demoted.remove(&key) {
             state.starvation_gpu_demoted.remove(&key);
@@ -2756,7 +3058,8 @@ fn run_governor_pass(
             continue;
         }
 
-        // 2. Govern unfocused background desktop hogs (CPU EcoQoS + E-Core quarantine + Low NT I/O + WDDM IDLE)
+        // 2. Govern unfocused background desktop hogs (CPU EcoQoS + Low NT I/O + WDDM IDLE;
+        //    no hard SetProcessAffinityMask on interactive apps so child processes never inherit pins)
         let is_focused_family = *pid == fg_pid
             || fg_gpu_pid == Some(*pid)
             || fg_exe.as_deref().is_some_and(|fg| fg == base);
@@ -2766,8 +3069,9 @@ fn run_governor_pass(
             state.restore_governed_key(key, topo);
         } else if !state.is_failed_backoff(&key, now) {
             let holds_gpu = vram_by_pid.contains_key(pid) || aggressive;
+            let allow_ecore_pin = topo.is_hybrid && allow_hard_ecore_affinity_pin(&base);
             let need_any = !state.eco_throttled.contains(&key)
-                || (topo.is_hybrid && !state.ecore_quarantined.contains(&key))
+                || (allow_ecore_pin && !state.ecore_quarantined.contains(&key))
                 || !state.io_throttled.contains(&key)
                 || !state.page_throttled.contains(&key)
                 || (holds_gpu && !state.gpu_demoted.contains(&key))
@@ -2788,7 +3092,7 @@ fn run_governor_pass(
                     continue;
                 }
                 let need_eco = !state.eco_throttled.contains(&key);
-                let need_ecore = topo.is_hybrid && !state.ecore_quarantined.contains(&key);
+                let need_ecore = allow_ecore_pin && !state.ecore_quarantined.contains(&key);
                 let need_io = !state.io_throttled.contains(&key);
                 let need_page = !state.page_throttled.contains(&key);
                 let need_gpu = holds_gpu && !state.gpu_demoted.contains(&key);
@@ -2959,6 +3263,7 @@ fn run_governor_pass(
         fg_pid,
         fg_exe,
         anticheat_active,
+        anticheat_paused_by,
         fg_is_gpu_game,
         stage_b_rustyfiles_active,
         build_process_seen,
@@ -3059,18 +3364,21 @@ fn write_telemetry_atomic(dir: &Path, json: &str) {
     }
 }
 
-fn empty_vram_snapshot() -> VramSnapshot {
-    VramSnapshot {
-        adapter: None,
-        adapter_dedicated_bytes: 0,
-        desktop_local_bytes: 0,
-        compositor_local_bytes: 0,
-        shell_local_bytes: 0,
-        compute_local_bytes: 0,
-        other_local_bytes: 0,
-        processes: Vec::new(),
-        active_leases: Vec::new(),
-        gpu_owners: Vec::new(),
+/// Decides whether the 5s daemon tick should refresh lightweight DXGI/PDH VRAM telemetry
+/// and whether it should poll NVML thermals (never polling NVML on battery so Optimus dGPUs stay
+/// asleep in `D3cold`, while still refreshing VRAM telemetry every 5s on battery).
+fn should_sample_telemetry_on_tick(
+    tick: u64,
+    on_battery: bool,
+    was_on_battery: bool,
+) -> (bool, bool) {
+    if on_battery {
+        // Refresh lightweight DXGI/PDH VRAM snapshot every 5s tick on battery (skip NVML)
+        (tick > 0 || !was_on_battery, false)
+    } else if was_on_battery || (tick > 0 && tick.is_multiple_of(3)) {
+        (true, true)
+    } else {
+        (false, false)
     }
 }
 
@@ -3113,6 +3421,7 @@ struct CachedShellSnapshot {
     leases_active: u32,
     yield_requested: bool,
     anti_cheat: bool,
+    anti_cheat_paused_by: Option<String>,
     fullscreen: bool,
     battery: bool,
     pins_count: u32,
@@ -3140,6 +3449,7 @@ impl CachedShellSnapshot {
             leases_active: 0,
             yield_requested: false,
             anti_cheat: false,
+            anti_cheat_paused_by: None,
             fullscreen: false,
             battery,
             pins_count: 0,
@@ -3173,8 +3483,13 @@ impl CachedShellSnapshot {
             .gpu_pstate
             .as_deref()
             .map_or_else(|| "null".to_string(), |p| format!("\"{}\"", json_escape(p)));
+        let ac_paused_json = self
+            .anti_cheat_paused_by
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "null".to_string(), |s| format!("\"{}\"", json_escape(s)));
         format!(
-            "{{\"ok\":true,\"v\":1,\"protocol\":\"{}\",\"epoch\":\"{}\",\"rev\":{},\"mode\":\"{}\",\"gpu_used_mib\":{},\"gpu_total_mib\":{},\"gpu_free_mib\":{},\"gpu_temp_c\":{temp_json},\"gpu_power_w\":{power_json},\"gpu_power_limit_w\":{limit_json},\"gpu_gfx_mhz\":{gfx_json},\"gpu_mem_mhz\":{mem_json},\"gpu_pstate\":{pstate_json},\"sample_age_ms\":{reported_age},\"gpu_available\":{},\"leases_active\":{},\"yield_requested\":{},\"anti_cheat\":{},\"fullscreen\":{},\"battery\":{},\"pins_count\":{},\"active_scene\":\"{}\"}}",
+            "{{\"ok\":true,\"v\":1,\"protocol\":\"{}\",\"epoch\":\"{}\",\"rev\":{},\"mode\":\"{}\",\"gpu_used_mib\":{},\"gpu_total_mib\":{},\"gpu_free_mib\":{},\"gpu_temp_c\":{temp_json},\"gpu_power_w\":{power_json},\"gpu_power_limit_w\":{limit_json},\"gpu_gfx_mhz\":{gfx_json},\"gpu_mem_mhz\":{mem_json},\"gpu_pstate\":{pstate_json},\"sample_age_ms\":{reported_age},\"gpu_available\":{},\"leases_active\":{},\"yield_requested\":{},\"anti_cheat\":{},\"anti_cheat_paused_by\":{ac_paused_json},\"fullscreen\":{},\"battery\":{},\"pins_count\":{},\"active_scene\":\"{}\"}}",
             rustwin_vram::ipc::OS_PROTOCOL,
             json_escape(&self.epoch),
             self.rev,
@@ -3263,6 +3578,28 @@ fn format_night_status_json(enabled: bool, strength: u32, kelvin: u32, hdr_activ
     )
 }
 
+/// Returns an explicit JSON error when Windows HDR or ACM is active so the daemon Night Light
+/// fallback NEVER calls `SetDeviceGammaRamp` and clobbers HDR displays.
+fn night_light_hdr_block_json(
+    hdr_active: bool,
+    before_enabled: bool,
+    before_strength: u32,
+) -> Option<String> {
+    if !hdr_active {
+        return None;
+    }
+    let kelvin = if before_enabled {
+        rustwin_vram::paths::night_strength_to_kelvin(before_strength)
+    } else {
+        6500
+    };
+    let err = "Night Light gamma LUT blocked by active Windows HDR or Auto Color Management (ACM)";
+    Some(format!(
+        "{{\"ok\":false,\"error\":\"{}\",\"enabled\":{before_enabled},\"strength\":{before_strength},\"kelvin\":{kelvin},\"hdr_active\":true}}",
+        json_escape(err),
+    ))
+}
+
 fn handle_night_toggle_ipc(osd_queue: &rustwin_vram::ipc::OsdRingQueue) -> String {
     let (before_enabled, before_strength, _) = read_comfort_night_state();
     let cli_exe = rustwin_vram::paths::sibling_exe("rustwin.exe");
@@ -3305,7 +3642,11 @@ fn handle_night_toggle_ipc(osd_queue: &rustwin_vram::ipc::OsdRingQueue) -> Strin
         );
     }
 
-    // Fallback when rustwin.exe is unavailable: apply gamma LUT directly across attached monitors
+    // Fallback when rustwin.exe is unavailable: NEVER clobber active HDR/ACM monitors with SetDeviceGammaRamp!
+    if let Some(blocked_json) = night_light_hdr_block_json(hdr_active, before_enabled, before_strength)
+    {
+        return blocked_json;
+    }
     let next_enabled = !before_enabled;
     let next_strength = if before_strength == 0 { 45 } else { before_strength };
     let (applied, _) =
@@ -3600,7 +3941,7 @@ fn main() {
     let ipc_intent_catalog = Arc::clone(&intent_catalog);
     let daemon_is_elevated = nt_basis::is_process_elevated();
     let ipc_manifest_dir = dir.clone();
-    let ipc_manifest_cache = Mutex::new(ManifestCache::default());
+    let ipc_manifest_cache = Mutex::new(ManifestCache::with_base_dir(&dir));
     rustwin_vram::ipc::spawn_ipc_server_with_caller(move |req, caller| {
         let read_ipc_cfg = || -> ManifestConfig {
             if let Ok(mut cache) = ipc_manifest_cache.lock() {
@@ -3617,23 +3958,27 @@ fn main() {
         match cmd.as_str() {
             "ping" => {
                 let cfg = read_ipc_cfg();
+                let paused_by = current_anticheat_paused_by();
                 format_daemon_status_json(
                     &cfg,
                     std::process::id(),
                     env!("CARGO_PKG_VERSION"),
                     daemon_is_elevated,
                     BAR_STOP_REQUESTED.load(Ordering::Acquire),
+                    paused_by.as_deref(),
                     true,
                 )
             }
             "status" | "daemon.status" => {
                 let cfg = read_ipc_cfg();
+                let paused_by = current_anticheat_paused_by();
                 format_daemon_status_json(
                     &cfg,
                     std::process::id(),
                     env!("CARGO_PKG_VERSION"),
                     daemon_is_elevated,
                     BAR_STOP_REQUESTED.load(Ordering::Acquire),
+                    paused_by.as_deref(),
                     false,
                 )
             }
@@ -4284,11 +4629,7 @@ fn main() {
     let cli_exe = rustwin_vram::paths::sibling_exe("rustwin.exe");
     let mut tick: u64 = 0;
     let mut cached_c = query_c_free_gb();
-    let mut cached_vram = if startup_battery {
-        empty_vram_snapshot()
-    } else {
-        collect_vram_snapshot()
-    };
+    let mut cached_vram = collect_vram_snapshot();
     let mut last_vram_sampled_at = Instant::now();
     let mut cached_gpu_therm = if startup_battery {
         nvml::GpuThermals::default()
@@ -4301,10 +4642,11 @@ fn main() {
 
     let mut last_anticheat = false;
     let mut was_on_battery = startup_battery;
-    let mut manifest_cache = ManifestCache::default();
+    let mut manifest_cache = ManifestCache::with_base_dir(&dir);
     let mut last_hotkey_sig = (
         startup_cfg.hotkeys_profile.clone(),
         startup_cfg.snip_annotate,
+        startup_cfg.snip_ctrl_shift_s,
         startup_cfg.palette_hotkeys,
         startup_cfg.ai_ecosystem,
     );
@@ -4323,6 +4665,7 @@ fn main() {
         let hotkey_sig = (
             cfg.hotkeys_profile.clone(),
             cfg.snip_annotate,
+            cfg.snip_ctrl_shift_s,
             cfg.palette_hotkeys,
             cfg.ai_ecosystem,
         );
@@ -4397,19 +4740,21 @@ fn main() {
             }
         }
 
-        // Skip periodic DXGI/NVML polling on laptop battery so Optimus dGPUs stay asleep in D3cold.
-        // When entering battery mode (or while sampling is paused), clear stale AC VRAM telemetry
-        // and reset active starvation state so the shield can never freeze stuck on battery.
-        if on_battery {
-            if !was_on_battery || state.vram_starvation_active {
-                cached_vram = empty_vram_snapshot();
-                cached_gpu_therm = nvml::GpuThermals::default();
-                state.reset_starvation_state();
-            }
-        } else if was_on_battery || (tick > 0 && tick.is_multiple_of(3)) {
+        // On battery: skip NVML thermal polling so Optimus dGPUs stay asleep in D3cold AND reset
+        // any active GPU-Starvation shield cleanly, while keeping lightweight DXGI/PDH VRAM
+        // telemetry refreshed every 5s (instead of wiping the snapshot to empty/zero).
+        if on_battery && (!was_on_battery || state.vram_starvation_active) {
+            cached_gpu_therm = nvml::GpuThermals::default();
+            state.reset_starvation_state();
+        }
+        let (sample_vram, sample_nvml) =
+            should_sample_telemetry_on_tick(tick, on_battery, was_on_battery);
+        if sample_vram {
             cached_vram = collect_vram_snapshot();
-            cached_gpu_therm = nvml::query_gpu_thermals();
             last_vram_sampled_at = Instant::now();
+        }
+        if sample_nvml {
+            cached_gpu_therm = nvml::query_gpu_thermals();
         }
         was_on_battery = on_battery;
         // Phase 4 Bidirectional Mei Ecosystem Arbiter (`M-10` + anti-flap recovery — opt-in feature only):
@@ -4506,6 +4851,7 @@ fn main() {
             fg_pid,
             fg_exe,
             anticheat_active,
+            anticheat_paused_by,
             fg_is_gpu_game,
             stage_b_rustyfiles_active,
             build_process_seen,
@@ -4535,6 +4881,7 @@ fn main() {
         }
         last_anticheat = anticheat_active;
         ANTICHEAT_ACTIVE_FLAG.store(anticheat_active, Ordering::Release);
+        set_anticheat_paused_by(anticheat_paused_by.as_deref());
 
         // Sync live foreground 3D game state into the open `gpu-lease/1` broker; trigger loopback
         // Ollama/ComfyUI cooperative VRAM yield ONLY when opt-in `gpu_lease_auto_yield = true`.
@@ -4701,6 +5048,7 @@ fn main() {
                 snap.leases_active = leases_active;
                 snap.yield_requested = yield_requested;
                 snap.anti_cheat = anticheat_active;
+                snap.anti_cheat_paused_by = anticheat_paused_by;
                 snap.fullscreen = fullscreen;
                 snap.battery = on_battery;
                 snap.pins_count = live_pins;
@@ -4745,7 +5093,7 @@ fn main() {
                 stop = true;
                 break;
             }
-            if MANIFEST_RELOAD_REQUESTED.load(Ordering::Acquire) || manifest_cache.has_changed(&dir) {
+            if MANIFEST_RELOAD_REQUESTED.load(Ordering::Acquire) {
                 break;
             }
             let want_hi = match TIMER_OVERRIDE.load(Ordering::Acquire) {
@@ -4777,6 +5125,7 @@ fn main() {
             }
             auto_scenes.reset();
             bg_stop.store(true, Ordering::Release);
+            kbd_ctrl.shutdown();
             fg_hook.set_active(false);
             let _ = timer_guard.sync(false);
             TIMER_ACTIVE.store(false, Ordering::Release);
@@ -4822,11 +5171,67 @@ mod tests {
     #[test]
     fn compute_gpu_boost_yields_to_foreground_3d_game_and_gaming_mode() {
         let game_vram = 1024 * 1024 * 1024;
-        assert!(is_foreground_gpu_game(4308, Some("dota2.exe"), game_vram));
-        assert!(!is_foreground_gpu_game(13480, Some("python.exe"), game_vram));
-        assert!(!is_foreground_gpu_game(1740, Some("dwm.exe"), game_vram));
-        assert!(!is_foreground_gpu_game(1000, Some("brave.exe"), game_vram));
-        assert!(!is_foreground_gpu_game(4308, Some("dota2.exe"), 64 * 1024 * 1024));
+        assert!(is_foreground_gpu_game(4308, Some("dota2.exe"), game_vram, false, None));
+        assert!(!is_foreground_gpu_game(13480, Some("python.exe"), game_vram, true, None));
+        assert!(!is_foreground_gpu_game(1740, Some("dwm.exe"), game_vram, true, None));
+        assert!(!is_foreground_gpu_game(1000, Some("brave.exe"), game_vram, true, None));
+        assert!(!is_foreground_gpu_game(4308, Some("dota2.exe"), 64 * 1024 * 1024, true, None));
+
+        // Non-game productivity/chat/browser/IDE/streaming/media/3D apps holding >= 256 MiB VRAM
+        // MUST NEVER be classified as games (even fullscreen!) so VRAM Autopilot never falsely
+        // unloads local AI models.
+        for non_game in [
+            "discord.exe",
+            "code.exe",
+            "codium.exe",
+            "obs64.exe",
+            "opera.exe",
+            "chrome.exe",
+            "msedge.exe",
+            "brave.exe",
+            "firefox.exe",
+            "antigravity.exe",
+            "vlc.exe",
+            "mpv.exe",
+            "blender.exe",
+            "unrealeditor.exe",
+            "ayugram.exe",
+            "telegram.exe",
+            "slack.exe",
+            "teams.exe",
+            "spotify.exe",
+            "cursor.exe",
+            "zed.exe",
+            "devenv.exe",
+        ] {
+            assert!(
+                !is_foreground_gpu_game(5000, Some(non_game), game_vram, true, None),
+                "{non_game} holding 1 GiB VRAM must NEVER be classified as a game"
+            );
+        }
+
+        // Unknown windowed app >= 256 MiB is NOT a game; unknown fullscreen or Steam-launched game IS
+        assert!(!is_foreground_gpu_game(
+            5001,
+            Some("custom_cad_viewer.exe"),
+            game_vram,
+            false,
+            Some("explorer.exe")
+        ));
+        assert!(is_foreground_gpu_game(
+            5002,
+            Some("my_indie_game.exe"),
+            game_vram,
+            true,
+            Some("explorer.exe")
+        ));
+        assert!(is_foreground_gpu_game(
+            5003,
+            Some("my_indie_game.exe"),
+            game_vram,
+            false,
+            Some("steam.exe")
+        ));
 
         // Background compute gets GPU High when no 3D game is focused and VRAM is NOT starving
         assert!(should_boost_compute_gpu_high("compute", 13480, 9664, true, false, false));
@@ -5911,7 +6316,15 @@ top_bar = true
         let cfg = parse_manifest_str(
             "mode = \"workstation\"\nlook_mode = \"full\"\ntop_bar = true\nactive_border = true\nsnip_annotate = true\npalette_hotkeys = false\nclipboard_history = true\ngpu_lease_auto_yield = true\nwpn_toast_monitor = true\n",
         );
-        let ping = format_daemon_status_json(&cfg, 4242, env!("CARGO_PKG_VERSION"), true, false, true);
+        let ping = format_daemon_status_json(
+            &cfg,
+            4242,
+            env!("CARGO_PKG_VERSION"),
+            true,
+            false,
+            None,
+            true,
+        );
         assert_eq!(rustwin_vram::ipc::ipc_get_bool(&ping, "ok"), Some(true));
         assert_eq!(rustwin_vram::ipc::ipc_get_bool(&ping, "pong"), Some(true));
         assert_eq!(rustwin_vram::ipc::ipc_get_u32(&ping, "pid"), Some(4242));
@@ -5920,12 +6333,29 @@ top_bar = true
             Some(env!("CARGO_PKG_VERSION"))
         );
         assert_eq!(rustwin_vram::ipc::ipc_get_bool(&ping, "elevated"), Some(true));
+        assert!(ping.contains("\"anti_cheat_paused_by\":null"));
+        assert_eq!(
+            rustwin_vram::ipc::ipc_get_str(&ping, "anti_cheat_paused_by"),
+            None
+        );
         assert!(ping.contains("\"modules\":{\"snip_annotate\":true,\"palette_hotkeys\":false,\"clipboard_history\":true,\"floating_bar\":true,\"active_border\":true,\"gpu_autopilot\":true,\"wpn_toast\":true}"));
 
-        let status = format_daemon_status_json(&cfg, 4242, env!("CARGO_PKG_VERSION"), false, true, false);
+        let status = format_daemon_status_json(
+            &cfg,
+            4242,
+            env!("CARGO_PKG_VERSION"),
+            false,
+            true,
+            Some("valorant-win64-shipping.exe"),
+            false,
+        );
         assert_eq!(rustwin_vram::ipc::ipc_get_bool(&status, "ok"), Some(true));
         assert_eq!(rustwin_vram::ipc::ipc_get_bool(&status, "pong"), None);
         assert_eq!(rustwin_vram::ipc::ipc_get_u32(&status, "pid"), Some(4242));
+        assert_eq!(
+            rustwin_vram::ipc::ipc_get_str(&status, "anti_cheat_paused_by").as_deref(),
+            Some("valorant-win64-shipping.exe")
+        );
         assert!(status.contains("\"floating_bar\":false"));
 
         // `hotkeys_profile = "off"` disables live snip_annotate & palette_hotkeys reporting;
@@ -5933,7 +6363,61 @@ top_bar = true
         let stock_off = parse_manifest_str(
             "mode = \"stock\"\nhotkeys_profile = \"off\"\nsnip_annotate = true\npalette_hotkeys = true\nclipboard_history = true\ntop_bar = true\nactive_border = true\ngpu_lease_auto_yield = true\nwpn_toast_monitor = true\n",
         );
-        let stock_json = format_daemon_status_json(&stock_off, 99, env!("CARGO_PKG_VERSION"), false, false, false);
+        let stock_json = format_daemon_status_json(
+            &stock_off,
+            99,
+            env!("CARGO_PKG_VERSION"),
+            false,
+            false,
+            None,
+            false,
+        );
         assert!(stock_json.contains("\"modules\":{\"snip_annotate\":false,\"palette_hotkeys\":false,\"clipboard_history\":false,\"floating_bar\":false,\"active_border\":false,\"gpu_autopilot\":false,\"wpn_toast\":false}"));
+    }
+
+    #[test]
+    fn eco_qos_no_affinity_leak_hdr_guard_battery_refresh_and_snip_opt_out() {
+        // 1. Interactive hogs must NEVER receive hard CPU affinity masks that leak onto child apps
+        for interactive_hog in [
+            "telegram.exe",
+            "ayugram.exe",
+            "discord.exe",
+            "brave.exe",
+            "chrome.exe",
+            "msedge.exe",
+            "slack.exe",
+            "teams.exe",
+            "spotify.exe",
+            "custom_chat.exe",
+        ] {
+            assert!(
+                !allow_hard_ecore_affinity_pin(interactive_hog),
+                "{interactive_hog} must use EcoQoS without hard SetProcessAffinityMask"
+            );
+        }
+        assert!(allow_hard_ecore_affinity_pin("braveupdate.exe"));
+        assert!(allow_hard_ecore_affinity_pin("googleupdater.exe"));
+
+        // 2. Night Light fallback refuses SetDeviceGammaRamp whenever HDR/ACM is active
+        assert!(night_light_hdr_block_json(false, false, 45).is_none());
+        let blocked = night_light_hdr_block_json(true, false, 45)
+            .expect("HDR active must block Night Light gamma ramp fallback");
+        assert_eq!(rustwin_vram::ipc::ipc_get_bool(&blocked, "ok"), Some(false));
+        assert_eq!(rustwin_vram::ipc::ipc_get_bool(&blocked, "hdr_active"), Some(true));
+
+        // 3. Battery ticks keep refreshing lightweight VRAM every 5s while skipping NVML polling
+        assert_eq!(should_sample_telemetry_on_tick(1, true, true), (true, false));
+        assert_eq!(should_sample_telemetry_on_tick(2, true, true), (true, false));
+        assert_eq!(should_sample_telemetry_on_tick(0, true, false), (true, false));
+        assert_eq!(should_sample_telemetry_on_tick(3, false, false), (true, true));
+        assert_eq!(should_sample_telemetry_on_tick(1, false, false), (false, false));
+
+        // 4. snip_ctrl_shift_s defaults to true and is allowlisted in per-user overlay
+        let mut cfg = ManifestConfig::default();
+        assert!(cfg.snip_ctrl_shift_s);
+        overlay_user_manifest_str(&mut cfg, "snip_ctrl_shift_s = false\n");
+        assert!(!cfg.snip_ctrl_shift_s);
+        overlay_user_manifest_str(&mut cfg, "snip_ctrl_shift_s = true\n");
+        assert!(cfg.snip_ctrl_shift_s);
     }
 }

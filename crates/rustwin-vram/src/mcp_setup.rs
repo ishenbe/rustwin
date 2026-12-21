@@ -30,6 +30,9 @@ const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 /// Format tag for standard JSON `mcpServers` configs.
 pub const FORMAT_JSON_MCP_SERVERS: &str = "json_mcpServers";
 
+/// Format tag for VS Code JSON `servers` (`%APPDATA%\Code\User\mcp.json`) configs.
+pub const FORMAT_JSON_VSCODE_SERVERS: &str = "json_vscode_servers";
+
 /// Format tag for Codex TOML `[mcp_servers.<id>]` configs.
 pub const FORMAT_TOML_CODEX: &str = "toml_codex";
 
@@ -68,15 +71,43 @@ pub fn detect_ai_clients() -> Vec<DetectedClient> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| userprofile.join("AppData").join("Roaming"));
-    detect_ai_clients_in(&appdata, &userprofile)
+    let claude_config_dir = if crate::nt_basis::is_confirmed_unprivileged() {
+        std::env::var("CLAUDE_CONFIG_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| {
+                p.is_absolute()
+                    && matches!(
+                        p.components().next(),
+                        Some(Component::Prefix(pref)) if matches!(pref.kind(), Prefix::Disk(_))
+                    )
+                    && has_no_reparse_in_chain(p)
+            })
+    } else {
+        None
+    };
+    detect_ai_clients_in_with_claude_dir(&appdata, &userprofile, claude_config_dir.as_deref())
 }
 
+#[allow(dead_code)]
 fn detect_ai_clients_in(appdata: &Path, userprofile: &Path) -> Vec<DetectedClient> {
+    detect_ai_clients_in_with_claude_dir(appdata, userprofile, None)
+}
+
+fn detect_ai_clients_in_with_claude_dir(
+    appdata: &Path,
+    userprofile: &Path,
+    claude_config_dir: Option<&Path>,
+) -> Vec<DetectedClient> {
     let claude_desktop_dir = appdata.join("Claude");
     let claude_desktop_cfg = claude_desktop_dir.join("claude_desktop_config.json");
 
-    let claude_code_cfg = userprofile.join(".claude.json");
-    let claude_code_dir = userprofile.join(".claude");
+    let (claude_code_dir, claude_code_cfg) = match claude_config_dir {
+        Some(dir) => (dir.to_path_buf(), dir.join(".claude.json")),
+        None => (userprofile.join(".claude"), userprofile.join(".claude.json")),
+    };
 
     let codex_dir = userprofile.join(".codex");
     let codex_cfg = codex_dir.join("config.toml");
@@ -84,13 +115,22 @@ fn detect_ai_clients_in(appdata: &Path, userprofile: &Path) -> Vec<DetectedClien
     let cursor_dir = userprofile.join(".cursor");
     let cursor_cfg = cursor_dir.join("mcp.json");
 
+    let windsurf_dir = userprofile.join(".codeium").join("windsurf");
+    let windsurf_cfg = windsurf_dir.join("mcp_config.json");
+
+    let vscode_dir = appdata.join("Code").join("User");
+    let vscode_cfg = vscode_dir.join("mcp.json");
+
+    let gemini_cli_dir = userprofile.join(".gemini");
+    let gemini_cli_cfg = gemini_cli_dir.join("settings.json");
+
     let antigravity_dir = userprofile.join(".gemini").join("antigravity");
     let antigravity_cfg = antigravity_dir.join("mcp_config.json");
 
     let mei_dir = userprofile.join(".mei");
     let mei_cfg = mei_dir.join("mcp_servers.json");
 
-    let specs: [(&'static str, &'static str, PathBuf, &'static str, bool); 6] = [
+    let specs: [(&'static str, &'static str, PathBuf, &'static str, bool); 9] = [
         (
             "claude_desktop",
             "Claude Desktop",
@@ -118,6 +158,27 @@ fn detect_ai_clients_in(appdata: &Path, userprofile: &Path) -> Vec<DetectedClien
             cursor_cfg,
             FORMAT_JSON_MCP_SERVERS,
             cursor_dir.is_dir(),
+        ),
+        (
+            "windsurf",
+            "Windsurf",
+            windsurf_cfg,
+            FORMAT_JSON_MCP_SERVERS,
+            windsurf_dir.is_dir(),
+        ),
+        (
+            "vscode",
+            "VS Code",
+            vscode_cfg,
+            FORMAT_JSON_VSCODE_SERVERS,
+            vscode_dir.is_dir(),
+        ),
+        (
+            "gemini_cli",
+            "Gemini CLI",
+            gemini_cli_cfg.clone(),
+            FORMAT_JSON_MCP_SERVERS,
+            gemini_cli_cfg.is_file() || gemini_cli_dir.is_dir(),
         ),
         (
             "antigravity",
@@ -228,15 +289,7 @@ fn register_rustwin_mcp_for_clients(
     let mut actions = Vec::new();
 
     for client in clients {
-        if !client.detected || client.already_registered {
-            continue;
-        }
-        if dry_run {
-            actions.push(format!(
-                "[dry-run] register 'rustwin' in {} ({})",
-                client.display_name,
-                client.config_path.display()
-            ));
+        if !client.detected {
             continue;
         }
         if !has_no_reparse_in_chain(&client.config_path) {
@@ -255,6 +308,7 @@ fn register_rustwin_mcp_for_clients(
 
         let (updated, changed) = match client.format {
             FORMAT_JSON_MCP_SERVERS => merge_rustwin_json(&existing, &exe_str)?,
+            FORMAT_JSON_VSCODE_SERVERS => merge_rustwin_vscode_json(&existing, &exe_str)?,
             FORMAT_TOML_CODEX => merge_rustwin_toml(&existing, &exe_str),
             other => return Err(format!("Unsupported config format: {other}")),
         };
@@ -263,12 +317,31 @@ fn register_rustwin_mcp_for_clients(
             continue;
         }
 
+        let verb = if client.already_registered {
+            "updated"
+        } else {
+            "registered"
+        };
+        if dry_run {
+            let dry_verb = if client.already_registered {
+                "update"
+            } else {
+                "register"
+            };
+            actions.push(format!(
+                "[dry-run] {dry_verb} 'rustwin' in {} ({})",
+                client.display_name,
+                client.config_path.display()
+            ));
+            continue;
+        }
+
         if existed {
             backup_existing_file(&client.config_path)?;
         }
         write_atomic_checked(&client.config_path, updated.as_bytes())?;
         actions.push(format!(
-            "registered 'rustwin' in {} ({})",
+            "{verb} 'rustwin' in {} ({})",
             client.display_name,
             client.config_path.display()
         ));
@@ -314,6 +387,7 @@ fn unregister_rustwin_mcp_for_clients(
         let existing = read_config_checked(&client.config_path)?;
         let (updated, changed) = match client.format {
             FORMAT_JSON_MCP_SERVERS => remove_rustwin_json(&existing)?,
+            FORMAT_JSON_VSCODE_SERVERS => remove_rustwin_vscode_json(&existing)?,
             FORMAT_TOML_CODEX => remove_rustwin_toml(&existing),
             other => return Err(format!("Unsupported config format: {other}")),
         };
@@ -352,7 +426,8 @@ fn is_rustwin_registered_in_file(path: &Path, format: &str) -> bool {
         return false;
     };
     match format {
-        FORMAT_JSON_MCP_SERVERS => json_has_rustwin_server(&raw),
+        FORMAT_JSON_MCP_SERVERS => json_has_rustwin_server_under(&raw, "mcpServers"),
+        FORMAT_JSON_VSCODE_SERVERS => json_has_rustwin_server_under(&raw, "servers"),
         FORMAT_TOML_CODEX => toml_has_rustwin_server(&raw),
         _ => false,
     }
@@ -791,7 +866,7 @@ fn serialize_json_pretty(val: &JsonVal, indent: usize, out: &mut String) {
     }
 }
 
-fn json_has_rustwin_server(raw: &str) -> bool {
+fn json_has_rustwin_server_under(raw: &str, servers_key: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return false;
@@ -800,7 +875,7 @@ fn json_has_rustwin_server(raw: &str) -> bool {
         return false;
     };
     for (k, v) in root {
-        if k == "mcpServers"
+        if k == servers_key
             && let JsonVal::Object(servers) = v
         {
             return servers.iter().any(|(sk, _)| sk == "rustwin");
@@ -809,9 +884,17 @@ fn json_has_rustwin_server(raw: &str) -> bool {
     false
 }
 
-/// Safely merges ONLY `"rustwin": { "command": "<exe_path>", "args": [] }` into `"mcpServers"`.
-/// Returns `(serialized_json, changed)`. Fails closed on malformed JSON.
-pub fn merge_rustwin_json(existing: &str, exe_path: &str) -> Result<(String, bool), String> {
+#[allow(dead_code)]
+fn json_has_rustwin_server(raw: &str) -> bool {
+    json_has_rustwin_server_under(raw, "mcpServers")
+}
+
+fn merge_rustwin_json_under(
+    existing: &str,
+    exe_path: &str,
+    servers_key: &str,
+    include_stdio_type: bool,
+) -> Result<(String, bool), String> {
     let mut root_entries = if existing.trim().is_empty() {
         Vec::new()
     } else {
@@ -821,22 +904,49 @@ pub fn merge_rustwin_json(existing: &str, exe_path: &str) -> Result<(String, boo
         }
     };
 
-    let rustwin_entry = JsonVal::Object(vec![
-        ("command".to_string(), JsonVal::Str(exe_path.to_string())),
-        ("args".to_string(), JsonVal::Array(Vec::new())),
-    ]);
+    let mut fresh_fields = Vec::with_capacity(3);
+    if include_stdio_type {
+        fresh_fields.push(("type".to_string(), JsonVal::Str("stdio".to_string())));
+    }
+    fresh_fields.push(("command".to_string(), JsonVal::Str(exe_path.to_string())));
+    fresh_fields.push(("args".to_string(), JsonVal::Array(Vec::new())));
+    let rustwin_entry = JsonVal::Object(fresh_fields);
 
-    if let Some((_, val)) = root_entries.iter_mut().find(|(k, _)| k == "mcpServers") {
+    if let Some((_, val)) = root_entries.iter_mut().find(|(k, _)| k == servers_key) {
         let JsonVal::Object(servers) = val else {
-            return Err("Existing 'mcpServers' field is not a JSON object".into());
+            return Err(format!("Existing '{servers_key}' field is not a JSON object"));
         };
-        if servers.iter().any(|(k, _)| k == "rustwin") {
-            return Ok((existing.to_string(), false));
+        if let Some((_, existing_entry)) = servers.iter_mut().find(|(k, _)| k == "rustwin") {
+            match existing_entry {
+                JsonVal::Object(fields) => {
+                    let mut modified = false;
+                    if let Some((_, cmd_val)) = fields.iter_mut().find(|(k, _)| k == "command") {
+                        if !matches!(cmd_val, JsonVal::Str(cur) if cur == exe_path) {
+                            *cmd_val = JsonVal::Str(exe_path.to_string());
+                            modified = true;
+                        }
+                    } else {
+                        fields.push(("command".to_string(), JsonVal::Str(exe_path.to_string())));
+                        modified = true;
+                    }
+                    if include_stdio_type && !fields.iter().any(|(k, _)| k == "type") {
+                        fields.insert(0, ("type".to_string(), JsonVal::Str("stdio".to_string())));
+                        modified = true;
+                    }
+                    if !modified {
+                        return Ok((existing.to_string(), false));
+                    }
+                }
+                _ => {
+                    *existing_entry = rustwin_entry;
+                }
+            }
+        } else {
+            servers.push(("rustwin".to_string(), rustwin_entry));
         }
-        servers.push(("rustwin".to_string(), rustwin_entry));
     } else {
         root_entries.push((
-            "mcpServers".to_string(),
+            servers_key.to_string(),
             JsonVal::Object(vec![("rustwin".to_string(), rustwin_entry)]),
         ));
     }
@@ -847,9 +957,7 @@ pub fn merge_rustwin_json(existing: &str, exe_path: &str) -> Result<(String, boo
     Ok((out, true))
 }
 
-/// Safely removes ONLY `"rustwin"` from `"mcpServers"`, leaving all other entries intact.
-/// Returns `(serialized_json, changed)`.
-pub fn remove_rustwin_json(existing: &str) -> Result<(String, bool), String> {
+fn remove_rustwin_json_under(existing: &str, servers_key: &str) -> Result<(String, bool), String> {
     if existing.trim().is_empty() {
         return Ok((existing.to_string(), false));
     }
@@ -859,7 +967,7 @@ pub fn remove_rustwin_json(existing: &str) -> Result<(String, bool), String> {
     };
 
     let mut removed = false;
-    if let Some((_, val)) = root_entries.iter_mut().find(|(k, _)| k == "mcpServers")
+    if let Some((_, val)) = root_entries.iter_mut().find(|(k, _)| k == servers_key)
         && let JsonVal::Object(servers) = val
     {
         let before = servers.len();
@@ -877,8 +985,32 @@ pub fn remove_rustwin_json(existing: &str) -> Result<(String, bool), String> {
     Ok((out, true))
 }
 
+/// Safely merges ONLY `"rustwin": { "command": "<exe_path>", "args": [] }` into `"mcpServers"`,
+/// repairing stale `"command"` paths in place while preserving user `"args"`/`"env"`.
+/// Returns `(serialized_json, changed)`. Fails closed on malformed JSON.
+pub fn merge_rustwin_json(existing: &str, exe_path: &str) -> Result<(String, bool), String> {
+    merge_rustwin_json_under(existing, exe_path, "mcpServers", false)
+}
+
+/// Safely removes ONLY `"rustwin"` from `"mcpServers"`, leaving all other entries intact.
+/// Returns `(serialized_json, changed)`.
+pub fn remove_rustwin_json(existing: &str) -> Result<(String, bool), String> {
+    remove_rustwin_json_under(existing, "mcpServers")
+}
+
+/// Safely merges ONLY `"rustwin": { "type": "stdio", "command": "<exe_path>", "args": [] }`
+/// into VS Code's `"servers"` object (`%APPDATA%\Code\User\mcp.json`), repairing stale paths.
+pub fn merge_rustwin_vscode_json(existing: &str, exe_path: &str) -> Result<(String, bool), String> {
+    merge_rustwin_json_under(existing, exe_path, "servers", true)
+}
+
+/// Safely removes ONLY `"rustwin"` from VS Code's `"servers"` object.
+pub fn remove_rustwin_vscode_json(existing: &str) -> Result<(String, bool), String> {
+    remove_rustwin_json_under(existing, "servers")
+}
+
 // ============================================================================
-// Surgical Codex TOML `[mcp_servers.rustwin]` merge & 0-diff removal
+// Surgical Codex TOML `[mcp_servers.rustwin]` merge, stale-path repair & 0-diff removal
 // ============================================================================
 
 fn parse_toml_section_name(line: &str) -> Option<&str> {
@@ -886,7 +1018,6 @@ fn parse_toml_section_name(line: &str) -> Option<&str> {
     if !trimmed.starts_with('[') {
         return None;
     }
-    // Strip trailing inline comment outside brackets
     let after_open = if let Some(rest) = trimmed.strip_prefix("[[") {
         let end = rest.find("]]")?;
         &rest[..end]
@@ -898,18 +1029,218 @@ fn parse_toml_section_name(line: &str) -> Option<&str> {
     Some(after_open.trim())
 }
 
+fn split_toml_key_segments(raw: &str) -> Vec<String> {
+    let mut segs = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'.') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                if quote == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            segs.push(raw[start..i].to_string());
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && !matches!(bytes[i], b'.' | b' ' | b'\t') {
+                i += 1;
+            }
+            segs.push(raw[start..i].to_string());
+        }
+    }
+    segs
+}
+
+fn split_toml_kv_line(line: &str) -> Option<(usize, Vec<String>, usize)> {
+    let trimmed_start = line.len() - line.trim_start().len();
+    let rest = &line[trimmed_start..];
+    if rest.is_empty() || rest.starts_with('#') || rest.starts_with('[') {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut i = trimmed_start;
+    let mut in_quote: Option<u8> = None;
+    let mut eq_pos = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if q == b'"' && b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+        } else if b == b'#' {
+            break;
+        } else if b == b'=' {
+            eq_pos = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let eq = eq_pos?;
+    let key_part = line[trimmed_start..eq].trim();
+    if key_part.is_empty() {
+        return None;
+    }
+    let segs = split_toml_key_segments(key_part);
+    if segs.is_empty() {
+        return None;
+    }
+    Some((trimmed_start, segs, eq))
+}
+
+fn parse_toml_string_literal_span(s: &str, start: usize) -> Option<(usize, usize, String)> {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let quote = *bytes.get(i)?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let lit_start = i;
+    i += 1;
+    let mut val = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == quote {
+            return Some((lit_start, i + 1, val));
+        }
+        if quote == b'"' && b == b'\\' {
+            i += 1;
+            let esc = *bytes.get(i)?;
+            match esc {
+                b'\\' => val.push('\\'),
+                b'"' => val.push('"'),
+                b'n' => val.push('\n'),
+                b'r' => val.push('\r'),
+                b't' => val.push('\t'),
+                other => val.push(other as char),
+            }
+            i += 1;
+        } else {
+            let ch = s[i..].chars().next()?;
+            val.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn find_inline_table_command_span(line: &str, val_start: usize) -> Option<(usize, usize, String)> {
+    let bytes = line.as_bytes();
+    let mut i = val_start;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b',') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'}' {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && !matches!(bytes[i], b'=' | b'}' | b',') {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            break;
+        }
+        let key_segs = split_toml_key_segments(line[key_start..i].trim());
+        let eq = i;
+        i += 1;
+        if key_segs.len() == 1 && key_segs[0] == "command" {
+            return parse_toml_string_literal_span(line, eq + 1);
+        }
+        // Skip value to next comma or '}' respecting strings and nested []/{}
+        let mut depth = 0usize;
+        let mut in_q: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = in_q {
+                if q == b'"' && b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    in_q = None;
+                }
+            } else {
+                match b {
+                    b'"' | b'\'' => in_q = Some(b),
+                    b'[' | b'{' => depth += 1,
+                    b']' | b'}' => {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    b',' if depth == 0 => {
+                        i += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn is_rustwin_path(path: &[String]) -> bool {
+    path.len() >= 2 && path[0] == "mcp_servers" && path[1] == "rustwin"
+}
+
 fn is_rustwin_toml_section(section: &str) -> bool {
-    let norm = section
-        .split('.')
-        .map(|part| part.trim().trim_matches('"').trim_matches('\''))
-        .collect::<Vec<_>>();
-    norm.len() >= 2 && norm[0] == "mcp_servers" && norm[1] == "rustwin"
+    let norm = split_toml_key_segments(section);
+    is_rustwin_path(&norm)
 }
 
 fn toml_has_rustwin_server(raw: &str) -> bool {
-    raw.lines()
-        .filter_map(parse_toml_section_name)
-        .any(is_rustwin_toml_section)
+    let mut cur_sec: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        if let Some(sec) = parse_toml_section_name(line) {
+            cur_sec = split_toml_key_segments(sec);
+            if is_rustwin_path(&cur_sec) {
+                return true;
+            }
+            continue;
+        }
+        if let Some((_, key_segs, _)) = split_toml_kv_line(line) {
+            let mut full = cur_sec.clone();
+            full.extend(key_segs);
+            if is_rustwin_path(&full) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn toml_escape_basic_string(s: &str) -> String {
@@ -929,11 +1260,68 @@ fn toml_escape_basic_string(s: &str) -> String {
 }
 
 /// Surgically appends `[mcp_servers.rustwin]` to a Codex `config.toml` without disturbing
-/// existing comments, tables, or other MCP servers.
+/// existing comments, tables, or other MCP servers. If an existing `rustwin` entry (table,
+/// dotted key, or inline table) points to a stale `rustwin-mcp.exe` path, repairs `command`
+/// in place without duplicating entries.
 pub fn merge_rustwin_toml(existing: &str, exe_path: &str) -> (String, bool) {
     if toml_has_rustwin_server(existing) {
-        return (existing.to_string(), false);
+        let escaped = format!("\"{}\"", toml_escape_basic_string(exe_path));
+        let mut cur_sec: Vec<String> = Vec::new();
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut changed = false;
+
+        for line in existing.lines() {
+            if let Some(sec) = parse_toml_section_name(line) {
+                cur_sec = split_toml_key_segments(sec);
+                out_lines.push(line.to_string());
+                continue;
+            }
+            if let Some((_, key_segs, eq)) = split_toml_kv_line(line) {
+                let mut full = cur_sec.clone();
+                full.extend(key_segs);
+                if full.len() == 3
+                    && full[0] == "mcp_servers"
+                    && full[1] == "rustwin"
+                    && full[2] == "command"
+                    && let Some((ls, le, cur_val)) = parse_toml_string_literal_span(line, eq + 1)
+                {
+                    if cur_val != exe_path {
+                        let mut replaced = String::with_capacity(line.len() + escaped.len());
+                        replaced.push_str(&line[..ls]);
+                        replaced.push_str(&escaped);
+                        replaced.push_str(&line[le..]);
+                        out_lines.push(replaced);
+                        changed = true;
+                        continue;
+                    }
+                } else if full.len() == 2
+                    && full[0] == "mcp_servers"
+                    && full[1] == "rustwin"
+                    && let Some((ls, le, cur_val)) = find_inline_table_command_span(line, eq + 1)
+                    && cur_val != exe_path
+                {
+                    let mut replaced = String::with_capacity(line.len() + escaped.len());
+                    replaced.push_str(&line[..ls]);
+                    replaced.push_str(&escaped);
+                    replaced.push_str(&line[le..]);
+                    out_lines.push(replaced);
+                    changed = true;
+                    continue;
+                }
+            }
+            out_lines.push(line.to_string());
+        }
+
+        if !changed {
+            return (existing.to_string(), false);
+        }
+        let mut out = out_lines.join("\n");
+        if existing.ends_with('\n') {
+            out.push('\n');
+        }
+        return (out, true);
     }
+
     let block = format!(
         "[mcp_servers.rustwin]\ncommand = \"{}\"\nargs = []\n",
         toml_escape_basic_string(exe_path)
@@ -953,18 +1341,21 @@ pub fn merge_rustwin_toml(existing: &str, exe_path: &str) -> (String, bool) {
 }
 
 /// Surgically removes ONLY the `[mcp_servers.rustwin]` block (and any `[mcp_servers.rustwin.*]`
-/// subtables) from a Codex `config.toml`, preserving all other sections and comments 100% intact.
+/// subtables or dotted/inline `mcp_servers.rustwin` entries) from a Codex `config.toml`,
+/// preserving all other sections and comments 100% intact.
 pub fn remove_rustwin_toml(existing: &str) -> (String, bool) {
     if !toml_has_rustwin_server(existing) {
         return (existing.to_string(), false);
     }
 
+    let mut cur_sec: Vec<String> = Vec::new();
     let mut kept: Vec<&str> = Vec::new();
     let mut skipping = false;
     let mut removed_any = false;
 
     for line in existing.lines() {
         if let Some(sec) = parse_toml_section_name(line) {
+            cur_sec = split_toml_key_segments(sec);
             if is_rustwin_toml_section(sec) {
                 skipping = true;
                 removed_any = true;
@@ -978,9 +1369,18 @@ pub fn remove_rustwin_toml(existing: &str) -> (String, bool) {
                 skipping = false;
             }
         }
-        if !skipping {
-            kept.push(line);
+        if skipping {
+            continue;
         }
+        if let Some((_, key_segs, _)) = split_toml_kv_line(line) {
+            let mut full = cur_sec.clone();
+            full.extend(key_segs);
+            if is_rustwin_path(&full) {
+                removed_any = true;
+                continue;
+            }
+        }
+        kept.push(line);
     }
 
     if !removed_any {
@@ -1133,10 +1533,13 @@ mod tests {
         fs::write(&codex_cfg, orig_codex).unwrap();
 
         let detected = detect_ai_clients_in(&appdata, &profile);
-        assert_eq!(detected.len(), 6);
+        assert_eq!(detected.len(), 9);
         assert!(detected.iter().find(|c| c.id == "claude_desktop").unwrap().detected);
         assert!(detected.iter().find(|c| c.id == "codex").unwrap().detected);
         assert!(!detected.iter().find(|c| c.id == "cursor").unwrap().detected);
+        assert!(!detected.iter().find(|c| c.id == "windsurf").unwrap().detected);
+        assert!(!detected.iter().find(|c| c.id == "vscode").unwrap().detected);
+        assert!(!detected.iter().find(|c| c.id == "gemini_cli").unwrap().detected);
         assert!(!detected.iter().find(|c| c.id == "antigravity").unwrap().detected);
         assert!(!detected.iter().find(|c| c.id == "mei_v2").unwrap().detected);
         assert!(!detected.iter().find(|c| c.id == "claude_code").unwrap().detected);
@@ -1193,5 +1596,107 @@ mod tests {
         ] {
             assert!(s.contains(tool), "missing {tool} in standard_agent_rules_snippet");
         }
+    }
+
+    #[test]
+    fn supports_claude_config_dir_new_clients_stale_path_repair_and_inline_dotted_toml() {
+        let root = temp_test_dir("v23-upgrade");
+        let appdata = root.join("Roaming");
+        let profile = root.join("Profile");
+        let custom_claude_dir = root.join("CustomClaude");
+        let bin1 = root.join("BinOld");
+        let bin2 = root.join("BinNew");
+        fs::create_dir_all(&appdata).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&custom_claude_dir).unwrap();
+        fs::create_dir_all(&bin1).unwrap();
+        fs::create_dir_all(&bin2).unwrap();
+
+        let exe_old = bin1.join("rustwin-mcp.exe");
+        let exe_new = bin2.join("rustwin-mcp.exe");
+        fs::write(&exe_old, b"MZ-old").unwrap();
+        fs::write(&exe_new, b"MZ-new").unwrap();
+
+        // Install Windsurf, VS Code, Gemini CLI, Codex, and custom CLAUDE_CONFIG_DIR
+        let windsurf_dir = profile.join(".codeium").join("windsurf");
+        let vscode_dir = appdata.join("Code").join("User");
+        let gemini_dir = profile.join(".gemini");
+        let codex_dir = profile.join(".codex");
+        fs::create_dir_all(&windsurf_dir).unwrap();
+        fs::create_dir_all(&vscode_dir).unwrap();
+        fs::create_dir_all(&gemini_dir).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+
+        // Seed Codex with an inline table pointing to the OLD binary path (must NOT duplicate!)
+        let codex_cfg = codex_dir.join("config.toml");
+        fs::write(
+            &codex_cfg,
+            format!(
+                "[mcp_servers]\nrustwin = {{ command = \"{}\", args = [\"--allow-mutations\"] }}\n",
+                toml_escape_basic_string(&exe_old.to_string_lossy())
+            ),
+        )
+        .unwrap();
+
+        // Detect with custom CLAUDE_CONFIG_DIR
+        let clients =
+            detect_ai_clients_in_with_claude_dir(&appdata, &profile, Some(&custom_claude_dir));
+        let cc = clients.iter().find(|c| c.id == "claude_code").unwrap();
+        assert!(cc.detected);
+        assert_eq!(cc.config_path, custom_claude_dir.join(".claude.json"));
+        assert!(clients.iter().find(|c| c.id == "windsurf").unwrap().detected);
+        assert!(clients.iter().find(|c| c.id == "vscode").unwrap().detected);
+        assert!(clients.iter().find(|c| c.id == "gemini_cli").unwrap().detected);
+        assert!(clients.iter().find(|c| c.id == "codex").unwrap().already_registered);
+
+        // Register with exe_old -> populates claude_code, windsurf, vscode, gemini_cli; leaves codex untouched
+        let acts1 = register_rustwin_mcp_for_clients(&clients, &exe_old, false).unwrap();
+        assert_eq!(acts1.len(), 4);
+        assert!(custom_claude_dir.join(".claude.json").is_file());
+        assert!(windsurf_dir.join("mcp_config.json").is_file());
+        assert!(vscode_dir.join("mcp.json").is_file());
+        assert!(gemini_dir.join("settings.json").is_file());
+
+        // VS Code uses "servers" + "type": "stdio"
+        let vscode_raw = fs::read_to_string(vscode_dir.join("mcp.json")).unwrap();
+        assert!(vscode_raw.contains(r#""servers""#));
+        assert!(vscode_raw.contains(r#""type": "stdio""#));
+
+        // Now move binary to exe_new -> re-running register repairs stale paths in ALL 5 clients!
+        let clients2 =
+            detect_ai_clients_in_with_claude_dir(&appdata, &profile, Some(&custom_claude_dir));
+        let acts2 = register_rustwin_mcp_for_clients(&clients2, &exe_new, false).unwrap();
+        assert_eq!(acts2.len(), 5, "expected all 5 configs repaired: {acts2:?}");
+
+        let codex_after = fs::read_to_string(&codex_cfg).unwrap();
+        assert!(
+            !codex_after.contains("[mcp_servers.rustwin]"),
+            "Codex inline table must be repaired in place without duplicating: {codex_after}"
+        );
+        assert_eq!(
+            codex_after.lines().count(),
+            2,
+            "Codex inline table must keep exact 2-line structure: {codex_after}"
+        );
+        assert!(codex_after.contains("BinNew"));
+        assert!(codex_after.contains("--allow-mutations"));
+
+        // Dotted TOML entry detection & repair without duplicating
+        let dotted = "mcp_servers.rustwin.command = \"C:\\\\Old\\\\rustwin-mcp.exe\"\nmcp_servers.rustwin.args = []\n";
+        assert!(toml_has_rustwin_server(dotted));
+        let (repaired_dot, ch_dot) =
+            merge_rustwin_toml(dotted, r"C:\New\rustwin-mcp.exe");
+        assert!(ch_dot);
+        assert!(!repaired_dot.contains("[mcp_servers.rustwin]"));
+        assert!(repaired_dot.contains(r"C:\\New\\rustwin-mcp.exe"));
+        let (repaired_dot_idem, ch_dot2) =
+            merge_rustwin_toml(&repaired_dot, r"C:\New\rustwin-mcp.exe");
+        assert!(!ch_dot2);
+        assert_eq!(repaired_dot_idem, repaired_dot);
+        let (removed_dot, ch_rm) = remove_rustwin_toml(&repaired_dot);
+        assert!(ch_rm);
+        assert_eq!(removed_dot, "");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

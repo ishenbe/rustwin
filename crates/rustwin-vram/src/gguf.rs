@@ -8,8 +8,9 @@
 
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 
+use crate::paths::has_no_reparse_in_chain;
 use crate::telemetry::{VramSnapshot, collect_vram_snapshot};
 use crate::{json_escape, should_govern_when_background};
 
@@ -457,7 +458,9 @@ fn sum_gguf_shard_bytes(path: &Path) -> Result<(u32, u64), String> {
             let mut found = 0u32;
             for idx in 1..=total_shards {
                 let cand = parent.join(format!("{prefix}{idx:05}{suffix}"));
-                if let Ok(m) = fs::metadata(&cand) {
+                if has_no_reparse_in_chain(&cand)
+                    && let Ok(m) = fs::metadata(&cand)
+                {
                     sum = sum.saturating_add(m.len());
                     found += 1;
                 }
@@ -626,8 +629,81 @@ pub fn parse_gguf_header_reader<R: Read + Seek>(
     })
 }
 
+/// Validates that `path` is a strict local Windows drive file path (`^[A-Za-z]:[\\/]...`) with
+/// zero UNC network shares, zero NT/device namespaces (`\\?\`, `\\.\`, `\??\`), zero relative or
+/// parent-traversal (`..`) segments, zero NTFS Alternate Data Streams, and zero NTFS reparse
+/// points / junctions in its existing path chain. All syntactic checks run BEFORE touching the OS
+/// filesystem so hostile UNC paths never trigger outbound SMB authentication.
+pub fn validate_local_gguf_path(path: &Path) -> Result<(), String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| "GGUF path must be valid UTF-8".to_string())?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("GGUF path is empty or contains embedded NUL".into());
+    }
+    let b = trimmed.as_bytes();
+    if b.len() >= 2 && (b[0] == b'\\' || b[0] == b'/') && (b[1] == b'\\' || b[1] == b'/') {
+        if b.len() >= 4 && (b[2] == b'.' || b[2] == b'?') && (b[3] == b'\\' || b[3] == b'/') {
+            return Err(format!(
+                "refusing NT/device namespace path for GGUF inspection: {raw}"
+            ));
+        }
+        return Err(format!(
+            "refusing UNC network path for GGUF inspection: {raw}"
+        ));
+    }
+    if b.len() >= 4
+        && (b[0] == b'\\' || b[0] == b'/')
+        && b[1] == b'?'
+        && b[2] == b'?'
+        && (b[3] == b'\\' || b[3] == b'/')
+    {
+        return Err(format!(
+            "refusing NT object namespace path for GGUF inspection: {raw}"
+        ));
+    }
+    if b.len() < 3
+        || !b[0].is_ascii_alphabetic()
+        || b[1] != b':'
+        || (b[2] != b'\\' && b[2] != b'/')
+    {
+        return Err(format!(
+            "GGUF path must be an absolute local drive path (e.g. C:\\...): {raw}"
+        ));
+    }
+    if b[2..].contains(&b':') {
+        return Err(format!(
+            "refusing NTFS Alternate Data Stream path for GGUF inspection: {raw}"
+        ));
+    }
+    let mut comps = path.components();
+    match comps.next() {
+        Some(Component::Prefix(pref)) if matches!(pref.kind(), Prefix::Disk(_)) => {}
+        _ => {
+            return Err(format!(
+                "GGUF path must use a standard local disk drive prefix: {raw}"
+            ));
+        }
+    }
+    for comp in comps {
+        if matches!(comp, Component::ParentDir) {
+            return Err(format!(
+                "refusing parent-directory traversal ('..') in GGUF path: {raw}"
+            ));
+        }
+    }
+    if !has_no_reparse_in_chain(path) {
+        return Err(format!(
+            "refusing GGUF path containing NTFS reparse point / symlink: {raw}"
+        ));
+    }
+    Ok(())
+}
+
 /// Parses a GGUF file on disk (header-only, < 1 ms).
 pub fn inspect_gguf_file(path: &Path) -> Result<GgufModelInfo, String> {
+    validate_local_gguf_path(path)?;
     let (shards, total_bytes) = sum_gguf_shard_bytes(path)?;
     let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut reader = BufReader::with_capacity(64 * 1024, f);
@@ -1008,5 +1084,37 @@ mod tests {
         });
         let unavail = evaluate_gguf_fit(fake_model, &empty_vram, 8192, KvQuant::Fp16);
         assert_eq!(unavail.verdict, FitVerdict::TelemetryUnavailable);
+    }
+
+    #[test]
+    fn rejects_unc_device_relative_traversal_and_ads_paths_before_open() {
+        let start = std::time::Instant::now();
+        for bad in [
+            r"\\attacker\share\model.gguf",
+            "//attacker/share/model.gguf",
+            r"\\?\C:\Models\model.gguf",
+            r"\\?\UNC\attacker\share\model.gguf",
+            r"\\.\PhysicalDrive0",
+            r"\??\C:\Models\model.gguf",
+            r"relative\model.gguf",
+            "model.gguf",
+            r"C:relative.gguf",
+            r"C:\Models\..\secret.gguf",
+            r"C:\Models\model.gguf:ads",
+            "",
+        ] {
+            let err = inspect_gguf_file(Path::new(bad))
+                .expect_err(&format!("expected hostile GGUF path to be rejected: {bad}"));
+            assert!(
+                !err.starts_with("stat ") && !err.starts_with("open "),
+                "path '{bad}' must be rejected BEFORE any filesystem stat/open, got: {err}"
+            );
+        }
+        // Proof that \\attacker\share\model.gguf never triggered an outbound SMB connection attempt.
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "UNC rejection took {:?} — possible filesystem/SMB access!",
+            start.elapsed()
+        );
     }
 }

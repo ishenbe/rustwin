@@ -1,24 +1,25 @@
 <div align="center">
 
-# ⚡ RustWin OS (`v2.2.0`)
+# RustWin OS (`v2.3.0`)
 
-### **1-Click Windows 10 & 11 Control Plane — Keep Familiar Windows or Unlock Full RustWin OS, with 0.0 MiB UI VRAM & Native AI Agent Safety.**
+Lightweight Windows 10 & 11 control plane — keep your familiar Windows look or switch to Full RustWin OS, with 0.0 MiB process-dedicated UI VRAM, zero external dependencies, and 1-click rollback.
 
-**`0.0 MiB` UI VRAM · `0` External Crates · Static CRT (`0` `VCRUNTIME140.dll`) · `Apache-2.0` · 18-Tool Local MCP Server · 14 Amazon Kani Proofs · Native `atlas/1` Verification · Unified Modules & Plugins Hub · 91 Optional WinGet Packages**
+[![Download Latest Installer](https://img.shields.io/badge/Download-RustWin--Setup--v2.3.0--win64.exe_(~6_MB)-F6AD35?style=for-the-badge)](https://github.com/ishenbe/rustwin/releases/latest)
+
+Windows 10 (22H2+) & Windows 11 · No Admin required (User scope) · Apache-2.0 · 0 telemetry
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-orange.svg)](LICENSE)
 [![External Crates: 0](https://img.shields.io/badge/External%20Crates-0-brightgreen.svg)](Cargo.lock)
-[![UI VRAM: 0.0 MiB](https://img.shields.io/badge/UI%20VRAM-0.0%20MiB-blue.svg)](#the-8-zero-vram-native-binaries)
 [![CI & 0-Diff Gate](https://github.com/ishenbe/rustwin/actions/workflows/ci.yml/badge.svg)](https://github.com/ishenbe/rustwin/actions/workflows/ci.yml)
 [![Amazon Kani Proofs](https://github.com/ishenbe/rustwin/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/ishenbe/rustwin/actions/workflows/formal-verify.yml)
 
 <br/>
 
 <img src="assets/screenshots/setup-wizard.png" alt="RustWin OS 1-Click Dual-Look Setup Wizard (Familiar Windows vs Full RustWin OS)" width="49%" />
-<img src="assets/screenshots/hub-settings.png" alt="RustWin OS 0-VRAM Native Control Panel & Dual-Look Switcher" width="49%" />
+<img src="assets/screenshots/hub-settings.png" alt="RustWin OS Control Panel — Dual-Look Switcher, Profiles, Themes & Hover Tooltips" width="49%" />
 <br/>
-<img src="assets/screenshots/hub-packs.png" alt="RustWin OS 6-Pack Curated WinGet App Store (91 Verified Packages)" width="49%" />
-<img src="assets/screenshots/hub-privacy.png" alt="RustWin OS High-Confidentiality FS Privacy & USB Security Guard" width="49%" />
+<img src="assets/screenshots/hub-packs.png" alt="RustWin OS Unified Plugins & Built-in Modules Hub" width="49%" />
+<img src="assets/screenshots/hub-privacy.png" alt="RustWin OS High-Confidentiality Filesystem Privacy & USB Guard" width="49%" />
 
 </div>
 
@@ -26,127 +27,170 @@
 
 ## Why RustWin Exists
 
-Modern Windows 10/11 workstations juggle **games, IDEs/compilers, local LLMs, and autonomous AI agents on a single GPU** — while stock Windows burns hundreds of megabytes of VRAM on WebView2/XAML UIs, scatters essential system tools across 15 legacy menus, hides who locked a file, and leaves AI agents with either *zero* safe OS tools or *dangerous* raw shell access.
+Modern Windows 10 & 11 workstations juggle **games, IDEs/compilers, local LLMs, and AI agents on a single GPU** — while built-in tools are scattered across legacy menus, desktop UI frameworks pull in heavy runtimes, and AI agents are often left with either *zero* OS-aware tools or *unbounded* shell access.
 
-**RustWin OS is not a fragile registry tweak script and not another Electron/PowerToys wrapper.**  
-It is a **zero-dependency, pure-Win32 Rust control plane** (`0` external crates in `Cargo.lock`, `0.0 MiB` UI VRAM, `+crt-static` zero-DLL clean-PC binaries, `0` kernel drivers, `0` DLL injection, `0` telemetry) built with **three clear doors**:
+**RustWin OS** is a **pure-Win32 Rust control plane** (`0` external crates in `Cargo.lock`, `0.0 MiB` process-dedicated UI VRAM via GDI — Windows DWM still composites windows as normal, `+crt-static` zero-DLL binaries, `0` kernel drivers, `0` DLL injection, `0` telemetry) built around **three clear doors**:
 
-1. **Familiar Windows by Default (`Dual-Look`):** Start with your exact Windows taskbar and system theme untouched while RustWin quietly optimizes VRAM, P/E-cores, IDE/compiler protection, and hardware tools — or flip live to **Full RustWin OS** (floating telemetry wings + Solar Forge + active border) with a **15-second auto-revert safety timer** and instant **`Ctrl+Win+Esc`** panic rescue.
-2. **All-in-One Native Workstation & Privacy Suite:** Instant `<15 ms` Control Panel, per-process VRAM Task Manager, WASAPI audio mixer, ShareX-grade Snip & OCR editor, **91 optional curated WinGet apps across 6 packs** (Visual Studio 2022/2026 & C++ Build Tools, Office/PDF, Creative/3D, Gaming/HW, Privacy — all unchecked by default), **1-Click Self-Healing Doctor**, **NVMe SMART/TRIM**, **BSOD Minidump & RAMMap**, and **High-Confidentiality FS/USB SSD Privacy Guard**.
-3. **Agent-Native Control Plane (`rustwin-mcp.exe` + `atlas/1`):** **18 typed JSON-RPC 2.0 MCP tools**, **OS-enforced Win32 AppContainer sandboxing**, **HMAC Capability Leases (`cap-lease/1`)**, **cross-runtime GPU arbitration (`gpu-lease/1`)**, **OS-level AI `Diff / Undo` (`ai-receipt/1`)**, and **native `atlas/1` cross-vendor formal verification** (Lean 4 / Z3 / Cargo).
-
----
-
-## How RustWin Compares
-
-| Capability | Stock Windows 11 | PowerToys / Debloaters | **RustWin OS `v2.2.0`** |
-|---|---|---|---|
-| **UI GPU VRAM footprint** | 150–400+ MiB (WebView2/WinUI) | 100–500+ MiB (.NET / XAML) | **`0.0 MiB` (Pure Win32 GDI)** |
-| **External dependencies & CRT** | Proprietary stack | Hundreds of NuGet/NPM packages + VC++ Redist | **`0` external crates · `+crt-static` (`0` `VCRUNTIME140.dll`)** |
-| **Desktop visual safety** | Stock only | Permanent shell hacks / overlays | **Dual-Look (`Familiar` default / `Full`), 15s revert, `Ctrl+Win+Esc`** |
-| **Dev/IDE & Local AI protection** | None (EcoQoS / WDDM spillover) | None | **37 IDEs/compilers shielded · `gpu-lease/1` · 0-crate GGUF fit** |
-| **Native MCP Server for AI Agents** | None / cloud-tied | None | **18 typed tools (`rustwin-mcp.exe`) + `atlas/1` + `mcp-setup`** |
-| **OS-Enforced AI Sandbox & Undo** | None | None | **Win32 AppContainer (`0` caps) + SHA-256 `ai-receipt/1` Undo** |
-| **Formal Mathematical Verification** | None | None | **14 Amazon Kani CBMC proofs (4 suites) in CI** |
-| **Anti-Cheat & Defender Safety** | Stock | Debloaters break Defender/WU; hooks flag AC | **0 DLL injection, 0 kernel drivers, 1 audited `OpenProcess`** |
-| **Clean Uninstall** | — | Often irreversible / leaves junk | **Owned-manifest `0-diff` Rollback + in-setup `Restore Windows`** |
-
----
-
-## What's Inside `v2.1.1`
-
-### 1. 🪟 1-Click Dual-Look Installer & 6 Optional Software Packs (`rustwin-setup.exe`)
-- **Visual Look Picker on Screen 1:** Choose **Familiar Windows** (default — zero taskbar/theme changes) or **Full RustWin OS** (floating telemetry wings, Solar Forge dark theme, active window border), switchable live anytime in Hub (`15s` auto-revert guard) or CLI (`rustwin look classic|full`), with instant **`Ctrl+Win+Esc`** panic rollback.
-- **91 Verified WinGet Packages Across 6 Optional Packs (All Unchecked by Default):**
-  1. **Coding Lite (15 apps):** Git, GitHub CLI, Windows Terminal, PowerShell 7, VS Code / VSCodium (radio pair), Zed, Python `uv`, Rustup, Node.js LTS, `ripgrep`/`fd`/`bat`, DevToys.
-  2. **Coding Heavy & Visual Studio (13 apps):** **Visual Studio 2022 Build Tools (C++ workload `--override`) / Visual Studio 2022 Community / Visual Studio 2026 Community** (radio group), JetBrains Toolbox, CMake, Ninja, LLVM, .NET SDK, Podman/Docker, DBeaver.
-  3. **Office, PDF & Notes (15 apps):** ONLYOFFICE / LibreOffice (radio pair), SumatraPDF, PDF24, PDF Arranger, Obsidian / Joplin / Logseq (radio group), Betterbird, Everything, Crow Translate, Typst, calibre.
-  4. **Creative, Photo, Video, 3D & Audio (17 apps):** GIMP 3, Krita, Paint.NET, PhotoCraft (Rust+wgpu), RapidRAW, darktable, Inkscape, Blender, Kdenlive, LosslessCut, HandBrake, OBS Studio, Tenacity, FFmpeg, mpv / VLC (radio pair).
-  5. **Gaming, Monitoring & Hardware (14 apps):** HWiNFO, MSI Afterburner, FanControl, LatencyMon, CrystalDiskInfo, DisplayCAL, Steam, Heroic, Playnite, Discord / Vesktop, Sunshine / Moonlight.
-  6. **Privacy & Essentials (17 apps):** NanaZip, LocalSend, KeePassXC, Bitwarden, Mullvad / WireGuard, simplewall, GlassWire-free WFP, qBittorrent, UniGetUI, WinDirStat, Krokiet, Handy (offline Whisper), Snappy Driver Installer Origin.
-- **Transparent & Safe Installation:** Every app lists its license, estimated size, what it replaces, and `⚠` notices (proprietary/telemetry/large GB); installs run sequentially in **Medium-IL** inside `rustwin-hub --apply-packs` with already-installed detection (`0x8A15002B`/`0x8A150061`) and retry-failed.
-- **Honest 0-Diff Uninstall & Rescue:** Tracks owned files in `installed-manifest.txt` (never deletes user files), sends graceful `WM_CLOSE` (never force-kills unsaved `rustwin-pad.exe`), performs Medium-IL user rollback from Machine scope, cleans `%ProgramData%\RustWin`, and ships an in-setup **`Restore Windows`** rescue button.
-
-### 2. 🔒 Native OS Utilities, IDE Shield & High-Confidentiality FS/USB Privacy (Waves 1–2.5)
-- **IDE, Compiler & Creative Shield + Auto-Scenes v0:** Protects **37** compilers, IDEs, language servers, and creative engines (`devenv.exe`, `code.exe`, `cl.exe`, `rustc.exe`, `cargo.exe`, `msbuild.exe`, `idea64.exe`, `zed.exe`, `blender.exe`, etc.) from throttling/ForceWARP while keeping `msedgewebview2.exe` out of aggressive global throttling and never protecting telemetry (`vctip.exe`). **Build Scene** auto-acquires a sleep-preventing `AwakeGuard` while compiling; **Call Scene** suppresses non-critical OSD banners while a real mic is active.
-- **System & Hardware Tools (`Hub → System → Tools` & `Net/Disk`):** NVMe/SATA SMART health, wear/temp & native **TRIM (`Optimize-Volume`)**; Stay Awake (`SetThreadExecutionState`) & Display Off; Camera/Mic live privacy audit & IPv4/IPv6 Port Killer (`GetExtendedTcpTable`); BSOD Minidump `MDMP` stack/driver parser; RAMMap & Working Set trim (`K32EmptyWorkingSet`); native ICMP Ping (`IcmpSendEcho`), DNS query/flush (`DnsQuery_W`), and `hosts` editor; 7-surface Deep Autoruns & live `PATH`/Env editor.
-- **High-Confidentiality FS Privacy & USB SSD Guard (`Hub → System → Tools → Files & USB` / `rustwin privacy`):**
-  - Lossless JPEG EXIF/GPS, PNG chunk, and NTFS ADS `:Zone.Identifier` metadata stripper (+ PDF/Office/MP4 container inspector).
-  - **8 Non-Elevated Windows FS Trace Categories:** Recent `.lnk`, Jump Lists, Explorer Thumbnail Cache, Search/Run MRU, MOTW `:Zone.Identifier`, `ShellBags` (`BagMRU`), `MountPoints2`, and `RecentDocs`.
-  - Honest media-aware `BCryptGenRandom` file shredder (explicit SSD wear-leveling honesty + TRIM warning), USB AutoRun block + Read-Only toggle, true `BusType == USB` external **USB SSD** detection, native NTFS USN Journal (`FSCTL_QUERY/DELETE_USN_JOURNAL`), and date-cutoff volume audit/purge (`rustwin privacy volume-audit <drive> --after YYYY-MM-DD`).
-
-### 3. 🤖 Agent-Native OS Control Plane (`rustwin-mcp.exe`) & Native `atlas/1` Verification
-- **18 Typed JSON-RPC 2.0 MCP Tools** with progressive discovery (`rustwin_search_tools`), uniform `dry_run: true` default, bounded stdin framing, and FIPS 180-4 SHA-256 manifest pinning (`--print-manifest`).
-- **Native `atlas/1` Verification Protocol (`crates/rustwin-vram/src/atlas.rs`, `rustwin atlas`):** Zero-crate cross-vendor verification (`Anthropic != OpenAI != Google != LocalOpenAI`), 17-field SHA-256 hash-chained `.atlas/entries.jsonl` -> `docs/VERIFICATION_ATLAS.md`, allowlisted formal/mechanical oracles under Win32 Job Object (`KILL_ON_JOB_CLOSE`), and a fail-closed Lean 4 anti-cheat scanner (`sorry`/`axiom`/`native_decide`/local imports).
-- **Native Win32 AppContainer Sandbox (`rustwin sandbox run` / `rustwin_sandbox_run`):** Zero-capability OS-enforced isolation (`CapabilityCount = 0`, explicit `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, Job Object `KILL_ON_JOB_CLOSE`) — works on every Windows 10/11 edition including Home, plus zero-escape `wsb.exe` Honeypot configs for Pro/Enterprise.
-- **OS-Level AI `Diff / Receipt / Undo` (`ai-receipt/1`) & Broker Capability Leases (`cap-lease/1`):** Preview exact file diffs, hash-chain every mutation, roll back byte-for-byte in 1 click, enforce CaMeL taint barriers (`Voice`/`Web`/`Document`/`ExternalMcp` cannot invoke mutating tools), and wire Claude/Codex/Cursor/Antigravity in one command (`rustwin mcp-setup --apply`).
-- **1-Click Windows 11 Self-Healing Doctor (`rustwin fix`) & Hardware Superpowers:** 6 reversible repair cards (MS Store/WinGet, Windows Update, Audio/BT/Spooler, Network/DNS/SMB, dynamic `[experimental]` `.wslconfig` RAM guardrails, Gaming Focus), `0 OpenProcess` EWMA Anomaly Radar & `<500 ms` Hung Window Killer, Monitor Layout Lock + DDC/CI, Native File Locksmith (`rstrtmgr.dll`), and Win7 Sovereignty.
+1. **Familiar Windows by Default (`Dual-Look`):** Keep your exact Windows taskbar and theme untouched while RustWin handles GPU/VRAM governance, IDE/compiler protection, and native system utilities — or switch live to **Full RustWin OS** (floating telemetry wings + Solar Forge theme + active border) with a **15-second auto-revert timer** and instant **`Ctrl+Win+Esc`** panic rescue.
+2. **All-in-One Native Workstation & Privacy Suite:** Control Panel with **plain-language hover tooltips everywhere**, per-process VRAM Task Manager, per-app WASAPI audio/mic mixer, **Unified Modules & Safe Local Plugins Hub (`Hub → Plugins`)** with 91 optional curated WinGet apps (all unchecked by default), **Command Palette with file search, countdown timer, Snip & Annotate, and WinRT OCR**, **push-driven OSD**, 1-Click Self-Healing Doctor, NVMe SMART/TRIM, BSOD parser, and High-Confidentiality FS/USB Privacy Guard.
+3. **Agent-Native Local Control Plane (`rustwin-mcp.exe`):** **18 typed JSON-RPC 2.0 MCP tools** over local stdio, **OS-enforced Win32 AppContainer sandbox** (`CapabilityCount = 0`), **HMAC Capability Leases (`cap-lease/1`)**, **cross-runtime GPU arbitration (`gpu-lease/1`)**, **OS-level AI `Diff / Receipt / Undo` (`ai-receipt/1`)**, and **`atlas/1` mechanical verification**.
 
 ---
 
 ## Quick Start (Windows 10 22H2+ & Windows 11 x64)
 
+### 1. Download & Verify Before Installing
+
+1. Download **`RustWin-Setup-v2.3.0-win64.exe`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/ishenbe/rustwin/releases/latest) (no ZIP extraction, no VC++ Redistributable, no Admin required for User scope).
+2. Verify the installer SHA-256 hash using built-in Windows PowerShell **before** running it:
+
 ```powershell
-# Option 1: 1-File Standalone Installer (no ZIP, no VC++ Redist, no Admin required, 0-diff uninstall)
-# Download RustWin-Setup-v2.1.1-win64.exe from GitHub Releases and double-click.
+Get-FileHash .\RustWin-Setup-v2.3.0-win64.exe -Algorithm SHA256
+```
 
-# Option 2: Fast Opt-In 1-Click Update (0 background telemetry · HTTPS + SHA-256 verified):
-rustwin update --check-online
-rustwin update --apply
-# (or open RustWin Hub -> About -> "Check for Updates" -> "Update in 1 Click")
+Compare the printed hash against the `RustWin-Setup-v2.3.0-win64.exe` line in `SHA256SUMS.txt`.
 
-# Option 3: Build from source in ~25 seconds (0 external crates!)
-cargo build --release --workspace --locked
-.\target\release\rustwin-setup.exe
+> **Windows SmartScreen Notice:** Community release binaries are currently unsigned while free open-source Authenticode signing via the **SignPath Foundation** is pending onboarding ([CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)). After verifying the SHA-256 hash above, if SmartScreen shows *"Windows protected your PC"*, click **More info → Run anyway** — or compile directly from source with **0 external crates**.
 
+3. Double-click `RustWin-Setup-v2.3.0-win64.exe` and choose **Familiar Windows** (default) or **Full RustWin OS**.
+
+### 2. Everyday CLI Shortcuts
+
+```powershell
 # Switch visual look anytime (or press Ctrl+Win+Esc for instant Familiar Windows rescue):
 rustwin look classic
 rustwin look full
 
-# Wire all 18 RustWin MCP tools into Claude Code / Codex / Cursor / Antigravity in 1 command:
+# Register all 18 local RustWin MCP tools into Claude Code / Codex / Cursor / Antigravity:
 rustwin mcp-setup --apply
 ```
 
-### Windows 10 x64 Compatibility (22H2 Build `19045+`)
-- **Verified Zero Win11-Only PE Imports:** All 8 pure-Win32 `+crt-static` binaries (`0` `VCRUNTIME140.dll` imports, `0` Win11-only DLL/symbol imports in IAT) run cleanly on Windows 10 22H2+ (`10.0.19045.0+`) and Windows 11 (`RtlGetVersion` build gating).
-- **Native Win10 Adaptations Built In:** Top/Left/Right taskbar workarea & wing anchoring (`Shell_TrayWnd`/`Shell_SecondaryTrayWnd`), square 90° active borders + 1px GDI popup rims on `< 22000`, `Segoe UI` / `Consolas` font fallbacks, pre-show dark titlebar (`DWMWA 20 -> 19`), Win10 `SearchApp.exe` + `InputApp\TextInputHost.exe` + `OverlayTestMode=5` MPO + `ShellFeedsTaskbarViewMode=2` + `LxssManager` protection + kernel BSOD `PAGEDU64` parsing + WinGet `< 1.4` flag gating.
-- **Automated CI Coverage:** In addition to `windows-latest`, CI runs a dedicated parallel `win10-compat-smoke` job on **`windows-2022` (NT 10.0 Build `20348 < 22000`, Windows 10 kernel/UI/DWM codebase)** verifying full workspace tests, `+crt-static` Gate G7, CLI smoke, and live offscreen GDI rendering of Hub & Setup. *(Note: `windows-2022` proves non-Win11 NT kernel/DWM compatibility; consumer Windows 10 22H2 interactive desktop audio/Store flows remain best-effort community-tested.)*
+### 3. Build from Source (`0` External Crates)
 
-> **Code Signing Note:** Community builds are currently unsigned while open-source Authenticode signing (SignPath Foundation) is being provisioned ([CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)). Verify every binary against `SHA256SUMS.txt` (`rustwin update --verify <file> <sha256>`) or compile directly from source with **0 external crates**.
+```powershell
+cargo build --release --workspace --locked
+.\target\release\rustwin-setup.exe
+```
+
+### Updating an Existing Install
+
+Updates are **100% opt-in** with zero background phone-home. Network requests occur only when you explicitly check or apply an update (HTTPS via native `winhttp.dll`, host-allowlisted to GitHub, fail-closed SHA-256 verification, and single-daemon automatic restart):
+
+```powershell
+rustwin update --check-online
+rustwin update --apply
+```
+
+Or click the **`↻ Updates`** pill in the RustWin Hub header (`Hub → About → Check for Updates`) or **`Check for Updates...`** in the system tray menu.
 
 ---
 
-## The 8 Zero-VRAM Native Binaries (`Apache-2.0` · `+crt-static`)
+## How RustWin Compares (By Mechanism)
 
-| Binary | UI VRAM | Role |
+| Capability | Stock Windows 10/11 | Microsoft PowerToys | Third-Party Debloat Scripts | **RustWin OS `v2.3.0`** |
+|---|---|---|---|---|
+| **UI rendering & GPU VRAM** | WebView2 / WinUI / XAML surfaces | .NET / WinUI 3 / XAML | CLI / PowerShell scripts | **`0.0 MiB` process-dedicated UI VRAM** (Pure Win32 GDI + 32bpp DIBs; DWM still composites windows) |
+| **Runtime & dependency chain** | Proprietary OS stack | .NET runtime, WinAppSDK & NuGet packages | External scripts / registry files | **`0` external Rust crates** (`Cargo.lock`), `+crt-static` (`0` `VCRUNTIME140.dll`), `DependentLoadFlags = 0x0800` |
+| **Desktop visual safety** | Stock shell only | Modular utilities; stock shell untouched | Often strip shell/Appx permanently | **Dual-Look** (`Familiar` default / `Full` opt-in), `15s` auto-revert, `Ctrl+Win+Esc`, owned-manifest `0-diff` uninstall |
+| **IDE / Local AI GPU arbitration** | Basic per-app GPU preference | Not in scope | Not in scope | **37 IDEs/compilers shielded**, `gpu-lease/1` named-pipe broker, 0-crate GGUF VRAM fit checker |
+| **Local AI agent safety & MCP** | No zero-crate local MCP server | Not in scope | Not in scope | **18 typed MCP tools**, Win32 AppContainer (`0` caps), SHA-256 `ai-receipt/1` Undo |
+| **Anti-cheat & Defender hygiene** | Stock OS | Stock OS; user-mode utilities | Often disable Defender or Windows Update | **`0` kernel drivers, `0` DLL injection, `1` audited `OpenProcess`**; Defender & WU untouched |
+| **Formal proofs & CI reproducibility** | Closed source | Open source, standard CI | Typically unverified | **15 Amazon Kani CBMC proofs**, `/Brepro` Gate G2 (`rustwind.exe`), automated `0-diff` E2E |
+
+---
+
+## What's New & Highlights in `v2.3.0`
+
+- **Zero-Freeze UI, Async Icons & Everyday Ergonomics (`rustwin-hub`, `rustwin-palette`, `rustwin-bar`):**
+  - Fixed Hub's Snip launch action (now spawns `rustwin-palette.exe --snip` directly), moved icon extraction (`SHGetFileInfoW`), startup toggles, onboarding checks, DDC/CI probes, and standby-list purge off the UI thread, and added `Ctrl+F` search focus + `Ctrl+V` paste + privacy-clean demo rendering.
+  - **Show-First-Fill-After Command Palette:** opens immediately while loading apps off-thread, adds bounded local file search (`Desktop`/`Documents`/`Downloads`), frequency learning, and inline countdown timers (`timer 10m tea` / `таймер 5м чай`).
+  - **Upgraded Snip Editor & Push-Driven Bar/OSD:** real `S/M/L` text font sizing (`16/24/36 px`), full UTF-16 inline text editing (`Ctrl+V`, caret nav, `Shift+Enter`), click-to-select/delete annotations, clean PNG save without clobbering clipboard, right-click delay cycle (`3s → 5s → 10s`), push-driven OSD via `Local\RustWinOsdEvent` (eliminating 500k+ daily pipe spawns), dirty-only wing repaints, and live `↓ / ↑` network throughput.
+- **Smarter GPU, Anti-Cheat & Laptop Engine (`rustwind`, `rustwin-vram`):**
+  - Separates idle anti-cheat tray helpers (`vgtray.exe`, `riotclientservices.exe`, `faceitservice.exe`) from active protected games and surfaces live `"anti_cheat_paused_by"` telemetry + calm amber Hub banner.
+  - Multi-adapter DXGI & true UMA detection (including 4 GB carve-out AMD 780M/890M/Strix Halo & Intel Arc iGPUs) with `ForceWARP` disabled on UMA-only systems, EcoQoS (`BELOW_NORMAL_PRIORITY_CLASS`) instead of hard CPU affinity pinning for interactive hogs, exclusion of browsers/IDEs/OBS/chat from game detection, Modern Standby `PowerRequestExecutionRequired` for `AwakeGuard`, HDR guard on daemon Night Light fallback, and zero-polling `kbd_hook` (`0` idle wakeups/s).
+- **Hardened MCP Interop, 15th Kani Proof & EXE-Pinned Plugins (`rustwin-mcp`, `plugins.rs`, `rustwin-cli`):**
+  - Added **15th Amazon Kani CBMC proof** protecting `~/.claude.json`, `.cursor`, `.codex`, `.mei`, `.vscode`, `.cargo`, `.git/config`, PowerShell profiles, and `plugins-consent.tsv`; local-only `validate_local_gguf_path` guard; 3-state `TaintVerdict` (read-only `dry_run: true` ergonomics without weakening live `dry_run: false` protection); `lease_id`/`broker_mac` + sandbox stdout/stderr emitted directly in `content[0].text`; blocked unsandboxed `python-script` over MCP `atlas_oracle`; expanded `mcp-setup` to 9 AI clients (`CLAUDE_CONFIG_DIR` + stale-path repair).
+  - Pinned approved local plugin target `.exe` SHA-256 hashes (re-verified before spawn), hardened LOLBin/8.3 denylist (`GetLongPathNameW`), added `+ Create Example` plugin button with full command/SHA-256 confirmation, fixed `rustwin restore` exit-code aggregation, and replaced PS 5.1 `Start-Process -Wait` hangs in install/uninstall scripts.
+- **Full Windows 10 (22H2+) & Windows 11 Support + Clean Storefront:** Zero Win11-only PE imports, parallel `windows-2022` CI smoke (`--all-features`), 49+ plain-language hover tooltips, and verified 1-click opt-in auto-restarting updates.
+
+<details>
+<summary><strong>The 8 Zero-VRAM Native Binaries (Apache-2.0 · +crt-static · 0 external crates)</strong></summary>
+
+*Every binary uses pure Win32 GDI (`0.0 MiB` process-dedicated UI VRAM; Windows DWM still composites windows).*
+
+| Binary | Process UI VRAM | Role |
 |---|---:|---|
-| `rustwin-setup.exe` | **0.0 MiB** | 1-File Dual-Look Setup Wizard (Familiar Windows vs Full RustWin OS), 6 Optional WinGet Packs, In-Setup `Restore Windows`, Owned-Manifest `0-diff` Uninstaller |
-| `rustwin-hub.exe` | **0.0 MiB** | 8-Tab Native Win32 Workstation Hub (TaskMgr+VRAM, Apps & 91-Package 6-Pack Store + `--apply-packs` Queue, Notifs, WASAPI Mixer, Control Panel + Dual-Look 15s Revert, Startup, System + Doctor v2 + Tools & FS/USB Privacy, About) |
-| `rustwind.exe` | **0.0 MiB** | Background VRAM & P/E-Core Governor, 37-App IDE/Compiler Shield, Auto-Scenes v0 (`build`/`call`), `gpu-lease/1` Pipe Broker, Anti-Cheat Safe Engine (single audited `OpenProcess`), `Ctrl+Win+Esc` Panic Rescue |
-| `rustwin-mcp.exe` | **0.0 MiB** | 18-Tool Zero-Crate MCP Server (`stdio` JSON-RPC 2.0, Taint-Barrier, Immutable Control Plane Guard, AppContainer, AI Undo, Doctor, Radar, `atlas/1` Verification, `--print-manifest`) |
-| `rustwin-palette.exe` | **0.0 MiB** | ShareX-Grade Snip & Annotate Editor (`--snip`, `Ctrl+Shift+S`), Command Palette, DWM Window Switcher, DPAPI Clipboard, WinRT OCR, GGUF Fit |
-| `rustwin-bar.exe` | **0.0 MiB** | Dual-Look Aware Floating OSD & Quick Settings Flyout (`\\.\LCD` + DDC/CI + Night Light + Audio Switcher + Awake/Display-Off, 6 WCAG themes) |
-| `rustwin-pad.exe` | **0.0 MiB** | Instant Win32 Plain-Text Notepad Replacement (RichEdit, O(1) cursor telemetry, UTF-8/UTF-16 & LF/CRLF toggle; protected from force-kill during updates) |
+| `rustwin-setup.exe` | **0.0 MiB** | 1-File Dual-Look Setup Wizard (`Familiar Windows` vs `Full RustWin OS`), 6 optional WinGet packs, in-setup `Restore Windows`, owned-manifest `0-diff` uninstaller |
+| `rustwin-hub.exe` | **0.0 MiB** | 8-Tab Native Win32 Hub (TaskMgr+VRAM, **Plugins** — 8 built-in module toggles, Safe Local Plugins & 91-Package 6-Pack Store, Notifications, WASAPI Mixer, Control Panel + Dual-Look `15s` revert + hover tooltips, Startup, System + Doctor v2 + FS/USB Privacy, About + Updater) |
+| `rustwind.exe` | **0.0 MiB** | Background VRAM & P/E-Core Governor, 37-App IDE/Compiler Shield, Anti-Stutter GPU-Starvation Shield, Auto-Scenes v0 (`build`/`call`), `gpu-lease/1` Pipe Broker, Single-Daemon-Per-Session takeover, single audited `OpenProcess`, `Ctrl+Win+Esc` Panic Rescue |
+| `rustwin-mcp.exe` | **0.0 MiB** | 18-Tool Zero-Crate MCP Server (`stdio` JSON-RPC 2.0, Taint-Barrier, Immutable Control Plane Guard, AppContainer, AI Undo, Doctor, Radar, `atlas/1` verification, `--print-manifest`) |
+| `rustwin-palette.exe` | **0.0 MiB** | Command Palette (app + file search & countdown timer), ShareX-grade Snip & Annotate Editor (`--snip`, `Ctrl+Shift+S`), DWM Window Switcher, DPAPI Clipboard, WinRT OCR, GGUF Fit |
+| `rustwin-bar.exe` | **0.0 MiB** | Dual-Look aware push-driven OSD & Quick Settings Flyout (`\\.\LCD` + DDC/CI + Night Light + Audio Switcher + Awake/Display-Off, 6 WCAG themes) |
+| `rustwin-pad.exe` | **0.0 MiB** | Plain-Text Win32 Notepad Replacement (RichEdit, O(1) cursor telemetry, UTF-8/UTF-16 & LF/CRLF toggle, `WM_QUERYENDSESSION` unsaved-data guard) |
 | `rustwin.exe` | **0.0 MiB** | Unified Native CLI (`look`, `update`, `doctor`, `fix`, `privacy`, `atlas`, `display`, `locksmith`, `sandbox`, `undo`, `radar`, `mcp-setup`, `lease`, `vram fit`, `profile`, `drift`, `sovereignty`, `path-audit`, `breakers`, `prove`) |
+
+</details>
+
+<details>
+<summary><strong>6 Optional Curated WinGet Packs (91 Verified Packages — All Unchecked by Default)</strong></summary>
+
+Every package displays its license, estimated size, what it replaces, and `⚠` notices (proprietary/telemetry/large size). Installations run sequentially in **Medium-IL** inside `rustwin-hub --apply-packs` with already-installed detection (`0x8A15002B`/`0x8A150061`), cancel support, and retry-failed.
+
+1. **Coding Lite (15 apps):** Git, GitHub CLI, Windows Terminal, PowerShell 7, VS Code / VSCodium (radio pair), Zed, Python `uv`, Rustup, Node.js LTS, `ripgrep`/`fd`/`bat`, DevToys.
+2. **Coding Heavy & Visual Studio (13 apps):** Visual Studio 2022 Build Tools (C++ workload `--override`) / Visual Studio 2022 Community / Visual Studio 2026 Community (radio group), JetBrains Toolbox, CMake, Ninja, LLVM, .NET SDK, Podman/Docker, DBeaver.
+3. **Office, PDF & Notes (15 apps):** ONLYOFFICE / LibreOffice (radio pair), SumatraPDF, PDF24, PDF Arranger, Obsidian / Joplin / Logseq (radio group), Betterbird, Everything, Crow Translate, Typst, calibre.
+4. **Creative, Photo, Video, 3D & Audio (17 apps):** GIMP 3, Krita, Paint.NET, PhotoCraft, RapidRAW, darktable, Inkscape, Blender, Kdenlive, LosslessCut, HandBrake, OBS Studio, Tenacity, FFmpeg, mpv / VLC (radio pair).
+5. **Gaming, Monitoring & Hardware (14 apps):** HWiNFO, MSI Afterburner, FanControl, LatencyMon, CrystalDiskInfo, DisplayCAL, Steam, Heroic, Playnite, Discord / Vesktop, Sunshine / Moonlight.
+6. **Privacy & Essentials (17 apps):** NanaZip, LocalSend, KeePassXC, Bitwarden, Mullvad / WireGuard, simplewall, qBittorrent, UniGetUI, WinDirStat, Krokiet, Handy (offline Whisper), Snappy Driver Installer Origin.
+
+</details>
+
+<details>
+<summary><strong>Native OS Utilities, IDE Shield, Agent Safety & High-Confidentiality FS/USB Privacy</strong></summary>
+
+- **IDE, Compiler & Creative Shield + Auto-Scenes v0:** Protects **37** compilers, IDEs, language servers, and creative engines (`devenv.exe`, `code.exe`, `cl.exe`, `rustc.exe`, `cargo.exe`, `msbuild.exe`, `idea64.exe`, `zed.exe`, `blender.exe`, etc.) from throttling/ForceWARP while never protecting telemetry (`vctip.exe`). **Build Scene** auto-acquires a sleep-preventing `AwakeGuard` while compiling; **Call Scene** suppresses non-critical OSD banners while a microphone is active.
+- **System, Hardware & Self-Healing Doctor (`Hub → System` / `rustwin fix`):** 6 reversible repair cards (MS Store/WinGet, Windows Update, Audio/BT/Spooler, Network/DNS/SMB, dynamic `[experimental]` `.wslconfig` RAM guardrails, Gaming Focus); NVMe/SATA SMART health, wear/temp & native **TRIM (`Optimize-Volume`)**; Stay Awake & Display Off; Camera/Mic live audit & IPv4/IPv6 Port Killer (`GetExtendedTcpTable`); kernel `PAGEDU64` & user-mode `MDMP` BSOD parser; RAMMap & Working Set trim; native ICMP Ping (`IcmpSendEcho`), DNS query/flush (`DnsQuery_W`), and `hosts` editor; 7-surface Deep Autoruns & live `PATH`/Env editor; Monitor Layout Lock + DDC/CI; Native File Locksmith (`rstrtmgr.dll`); `0 OpenProcess` EWMA Anomaly Radar & Hung Window Killer (`IsHungAppWindow` / `SendMessageTimeoutW`).
+- **High-Confidentiality FS Privacy & USB SSD Guard (`Hub → System → Tools → Files & USB` / `rustwin privacy`):**
+  - Lossless JPEG EXIF/GPS, PNG chunk, and NTFS ADS `:Zone.Identifier` metadata stripper (+ PDF/Office/MP4 container inspector).
+  - **8 Non-Elevated Windows FS Trace Categories:** Recent `.lnk`, Jump Lists, Explorer Thumbnail Cache, Search/Run MRU, MOTW `:Zone.Identifier`, `ShellBags` (`BagMRU`), `MountPoints2`, and `RecentDocs`.
+  - Honest media-aware `BCryptGenRandom` file shredder (explicit SSD wear-leveling caveat + TRIM warning), USB AutoRun block + Read-Only toggle, true `BusType == USB` external USB SSD detection, native NTFS USN Journal (`FSCTL_QUERY/DELETE_USN_JOURNAL`), and date-cutoff volume audit/purge (`rustwin privacy volume-audit <drive> --after YYYY-MM-DD`).
+- **Agent-Native Control Plane (`rustwin-mcp.exe`):**
+  - **18 Typed JSON-RPC 2.0 MCP Tools** with progressive discovery (`rustwin_search_tools`), uniform `dry_run: true` default, bounded stdin framing, fail-closed omitted-taint handling, and FIPS 180-4 SHA-256 manifest pinning (`--print-manifest`).
+  - **Win32 AppContainer Sandbox (`rustwin sandbox run` / `rustwin_sandbox_run`):** `CapabilityCount = 0`, explicit `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, Job Object `KILL_ON_JOB_CLOSE` (works on all Windows 10/11 editions including Home), plus zero-escape `wsb.exe` Honeypot configs for Pro/Enterprise.
+  - **OS-Level AI `Diff / Receipt / Undo` (`ai-receipt/1`) & Capability Leases (`cap-lease/1`):** Read-only diff preview, SHA-256 hash-chained journal, stale-edit conflict check before byte-for-byte rollback, and CaMeL taint barriers (`Voice`/`Web`/`Document`/`ExternalMcp` cannot invoke mutating tools).
+
+</details>
+
+<details>
+<summary><strong>Windows 10 (22H2 Build 19045+) Technical Compatibility & CI Coverage</strong></summary>
+
+- **Zero Win11-Only PE Imports:** All 8 pure-Win32 `+crt-static` binaries (`0` `VCRUNTIME140.dll` imports, `0` Win11-only DLL/symbol imports in IAT) run on Windows 10 22H2+ (`10.0.19045.0+`) and Windows 11 using unshimmed `RtlGetVersion` build gating.
+- **Native Win10 Adaptations:** Top/Left/Right taskbar workarea & wing anchoring (`Shell_TrayWnd`/`Shell_SecondaryTrayWnd`), square 90° active borders + 1px GDI popup rims on `< 22000`, `Segoe UI` / `Consolas` font fallbacks, pre-show dark titlebar (`DWMWA 20 → 19`), Win10 `SearchApp.exe` + `InputApp\TextInputHost.exe` + `OverlayTestMode=5` MPO + `ShellFeedsTaskbarViewMode=2` + `LxssManager` protection + kernel BSOD `PAGEDU64` parsing + WinGet `< 1.4` flag gating.
+- **CI Smoke Coverage:** Alongside `windows-latest`, CI runs a dedicated `win10-compat-smoke` job on **`windows-2022` (NT 10.0 Build `20348 < 22000`, Windows 10 kernel/UI/DWM codebase)** verifying full workspace tests, `+crt-static` Gate G7, CLI smoke, and live offscreen GDI PNG renders of Hub & Setup. *(Note: `windows-2022` proves non-Win11 NT kernel/DWM compatibility; consumer Windows 10 22H2 interactive audio/Store flows remain community-tested.)*
+
+</details>
 
 ---
 
 ## Formal Verification & Engineering Honesty (`Verified` vs. `Not Verified`)
 
-- **Amazon Kani Formal Verification (`.github/workflows/formal-verify.yml`):** **14 bounded symbolic CBMC proofs** across 4 suites run in CI on `ubuntu-latest`:
-  - `crates/rustwin-mcp/kani_verify.rs` (5 proofs): Taint-Barrier fail-closed allowlist (including omitted taint = untrusted), Read-Only mode mutation denial, and Immutable Control Plane Guard blocking UNC/device/relative/NTFS-ADS/Startup/`.claude*`/`RustWin\plugins` paths with 0 panics.
-  - `crates/rustwin-vram/src/lease.rs` (4 proofs): `cap-lease/1` expired lease denial, revoked lease denial, untrusted taint (`Voice`/`Web`/`Document`/`ExternalMcp`) mutating denial, and `IrreversibleExternal` human-confirmation gate.
-  - `crates/rustwin-vram/src/display.rs` (1 proof): DDC/CI brightness scaling (`0..=u32::MAX`) overflow-freedom and `[0..=100]` / `[0..=max]` bounds.
-  - `crates/rustwin-vram/src/atlas.rs` (4 proofs): `atlas/1` strict cross-vendor family separation (`Anthropic != OpenAI != Google != LocalOpenAI`), ambiguous model-name rejection, Lean 4 fail-closed anti-cheat proof scanner, and SHA-256 hash-chain tamper detection.
-  - **Honest Scope:** Kani proves sequential pure-Rust policy logic and arithmetic invariants within bounded CBMC unwind — it does **not** prove Win32 kernel/FFI behavior, multithreaded races, or host OS compromise.
-- **Verified Automatically:** `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings, default + `--all-features`), **601 Core / 619 all-features** workspace tests, Gate G1 (`0` external crates, `1` audited `OpenProcess` in `gpu_prio.rs`), Gate G2 (`/Brepro` bit-for-bit reproducibility), Gate G6 (`0` leaked ecosystem strings/paths across all 8 EXEs), **Gate G7 (`0` `VCRUNTIME140.dll` imports via `+crt-static` + PE LoadConfig `DependentLoadFlags == 0x0800`)**, **`win10-compat-smoke` (`windows-2022` NT Build `20348 < 22000`, full tests + Gate G7 + live CLI & Hub/Setup GDI PNG renders)**, live Win32 AppContainer execution, live `rustwin-mcp` stdio JSON-RPC, and automated CI `0-diff` install → upgrade → uninstall E2E.
-- **Not Verified in CI:** Hardware-specific monitor DDC/CI firmware quirks, live third-party WinGet network downloads inside CI runners, and `wsb.exe` Windows Sandbox launch (Pro/Enterprise only; unavailable on Windows Home).
+- **Verified Automatically in CI:**
+  - **Amazon Kani Formal Verification (`.github/workflows/formal-verify.yml`):** **15 bounded symbolic CBMC proofs** across 4 suites on `ubuntu-latest`:
+    - `crates/rustwin-mcp/kani_verify.rs` + `src/security.rs` (6 proofs): Taint-Barrier fail-closed allowlist (including omitted taint = untrusted), Read-Only mode mutation denial, and Immutable Control Plane Guard blocking UNC/device/relative/NTFS-ADS/Startup/PowerShell profiles/`.claude*`/`.cursor`/`.codex`/`.vscode`/`.cargo`/`.git/config`/`plugins-consent.tsv`/`RustWin\plugins` paths with 0 panics.
+    - `crates/rustwin-vram/src/lease.rs` (4 proofs): `cap-lease/1` expired lease denial, revoked lease denial, untrusted taint (`Voice`/`Web`/`Document`/`ExternalMcp`) mutating denial, and `IrreversibleExternal` human-confirmation gate.
+    - `crates/rustwin-vram/src/display.rs` (1 proof): DDC/CI brightness scaling (`0..=u32::MAX`) overflow-freedom and `[0..=100]` / `[0..=max]` bounds.
+    - `crates/rustwin-vram/src/atlas.rs` (4 proofs): `atlas/1` strict cross-vendor family separation (`Anthropic != OpenAI != Google != LocalOpenAI`), ambiguous model-name rejection, Lean 4 fail-closed anti-cheat proof scanner, and SHA-256 hash-chain tamper detection.
+    - *Honest Kani Scope:* Kani proves sequential pure-Rust policy logic and arithmetic invariants within bounded CBMC unwind — it does **not** prove Win32 kernel/FFI behavior, multithreaded races, or host OS compromise.
+  - **Build, Lint & Security Gates (`.github/workflows/ci.yml`):** `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings, default + `--all-features`), full workspace unit & ABI test suite (`600+` tests, default + `--all-features`), **Gate G1** (`0` external crates, `1` audited `OpenProcess` in `gpu_prio.rs`, denylist), **Gate G2** (`/Brepro` bit-for-bit reproducibility verified in CI on `rustwind.exe`), **Gate G6** (`0` leaked local paths or disabled opt-in strings across all 8 EXEs), **Gate G7** (`0` `VCRUNTIME140.dll` imports via `+crt-static` + PE LoadConfig `DependentLoadFlags == 0x0800` across all 8 EXEs), **`win10-compat-smoke`** (`windows-2022` Build `20348 < 22000`), and automated **`0-diff` install → upgrade → uninstall E2E**.
+- **Not Verified in CI:**
+  - Authenticode code signatures (SignPath Foundation OSS onboarding is pending; verify `SHA256SUMS.txt` before running).
+  - Hardware-specific monitor DDC/CI firmware quirks, consumer Windows 10 22H2 interactive audio/Store flows, live third-party WinGet network downloads inside CI runners, and `wsb.exe` Windows Sandbox launch (Pro/Enterprise only; unavailable on Windows Home).
 
 ---
 
-## Architecture & Docs
-- [docs/DOCTRINE_V3_AGENT_OS.md](docs/DOCTRINE_V3_AGENT_OS.md) — Doctrine «Ishen 3.0» (`atlas/1` + unified `Apache-2.0` Agent OS architecture)
-- [docs/VERIFICATION_ATLAS.md](docs/VERIFICATION_ATLAS.md) — Live hash-chained Verification Atlas (`atlas/1`)
+## Documentation
+
 - [docs/GPU_LEASE_PROTOCOL.md](docs/GPU_LEASE_PROTOCOL.md) — Open `gpu-lease/1` cross-runtime VRAM arbitration protocol
 - [docs/RECEIPTS_PROTOCOL.md](docs/RECEIPTS_PROTOCOL.md) — Pre-registered paired ABAB benchmark protocol (`rustwin prove`)
-- [SECURITY.md](SECURITY.md) · [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) · [CHANGELOG.md](CHANGELOG.md) · [llms.txt](llms.txt) · [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)
+- [docs/SECURITY_ZERO_TELEMETRY.md](docs/SECURITY_ZERO_TELEMETRY.md) — Zero-telemetry offline Windows security architecture
+- [SECURITY.md](SECURITY.md) · [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) · [CHANGELOG.md](CHANGELOG.md) · [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [llms.txt](llms.txt) · [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)

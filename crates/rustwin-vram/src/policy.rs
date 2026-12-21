@@ -934,17 +934,15 @@ pub struct PolicyApplyReport {
     pub env_vars_updated: usize,
 }
 
-/// Applies a complete declarative VRAM containment profile (`Lean`, `Compute`, or `Stock` rollback).
-pub fn apply_vram_profile(profile: VramProfile) -> Result<PolicyApplyReport, String> {
-    if profile == VramProfile::Stock {
-        return rollback_vram_policy();
+/// Computes the Direct3D `ForceWARP` target app list for `profile`, suppressing all software
+/// WARP offload on UMA-only systems (where WARP burns CPU for 0 VRAM gain because the iGPU
+/// already shares system RAM).
+pub fn warp_targets_for_hardware(profile: VramProfile, uma_only: bool) -> Vec<&'static str> {
+    if uma_only {
+        return Vec::new();
     }
-    ensure_vram_snapshot_saved()?;
-    let snap = load_vram_snapshot().unwrap_or_default();
-
-    // 1. Direct3D ForceWARP offload list (Linux Mesa llvmpipe equivalent, OS-version-aware)
     let lean_apps = active_lean_warp_shell_apps();
-    let warp_targets: Vec<&str> = match profile {
+    match profile {
         VramProfile::Lean => lean_apps.to_vec(),
         VramProfile::Compute => lean_apps
             .iter()
@@ -952,32 +950,53 @@ pub fn apply_vram_profile(profile: VramProfile) -> Result<PolicyApplyReport, Str
             .copied()
             .collect(),
         VramProfile::Stock => Vec::new(),
-    };
+    }
+}
+
+/// Returns `true` only when `Compute` profile should disable browser GPU acceleration and route
+/// WebView2 to WARP software rendering (strictly disabled on UMA-only systems).
+pub fn should_force_browser_software_warp(profile: VramProfile, uma_only: bool) -> bool {
+    profile == VramProfile::Compute && !uma_only
+}
+
+/// Applies a complete declarative VRAM containment profile (`Lean`, `Compute`, or `Stock` rollback).
+pub fn apply_vram_profile(profile: VramProfile) -> Result<PolicyApplyReport, String> {
+    if profile == VramProfile::Stock {
+        return rollback_vram_policy();
+    }
+    ensure_vram_snapshot_saved()?;
+    let snap = load_vram_snapshot().unwrap_or_default();
+    let uma_only = crate::telemetry::is_uma_only_system();
+
+    // 1. Direct3D ForceWARP offload list (Linux Mesa llvmpipe equivalent, OS-version-aware,
+    //    strictly gated off on UMA-only systems where WARP burns CPU for 0 VRAM gain).
+    let warp_targets = warp_targets_for_hardware(profile, uma_only);
     let warp_apps_configured = sync_managed_warp_apps(&warp_targets)?;
 
     // 2. DWM Compositor Diet
     let dwm_keys_set = apply_dwm_diet()?;
 
     // 3. Chromium / Brave / Edge official HKCU policies
+    let force_browser_warp = should_force_browser_software_warp(profile, uma_only);
     let mut browser_policies_set = 0usize;
     for &bkey in BROWSER_POLICY_KEYS {
         hkcu_set(bkey, "HighEfficiencyModeEnabled", &RegVal::Dword(1))?;
         hkcu_set(bkey, "BackgroundModeEnabled", &RegVal::Dword(0))?;
         browser_policies_set += 2;
-        if profile == VramProfile::Compute {
+        if force_browser_warp {
             hkcu_set(bkey, "HardwareAccelerationModeEnabled", &RegVal::Dword(0))?;
             browser_policies_set += 1;
         } else {
-            // Compute -> Lean restores exact pre-apply HardwareAccelerationModeEnabled from snapshot
+            // Lean or UMA-only restores exact pre-apply HardwareAccelerationModeEnabled from snapshot
             let _ = restore_single_from_snapshot(&snap, bkey, "HardwareAccelerationModeEnabled")?;
         }
     }
 
     // 4. HKCU Environment software-offload hints:
-    // - Lean keeps WebView2/IDE apps GPU-accelerated (restores or removes exact `--use-angle=warp`).
+    // - Lean and UMA-only keep WebView2/IDE apps GPU-accelerated (restores or removes `--use-angle=warp`).
     // - Neither Lean nor Compute forces `RUSTYFILES_RENDERER=cpu` (preserves user's GPU shell).
     let mut env_vars_updated = 0usize;
-    if profile == VramProfile::Compute {
+    if force_browser_warp {
         hkcu_set(
             "Environment",
             "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
@@ -1600,5 +1619,24 @@ mod tests {
 
         // Invalid OS modes must be rejected before touching disk
         assert!(set_os_mode("invalid_mode").is_err());
+    }
+
+    #[test]
+    fn compute_profile_never_forces_software_warp_on_uma_only_systems() {
+        // Discrete GPU: Lean gets shell WARP, Compute gets shell + browser WARP
+        assert!(!warp_targets_for_hardware(VramProfile::Lean, false).is_empty());
+        assert!(
+            warp_targets_for_hardware(VramProfile::Compute, false)
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("brave.exe"))
+        );
+        assert!(should_force_browser_software_warp(VramProfile::Compute, false));
+        assert!(!should_force_browser_software_warp(VramProfile::Lean, false));
+
+        // UMA-only system: NEVER forces software WARP rendering or disables browser HW accel
+        assert!(warp_targets_for_hardware(VramProfile::Lean, true).is_empty());
+        assert!(warp_targets_for_hardware(VramProfile::Compute, true).is_empty());
+        assert!(!should_force_browser_software_warp(VramProfile::Compute, true));
+        assert!(!should_force_browser_software_warp(VramProfile::Lean, true));
     }
 }

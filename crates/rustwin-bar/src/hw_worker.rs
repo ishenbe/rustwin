@@ -8,6 +8,8 @@
 //! - Rapid slider drags coalesce into atomic latest-target slots (`pending_ddc`, `pending_vol_target`,
 //!   `pending_vol_delta`) so queued I2C writes can never lag behind user input.
 
+use std::collections::HashMap;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -18,6 +20,187 @@ use crate::comfort::{
     set_ddc_brightness,
 };
 use crate::telemetry::{AudioInfo, WasapiSession};
+
+const NO_ERROR: u32 = 0;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+const IF_OPER_STATUS_CONNECTED: u32 = 4;
+const IF_OPER_STATUS_OPERATIONAL: u32 = 5;
+const MAX_IF_TABLE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Exact Win32 `MIB_IFROW` ABI (`ifmib.h`, 860 bytes, 4-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MibIfRow {
+    wsz_name: [u16; 256],
+    dw_index: u32,
+    dw_type: u32,
+    dw_mtu: u32,
+    dw_speed: u32,
+    dw_phys_addr_len: u32,
+    b_phys_addr: [u8; 8],
+    dw_admin_status: u32,
+    dw_oper_status: u32,
+    dw_last_change: u32,
+    dw_in_octets: u32,
+    dw_in_ucast_pkts: u32,
+    dw_in_nucast_pkts: u32,
+    dw_in_discards: u32,
+    dw_in_errors: u32,
+    dw_in_unknown_protos: u32,
+    dw_out_octets: u32,
+    dw_out_ucast_pkts: u32,
+    dw_out_nucast_pkts: u32,
+    dw_out_discards: u32,
+    dw_out_errors: u32,
+    dw_out_qlen: u32,
+    dw_descr_len: u32,
+    b_descr: [u8; 256],
+}
+
+#[link(name = "iphlpapi")]
+unsafe extern "system" {
+    fn GetIfTable(pIfTable: *mut u8, pdwSize: *mut u32, bOrder: i32) -> u32;
+}
+
+/// Computes `(down_kbps, up_kbps)` from per-interface 32-bit `MIB_IFROW` octet snapshots
+/// using wrap-safe `wrapping_sub` over `elapsed_secs`.
+pub fn compute_net_delta_kbps(
+    prev: &HashMap<u32, (u32, u32)>,
+    cur: &HashMap<u32, (u32, u32)>,
+    elapsed_secs: f64,
+) -> (f64, f64) {
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.05 {
+        return (0.0, 0.0);
+    }
+    let mut rx_bytes = 0u64;
+    let mut tx_bytes = 0u64;
+    for (idx, &(cur_in, cur_out)) in cur {
+        if let Some(&(prev_in, prev_out)) = prev.get(idx) {
+            rx_bytes = rx_bytes.saturating_add(u64::from(cur_in.wrapping_sub(prev_in)));
+            tx_bytes = tx_bytes.saturating_add(u64::from(cur_out.wrapping_sub(prev_out)));
+        }
+    }
+    let down = (rx_bytes as f64 / 1024.0) / elapsed_secs;
+    let up = (tx_bytes as f64 / 1024.0) / elapsed_secs;
+    (down, up)
+}
+
+/// Formats a KiB/s throughput figure cleanly (`0 KB/s`, `48.5 KB/s`, `512 KB/s`, `1.2 MB/s`).
+pub fn format_rate_kbps(kbps: f64) -> String {
+    if !kbps.is_finite() || kbps < 0.05 {
+        "0 KB/s".into()
+    } else if kbps >= 1024.0 {
+        format!("{:.1} MB/s", kbps / 1024.0)
+    } else if kbps >= 100.0 {
+        format!("{:.0} KB/s", kbps)
+    } else {
+        format!("{:.1} KB/s", kbps)
+    }
+}
+
+/// Formats live bidirectional speed for the Quick Settings connectivity header: `↓ 1.2 MB/s · ↑ 307 KB/s`.
+pub fn format_net_speed(down_kbps: f64, up_kbps: f64) -> String {
+    format!(
+        "↓ {} · ↑ {}",
+        format_rate_kbps(down_kbps),
+        format_rate_kbps(up_kbps)
+    )
+}
+
+/// Compact Bar wing pill readout shown ONLY while network traffic is active (`>= 10 KB/s`).
+pub fn format_net_speed_compact(down_kbps: f64, up_kbps: f64) -> Option<String> {
+    let d = if down_kbps.is_finite() { down_kbps.max(0.0) } else { 0.0 };
+    let u = if up_kbps.is_finite() { up_kbps.max(0.0) } else { 0.0 };
+    if d < 10.0 && u < 10.0 {
+        return None;
+    }
+    let fmt_short = |k: f64| -> String {
+        if k >= 1024.0 {
+            format!("{:.1}M", k / 1024.0)
+        } else {
+            format!("{:.0}K", k)
+        }
+    };
+    Some(format!("↓{} ↑{}", fmt_short(d), fmt_short(u)))
+}
+
+struct NetSpeedSampler {
+    buf_u32: Vec<u32>,
+    prev: HashMap<u32, (u32, u32)>,
+    last_at: Option<Instant>,
+}
+
+impl NetSpeedSampler {
+    fn new() -> Self {
+        Self {
+            buf_u32: vec![0u32; 4096], // 16 KiB aligned buffer reused across ticks
+            prev: HashMap::with_capacity(16),
+            last_at: None,
+        }
+    }
+
+    fn read_non_loopback_octets(&mut self) -> Option<HashMap<u32, (u32, u32)>> {
+        for _ in 0..2 {
+            let mut size = (self.buf_u32.len() * 4) as u32;
+            let rc = unsafe { GetIfTable(self.buf_u32.as_mut_ptr().cast::<u8>(), &mut size, 0) };
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                let want = (size as usize).min(MAX_IF_TABLE_BYTES);
+                if want < 4 {
+                    return None;
+                }
+                self.buf_u32.resize(want.div_ceil(4), 0);
+                continue;
+            }
+            if rc != NO_ERROR {
+                return None;
+            }
+            let total_bytes = (self.buf_u32.len() * 4).min(size as usize);
+            if total_bytes < 4 {
+                return None;
+            }
+            let num_entries = self.buf_u32[0] as usize;
+            let row_sz = size_of::<MibIfRow>();
+            let max_rows = (total_bytes - 4) / row_sz;
+            let count = num_entries.min(max_rows);
+            let mut cur = HashMap::with_capacity(count);
+            // SAFETY: `buf_u32` is 4-byte aligned, `MibIfRow` has 4-byte alignment (`size == 860`),
+            // and `4 + count * row_sz <= total_bytes <= buf_u32.len() * 4`.
+            let base = unsafe { self.buf_u32.as_ptr().cast::<u8>().add(4) };
+            for i in 0..count {
+                let row = unsafe { std::ptr::read_unaligned(base.add(i * row_sz).cast::<MibIfRow>()) };
+                if row.dw_type == IF_TYPE_SOFTWARE_LOOPBACK {
+                    continue;
+                }
+                if row.dw_oper_status != IF_OPER_STATUS_OPERATIONAL
+                    && row.dw_oper_status != IF_OPER_STATUS_CONNECTED
+                {
+                    continue;
+                }
+                cur.insert(row.dw_index, (row.dw_in_octets, row.dw_out_octets));
+            }
+            return Some(cur);
+        }
+        None
+    }
+
+    fn sample(&mut self) -> (f64, f64) {
+        let now = Instant::now();
+        let Some(cur) = self.read_non_loopback_octets() else {
+            return (0.0, 0.0);
+        };
+        let rates = match self.last_at {
+            Some(prev_t) => {
+                let dt = now.saturating_duration_since(prev_t).as_secs_f64();
+                compute_net_delta_kbps(&self.prev, &cur, dt)
+            }
+            None => (0.0, 0.0),
+        };
+        self.prev = cur;
+        self.last_at = Some(now);
+        rates
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct HwSnapshot {
@@ -32,6 +215,8 @@ pub struct HwSnapshot {
     pub vpn_active: bool,
     pub vpn_count: usize,
     pub vpn_label: String,
+    pub net_down_kbps: f64,
+    pub net_up_kbps: f64,
 }
 
 impl Default for HwSnapshot {
@@ -53,6 +238,8 @@ impl Default for HwSnapshot {
             vpn_active: false,
             vpn_count: 0,
             vpn_label: "VPN: --".into(),
+            net_down_kbps: 0.0,
+            net_up_kbps: 0.0,
         }
     }
 }
@@ -181,6 +368,9 @@ impl HwWorker {
                 let mut last_slow = Instant::now();
                 let mut last_stop_poll = Instant::now();
                 let mut last_audio_poll = Instant::now();
+                let mut net_sampler = NetSpeedSampler::new();
+                let _ = net_sampler.sample(); // Establish initial non-loopback octet baseline
+                let mut last_net_poll = Instant::now();
 
                 while !bg.stop.load(Ordering::Acquire) {
                     // 1. Apply coalesced pending commands immediately (always newest target only)
@@ -297,6 +487,16 @@ impl HwWorker {
                             .is_ok_and(|r| r.contains("\"stop\":true"))
                         {
                             bg.bar_stop_requested.store(true, Ordering::Release);
+                        }
+                    }
+                    if last_net_poll.elapsed() >= Duration::from_secs(1)
+                        || (fast_req && last_net_poll.elapsed() >= Duration::from_millis(350))
+                    {
+                        last_net_poll = Instant::now();
+                        let (down_kbps, up_kbps) = net_sampler.sample();
+                        if let Ok(mut s) = bg.snap.lock() {
+                            s.net_down_kbps = down_kbps;
+                            s.net_up_kbps = up_kbps;
                         }
                     }
                     if fast_req || (qs_vis && last_slow.elapsed() >= Duration::from_secs(5)) {
@@ -516,5 +716,41 @@ mod tests {
         w.adjust_volume_async(5);
         w.adjust_volume_async(5);
         assert_eq!(w.shared.pending_vol_delta.load(Ordering::Acquire), 10);
+    }
+
+    #[test]
+    fn mib_if_row_abi_net_delta_wrap_and_formatting_are_exact() {
+        assert_eq!(size_of::<MibIfRow>(), 860);
+        assert_eq!(std::mem::align_of::<MibIfRow>(), 4);
+
+        let mut prev = HashMap::new();
+        prev.insert(1u32, (u32::MAX - 1023, 1000u32));
+        let mut cur = HashMap::new();
+        // 32-bit wraparound: +2048 bytes down (2.0 KB/s over 1s), +512000 bytes up (500.0 KB/s over 1s)
+        cur.insert(1u32, (1024u32, 1000u32 + 512_000));
+        // Newly added interface must not cause a huge bogus spike
+        cur.insert(2u32, (999_999_999, 999_999_999));
+
+        let (down, up) = compute_net_delta_kbps(&prev, &cur, 1.0);
+        assert!((down - 2.0).abs() < 0.05, "down={down}");
+        assert!((up - 500.0).abs() < 0.05, "up={up}");
+
+        assert_eq!(format_rate_kbps(0.0), "0 KB/s");
+        assert_eq!(format_rate_kbps(42.34), "42.3 KB/s");
+        assert_eq!(format_rate_kbps(307.2), "307 KB/s");
+        assert_eq!(format_rate_kbps(1228.8), "1.2 MB/s");
+        assert_eq!(format_net_speed(1228.8, 307.2), "↓ 1.2 MB/s · ↑ 307 KB/s");
+        assert_eq!(format_net_speed(1228.8, 2048.0), "↓ 1.2 MB/s · ↑ 2.0 MB/s");
+
+        assert_eq!(format_net_speed_compact(0.0, 2.0), None);
+        assert_eq!(
+            format_net_speed_compact(1228.8, 307.2).as_deref(),
+            Some("↓1.2M ↑307K")
+        );
+
+        // Live Windows GetIfTable smoke check (must not crash or fail ABI bounds)
+        let mut sampler = NetSpeedSampler::new();
+        let (d0, u0) = sampler.sample();
+        assert_eq!((d0, u0), (0.0, 0.0));
     }
 }

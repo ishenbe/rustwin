@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   kani-proofs:
-    name: Amazon Kani — 14 Symbolic Proofs (MCP, Capability Leases, DDC/CI, Verification Atlas)
+    name: Amazon Kani — 15 Symbolic Proofs (MCP, Capability Leases, DDC/CI, Verification Atlas)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -30,7 +30,7 @@ jobs:
 
       - name: Install Amazon Kani (clean environment, no RUSTFLAGS pollution)
         run: |
-          cargo install --locked kani-verifier
+          cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
 
       - name: Proof Suite 1 — DDC/CI Brightness Scaling (u32->u64 Overflow-Freedom & Bounds)

@@ -24,7 +24,9 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
 
-use rustwin_vram::clipboard_io::{write_clipboard_bitmap_bgra, write_clipboard_text};
+use rustwin_vram::clipboard_io::{
+    read_clipboard_text, write_clipboard_bitmap_bgra, write_clipboard_text,
+};
 use rustwin_vram::ipc::push_osd_via_ipc;
 use rustwin_vram::winrt_ocr::{capture_screen_bgra, ocr_bgra_pixels};
 
@@ -75,6 +77,11 @@ const VK_RETURN: usize = 0x0D;
 const VK_SHIFT: i32 = 0x10;
 const VK_CONTROL: i32 = 0x11;
 const VK_ESCAPE: usize = 0x1B;
+const VK_END: usize = 0x23;
+const VK_HOME: usize = 0x24;
+const VK_LEFT: usize = 0x25;
+const VK_RIGHT: usize = 0x27;
+const VK_DELETE: usize = 0x2E;
 const VK_A: usize = 0x41;
 const VK_B: usize = 0x42;
 const VK_C: usize = 0x43;
@@ -98,6 +105,7 @@ const DIB_RGB_COLORS: u32 = 0;
 const SRCCOPY: u32 = 0x00CC_0020;
 const COLORONCOLOR: i32 = 3;
 const PS_SOLID: i32 = 0;
+const PS_DASH: i32 = 1;
 const PS_DOT: i32 = 2;
 const TRANSPARENT: i32 = 1;
 const DT_LEFT: u32 = 0x0000;
@@ -157,6 +165,227 @@ pub const COLOR_SWATCHES: [(u8, u8, u8); 7] = [
 ];
 
 pub const STROKE_SIZES: [(u8, &str); 3] = [(2, "S"), (4, "M"), (7, "L")];
+pub const TEXT_FONT_SIZES_PX: [i32; 3] = [16, 24, 36];
+pub const MAX_INLINE_TEXT_CHARS: usize = 512;
+
+/// Maps `S / M / L` selector index (`0 / 1 / 2`) to logical text font size (`16px / 24px / 36px`).
+pub fn text_font_px_for_size_idx(stroke_idx: usize) -> u8 {
+    match stroke_idx {
+        0 => 16,
+        1 => 24,
+        _ => 36,
+    }
+}
+
+/// Maps a stored `Annotation::Text::size` (either explicit `16/24/36` px or legacy stroke `2/4/7`)
+/// to font slot index `0 / 1 / 2` (`16px / 24px / 36px`).
+pub fn text_size_idx_from_stored(size: u8) -> usize {
+    match size {
+        0..=2 | 10..=19 => 0,
+        3..=5 | 20..=29 => 1,
+        _ => 2,
+    }
+}
+
+/// Cycles delayed recapture seconds cleanly: `3s -> 5s -> 10s -> 3s`.
+pub fn next_delay_secs(current: u32) -> u32 {
+    match current {
+        3 => 5,
+        5 => 10,
+        _ => 3,
+    }
+}
+
+/// UTF-8 char-boundary-safe inline text editor supporting caret movement, forward delete,
+/// multiline (`Shift+Enter`), clipboard paste (`Ctrl+V`), UTF-16 surrogate pairs (emoji),
+/// and up to `MAX_INLINE_TEXT_CHARS` (512) Unicode scalar values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineTextEdit {
+    pub pos: Point,
+    pub text: String,
+    pub caret: usize,
+    pub pending_high_surrogate: Option<u16>,
+}
+
+impl InlineTextEdit {
+    pub fn new(pos: Point) -> Self {
+        Self {
+            pos,
+            text: String::new(),
+            caret: 0,
+            pending_high_surrogate: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_text(pos: Point, initial: &str) -> Self {
+        let mut ed = Self::new(pos);
+        ed.insert_str(initial);
+        ed
+    }
+
+    fn clamp_caret(&mut self) {
+        let mut c = self.caret.min(self.text.len());
+        while c > 0 && !self.text.is_char_boundary(c) {
+            c -= 1;
+        }
+        self.caret = c;
+    }
+
+    /// Feeds a Win32 `WM_CHAR` UTF-16 code unit, decoding surrogate pairs cleanly so emoji work.
+    pub fn push_utf16_unit(&mut self, unit: u16) -> bool {
+        if (0xD800..=0xDBFF).contains(&unit) {
+            self.pending_high_surrogate = Some(unit);
+            return false;
+        }
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            if let Some(hi) = self.pending_high_surrogate.take() {
+                let cp = 0x10000 + (((u32::from(hi) - 0xD800) << 10) | (u32::from(unit) - 0xDC00));
+                if let Some(ch) = char::from_u32(cp) {
+                    return self.insert_char(ch);
+                }
+            }
+            return false;
+        }
+        self.pending_high_surrogate = None;
+        if let Some(ch) = char::from_u32(u32::from(unit)) {
+            if ch.is_control() {
+                return false;
+            }
+            return self.insert_char(ch);
+        }
+        false
+    }
+
+    pub fn insert_char(&mut self, ch: char) -> bool {
+        if ch.is_control() && ch != '\n' {
+            return false;
+        }
+        if self.text.chars().count() >= MAX_INLINE_TEXT_CHARS {
+            return false;
+        }
+        self.clamp_caret();
+        self.text.insert(self.caret, ch);
+        self.caret += ch.len_utf8();
+        true
+    }
+
+    pub fn insert_str(&mut self, raw: &str) -> bool {
+        self.pending_high_surrogate = None;
+        let remaining = MAX_INLINE_TEXT_CHARS.saturating_sub(self.text.chars().count());
+        if remaining == 0 {
+            return false;
+        }
+        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let clean: String = normalized
+            .chars()
+            .filter(|&c| !c.is_control() || c == '\n')
+            .take(remaining)
+            .collect();
+        if clean.is_empty() {
+            return false;
+        }
+        self.clamp_caret();
+        self.text.insert_str(self.caret, &clean);
+        self.caret += clean.len();
+        true
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        self.pending_high_surrogate = None;
+        self.clamp_caret();
+        if self.caret == 0 {
+            return false;
+        }
+        let prev = self.text[..self.caret]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(idx, _)| idx);
+        self.text.drain(prev..self.caret);
+        self.caret = prev;
+        true
+    }
+
+    pub fn delete_forward(&mut self) -> bool {
+        self.pending_high_surrogate = None;
+        self.clamp_caret();
+        if self.caret >= self.text.len() {
+            return false;
+        }
+        let next_len = self.text[self.caret..]
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8);
+        if next_len == 0 {
+            return false;
+        }
+        self.text.drain(self.caret..self.caret + next_len);
+        true
+    }
+
+    pub fn move_left(&mut self) -> bool {
+        self.pending_high_surrogate = None;
+        self.clamp_caret();
+        if self.caret == 0 {
+            return false;
+        }
+        self.caret = self.text[..self.caret]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(idx, _)| idx);
+        true
+    }
+
+    pub fn move_right(&mut self) -> bool {
+        self.pending_high_surrogate = None;
+        self.clamp_caret();
+        if self.caret >= self.text.len() {
+            return false;
+        }
+        let step = self.text[self.caret..]
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8);
+        self.caret = (self.caret + step).min(self.text.len());
+        true
+    }
+
+    pub fn move_home(&mut self, whole_text: bool) -> bool {
+        self.pending_high_surrogate = None;
+        self.clamp_caret();
+        let target = if whole_text {
+            0
+        } else {
+            self.text[..self.caret]
+                .rfind('\n')
+                .map_or(0, |nl| nl + 1)
+        };
+        if self.caret == target {
+            false
+        } else {
+            self.caret = target;
+            true
+        }
+    }
+
+    pub fn move_end(&mut self, whole_text: bool) -> bool {
+        self.pending_high_surrogate = None;
+        self.clamp_caret();
+        let target = if whole_text {
+            self.text.len()
+        } else {
+            self.text[self.caret..]
+                .find('\n')
+                .map_or(self.text.len(), |rel| self.caret + rel)
+        };
+        if self.caret == target {
+            false
+        } else {
+            self.caret = target;
+            true
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -1089,6 +1318,16 @@ impl AnnotationStack {
         }
     }
 
+    /// Removes ONLY the annotation at `idx` (for non-linear select-and-delete without linear undo).
+    pub fn remove_at(&mut self, idx: usize) -> Option<Annotation> {
+        if idx < self.items.len() {
+            self.redo.clear();
+            Some(self.items.remove(idx))
+        } else {
+            None
+        }
+    }
+
     pub fn next_step_number(&self) -> u32 {
         self.items
             .iter()
@@ -1478,14 +1717,193 @@ fn draw_arrow_gdi(hdc: isize, from: Point, to: Point, color: (u8, u8, u8), thick
     }
 }
 
+fn point_to_segment_dist_sq(pt: Point, a: Point, b: Point) -> f64 {
+    let px = f64::from(pt.x);
+    let py = f64::from(pt.y);
+    let ax = f64::from(a.x);
+    let ay = f64::from(a.y);
+    let bx = f64::from(b.x);
+    let by = f64::from(b.y);
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq <= 1e-6 {
+        0.0
+    } else {
+        (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
+    };
+    let cx = ax + t * dx;
+    let cy = ay + t * dy;
+    (px - cx).powi(2) + (py - cy).powi(2)
+}
+
+/// Computes the deterministic bounding box of a placed annotation in virtual-screen coordinates.
+pub fn annotation_bounds(ann: &Annotation, dpi: u32) -> Rect {
+    match ann {
+        Annotation::Arrow { from, to, thickness, .. }
+        | Annotation::Line { from, to, thickness, .. } => {
+            let pad = scale_px((i32::from(*thickness) / 2 + 6).max(8), dpi);
+            Rect {
+                left: from.x.min(to.x) - pad,
+                top: from.y.min(to.y) - pad,
+                right: from.x.max(to.x) + pad,
+                bottom: from.y.max(to.y) + pad,
+            }
+        }
+        Annotation::Rect { rect, thickness, .. } | Annotation::Ellipse { rect, thickness, .. } => {
+            let pad = scale_px((i32::from(*thickness) / 2 + 4).max(6), dpi);
+            Rect {
+                left: rect.left.min(rect.right) - pad,
+                top: rect.top.min(rect.bottom) - pad,
+                right: rect.left.max(rect.right) + pad,
+                bottom: rect.top.max(rect.bottom) + pad,
+            }
+        }
+        Annotation::Blur { rect } => Rect {
+            left: rect.left.min(rect.right),
+            top: rect.top.min(rect.bottom),
+            right: rect.left.max(rect.right),
+            bottom: rect.top.max(rect.bottom),
+        },
+        Annotation::Pen { points, thickness, .. } => {
+            if points.is_empty() {
+                return Rect::default();
+            }
+            let pad = scale_px((i32::from(*thickness) / 2 + 6).max(8), dpi);
+            let mut l = points[0].x;
+            let mut r = points[0].x;
+            let mut t = points[0].y;
+            let mut b = points[0].y;
+            for p in points {
+                l = l.min(p.x);
+                r = r.max(p.x);
+                t = t.min(p.y);
+                b = b.max(p.y);
+            }
+            Rect {
+                left: l - pad,
+                top: t - pad,
+                right: r + pad,
+                bottom: b + pad,
+            }
+        }
+        Annotation::Highlighter { points, width, .. } => {
+            if points.is_empty() {
+                return Rect::default();
+            }
+            let pad = scale_px(i32::from(*width) * 3, dpi).max(scale_px(8, dpi));
+            let mut l = points[0].x;
+            let mut r = points[0].x;
+            let mut t = points[0].y;
+            let mut b = points[0].y;
+            for p in points {
+                l = l.min(p.x);
+                r = r.max(p.x);
+                t = t.min(p.y);
+                b = b.max(p.y);
+            }
+            Rect {
+                left: l - pad,
+                top: t - pad,
+                right: r + pad,
+                bottom: b + pad,
+            }
+        }
+        Annotation::Text { pos, text, size, .. } => {
+            let font_px = TEXT_FONT_SIZES_PX[text_size_idx_from_stored(*size)];
+            let scaled_px = scale_px(font_px, dpi);
+            let pad_x = scale_px(10, dpi);
+            let pad_y = scale_px(5, dpi);
+            let min_w = scale_px(24, dpi);
+            let min_h = scale_px(20, dpi);
+            let line_count = text.split('\n').count().max(1) as i32;
+            let max_chars = text
+                .split('\n')
+                .map(|l| l.chars().count())
+                .max()
+                .unwrap_or(1)
+                .max(1) as i32;
+            let est_w = ((max_chars * scaled_px * 58) / 100).max(min_w);
+            let est_h = ((line_count * scaled_px * 130) / 100).max(min_h);
+            Rect::new(pos.x, pos.y, est_w + pad_x * 2, est_h + pad_y * 2)
+        }
+        Annotation::StepBadge { pos, .. } => {
+            let r = scale_px(15, dpi) + scale_px(2, dpi);
+            Rect {
+                left: pos.x - r,
+                top: pos.y - r,
+                right: pos.x + r,
+                bottom: pos.y + r,
+            }
+        }
+    }
+}
+
+/// Returns the topmost placed annotation index hit by `pt` (for `Tool::Select` click-to-select).
+pub fn hit_test_annotation(items: &[Annotation], pt: Point, dpi: u32) -> Option<usize> {
+    for (idx, ann) in items.iter().enumerate().rev() {
+        let hit = match ann {
+            Annotation::Arrow { from, to, thickness, .. }
+            | Annotation::Line { from, to, thickness, .. } => {
+                let tol = f64::from(scale_px((i32::from(*thickness) / 2 + 8).max(10), dpi));
+                point_to_segment_dist_sq(pt, *from, *to) <= tol * tol
+            }
+            Annotation::Pen { points, thickness, .. } => {
+                let tol = f64::from(scale_px((i32::from(*thickness) / 2 + 8).max(10), dpi));
+                let tol_sq = tol * tol;
+                if points.len() == 1 {
+                    point_to_segment_dist_sq(pt, points[0], points[0]) <= tol_sq
+                } else {
+                    points
+                        .windows(2)
+                        .any(|seg| point_to_segment_dist_sq(pt, seg[0], seg[1]) <= tol_sq)
+                }
+            }
+            Annotation::Highlighter { points, width, .. } => {
+                let tol = f64::from(scale_px(i32::from(*width) * 3, dpi).max(scale_px(10, dpi)));
+                let tol_sq = tol * tol;
+                if points.len() == 1 {
+                    point_to_segment_dist_sq(pt, points[0], points[0]) <= tol_sq
+                } else {
+                    points
+                        .windows(2)
+                        .any(|seg| point_to_segment_dist_sq(pt, seg[0], seg[1]) <= tol_sq)
+                }
+            }
+            Annotation::StepBadge { pos, .. } => {
+                let r = i64::from(scale_px(15, dpi) + scale_px(4, dpi));
+                let dx = i64::from(pt.x - pos.x);
+                let dy = i64::from(pt.y - pos.y);
+                dx * dx + dy * dy <= r * r
+            }
+            Annotation::Rect { .. }
+            | Annotation::Ellipse { .. }
+            | Annotation::Blur { .. }
+            | Annotation::Text { .. } => annotation_bounds(ann, dpi).contains(pt.x, pt.y),
+        };
+        if hit {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+struct ActiveTextPreview<'a> {
+    pos: Point,
+    text: &'a str,
+    color: (u8, u8, u8),
+    size_idx: usize,
+    caret_byte: usize,
+}
+
 fn draw_vector_annotations_gdi(
     hdc: isize,
     annotations: &[Annotation],
     offset: Point,
-    font_text: isize,
+    font_texts: [isize; 3],
     font_badge: isize,
     dpi: u32,
-    active_text: Option<(Point, &str, (u8, u8, u8))>,
+    active_text: Option<ActiveTextPreview<'_>>,
 ) {
     let shift = |p: Point| Point {
         x: p.x - offset.x,
@@ -1562,8 +1980,9 @@ fn draw_vector_annotations_gdi(
                     }
                 }
             }
-            Annotation::Text { pos, text, color, .. } => {
-                draw_text_pill_gdi(hdc, shift(*pos), text, *color, font_text, dpi, false);
+            Annotation::Text { pos, text, color, size } => {
+                let f = font_texts[text_size_idx_from_stored(*size)];
+                draw_text_pill_gdi(hdc, shift(*pos), text, *color, f, dpi, None);
             }
             Annotation::StepBadge { pos, number, color } => {
                 let c = shift(*pos);
@@ -1604,8 +2023,17 @@ fn draw_vector_annotations_gdi(
             }
         }
     }
-    if let Some((pos, text, color)) = active_text {
-        draw_text_pill_gdi(hdc, shift(pos), text, color, font_text, dpi, true);
+    if let Some(preview) = active_text {
+        let f = font_texts[preview.size_idx.min(2)];
+        draw_text_pill_gdi(
+            hdc,
+            shift(preview.pos),
+            preview.text,
+            preview.color,
+            f,
+            dpi,
+            Some(preview.caret_byte),
+        );
     }
 }
 
@@ -1616,18 +2044,12 @@ fn draw_text_pill_gdi(
     color: (u8, u8, u8),
     font: isize,
     dpi: u32,
-    editing: bool,
+    editing_caret: Option<usize>,
 ) {
-    let display = if editing {
-        format!("{text}|")
-    } else {
-        text.to_string()
-    };
-    if display.is_empty() {
+    let editing = editing_caret.is_some();
+    if !editing && text.is_empty() {
         return;
     }
-    let wide = to_wide_nul(&display);
-    let len = wide.len().saturating_sub(1) as i32;
     let fg = rgb(color.0, color.1, color.2);
     let luma = u32::from(color.0) * 299 + u32::from(color.1) * 587 + u32::from(color.2) * 114;
     let pill_bg = if luma < 90_000 {
@@ -1642,15 +2064,35 @@ fn draw_text_pill_gdi(
     let min_h = scale_px(20, dpi);
     let rad = scale_px(8, dpi);
     let bw = scale_px(if editing { 2 } else { 1 }, dpi);
+    let lines: Vec<&str> = text.split('\n').collect();
+
     unsafe {
         let old_f = SelectObject(hdc, font);
-        let mut sz = Size::default();
-        let _ = GetTextExtentPoint32W(hdc, wide.as_ptr(), len.max(1), &mut sz);
+        let sample = to_wide_nul("Ag");
+        let mut sample_sz = Size::default();
+        let _ = GetTextExtentPoint32W(hdc, sample.as_ptr(), 2, &mut sample_sz);
+        let line_h = sample_sz.cy.max(min_h);
+
+        let mut max_w = min_w;
+        for line in &lines {
+            if !line.is_empty() {
+                let wl = to_wide_nul(line);
+                let mut lsz = Size::default();
+                let _ = GetTextExtentPoint32W(
+                    hdc,
+                    wl.as_ptr(),
+                    (wl.len().saturating_sub(1)) as i32,
+                    &mut lsz,
+                );
+                max_w = max_w.max(lsz.cx);
+            }
+        }
+        let total_h = (line_h * lines.len().max(1) as i32).max(min_h);
         let rc = Rect::new(
             pos.x,
             pos.y,
-            sz.cx.max(min_w) + pad_x * 2,
-            sz.cy.max(min_h) + pad_y * 2,
+            max_w + pad_x * 2 + if editing { scale_px(4, dpi) } else { 0 },
+            total_h + pad_y * 2,
         );
         let br = CreateSolidBrush(pill_bg);
         let pen = CreatePen(PS_SOLID, bw, pill_border);
@@ -1663,19 +2105,61 @@ fn draw_text_pill_gdi(
         let _ = DeleteObject(pen);
 
         SetTextColor(hdc, fg);
-        let mut trc = Rect {
-            left: rc.left + pad_x,
-            top: rc.top + pad_y,
-            right: rc.right - pad_x,
-            bottom: rc.bottom - pad_y,
-        };
-        let _ = DrawTextW(
-            hdc,
-            wide.as_ptr(),
-            len,
-            &mut trc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
+        for (i, line) in lines.iter().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let wl = to_wide_nul(line);
+            let y0 = rc.top + pad_y + (i as i32) * line_h;
+            let mut trc = Rect {
+                left: rc.left + pad_x,
+                top: y0,
+                right: rc.right - pad_x,
+                bottom: y0 + line_h,
+            };
+            let _ = DrawTextW(
+                hdc,
+                wl.as_ptr(),
+                (wl.len().saturating_sub(1)) as i32,
+                &mut trc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        if let Some(raw_caret) = editing_caret {
+            let mut cb = raw_caret.min(text.len());
+            while cb > 0 && !text.is_char_boundary(cb) {
+                cb -= 1;
+            }
+            let before = &text[..cb];
+            let line_idx = before.bytes().filter(|&b| b == b'\n').count() as i32;
+            let line_prefix = before.rsplit('\n').next().unwrap_or("");
+            let prefix_w = if line_prefix.is_empty() {
+                0
+            } else {
+                let wp = to_wide_nul(line_prefix);
+                let mut psz = Size::default();
+                let _ = GetTextExtentPoint32W(
+                    hdc,
+                    wp.as_ptr(),
+                    (wp.len().saturating_sub(1)) as i32,
+                    &mut psz,
+                );
+                psz.cx
+            };
+            let caret_w = scale_px(2, dpi).max(2);
+            let cx = (rc.left + pad_x + prefix_w).min(rc.right - pad_x - caret_w);
+            let cy0 = rc.top + pad_y + line_idx * line_h + scale_px(1, dpi);
+            let cy1 = (cy0 + line_h - scale_px(2, dpi)).max(cy0 + 4);
+            let br_c = CreateSolidBrush(COL_BTN_ACT);
+            let old_cb = SelectObject(hdc, br_c);
+            let old_cp = SelectObject(hdc, GetStockObject(NULL_PEN));
+            let _ = Rectangle(hdc, cx, cy0, cx + caret_w + 1, cy1 + 1);
+            let _ = SelectObject(hdc, old_cb);
+            let _ = SelectObject(hdc, old_cp);
+            let _ = DeleteObject(br_c);
+        }
+
         let _ = SelectObject(hdc, old_f);
     }
 }
@@ -1689,8 +2173,8 @@ fn flatten_annotated_crop(
     sel: Rect,
     annotations: &[Annotation],
     in_progress: Option<&Annotation>,
-    active_text: Option<(Point, &str, (u8, u8, u8))>,
-    font_text: isize,
+    active_text: Option<ActiveTextPreview<'_>>,
+    font_texts: [isize; 3],
     font_badge: isize,
     dpi: u32,
 ) -> Option<(u32, u32, Vec<u8>)> {
@@ -1774,7 +2258,7 @@ fn flatten_annotated_crop(
         if let Some(ip) = in_progress {
             combined.push(ip.clone());
         }
-        draw_vector_annotations_gdi(mem, &combined, offset, font_text, font_badge, dpi, active_text);
+        draw_vector_annotations_gdi(mem, &combined, offset, font_texts, font_badge, dpi, active_text);
         let _ = GdiFlush();
 
         let out_slice = std::slice::from_raw_parts(bits_ptr.cast::<u8>(), crop.len());
@@ -1854,7 +2338,7 @@ struct EditorFonts {
     btn: isize,
     small: isize,
     mono: isize,
-    text: isize,
+    text: [isize; 3],
     badge: isize,
 }
 
@@ -1884,7 +2368,11 @@ fn create_editor_fonts(dpi: u32) -> EditorFonts {
         btn: mk(&face, 13, FW_BOLD),
         small: mk(&face, 12, FW_SEMIBOLD),
         mono: mk(&mono_face, 12, FW_SEMIBOLD),
-        text: mk(&face, 20, FW_BOLD),
+        text: [
+            mk(&face, TEXT_FONT_SIZES_PX[0], FW_BOLD),
+            mk(&face, TEXT_FONT_SIZES_PX[1], FW_BOLD),
+            mk(&face, TEXT_FONT_SIZES_PX[2], FW_BOLD),
+        ],
         badge: mk(&face, 15, FW_BOLD),
     }
 }
@@ -1904,10 +2392,12 @@ struct EditorState {
     tool: Tool,
     color_idx: usize,
     stroke_idx: usize,
+    delay_secs: u32,
     drag: DragMode,
     stack: AnnotationStack,
+    selected_ann: Option<usize>,
     in_progress: Option<Annotation>,
-    text_edit: Option<(Point, String)>,
+    text_edit: Option<InlineTextEdit>,
     hover_pt: Point,
     hits: Vec<ToolbarHit>,
     outcome: EditorOutcome,
@@ -1915,7 +2405,7 @@ struct EditorState {
     font_btn: isize,
     font_small: isize,
     font_mono: isize,
-    font_text: isize,
+    font_text: [isize; 3],
     font_badge: isize,
 }
 
@@ -1929,24 +2419,32 @@ impl EditorState {
     }
 
     fn commit_active_text(&mut self) {
-        if let Some((pos, text)) = self.text_edit.take() {
-            let trimmed = text.trim();
+        if let Some(edit) = self.text_edit.take() {
+            let trimmed = edit.text.trim();
             if !trimmed.is_empty() {
                 self.stack.push(Annotation::Text {
-                    pos,
+                    pos: edit.pos,
                     text: trimmed.to_string(),
                     color: self.color(),
-                    size: self.stroke_width(),
+                    size: text_font_px_for_size_idx(self.stroke_idx),
                 });
             }
         }
     }
 
+    fn delete_selected_annotation(&mut self) -> bool {
+        if let Some(idx) = self.selected_ann.take() {
+            return self.stack.remove_at(idx).is_some();
+        }
+        false
+    }
+
     /// Zero-accidental-data-loss right-click handler:
     /// 1) Cancels active inline text edit without closing editor.
     /// 2) Cancels in-progress drag/stroke without closing editor.
-    /// 3) Clears selection (ONLY when `stack.items.is_empty()`) so user can re-pick quickly.
-    /// 4) Otherwise cancels and closes the editor cleanly.
+    /// 3) Clears selected annotation highlight without closing editor.
+    /// 4) Clears selection (ONLY when `stack.items.is_empty()`) so user can re-pick quickly.
+    /// 5) Otherwise cancels and closes the editor cleanly.
     fn handle_right_click(&mut self) -> (bool, bool) {
         if self.text_edit.is_some() {
             self.text_edit = None;
@@ -1955,6 +2453,9 @@ impl EditorState {
         if !matches!(self.drag, DragMode::None) {
             self.drag = DragMode::None;
             self.in_progress = None;
+            return (false, true);
+        }
+        if self.selected_ann.take().is_some() {
             return (false, true);
         }
         if self.selection.is_some() && self.stack.items.is_empty() {
@@ -1976,6 +2477,9 @@ impl EditorState {
             self.commit_active_text();
             return (false, true);
         }
+        if self.selected_ann.take().is_some() {
+            return (false, true);
+        }
         if !self.stack.items.is_empty() {
             return (false, false);
         }
@@ -1991,6 +2495,7 @@ impl EditorState {
 
     fn finalize_outcome(&mut self, kind: EditorAction) -> bool {
         self.commit_active_text();
+        self.selected_ann = None;
         match kind {
             EditorAction::Cancel => {
                 self.outcome = EditorOutcome::Cancel;
@@ -2005,7 +2510,9 @@ impl EditorState {
                 true
             }
             EditorAction::Delay => {
-                self.outcome = EditorOutcome::DelayedRecapture { delay_secs: 3 };
+                self.outcome = EditorOutcome::DelayedRecapture {
+                    delay_secs: self.delay_secs.clamp(1, MAX_DELAY_SECS),
+                };
                 true
             }
             EditorAction::Copy
@@ -2057,9 +2564,14 @@ impl Drop for EditorState {
                 &mut self.font_btn,
                 &mut self.font_small,
                 &mut self.font_mono,
-                &mut self.font_text,
                 &mut self.font_badge,
             ] {
+                if *f != 0 {
+                    let _ = DeleteObject(*f);
+                    *f = 0;
+                }
+            }
+            for f in &mut self.font_text {
                 if *f != 0 {
                     let _ = DeleteObject(*f);
                     *f = 0;
@@ -2574,16 +3086,52 @@ fn action_specs(ru: bool) -> [(EditorAction, &'static str, i32); 9] {
         (EditorAction::Pin, if ru { "Закреп" } else { "Pin" }, if ru { 62 } else { 46 }),
         (EditorAction::Ocr, "OCR", 46),
         (EditorAction::ColorPicker, if ru { "Цвет" } else { "Color" }, if ru { 50 } else { 52 }),
-        (EditorAction::Delay, if ru { "3с" } else { "3s" }, 38),
+        (EditorAction::Delay, if ru { "3с" } else { "3s" }, 42),
         (EditorAction::OpenSnipsFolder, "", 38),
         (EditorAction::Cancel, "", 38),
     ]
 }
 
+fn toolbar_tooltip_text_with_delay(action: EditorAction, ru: bool, delay_secs: u32) -> String {
+    match action {
+        EditorAction::Tool(Tool::Select) => if ru {
+            "[V] Двигать область / выбрать аннотацию (Del — удалить)"
+        } else {
+            "[V] Move region / select annotation (Del to delete)"
+        }
+        .into(),
+        EditorAction::Tool(Tool::Text) => if ru {
+            "[T] Текст (Enter — готово · Shift+Enter — перенос · Ctrl+V)"
+        } else {
+            "[T] Inline text (Enter — commit · Shift+Enter — newline · Ctrl+V)"
+        }
+        .into(),
+        EditorAction::Stroke(idx) => match (ru, idx) {
+            (true, 0) => "Размер: S (тонкая линия / текст 16px)",
+            (true, 1) => "Размер: M (средняя линия / текст 24px)",
+            (true, _) => "Размер: L (толстая линия / текст 36px)",
+            (false, 0) => "Size: S (thin stroke / 16px text)",
+            (false, 1) => "Size: M (medium stroke / 24px text)",
+            (false, _) => "Size: L (thick stroke / 36px text)",
+        }
+        .into(),
+        EditorAction::Delay => if ru {
+            format!("[D] Задержка {delay_secs} сек перед снимком (ПКМ: 3→5→10с)")
+        } else {
+            format!("[D] {delay_secs}-second capture delay (RMB: 3→5→10s)")
+        },
+        other => toolbar_tooltip_text(other, ru).to_string(),
+    }
+}
+
 fn toolbar_tooltip_text(action: EditorAction, ru: bool) -> &'static str {
     match action {
         EditorAction::Tool(Tool::Select) => {
-            if ru { "[V] Двигать выделенную область" } else { "[V] Move selection region" }
+            if ru {
+                "[V] Двигать область / выбрать аннотацию (Del — удалить)"
+            } else {
+                "[V] Move region / select annotation (Del to delete)"
+            }
         }
         EditorAction::Tool(Tool::Arrow) => {
             if ru { "[A] Стрелка (Shift — ровно 45°)" } else { "[A] Arrow (Shift — 45° snap)" }
@@ -3088,8 +3636,7 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
             EditorAction::SavePng
             | EditorAction::Pin
             | EditorAction::Ocr
-            | EditorAction::ColorPicker
-            | EditorAction::Delay => {
+            | EditorAction::ColorPicker => {
                 let lbl = acts
                     .iter()
                     .find(|a| a.0 == hit.action)
@@ -3098,6 +3645,17 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
                 let border = if hov { COL_SEL_BORDER } else { COL_BAR_BORDER };
                 draw_box(hdc, rc, fill, border, btn_rad, bw_1);
                 draw_label(hdc, st.font_btn, COL_TEXT, lbl, rc);
+            }
+            EditorAction::Delay => {
+                let lbl = if ru {
+                    format!("{}с", st.delay_secs)
+                } else {
+                    format!("{}s", st.delay_secs)
+                };
+                let fill = if hov { COL_BTN_HOV } else { COL_BTN_BG };
+                let border = if hov { COL_SEL_BORDER } else { COL_BAR_BORDER };
+                draw_box(hdc, rc, fill, border, btn_rad, bw_1);
+                draw_label(hdc, st.font_btn, COL_TEXT, &lbl, rc);
             }
         }
     }
@@ -3109,8 +3667,8 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
         .rev()
         .find(|h| h.rect.contains(st.hover_pt.x, st.hover_pt.y))
     {
-        let tip = toolbar_tooltip_text(hov_hit.action, ru);
-        let tip_w_u16 = to_wide_nul(tip);
+        let tip = toolbar_tooltip_text_with_delay(hov_hit.action, ru, st.delay_secs);
+        let tip_w_u16 = to_wide_nul(&tip);
         let mut sz = Size::default();
         unsafe {
             let old_f = SelectObject(hdc, st.font_small);
@@ -3134,7 +3692,7 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
         };
         draw_box(hdc, tip_halo, COL_SHADOW, COL_SHADOW, tip_rad + bw_1, bw_1);
         draw_box(hdc, tip_rc, COL_BG_BAR, COL_SEL_BORDER, tip_rad, bw_1);
-        draw_label(hdc, st.font_small, COL_TEXT, tip, tip_rc);
+        draw_label(hdc, st.font_small, COL_TEXT, &tip, tip_rc);
     }
 
     st.hits = layout.hits;
@@ -3389,10 +3947,13 @@ fn paint_editor_to_dc(hdc: isize, st: &mut EditorState) {
             && sel.width() >= 4
             && sel.height() >= 4
         {
-            let active_txt = st
-                .text_edit
-                .as_ref()
-                .map(|(p, t)| (*p, t.as_str(), st.color()));
+            let active_txt = st.text_edit.as_ref().map(|ed| ActiveTextPreview {
+                pos: ed.pos,
+                text: ed.text.as_str(),
+                color: st.color(),
+                size_idx: st.stroke_idx,
+                caret_byte: ed.caret,
+            });
             if let Some((cw, ch, flat)) = flatten_annotated_crop(
                 &st.bright_bgra,
                 w as u32,
@@ -3425,6 +3986,33 @@ fn paint_editor_to_dc(hdc: isize, st: &mut EditorState) {
                     hdc, sel.left, sel.top, cw, ch, 0, 0, 0, ch,
                     flat.as_ptr().cast(), &sub_bmi, DIB_RGB_COLORS,
                 );
+            }
+
+            // Crisp dashed accent outline around selected annotation (Select tool only, never exported)
+            if st.tool == Tool::Select
+                && let Some(sel_idx) = st.selected_ann
+                && let Some(ann) = st.stack.items.get(sel_idx)
+            {
+                let pad = scale_px(4, dpi);
+                let b = annotation_bounds(ann, dpi);
+                let bx0 = (b.left - pad).max(sel.left);
+                let by0 = (b.top - pad).max(sel.top);
+                let bx1 = (b.right + pad).min(sel.right);
+                let by1 = (b.bottom + pad).min(sel.bottom);
+                if bx1 > bx0 + 2 && by1 > by0 + 2 {
+                    SetBkMode(hdc, TRANSPARENT);
+                    let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                    let dark_pen = CreatePen(PS_SOLID, scale_px(1, dpi), COL_SHADOW);
+                    let old_p = SelectObject(hdc, dark_pen);
+                    let _ = Rectangle(hdc, bx0 - 1, by0 - 1, bx1 + 1, by1 + 1);
+                    let dash_pen = CreatePen(PS_DASH, 1, COL_BTN_ACT);
+                    let _ = SelectObject(hdc, dash_pen);
+                    let _ = Rectangle(hdc, bx0, by0, bx1, by1);
+                    let _ = SelectObject(hdc, old_p);
+                    let _ = SelectObject(hdc, old_b);
+                    let _ = DeleteObject(dash_pen);
+                    let _ = DeleteObject(dark_pen);
+                }
             }
 
             // Crisp DPI-scaled selection outline
@@ -3597,6 +4185,9 @@ fn desired_cursor_for_state(st: &EditorState) -> usize {
             };
         }
         if sel.contains(pt.x, pt.y) && st.tool == Tool::Select {
+            if hit_test_annotation(&st.stack.items, pt, st.dpi).is_some() {
+                return IDC_HAND;
+            }
             return IDC_SIZEALL;
         }
     }
@@ -3640,13 +4231,8 @@ unsafe extern "system" fn editor_wnd_proc(
             }
             WM_CHAR => {
                 let repaint = cell.try_borrow_mut().is_ok_and(|mut st| {
-                    if let Some((_, ref mut buf)) = st.text_edit
-                        && let Some(ch) = char::from_u32(wparam as u32)
-                        && !ch.is_control()
-                        && buf.chars().count() < 120
-                    {
-                        buf.push(ch);
-                        return true;
+                    if let Some(ref mut edit) = st.text_edit {
+                        return edit.push_utf16_unit((wparam & 0xFFFF) as u16);
                     }
                     false
                 });
@@ -3658,9 +4244,25 @@ unsafe extern "system" fn editor_wnd_proc(
             WM_KEYDOWN => {
                 let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
                 let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
+                // Read clipboard text OUTSIDE any RefCell borrow for Ctrl+V in inline text mode.
+                let pasted_clip = if ctrl
+                    && wparam == VK_V
+                    && cell.try_borrow().is_ok_and(|st| st.text_edit.is_some())
+                {
+                    read_clipboard_text(hwnd, MAX_INLINE_TEXT_CHARS * 2)
+                } else {
+                    None
+                };
                 let (should_close, need_repaint) = if let Ok(mut st) = cell.try_borrow_mut() {
                     if st.text_edit.is_some() {
                         match wparam {
+                            VK_RETURN if shift => {
+                                let changed = st
+                                    .text_edit
+                                    .as_mut()
+                                    .is_some_and(|e| e.insert_char('\n'));
+                                (false, changed)
+                            }
                             VK_RETURN => {
                                 st.commit_active_text();
                                 (false, true)
@@ -3670,10 +4272,37 @@ unsafe extern "system" fn editor_wnd_proc(
                                 (false, true)
                             }
                             VK_BACK => {
-                                if let Some((_, ref mut buf)) = st.text_edit {
-                                    buf.pop();
-                                }
-                                (false, true)
+                                let changed = st.text_edit.as_mut().is_some_and(|e| e.backspace());
+                                (false, changed)
+                            }
+                            VK_DELETE => {
+                                let changed =
+                                    st.text_edit.as_mut().is_some_and(|e| e.delete_forward());
+                                (false, changed)
+                            }
+                            VK_LEFT => {
+                                let changed = st.text_edit.as_mut().is_some_and(|e| e.move_left());
+                                (false, changed)
+                            }
+                            VK_RIGHT => {
+                                let changed = st.text_edit.as_mut().is_some_and(|e| e.move_right());
+                                (false, changed)
+                            }
+                            VK_HOME => {
+                                let changed =
+                                    st.text_edit.as_mut().is_some_and(|e| e.move_home(ctrl));
+                                (false, changed)
+                            }
+                            VK_END => {
+                                let changed =
+                                    st.text_edit.as_mut().is_some_and(|e| e.move_end(ctrl));
+                                (false, changed)
+                            }
+                            VK_V if ctrl => {
+                                let changed = pasted_clip
+                                    .as_deref()
+                                    .is_some_and(|p| st.text_edit.as_mut().is_some_and(|e| e.insert_str(p)));
+                                (false, changed)
                             }
                             _ => (false, false),
                         }
@@ -3689,27 +4318,35 @@ unsafe extern "system" fn editor_wnd_proc(
                                 );
                                 st.selection = Some(mon);
                                 st.hover_window = None;
+                                st.selected_ann = None;
                                 st.drag = DragMode::None;
                                 (false, true)
                             }
-                            VK_Z => (false, st.stack.undo()),
-                            VK_Y => (false, st.stack.redo()),
+                            VK_Z => {
+                                st.selected_ann = None;
+                                (false, st.stack.undo())
+                            }
+                            VK_Y => {
+                                st.selected_ann = None;
+                                (false, st.stack.redo())
+                            }
                             _ => (false, false),
                         }
                     } else {
                         match wparam {
                             VK_ESCAPE => (st.finalize_outcome(EditorAction::Cancel), false),
                             VK_RETURN => (st.finalize_outcome(EditorAction::Copy), false),
+                            VK_DELETE | VK_BACK => (false, st.delete_selected_annotation()),
                             VK_V => { st.tool = Tool::Select; (false, true) }
-                            VK_A => { st.tool = Tool::Arrow; (false, true) }
-                            VK_L => { st.tool = Tool::Line; (false, true) }
-                            VK_R => { st.tool = Tool::Rect; (false, true) }
-                            VK_E => { st.tool = Tool::Ellipse; (false, true) }
-                            VK_P => { st.tool = Tool::Pen; (false, true) }
-                            VK_H => { st.tool = Tool::Highlighter; (false, true) }
-                            VK_B => { st.tool = Tool::Blur; (false, true) }
-                            VK_T => { st.tool = Tool::Text; (false, true) }
-                            VK_N => { st.tool = Tool::StepBadge; (false, true) }
+                            VK_A => { st.selected_ann = None; st.tool = Tool::Arrow; (false, true) }
+                            VK_L => { st.selected_ann = None; st.tool = Tool::Line; (false, true) }
+                            VK_R => { st.selected_ann = None; st.tool = Tool::Rect; (false, true) }
+                            VK_E => { st.selected_ann = None; st.tool = Tool::Ellipse; (false, true) }
+                            VK_P => { st.selected_ann = None; st.tool = Tool::Pen; (false, true) }
+                            VK_H => { st.selected_ann = None; st.tool = Tool::Highlighter; (false, true) }
+                            VK_B => { st.selected_ann = None; st.tool = Tool::Blur; (false, true) }
+                            VK_T => { st.selected_ann = None; st.tool = Tool::Text; (false, true) }
+                            VK_N => { st.selected_ann = None; st.tool = Tool::StepBadge; (false, true) }
                             VK_O => (st.finalize_outcome(EditorAction::Ocr), false),
                             VK_C => (st.finalize_outcome(EditorAction::ColorPicker), false),
                             VK_D => (st.finalize_outcome(EditorAction::Delay), false),
@@ -3729,8 +4366,22 @@ unsafe extern "system" fn editor_wnd_proc(
                 0
             }
             WM_RBUTTONDOWN => {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 let (should_close, need_repaint) = if let Ok(mut st) = cell.try_borrow_mut() {
-                    st.handle_right_click()
+                    st.hover_pt = Point { x, y };
+                    let hit_delay = st
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|h| h.rect.contains(x, y))
+                        .is_some_and(|h| h.action == EditorAction::Delay);
+                    if hit_delay {
+                        st.delay_secs = next_delay_secs(st.delay_secs);
+                        (false, true)
+                    } else {
+                        st.handle_right_click()
+                    }
                 } else {
                     (true, false)
                 };
@@ -3781,6 +4432,9 @@ unsafe extern "system" fn editor_wnd_proc(
                             match act {
                                 EditorAction::Tool(t) => {
                                     st.commit_active_text();
+                                    if t != Tool::Select {
+                                        st.selected_ann = None;
+                                    }
                                     st.tool = t;
                                     (false, false, true)
                                 }
@@ -3794,11 +4448,13 @@ unsafe extern "system" fn editor_wnd_proc(
                                 }
                                 EditorAction::Undo => {
                                     st.commit_active_text();
+                                    st.selected_ann = None;
                                     let _ = st.stack.undo();
                                     (false, false, true)
                                 }
                                 EditorAction::Redo => {
                                     st.commit_active_text();
+                                    st.selected_ann = None;
                                     let _ = st.stack.redo();
                                     (false, false, true)
                                 }
@@ -3808,19 +4464,29 @@ unsafe extern "system" fn editor_wnd_proc(
                             // 2. Check 8 resize handles
                             if let Some(handle) = hit_resize_handle_dpi(sel, x, y, st.dpi) {
                                 st.commit_active_text();
+                                st.selected_ann = None;
                                 st.drag = DragMode::ResizingSelection { orig: sel, handle };
                                 (true, false, true)
                             } else if sel.contains(x, y) {
-                                // 3. Inside selection: Move or Active Annotation Tool
+                                // 3. Inside selection: Move/Select Annotation or Active Annotation Tool
                                 match st.tool {
                                     Tool::Select => {
                                         st.commit_active_text();
-                                        st.drag = DragMode::MovingSelection { orig: sel, start: pt };
-                                        (true, false, true)
+                                        if let Some(ann_idx) =
+                                            hit_test_annotation(&st.stack.items, pt, st.dpi)
+                                        {
+                                            st.selected_ann = Some(ann_idx);
+                                            (false, false, true)
+                                        } else {
+                                            st.selected_ann = None;
+                                            st.drag = DragMode::MovingSelection { orig: sel, start: pt };
+                                            (true, false, true)
+                                        }
                                     }
                                     Tool::Text => {
                                         st.commit_active_text();
-                                        st.text_edit = Some((pt, String::new()));
+                                        st.selected_ann = None;
+                                        st.text_edit = Some(InlineTextEdit::new(pt));
                                         (false, false, true)
                                     }
                                     Tool::StepBadge => {
@@ -4221,9 +4887,11 @@ fn run_snip_editor_session(
             selection: None,
             tool: Tool::Select,
             color_idx: 0,  // Red default
-            stroke_idx: 1, // Medium (4px) default
+            stroke_idx: 1, // Medium (4px stroke / 24px text) default
+            delay_secs: 3, // Cycles 3s -> 5s -> 10s on right-click
             drag: DragMode::None,
             stack: AnnotationStack::default(),
+            selected_ann: None,
             in_progress: None,
             text_edit: None,
             hover_pt: initial_pt,
@@ -4313,7 +4981,7 @@ fn run_snip_editor_session(
             }
             EditorOutcome::SavePng { w, h, bgra } => {
                 drop(st);
-                let _ = write_clipboard_bitmap_bgra(0, w, h, &bgra);
+                // Clean Save PNG: saves strictly to Pictures\RustWin Snips WITHOUT overwriting user's clipboard!
                 match save_snip_png_to_snips_dir(w, h, &bgra) {
                     Ok(saved_path) => {
                         let shown = saved_path
@@ -4652,8 +5320,10 @@ pub fn render_snip_test_png_with_lang(
         tool: Tool::Arrow,
         color_idx: 0,
         stroke_idx: 1,
+        delay_secs: 3,
         drag: DragMode::None,
         stack,
+        selected_ann: None,
         in_progress: None,
         text_edit: None,
         hover_pt: Point { x: -1, y: -1 },
@@ -5151,10 +5821,12 @@ mod tests {
             tool: Tool::Text,
             color_idx: 0,
             stroke_idx: 1,
+            delay_secs: 3,
             drag: DragMode::None,
             stack: AnnotationStack::default(),
+            selected_ann: None,
             in_progress: None,
-            text_edit: Some((Point { x: 120, y: 120 }, "Draft".into())),
+            text_edit: Some(InlineTextEdit::from_text(Point { x: 120, y: 120 }, "Draft")),
             hover_pt: Point { x: 20, y: 20 },
             hits: Vec::new(),
             outcome: EditorOutcome::Cancel,
@@ -5162,7 +5834,7 @@ mod tests {
             font_btn: 0,
             font_small: 0,
             font_mono: 0,
-            font_text: 0,
+            font_text: [0; 3],
             font_badge: 0,
         };
 
@@ -5246,5 +5918,86 @@ mod tests {
         let hit_low = Rect::new(220, 950, 62, 52);
         let above = compute_tooltip_rect(hit_low, bar_low, 240, 28, 1920, 1080, 96);
         assert!(above.bottom <= bar_low.top);
+    }
+
+    #[test]
+    fn text_size_mapping_inline_edit_and_delay_cycle_work_cleanly() {
+        // S / M / L -> 16px / 24px / 36px
+        assert_eq!(text_font_px_for_size_idx(0), 16);
+        assert_eq!(text_font_px_for_size_idx(1), 24);
+        assert_eq!(text_font_px_for_size_idx(2), 36);
+        assert_eq!(text_size_idx_from_stored(16), 0);
+        assert_eq!(text_size_idx_from_stored(24), 1);
+        assert_eq!(text_size_idx_from_stored(36), 2);
+        assert_eq!(text_size_idx_from_stored(2), 0);
+        assert_eq!(text_size_idx_from_stored(4), 1);
+        assert_eq!(text_size_idx_from_stored(7), 2);
+
+        // InlineTextEdit: Cyrillic, emoji (UTF-16 surrogate pair), caret movement, delete, Shift+Enter, paste, 512 limit
+        let mut ed = InlineTextEdit::new(Point { x: 10, y: 20 });
+        assert!(ed.insert_str("Привет мир"));
+        assert!(ed.move_left()); // before 'р'
+        assert!(ed.move_left()); // before 'и'
+        assert!(ed.delete_forward()); // deletes 'и' -> "Привет мр"
+        assert_eq!(ed.text, "Привет мр");
+        assert!(ed.move_home(false));
+        assert_eq!(ed.caret, 0);
+        assert!(ed.insert_str("🔥 ")); // 4-byte emoji at start
+        assert!(ed.move_end(false));
+        assert!(ed.insert_char('\n')); // Shift+Enter multiline
+        // Feed UTF-16 surrogate pair for 🚀 (U+1F680: 0xD83D, 0xDE80)
+        assert!(!ed.push_utf16_unit(0xD83D));
+        assert!(ed.push_utf16_unit(0xDE80));
+        assert_eq!(ed.text, "🔥 Привет мр\n🚀");
+        assert!(ed.backspace());
+        assert_eq!(ed.text, "🔥 Привет мр\n");
+
+        // 512-char limit preserves exact UTF-8 boundaries
+        let big = "Я".repeat(600);
+        let mut ed_cap = InlineTextEdit::new(Point { x: 0, y: 0 });
+        assert!(ed_cap.insert_str(&big));
+        assert_eq!(ed_cap.text.chars().count(), MAX_INLINE_TEXT_CHARS);
+
+        // Delay cycle: 3s -> 5s -> 10s -> 3s + dynamic tooltip
+        assert_eq!(next_delay_secs(3), 5);
+        assert_eq!(next_delay_secs(5), 10);
+        assert_eq!(next_delay_secs(10), 3);
+        assert!(toolbar_tooltip_text_with_delay(EditorAction::Delay, true, 5).contains('5'));
+        assert!(toolbar_tooltip_text_with_delay(EditorAction::Delay, false, 10).contains("10"));
+    }
+
+    #[test]
+    fn annotation_hit_test_and_selective_delete_remove_only_clicked_item() {
+        let mut stack = AnnotationStack::default();
+        stack.push(Annotation::Rect {
+            rect: Rect::new(50, 50, 100, 80),
+            color: COLOR_SWATCHES[0],
+            thickness: 4,
+        });
+        stack.push(Annotation::Arrow {
+            from: Point { x: 200, y: 200 },
+            to: Point { x: 350, y: 200 },
+            color: COLOR_SWATCHES[1],
+            thickness: 4,
+        });
+        stack.push(Annotation::Text {
+            pos: Point { x: 400, y: 100 },
+            text: "Test L".into(),
+            color: COLOR_SWATCHES[5],
+            size: 36,
+        });
+
+        // Clicking each annotation hits its exact index
+        assert_eq!(hit_test_annotation(&stack.items, Point { x: 80, y: 80 }, 96), Some(0));
+        assert_eq!(hit_test_annotation(&stack.items, Point { x: 275, y: 202 }, 96), Some(1));
+        assert_eq!(hit_test_annotation(&stack.items, Point { x: 420, y: 120 }, 96), Some(2));
+        assert_eq!(hit_test_annotation(&stack.items, Point { x: 10, y: 10 }, 96), None);
+
+        // Selective delete removes ONLY the middle item (index 1), preserving 0 and 2!
+        let removed = stack.remove_at(1).expect("remove middle arrow");
+        assert!(matches!(removed, Annotation::Arrow { .. }));
+        assert_eq!(stack.items.len(), 2);
+        assert!(matches!(stack.items[0], Annotation::Rect { .. }));
+        assert!(matches!(stack.items[1], Annotation::Text { size: 36, .. }));
     }
 }

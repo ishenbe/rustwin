@@ -1,15 +1,35 @@
 //! Pure-Rust Win32 item collectors, fuzzy matcher, safe math evaluator, and actions
 //! for `rustwin-palette` (0 external crates, 0 MiB VRAM, <3 ms startup).
 
-use std::collections::HashSet;
-use std::ffi::OsStr;
-use std::fs;
-use std::os::windows::ffi::OsStrExt;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString, c_void};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::mem::zeroed;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+const INVALID_HANDLE_VALUE: isize = -1;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0002;
+const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0004;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+const EVENT_MODIFY_STATE: u32 = 0x0002;
+const MAX_LOCAL_FILES: usize = 400;
+const MAX_LOCAL_SCAN_DEPTH: usize = 2;
+const MAX_LOCAL_SCAN_ENTRIES_PER_ROOT: usize = 4000;
+const MAX_FREQ_ENTRIES: usize = 500;
+const MAX_FREQ_FILE_BYTES: u64 = 256 * 1024;
+static FREQ_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const GWL_EXSTYLE: i32 = -20;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 const DWMWA_CLOAKED: u32 = 14;
@@ -75,6 +95,59 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KnownFolderGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+/// `{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}` — `FOLDERID_Desktop`
+const FOLDERID_DESKTOP: KnownFolderGuid = KnownFolderGuid {
+    data1: 0xB4BF_CC3A,
+    data2: 0xDB2C,
+    data3: 0x424C,
+    data4: [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41],
+};
+
+/// `{FDD39AD0-238F-46AF-ADB4-6C85480369C7}` — `FOLDERID_Documents`
+const FOLDERID_DOCUMENTS: KnownFolderGuid = KnownFolderGuid {
+    data1: 0xFDD3_9AD0,
+    data2: 0x238F,
+    data3: 0x46AF,
+    data4: [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7],
+};
+
+/// `{374DE290-123F-4565-9164-39C4925E467B}` — `FOLDERID_Downloads`
+const FOLDERID_DOWNLOADS: KnownFolderGuid = KnownFolderGuid {
+    data1: 0x374D_E290,
+    data2: 0x123F,
+    data3: 0x4565,
+    data4: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B],
+};
+
+#[repr(C)]
+struct FileTime {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+#[repr(C)]
+struct Win32FindDataW {
+    dw_file_attributes: u32,
+    ft_creation_time: FileTime,
+    ft_last_access_time: FileTime,
+    ft_last_write_time: FileTime,
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+    dw_reserved0: u32,
+    dw_reserved1: u32,
+    c_file_name: [u16; 260],
+    c_alternate_file_name: [u16; 14],
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
@@ -86,6 +159,12 @@ unsafe extern "system" {
         lpdwSize: *mut u32,
     ) -> i32;
     fn GetCurrentThreadId() -> u32;
+    fn FindFirstFileW(lpFileName: *const u16, lpFindFileData: *mut Win32FindDataW) -> isize;
+    fn FindNextFileW(hFindFile: isize, lpFindFileData: *mut Win32FindDataW) -> i32;
+    fn FindClose(hFindFile: isize) -> i32;
+    fn MoveFileExW(lpExistingFileName: *const u16, lpNewFileName: *const u16, dwFlags: u32) -> i32;
+    fn OpenEventW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> isize;
+    fn SetEvent(hEvent: isize) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -98,6 +177,17 @@ unsafe extern "system" {
         lpDirectory: *const u16,
         nShowCmd: i32,
     ) -> isize;
+    fn SHGetKnownFolderPath(
+        rfid: *const KnownFolderGuid,
+        dwFlags: u32,
+        hToken: isize,
+        ppszPath: *mut *mut u16,
+    ) -> i32;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoTaskMemFree(pv: *mut c_void);
 }
 
 use rustwin_vram::intent::{
@@ -117,6 +207,7 @@ pub enum PaletteMode {
 pub enum ItemKind {
     Window,
     App,
+    File,
     Setting,
     Folder,
     AiMatch,
@@ -134,6 +225,8 @@ impl ItemKind {
             (Self::Window, false) => "WIN",
             (Self::App, true) => "ПРИЛ",
             (Self::App, false) => "APP",
+            (Self::File, true) => "ФАЙЛ",
+            (Self::File, false) => "FILE",
             (Self::Setting, true) => "НАСТР",
             (Self::Setting, false) => "SET",
             (Self::Folder, true) => "ПАПКА",
@@ -164,6 +257,7 @@ pub enum ItemAction {
     InspectGguf(PathBuf),
     CopyText(String),
     PasteText(String),
+    StartTimer { secs: u64, label: String },
     LockWorkstation,
 }
 
@@ -667,7 +761,8 @@ fn collect_curated_actions_core(ru: bool) -> Vec<PaletteItem> {
     out
 }
 
-pub fn collect_curated_actions() -> Vec<PaletteItem> {
+/// Fast (<1 ms) curated actions + direct sibling apps safe to collect synchronously BEFORE `ShowWindow`.
+pub fn collect_curated_actions_fast() -> Vec<PaletteItem> {
     let ru = rustwin_vram::paths::is_ui_russian();
     let mut out = collect_curated_actions_core(ru);
 
@@ -717,12 +812,16 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
             });
         }
     }
+    out
+}
+
+/// Background-thread app discovery: recursive Start Menu `.lnk`/`.url` scan + registry `App Paths` / Steam.
+pub fn collect_discovered_apps(already_seen_titles: &HashSet<String>) -> Vec<PaletteItem> {
+    let ru = rustwin_vram::paths::is_ui_russian();
+    let mut out = Vec::with_capacity(128);
+    let mut seen = already_seen_titles.clone();
 
     // Auto-discover Start Menu .lnk & non-HTTP .url game shortcuts (dedicated 600-shortcut cap, depth <= 3)
-    let mut seen = HashSet::new();
-    for item in &out {
-        seen.insert(item.title.to_lowercase());
-    }
     let mut roots = Vec::new();
     if let Ok(appdata) = std::env::var("APPDATA") {
         roots.push(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
@@ -762,6 +861,551 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
     }
 
     out
+}
+
+pub fn collect_curated_actions() -> Vec<PaletteItem> {
+    let mut out = collect_curated_actions_fast();
+    let seen: HashSet<String> = out.iter().map(|i| i.title.to_lowercase()).collect();
+    out.extend(collect_discovered_apps(&seen));
+    out
+}
+
+fn known_folder_path(id: &KnownFolderGuid) -> Option<PathBuf> {
+    let mut ptr: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `SHGetKnownFolderPath` allocates a NUL-terminated UTF-16 string freed via `CoTaskMemFree`.
+    let hr = unsafe { SHGetKnownFolderPath(id, 0, 0, &raw mut ptr) };
+    if ptr.is_null() {
+        return None;
+    }
+    let out = if hr >= 0 {
+        unsafe {
+            let mut len = 0usize;
+            while len < 32_768 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let p = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(ptr, len)));
+            CoTaskMemFree(ptr.cast());
+            Some(p)
+        }
+    } else {
+        unsafe {
+            CoTaskMemFree(ptr.cast());
+        }
+        None
+    };
+    out.filter(|p| is_local_fixed_drive_path(&p.to_string_lossy()))
+}
+
+fn is_non_reparse_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+}
+
+fn is_local_file_noise(lower_name: &str) -> bool {
+    if lower_name.starts_with("~$")
+        || lower_name == "desktop.ini"
+        || lower_name == "thumbs.db"
+        || lower_name == ".ds_store"
+    {
+        return true;
+    }
+    matches!(
+        Path::new(lower_name)
+            .extension()
+            .and_then(|e| e.to_str()),
+        Some("tmp" | "bak" | "crdownload" | "part" | "partial")
+    )
+}
+
+fn is_skip_scan_subdir(lower_name: &str) -> bool {
+    lower_name.starts_with('.')
+        || matches!(
+            lower_name,
+            "node_modules" | "target" | "__pycache__" | ".git" | "$recycle.bin"
+        )
+}
+
+struct ScannedFile {
+    mtime: u64,
+    path: PathBuf,
+    name: String,
+    root_label: &'static str,
+    root_keywords: &'static str,
+}
+
+fn scan_local_dir_win32(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    root_label: &'static str,
+    root_keywords: &'static str,
+    visited: &mut usize,
+    out: &mut Vec<ScannedFile>,
+) {
+    if depth > max_depth || *visited >= MAX_LOCAL_SCAN_ENTRIES_PER_ROOT {
+        return;
+    }
+    let pattern = dir.join("*");
+    let wide_pat = to_wide_nul(&pattern.to_string_lossy());
+    // SAFETY: `Win32FindDataW` is a plain POD Win32 struct (`size_of == 592`).
+    let mut data: Win32FindDataW = unsafe { zeroed() };
+    let handle = unsafe { FindFirstFileW(wide_pat.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE || handle == 0 {
+        return;
+    }
+    let mut subdirs = Vec::new();
+    loop {
+        if *visited >= MAX_LOCAL_SCAN_ENTRIES_PER_ROOT {
+            break;
+        }
+        *visited += 1;
+        let name_len = data
+            .c_file_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.c_file_name.len());
+        let name = String::from_utf16_lossy(&data.c_file_name[..name_len]);
+        let attrs = data.dw_file_attributes;
+        if name != "."
+            && name != ".."
+            && (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SYSTEM)) == 0
+        {
+            let lower = name.to_lowercase();
+            let full = dir.join(&name);
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                if depth < max_depth
+                    && (attrs & FILE_ATTRIBUTE_HIDDEN) == 0
+                    && !is_skip_scan_subdir(&lower)
+                {
+                    subdirs.push(full);
+                }
+            } else if (attrs & FILE_ATTRIBUTE_HIDDEN) == 0 && !is_local_file_noise(&lower) {
+                let mtime = (u64::from(data.ft_last_write_time.dw_high_date_time) << 32)
+                    | u64::from(data.ft_last_write_time.dw_low_date_time);
+                out.push(ScannedFile {
+                    mtime,
+                    path: full,
+                    name,
+                    root_label,
+                    root_keywords,
+                });
+            }
+        }
+        let has_next = unsafe { FindNextFileW(handle, &mut data) };
+        if has_next == 0 {
+            break;
+        }
+    }
+    unsafe {
+        let _ = FindClose(handle);
+    }
+    for sub in subdirs {
+        if *visited >= MAX_LOCAL_SCAN_ENTRIES_PER_ROOT {
+            break;
+        }
+        scan_local_dir_win32(
+            &sub,
+            depth + 1,
+            max_depth,
+            root_label,
+            root_keywords,
+            visited,
+            out,
+        );
+    }
+}
+
+/// Fast bounded non-reparse file scan (`FindFirstFileW`) across provided roots, keeping up to
+/// `max_files` most-recently-modified files (`depth <= max_depth`).
+pub fn scan_local_files_in_roots(
+    roots: &[(PathBuf, &'static str, &'static str)],
+    max_depth: usize,
+    max_files: usize,
+    ru: bool,
+) -> Vec<PaletteItem> {
+    if max_files == 0 {
+        return Vec::new();
+    }
+    let mut collected = Vec::with_capacity(256);
+    let mut seen_roots = HashSet::new();
+    for (root, label, kw) in roots {
+        let key = root.to_string_lossy().to_ascii_lowercase();
+        if !seen_roots.insert(key) || !is_non_reparse_dir(root) {
+            continue;
+        }
+        let mut visited = 0usize;
+        scan_local_dir_win32(root, 0, max_depth, label, kw, &mut visited, &mut collected);
+    }
+    collected.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name)));
+    collected.truncate(max_files);
+
+    let total = collected.len().max(1);
+    let hint = if ru {
+        "Enter открыть · Ctrl+Enter папка"
+    } else {
+        "Enter open · Ctrl+Enter folder"
+    };
+    collected
+        .into_iter()
+        .enumerate()
+        .map(|(idx, f)| {
+            let lower_name = f.name.to_lowercase();
+            let stem = f
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let ext = f
+                .path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let parent_disp = f
+                .path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let parent_name = f
+                .path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            // Recency-ordered base rank in [160..=260] (stays below running windows & apps per Law 2)
+            let base_rank = 260 - ((idx * 100) / total) as i32;
+            PaletteItem {
+                kind: ItemKind::File,
+                title: f.name,
+                subtitle: format!("{} · {parent_disp} · {hint}", f.root_label),
+                search_blob: format!(
+                    "{lower_name} {stem} {ext} {parent_name} {}",
+                    f.root_keywords
+                ),
+                base_rank,
+                action: ItemAction::ShellOpen(f.path),
+            }
+        })
+        .collect()
+}
+
+/// Scans `Desktop`, `Documents`, and `Downloads` via `SHGetKnownFolderPath` (non-reparse,
+/// max depth 2, max 400 most-recently-modified files). Intended for the background worker thread.
+pub fn collect_local_files() -> Vec<PaletteItem> {
+    let ru = rustwin_vram::paths::is_ui_russian();
+    let specs: [(&KnownFolderGuid, &str, &str, &str); 3] = [
+        (&FOLDERID_DESKTOP, "Рабочий стол", "Desktop", "desktop рабочий стол файл file"),
+        (&FOLDERID_DOCUMENTS, "Документы", "Documents", "documents документы docs файл file"),
+        (&FOLDERID_DOWNLOADS, "Загрузки", "Downloads", "downloads загрузки скачанное файл file"),
+    ];
+    let mut roots = Vec::with_capacity(3);
+    for (guid, lbl_ru, lbl_en, kw) in specs {
+        if let Some(p) = known_folder_path(guid) {
+            roots.push((p, if ru { lbl_ru } else { lbl_en }, kw));
+        }
+    }
+    scan_local_files_in_roots(&roots, MAX_LOCAL_SCAN_DEPTH, MAX_LOCAL_FILES, ru)
+}
+
+// ============================================================================
+// FREQUENCY LEARNING (`%LOCALAPPDATA%\RustWin\data\palette-freq.tsv`)
+// ============================================================================
+
+pub type FreqMap = HashMap<String, u32>;
+
+pub fn freq_file_path() -> PathBuf {
+    rustwin_vram::paths::local_appdata_root()
+        .join("data")
+        .join("palette-freq.tsv")
+}
+
+/// Returns a deterministic frequency-tracking key for launchable apps/commands/folders,
+/// returning `None` for ephemeral HWNDs, timers, or clipboard text (never persists clipboard!).
+pub fn item_freq_key(action: &ItemAction) -> Option<String> {
+    match action {
+        ItemAction::ShellOpen(p) | ItemAction::ShellOpenElevated(p) => {
+            let s = p.to_string_lossy().to_ascii_lowercase();
+            (!s.is_empty()).then(|| format!("path:{s}"))
+        }
+        ItemAction::OpenFolder(p) | ItemAction::OpenParentFolder(p) => {
+            let s = p.to_string_lossy().to_ascii_lowercase();
+            (!s.is_empty()).then(|| format!("dir:{s}"))
+        }
+        ItemAction::RunRustwin(args) | ItemAction::ConfirmThenRustwin { args, .. } => {
+            let s = args.join(" ").to_ascii_lowercase();
+            (!s.is_empty()).then(|| format!("cmd:{s}"))
+        }
+        ItemAction::OpenUri(uri) => {
+            let s = uri.trim().to_ascii_lowercase();
+            (!s.is_empty()).then(|| format!("uri:{s}"))
+        }
+        ItemAction::LockWorkstation => Some("os:lock".into()),
+        ItemAction::FocusWindow(_)
+        | ItemAction::InspectGguf(_)
+        | ItemAction::CopyText(_)
+        | ItemAction::PasteText(_)
+        | ItemAction::StartTimer { .. } => None,
+    }
+}
+
+/// Monotonic, bounded diminishing-returns frequency bonus (`0..=140`) added to `score_match`.
+pub fn freq_score_bonus(launch_count: u32) -> i32 {
+    if launch_count == 0 {
+        return 0;
+    }
+    let bonus = ((f64::from(launch_count) + 1.0).ln() * 42.0).round() as i32;
+    bonus.clamp(1, 140)
+}
+
+fn load_freq_entries_from(path: &Path) -> HashMap<String, (u32, u64)> {
+    let mut map = HashMap::new();
+    if !rustwin_vram::paths::has_no_reparse_in_chain(path) {
+        return map;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return map;
+    };
+    if !meta.is_file() || meta.len() > MAX_FREQ_FILE_BYTES {
+        return map;
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return map;
+    };
+    for line in raw.lines() {
+        if map.len() >= MAX_FREQ_ENTRIES {
+            break;
+        }
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let mut parts = t.splitn(3, '\t');
+        let Some(cnt_s) = parts.next() else { continue };
+        let Some(ts_s) = parts.next() else { continue };
+        let Some(key_esc) = parts.next() else { continue };
+        let Ok(cnt) = cnt_s.parse::<u32>() else { continue };
+        let ts = ts_s.parse::<u64>().unwrap_or(0);
+        let key = unescape_tsv(key_esc);
+        if cnt > 0 && !key.is_empty() {
+            map.insert(key, (cnt, ts));
+        }
+    }
+    map
+}
+
+pub fn load_freq_map_from(path: &Path) -> FreqMap {
+    load_freq_entries_from(path)
+        .into_iter()
+        .map(|(k, (cnt, _))| (k, cnt))
+        .collect()
+}
+
+pub fn load_freq_map() -> FreqMap {
+    load_freq_map_from(&freq_file_path())
+}
+
+fn atomic_write_non_reparse(path: &Path, content: &str) -> Result<(), String> {
+    if !rustwin_vram::paths::has_no_reparse_in_chain(path) {
+        return Err("reparse point in frequency path".into());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "missing parent dir for frequency file".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("create data dir: {e}"))?;
+    if !rustwin_vram::paths::has_no_reparse_in_chain(path) {
+        return Err("reparse point appeared in frequency path".into());
+    }
+    let seq = FREQ_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("palette-freq.tsv");
+    let tmp = parent.join(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|e| format!("create freq tmp: {e}"))?;
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write freq tmp: {e}"));
+    }
+    drop(f);
+    let src_w = to_wide_nul(&tmp.to_string_lossy());
+    let dst_w = to_wide_nul(&path.to_string_lossy());
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        let _ = fs::remove_file(&tmp);
+        return Err("atomic MoveFileExW failed for palette-freq.tsv".into());
+    }
+    Ok(())
+}
+
+/// Atomically increments `key` in a bounded (max 500 entries) non-reparse TSV frequency file.
+pub fn record_freq_launch_at(path: &Path, key: &str) -> Result<u32, String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("empty frequency key".into());
+    }
+    let mut entries = load_freq_entries_from(path);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let new_cnt = entries
+        .get(key)
+        .map_or(1, |(c, _)| c.saturating_add(1));
+    entries.insert(key.to_string(), (new_cnt, now));
+
+    let mut rows: Vec<(String, u32, u64)> = entries
+        .into_iter()
+        .map(|(k, (c, ts))| (k, c, ts))
+        .collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
+    rows.truncate(MAX_FREQ_ENTRIES);
+
+    let mut body = String::from("# count\tlast_epoch\tkey\n");
+    for (k, c, ts) in &rows {
+        body.push_str(&format!("{c}\t{ts}\t{}\n", escape_tsv(k)));
+    }
+    atomic_write_non_reparse(path, &body)?;
+    Ok(new_cnt)
+}
+
+pub fn record_item_launch(action: &ItemAction) {
+    if let Some(key) = item_freq_key(action) {
+        let _ = record_freq_launch_at(&freq_file_path(), &key);
+    }
+}
+
+// ============================================================================
+// INSTANT INLINE TIMER PARSER (`timer 10m tea` / `таймер 5м чай` / `timer 30s`)
+// ============================================================================
+
+const MAX_INLINE_TIMER_SECS: u64 = 24 * 3600;
+
+fn unit_multiplier_secs(unit: &str) -> Option<u64> {
+    match unit.to_lowercase().as_str() {
+        "s" | "sec" | "secs" | "second" | "seconds" | "с" | "сек" | "секунда" | "секунды"
+        | "секунд" => Some(1),
+        "m" | "min" | "mins" | "minute" | "minutes" | "м" | "мин" | "минута" | "минуты"
+        | "минут" => Some(60),
+        "h" | "hr" | "hrs" | "hour" | "hours" | "ч" | "час" | "часа" | "часов" => Some(3600),
+        _ => None,
+    }
+}
+
+/// Parses compound compact duration chunks such as `"10m"`, `"5м"`, `"90s"`, `"1h30m"`, `"1ч15м"`.
+fn parse_compound_duration_token(tok: &str) -> Option<u64> {
+    let mut total = 0u64;
+    let mut i = 0usize;
+    let mut matched_any = false;
+    while i < tok.len() {
+        let rest = &tok[i..];
+        let num_bytes: usize = rest
+            .char_indices()
+            .take_while(|(_, c)| c.is_ascii_digit())
+            .map(|(_, c)| c.len_utf8())
+            .sum();
+        if num_bytes == 0 {
+            return None;
+        }
+        let val = rest[..num_bytes].parse::<u64>().ok()?;
+        i += num_bytes;
+        let unit_rest = &tok[i..];
+        let unit_bytes: usize = unit_rest
+            .char_indices()
+            .take_while(|(_, c)| c.is_alphabetic())
+            .map(|(_, c)| c.len_utf8())
+            .sum();
+        if unit_bytes == 0 {
+            return None;
+        }
+        let mult = unit_multiplier_secs(&unit_rest[..unit_bytes])?;
+        total = total.checked_add(val.checked_mul(mult)?)?;
+        i += unit_bytes;
+        matched_any = true;
+    }
+    (matched_any && (1..=MAX_INLINE_TIMER_SECS).contains(&total)).then_some(total)
+}
+
+/// Pure inline timer parser supporting EN & RU commands and `s/с`, `m/м`, `h/ч` units
+/// (e.g. `"timer 5m tea"`, `"таймер 10м кофе"`, `"timer 90s"`, `"timer 1h30m build"`).
+pub fn parse_inline_timer(query: &str) -> Option<(u64, String)> {
+    let trimmed = query.trim().strip_prefix('>').map_or(query.trim(), str::trim);
+    let mut iter = trimmed.split_whitespace();
+    let head = iter.next()?.to_lowercase();
+    if head != "timer" && head != "таймер" {
+        return None;
+    }
+    let tokens: Vec<&str> = iter.collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut total_secs = 0u64;
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if let Some(secs) = parse_compound_duration_token(tok) {
+            total_secs = total_secs.checked_add(secs)?;
+            idx += 1;
+        } else if tok.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(val) = tok.parse::<u64>()
+            && let Some(next_tok) = tokens.get(idx + 1)
+            && let Some(mult) = unit_multiplier_secs(next_tok)
+        {
+            total_secs = total_secs.checked_add(val.checked_mul(mult)?)?;
+            idx += 2;
+        } else {
+            break;
+        }
+    }
+    if total_secs == 0 || total_secs > MAX_INLINE_TIMER_SECS {
+        return None;
+    }
+    let label = tokens[idx..].join(" ");
+    Some((total_secs, label))
+}
+
+pub fn format_timer_duration(secs: u64, ru: bool) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    let mut parts = Vec::with_capacity(3);
+    if h > 0 {
+        parts.push(if ru { format!("{h} ч") } else { format!("{h} h") });
+    }
+    if m > 0 {
+        parts.push(if ru { format!("{m} мин") } else { format!("{m} min") });
+    }
+    if s > 0 || parts.is_empty() {
+        parts.push(if ru { format!("{s} сек") } else { format!("{s} sec") });
+    }
+    parts.join(" ")
+}
+
+/// Signals `Local\RustWinOsdEvent` if `rustwin-bar` / `rustwind` created it, waking push-driven OSD immediately.
+pub fn pulse_osd_event() {
+    let name_w = to_wide_nul("Local\\RustWinOsdEvent");
+    unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, name_w.as_ptr());
+        if h != 0 {
+            let _ = SetEvent(h);
+            let _ = CloseHandle(h);
+        }
+    }
 }
 
 const MAX_START_MENU_SHORTCUTS: usize = 600;
@@ -1405,6 +2049,12 @@ pub fn score_match(query: &str, title: &str, blob: &str) -> Option<i32> {
     }
 }
 
+/// Fuzzy score boosted by persisted launch frequency (`freq_score_bonus`).
+pub fn score_match_with_freq(query: &str, title: &str, blob: &str, launch_count: u32) -> Option<i32> {
+    let base = score_match(query, title, blob)?;
+    Some(base + freq_score_bonus(launch_count))
+}
+
 fn score_match_norm(q: &str, title_l: &str, blob_l: &str) -> Option<i32> {
     let mut total = 0i32;
     let mut toks = 0i32;
@@ -1697,6 +2347,7 @@ pub fn resolved_intent_to_palette_item(r: &ResolvedIntent, ai_promoted: bool) ->
     }
 }
 
+#[cfg(test)]
 pub fn filter_items(
     mode: PaletteMode,
     query: &str,
@@ -1704,13 +2355,66 @@ pub fn filter_items(
     clip_items: &[PaletteItem],
     intent_catalog: &[IntentItem],
 ) -> Vec<PaletteItem> {
+    filter_items_with_freq(
+        mode,
+        query,
+        all_items,
+        clip_items,
+        intent_catalog,
+        &HashMap::new(),
+    )
+}
+
+pub fn filter_items_with_freq(
+    mode: PaletteMode,
+    query: &str,
+    all_items: &[PaletteItem],
+    clip_items: &[PaletteItem],
+    intent_catalog: &[IntentItem],
+    freq_map: &FreqMap,
+) -> Vec<PaletteItem> {
     let ru = rustwin_vram::paths::is_ui_russian();
     let trimmed = query.trim();
+
+    // 0. Instant Inline Timer (`timer 10m tea` / `таймер 5м чай` / `timer 30s`)
+    let mut scored: Vec<(i32, PaletteItem)> = Vec::new();
+    if matches!(mode, PaletteMode::Unified | PaletteMode::Ai)
+        && let Some((secs, label)) = parse_inline_timer(trimmed)
+    {
+        let dur = format_timer_duration(secs, ru);
+        let title = if label.is_empty() {
+            if ru {
+                format!("Таймер: {dur}")
+            } else {
+                format!("Timer: {dur}")
+            }
+        } else if ru {
+            format!("Таймер: {dur} — {label}")
+        } else {
+            format!("Timer: {dur} — {label}")
+        };
+        let subtitle = if ru {
+            "Enter -> запустить фоновый таймер с OSD-уведомлением и звуком"
+        } else {
+            "Enter -> start background timer with OSD alert & chime"
+        }
+        .to_string();
+        scored.push((
+            49950,
+            PaletteItem {
+                kind: ItemKind::OsAction,
+                title,
+                subtitle,
+                search_blob: String::new(),
+                base_rank: 4995,
+                action: ItemAction::StartTimer { secs, label },
+            },
+        ));
+    }
 
     // 1. Deterministic converter: exact IEC/SI data sizes, temperature, length, mass,
     //    number bases (`0xff`, `255 to hex`), and aspect ratios (`2560x1440 ratio`).
     let conv_expr = trimmed.strip_prefix('=').map_or(trimmed, str::trim);
-    let mut scored: Vec<(i32, PaletteItem)> = Vec::new();
     let mut matched_conv = false;
     if mode != PaletteMode::Clipboard
         && let Some(conv) = rustwin_vram::conversion::evaluate(conv_expr)
@@ -2018,8 +2722,12 @@ pub fn filter_items(
         && !intent_catalog.is_empty()
     {
         for hit in resolve_t0(q_for_intent, intent_catalog, 10) {
-            let rank = hit.score * 12;
-            scored.push((rank, resolved_intent_to_palette_item(&hit, false)));
+            let pal_it = resolved_intent_to_palette_item(&hit, false);
+            let freq_cnt = item_freq_key(&pal_it.action)
+                .and_then(|k| freq_map.get(&k).copied())
+                .unwrap_or(0);
+            let rank = hit.score * 12 + freq_score_bonus(freq_cnt) * 5;
+            scored.push((rank, pal_it));
         }
     }
 
@@ -2036,11 +2744,14 @@ pub fn filter_items(
             continue;
         }
         let q_match = effective_query.strip_prefix('>').unwrap_or(effective_query).trim();
-        if let Some(m) = score_match(q_match, &item.title, &item.search_blob) {
-            // FIXED ranking: when user typed a query, match quality dominates (base_rank is only a
-            // bounded tie-breaker so unfocused windows NEVER outrank exact app/setting/folder matches!).
+        let freq_cnt = item_freq_key(&item.action)
+            .and_then(|k| freq_map.get(&k).copied())
+            .unwrap_or(0);
+        if let Some(m) = score_match_with_freq(q_match, &item.title, &item.search_blob, freq_cnt) {
+            // FIXED ranking: when user typed a query, match quality (+ frequency bonus) dominates
+            // (base_rank is only a bounded tie-breaker so unfocused windows NEVER outrank exact matches!).
             let rank = if q_match.is_empty() {
-                item.base_rank
+                item.base_rank + freq_score_bonus(freq_cnt) * 2
             } else {
                 m * 10 + (item.base_rank / 10).clamp(0, 120)
             };
@@ -2049,14 +2760,20 @@ pub fn filter_items(
     }
 
     scored.sort_by_key(|a| std::cmp::Reverse(a.0));
-    // Deduplicate identical titles (keep highest ranked)
-    let mut seen_titles: HashSet<String> = HashSet::with_capacity(48);
+    // Deduplicate identical titles (keep highest ranked); preserve distinct paths for File items
+    let mut seen_keys: HashSet<String> = HashSet::with_capacity(48);
     let mut out = Vec::with_capacity(48);
     for (_, it) in scored {
         if out.len() >= 48 {
             break;
         }
-        if seen_titles.insert(it.title.to_lowercase()) {
+        let dedupe_key = match (&it.kind, &it.action) {
+            (ItemKind::File, ItemAction::ShellOpen(p)) => {
+                format!("file:{}", p.to_string_lossy().to_ascii_lowercase())
+            }
+            _ => it.title.to_lowercase(),
+        };
+        if seen_keys.insert(dedupe_key) {
             out.push(it);
         }
     }
@@ -2334,6 +3051,31 @@ pub fn execute_action(action: &ItemAction, fg_before: isize) {
         ItemAction::PasteText(text) => {
             paste_into_window(fg_before, text);
         }
+        ItemAction::StartTimer { secs, label } => {
+            if let Ok(exe) = std::env::current_exe() {
+                let mut cmd = Command::new(exe);
+                cmd.arg("--timer-run").arg(secs.to_string());
+                if !label.is_empty() {
+                    cmd.arg(label);
+                }
+                let _ = cmd
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+                    .spawn();
+            }
+            let ru = rustwin_vram::paths::is_ui_russian();
+            let dur = format_timer_duration(*secs, ru);
+            let msg = if label.is_empty() {
+                dur
+            } else {
+                format!("{dur} — {label}")
+            };
+            let title = if ru { "ТАЙМЕР ЗАПУЩЕН" } else { "TIMER STARTED" };
+            let _ = rustwin_vram::ipc::push_osd_via_ipc(title, &msg, 100, "cyan");
+            pulse_osd_event();
+        }
         ItemAction::LockWorkstation => {
             #[link(name = "user32")]
             unsafe extern "system" {
@@ -2606,5 +3348,112 @@ mod tests {
         let ru = collect_curated_actions_core(true);
         assert!(ru.iter().any(|i| i.title.contains("Ночной режим")));
         assert!(en.iter().any(|i| i.title.contains("Night Light")));
+    }
+
+    #[test]
+    fn inline_timer_parser_handles_en_ru_compound_and_rejects_invalid() {
+        assert_eq!(parse_inline_timer("timer 5m tea"), Some((300, "tea".into())));
+        assert_eq!(parse_inline_timer("таймер 10м кофе"), Some((600, "кофе".into())));
+        assert_eq!(parse_inline_timer("timer 30s"), Some((30, String::new())));
+        assert_eq!(parse_inline_timer("timer 90s"), Some((90, String::new())));
+        assert_eq!(parse_inline_timer("таймер 45с чайник"), Some((45, "чайник".into())));
+        assert_eq!(parse_inline_timer("timer 1h30m build release"), Some((5400, "build release".into())));
+        assert_eq!(parse_inline_timer("таймер 2ч отдых"), Some((7200, "отдых".into())));
+        assert_eq!(parse_inline_timer("таймер 15 мин обед"), Some((900, "обед".into())));
+        assert_eq!(parse_inline_timer(">timer 10m tea"), Some((600, "tea".into())));
+        assert_eq!(parse_inline_timer("timer"), None);
+        assert_eq!(parse_inline_timer("timer 0m"), None);
+        assert_eq!(parse_inline_timer("timer 99h"), None);
+        assert_eq!(parse_inline_timer("timers 5m"), None);
+        assert_eq!(parse_inline_timer("notepad 5m"), None);
+
+        assert_eq!(format_timer_duration(600, true), "10 мин");
+        assert_eq!(format_timer_duration(600, false), "10 min");
+        assert_eq!(format_timer_duration(30, true), "30 сек");
+        assert_eq!(format_timer_duration(90, false), "1 min 30 sec");
+        assert_eq!(format_timer_duration(5400, true), "1 ч 30 мин");
+
+        let hits = filter_items(PaletteMode::Unified, "timer 10m tea", &[], &[], &[]);
+        assert!(!hits.is_empty());
+        assert!(hits[0].title.contains("10") && hits[0].title.contains("tea"));
+        assert!(matches!(
+            &hits[0].action,
+            ItemAction::StartTimer { secs: 600, label } if label == "tea"
+        ));
+    }
+
+    #[test]
+    fn frequency_learning_boosts_score_and_persists_atomically_with_cap() {
+        assert_eq!(freq_score_bonus(0), 0);
+        assert!(freq_score_bonus(1) > 0);
+        assert!(freq_score_bonus(5) > freq_score_bonus(1));
+        assert!(freq_score_bonus(20) > freq_score_bonus(5));
+        assert!(freq_score_bonus(1000) <= 140);
+
+        let base = score_match("code", "Visual Studio Code", "code").unwrap();
+        let boosted = score_match_with_freq("code", "Visual Studio Code", "code", 10).unwrap();
+        assert!(boosted > base);
+
+        let a = PaletteItem {
+            kind: ItemKind::App,
+            title: "Alpha Tool".into(),
+            subtitle: "A".into(),
+            search_blob: "alpha tool".into(),
+            base_rank: 450,
+            action: ItemAction::ShellOpen(PathBuf::from(r"C:\Tools\alpha.exe")),
+        };
+        let b = PaletteItem {
+            kind: ItemKind::App,
+            title: "Alpha Runner".into(),
+            subtitle: "B".into(),
+            search_blob: "alpha runner".into(),
+            base_rank: 460,
+            action: ItemAction::ShellOpen(PathBuf::from(r"C:\Tools\beta.exe")),
+        };
+        let mut freq = FreqMap::new();
+        freq.insert(item_freq_key(&a.action).unwrap(), 12);
+        let res = filter_items_with_freq(PaletteMode::Unified, "alpha", &[b, a], &[], &[], &freq);
+        assert_eq!(res[0].title, "Alpha Tool", "frequently launched app must rise to #1");
+
+        // Atomic TSV persistence roundtrip
+        let tmp_dir = std::env::temp_dir().join(format!("rw-pal-freq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let freq_path = tmp_dir.join("palette-freq.tsv");
+        assert_eq!(record_freq_launch_at(&freq_path, "path:c:\\tools\\alpha.exe").unwrap(), 1);
+        assert_eq!(record_freq_launch_at(&freq_path, "path:c:\\tools\\alpha.exe").unwrap(), 2);
+        assert_eq!(record_freq_launch_at(&freq_path, "cmd:taskmgr").unwrap(), 1);
+        let loaded = load_freq_map_from(&freq_path);
+        assert_eq!(loaded.get("path:c:\\tools\\alpha.exe"), Some(&2));
+        assert_eq!(loaded.get("cmd:taskmgr"), Some(&1));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn local_file_scan_respects_depth_cap_recency_and_abi() {
+        assert_eq!(size_of::<Win32FindDataW>(), 592);
+        let tmp = std::env::temp_dir().join(format!("rw-pal-files-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sub1").join("sub2").join("too_deep")).unwrap();
+        fs::write(tmp.join("root_report.pdf"), b"a").unwrap();
+        fs::write(tmp.join("sub1").join("notes.txt"), b"b").unwrap();
+        fs::write(tmp.join("sub1").join("sub2").join("budget.xlsx"), b"c").unwrap();
+        fs::write(tmp.join("sub1").join("sub2").join("too_deep").join("hidden_deep.txt"), b"d").unwrap();
+        fs::write(tmp.join("desktop.ini"), b"noise").unwrap();
+
+        let roots = vec![(tmp.clone(), "Documents", "documents docs")];
+        let items = scan_local_files_in_roots(&roots, 2, 10, false);
+        let titles: Vec<&str> = items.iter().map(|i| i.title.as_str()).collect();
+        assert!(titles.contains(&"root_report.pdf"));
+        assert!(titles.contains(&"notes.txt"));
+        assert!(titles.contains(&"budget.xlsx"));
+        assert!(!titles.contains(&"hidden_deep.txt"), "must not scan deeper than max_depth=2");
+        assert!(!titles.contains(&"desktop.ini"), "must skip desktop.ini noise");
+        assert!(items.iter().all(|i| i.kind == ItemKind::File));
+
+        // Verify max_files cap works
+        let capped = scan_local_files_in_roots(&roots, 2, 2, false);
+        assert_eq!(capped.len(), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

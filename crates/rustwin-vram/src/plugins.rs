@@ -13,31 +13,39 @@
 //!   - ONLY static metadata (`id`, `name`, `version`, `category`, `description`) and `[launch]`
 //!     (`exe` + optional `args`).
 //!   - **NO** scripts, **NO** DLLs, **NO** URLs, **NO** autorun, **NO** hotkeys, **NO** shells or
-//!     script/LOLBin interpreters (`cmd.exe`, `powershell.exe`, `pwsh.exe`, `wscript.exe`,
-//!     `cscript.exe`, `mshta.exe`, `rundll32.exe`, `regsvr32.exe`, `conhost.exe`, `wsl.exe`, etc.).
-//!   - Hard bounds: max `64` `.toml` files, max `32 KiB` per file, max `16` arguments.
-//! - **Explicit Consent & Tamper-Reset:** every custom plugin defaults to `approved = false`
+//!     script/LOLBin interpreters (`cmd.exe`, `powershell.exe`, `pwsh.exe`, `python.exe`, `node.exe`,
+//!     `msbuild.exe`, `dotnet.exe`, `wt.exe`, `certutil.exe`, `schtasks.exe`, `explorer.exe`,
+//!     `git.exe`, `bitsadmin.exe`, `wscript.exe`, `cscript.exe`, `mshta.exe`, `rundll32.exe`, etc.),
+//!     verified after Win32 `GetLongPathNameW` resolution (blocking 8.3 short-name bypasses).
+//!   - Hard bounds: max `64` `.toml` files, max `32 KiB` per manifest, max `256 MiB` target `.exe`,
+//!     max `16` arguments.
+//! - **Explicit Consent & Dual-Hash Tamper-Reset:** every custom plugin defaults to `approved = false`
 //!   until explicitly approved in `%LOCALAPPDATA%\RustWin\data\plugins-consent.tsv` as
-//!   `<id>\t<sha256_of_toml>\t1`. Any modification to the `.toml` file changes its SHA-256 and
-//!   automatically revokes approval until re-reviewed and re-approved by the user.
-//! - **TOCTOU-Hardened Launch:** re-reads and re-hashes the on-disk `.toml` manifest, verifies
-//!   containment inside `plugins_dir()`, re-parses `exe`/`args`, verifies consent SHA-256 match,
-//!   re-checks non-reparse `.exe` & denylist, records a fail-closed journal entry, and spawns
+//!   `<id>\t<toml_sha256>\t<exe_sha256>\t1`. Modifying EITHER the `.toml` manifest OR the target
+//!   `.exe` binary changes its SHA-256 and automatically revokes approval until re-reviewed and
+//!   re-approved by the user. Older 3-column rows are treated as unapproved.
+//! - **TOCTOU-Hardened Launch:** re-reads and re-hashes BOTH the on-disk `.toml` manifest AND the
+//!   target `.exe` binary (streaming, bounded `<= 256 MiB`), verifies containment inside
+//!   `plugins_dir()`, re-parses `exe`/`args`, verifies dual-hash consent match, re-checks
+//!   non-reparse long-path `.exe` & denylist, records a fail-closed journal entry, and spawns
 //!   directly via `Command::new(&exe).args(&args)` with zero shell invocation.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::journal::{self, VALUE_ABSENT};
-use crate::lease::sha256_hex;
+use crate::lease::{bytes_to_hex, sha256_hex};
 use crate::paths::{has_no_reparse_in_chain, is_safe_local_path, local_appdata_root, per_user_data_dir};
 
 pub const PLUGIN_SCHEMA_V1: &str = "rustwin-plugin/1";
 pub const MAX_PLUGIN_FILES: usize = 64;
 pub const MAX_PLUGIN_FILE_BYTES: usize = 32 * 1024;
+pub const MAX_PLUGIN_EXE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_PLUGIN_ARGS: usize = 16;
 
 const MAX_PLUGIN_ID_LEN: usize = 48;
@@ -50,7 +58,16 @@ const CONSENT_FILENAME: &str = "plugins-consent.tsv";
 
 const ALLOWED_CATEGORIES: &[&str] = &["system", "dev", "creative", "productivity", "tools"];
 
-/// Shells, script hosts, DLL proxies, and LOLBins strictly forbidden as plugin `[launch].exe`.
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetLongPathNameW(
+        lpszShortPath: *const u16,
+        lpszLongPath: *mut u16,
+        cchBuffer: u32,
+    ) -> u32;
+}
+
+/// Shells, script hosts, runtimes, DLL proxies, and LOLBins strictly forbidden as plugin `[launch].exe`.
 const FORBIDDEN_SHELL_EXES: &[&str] = &[
     "cmd.exe",
     "powershell.exe",
@@ -71,6 +88,18 @@ const FORBIDDEN_SHELL_EXES: &[&str] = &[
     "odbcconf.exe",
     "pcalua.exe",
     "forfiles.exe",
+    "python.exe",
+    "pythonw.exe",
+    "python3.exe",
+    "node.exe",
+    "msbuild.exe",
+    "dotnet.exe",
+    "wt.exe",
+    "certutil.exe",
+    "schtasks.exe",
+    "explorer.exe",
+    "git.exe",
+    "bitsadmin.exe",
 ];
 
 /// Parsed representation of a local plugin manifest in `%LOCALAPPDATA%\RustWin\plugins`.
@@ -85,8 +114,15 @@ pub struct LocalPlugin {
     pub args: Vec<String>,
     pub toml_path: PathBuf,
     pub sha256: String,
+    pub exe_sha256: String,
     pub approved: bool,
     pub invalid_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConsentPin {
+    toml_sha256: String,
+    exe_sha256: String,
 }
 
 /// Result of loading the local plugin catalog.
@@ -183,29 +219,111 @@ pub fn set_plugin_approval(plugin: &LocalPlugin, approved: bool) -> Result<(), S
 }
 
 /// Launches an approved local plugin after re-verifying Medium-IL, directory containment,
-/// live `.toml` SHA-256 against `plugins-consent.tsv`, schema validity, non-reparse `.exe`,
-/// and shell/interpreter denylist, recording a fail-closed journal entry before spawning.
+/// live `.toml` SHA-256 AND live `.exe` SHA-256 against `plugins-consent.tsv`, schema validity,
+/// non-reparse long-path `.exe`, and shell/interpreter denylist, recording a fail-closed journal
+/// entry before spawning.
 pub fn launch_local_plugin(plugin: &LocalPlugin) -> Result<(), String> {
     require_medium_il()?;
     let dir = plugins_dir()?;
     let consent_path = consent_file_path()?;
-    let (manifest, live_sha256) = verify_plugin_ready_for_launch(&dir, &consent_path, plugin)?;
+    let (manifest, long_exe, live_toml_sha256, live_exe_sha256) =
+        verify_plugin_ready_for_launch(&dir, &consent_path, plugin)?;
 
+    let combined_pin = format!("{live_toml_sha256}:{live_exe_sha256}");
     journal::record_before_mutation(
         "plugins",
         "launch",
         &manifest.id,
         "LOCAL_PLUGIN",
-        &live_sha256,
-        &manifest.exe.display().to_string(),
+        &combined_pin,
+        &long_exe.display().to_string(),
     )
     .map_err(|e| format!("journal pre-commit failed: {e}"))?;
 
-    Command::new(&manifest.exe)
+    Command::new(&long_exe)
         .args(&manifest.args)
         .spawn()
         .map_err(|e| format!("failed to launch plugin '{}': {e}", manifest.id))?;
     Ok(())
+}
+
+/// Creates a safe, disabled/unapproved example plugin manifest (`example_calc.toml`) inside
+/// `%LOCALAPPDATA%\RustWin\plugins` pointing to `C:\Windows\System32\calc.exe`.
+/// Strictly Medium-IL only (refuses when elevated). Does not overwrite an existing file.
+pub fn create_example_plugin() -> Result<PathBuf, String> {
+    require_medium_il()?;
+    let dir = plugins_dir()?;
+    create_example_plugin_in(&dir)
+}
+
+fn create_example_plugin_in(dir: &Path) -> Result<PathBuf, String> {
+    if !is_safe_local_path(dir, true) {
+        return Err(format!(
+            "plugins directory failed non-reparse verification: {}",
+            dir.display()
+        ));
+    }
+    let target = dir.join("example_calc.toml");
+    if !has_no_reparse_in_chain(&target) {
+        return Err(format!(
+            "refusing example plugin path through reparse point: {}",
+            target.display()
+        ));
+    }
+    if target.exists() {
+        if !is_safe_local_path(&target, false) {
+            return Err(format!(
+                "existing example_calc.toml failed non-reparse file check: {}",
+                target.display()
+            ));
+        }
+        return Ok(target);
+    }
+
+    const EXAMPLE_TOML: &str = "\
+# RustWin OS Local Plugin Example (disabled/unapproved by default).
+# Review and explicitly approve this plugin in RustWin Hub before launching.
+schema = \"rustwin-plugin/1\"
+id = \"example_calc\"
+name = \"Calculator Example\"
+version = \"1.0.0\"
+category = \"tools\"
+description = \"Example local plugin launching Windows Calculator (explicit consent required).\"
+
+[launch]
+exe = \"C:\\\\Windows\\\\System32\\\\calc.exe\"
+args = []
+";
+
+    let tmp_path = dir.join(format!("example_calc.toml.{}.tmp", std::process::id()));
+    if !has_no_reparse_in_chain(&tmp_path) {
+        return Err(format!(
+            "refusing temp example plugin path through reparse point: {}",
+            tmp_path.display()
+        ));
+    }
+    let write_res = (|| -> Result<(), String> {
+        let mut f = File::create(&tmp_path)
+            .map_err(|e| format!("create temp example plugin {}: {e}", tmp_path.display()))?;
+        f.write_all(EXAMPLE_TOML.as_bytes())
+            .map_err(|e| format!("write temp example plugin {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync temp example plugin {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "atomic rename {} -> {} failed: {e}",
+            tmp_path.display(),
+            target.display()
+        ));
+    }
+    Ok(target)
 }
 
 // ---------------------------------------------------------------------------
@@ -299,6 +417,254 @@ fn validate_plugin_exe_syntax(raw: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(norm))
 }
 
+// ---------------------------------------------------------------------------
+// Streaming Bounded FIPS 180-4 SHA-256 + Win32 Long-Path Denylist Enforcement
+// ---------------------------------------------------------------------------
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+struct Sha256Stream {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256Stream {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, slot) in w.iter_mut().enumerate().take(16) {
+            let j = i * 4;
+            *slot = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        let (blocks, rem) = data.as_chunks::<64>();
+        for block in blocks {
+            Self::compress(&mut self.state, block);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        let mut pad = [0u8; 64];
+        pad[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        pad[self.buf_len] = 0x80;
+        if self.buf_len >= 56 {
+            Self::compress(&mut self.state, &pad);
+            pad = [0u8; 64];
+        }
+        pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress(&mut self.state, &pad);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        bytes_to_hex(&out)
+    }
+}
+
+fn resolve_long_path_w(path: &Path) -> Option<PathBuf> {
+    let wide: Vec<u16> = OsStr::new(path)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut buf = vec![0u16; 512];
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `buf` has valid writable capacity `buf.len()`.
+    let len = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 {
+        return None;
+    }
+    let final_len = if (len as usize) >= buf.len() {
+        buf.resize((len as usize) + 1, 0);
+        // SAFETY: resized buffer holds at least `len + 1` UTF-16 code units.
+        let len2 = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if len2 == 0 || (len2 as usize) >= buf.len() {
+            return None;
+        }
+        len2 as usize
+    } else {
+        len as usize
+    };
+    Some(PathBuf::from(OsString::from_wide(&buf[..final_len])))
+}
+
+fn check_exe_basename_allowed(path: &Path) -> Result<(), String> {
+    let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err("target executable path has missing or invalid filename".into());
+    };
+    let lower = fname.to_ascii_lowercase();
+    if !lower.ends_with(".exe") || lower.len() <= 4 {
+        return Err(format!(
+            "resolved target '{fname}' is not a '.exe' binary"
+        ));
+    }
+    if FORBIDDEN_SHELL_EXES.contains(&lower.as_str()) {
+        return Err(format!(
+            "shell, runtime, or LOLBin interpreter '{fname}' is forbidden in '[launch].exe'"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a live target `.exe` on disk:
+/// 1. Zero NTFS reparse points / junctions across the path chain.
+/// 2. Existing regular file on a local drive (`is_safe_local_path`).
+/// 3. Resolves Win32 `GetLongPathNameW` (and canonical path) BEFORE checking `FORBIDDEN_SHELL_EXES`
+///    so 8.3 short-name aliases (`POWERS~1.EXE`, `CERTUT~1.EXE`) cannot bypass the denylist.
+fn validate_live_exe_against_denylist(exe: &Path) -> Result<PathBuf, String> {
+    if !has_no_reparse_in_chain(exe) {
+        return Err("'[launch].exe' path contains an NTFS reparse point / junction".into());
+    }
+    if !is_safe_local_path(exe, false) {
+        return Err(format!(
+            "target executable not found or unsafe: {}",
+            exe.display()
+        ));
+    }
+    let long_path = resolve_long_path_w(exe).ok_or_else(|| {
+        format!(
+            "failed to resolve Win32 long path for executable: {}",
+            exe.display()
+        )
+    })?;
+    if !has_no_reparse_in_chain(&long_path) || !is_safe_local_path(&long_path, false) {
+        return Err(format!(
+            "resolved executable path failed non-reparse verification: {}",
+            long_path.display()
+        ));
+    }
+    check_exe_basename_allowed(&long_path)?;
+    if let Ok(canon) = fs::canonicalize(&long_path) {
+        let stripped = PathBuf::from(
+            canon
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_string(),
+        );
+        check_exe_basename_allowed(&stripped)?;
+    }
+    Ok(long_path)
+}
+
+/// Computes a streaming, bounded (`<= max_bytes`) SHA-256 hex digest of a verified local file.
+fn hash_bounded_file_sha256(path: &Path, max_bytes: u64) -> Result<String, String> {
+    if !is_safe_local_path(path, false) {
+        return Err(format!(
+            "refusing unsafe or reparse file for SHA-256 hashing: {}",
+            path.display()
+        ));
+    }
+    let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "target executable exceeds maximum hashable size ({} > {max_bytes} bytes): {}",
+            meta.len(),
+            path.display()
+        ));
+    }
+    let mut hasher = Sha256Stream::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = f
+            .read(&mut chunk)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(format!(
+                "target executable grew past maximum hashable size ({max_bytes} bytes): {}",
+                path.display()
+            ));
+        }
+        hasher.update(&chunk[..n]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
 fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     if !is_safe_local_path(path, false) {
         return Err(format!(
@@ -338,7 +704,7 @@ fn canonical_dir_contains_file(dir: &Path, file: &Path) -> bool {
     d_str.eq_ignore_ascii_case(&p_str)
 }
 
-fn read_consent_map(consent_path: &Path) -> Result<BTreeMap<String, String>, String> {
+fn read_consent_map(consent_path: &Path) -> Result<BTreeMap<String, ConsentPin>, String> {
     if !has_no_reparse_in_chain(consent_path) {
         return Err(format!(
             "refusing consent ledger through reparse point: {}",
@@ -357,14 +723,31 @@ fn read_consent_map(consent_path: &Path) -> Result<BTreeMap<String, String>, Str
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
+        // Strictly require 4-column dual-pinned format: `<id>\t<toml_sha256>\t<exe_sha256>\t1`.
+        // Older 3-column rows (`<id>\t<toml_sha256>\t1`) are intentionally ignored so users
+        // re-approve plugins with cryptographic EXE hash pinning.
         let mut parts = t.split('\t');
-        let (Some(id), Some(hash), Some(flag), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
+        let (Some(id), Some(toml_hash), Some(exe_hash), Some(flag), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
             continue;
         };
-        if flag == "1" && is_valid_plugin_id(id) && is_valid_sha256_hex(hash) {
-            map.insert(id.to_string(), hash.to_string());
+        if flag == "1"
+            && is_valid_plugin_id(id)
+            && is_valid_sha256_hex(toml_hash)
+            && is_valid_sha256_hex(exe_hash)
+        {
+            map.insert(
+                id.to_string(),
+                ConsentPin {
+                    toml_sha256: toml_hash.to_string(),
+                    exe_sha256: exe_hash.to_string(),
+                },
+            );
         }
     }
     Ok(map)
@@ -372,7 +755,7 @@ fn read_consent_map(consent_path: &Path) -> Result<BTreeMap<String, String>, Str
 
 fn write_consent_map_atomic(
     consent_path: &Path,
-    map: &BTreeMap<String, String>,
+    map: &BTreeMap<String, ConsentPin>,
 ) -> Result<(), String> {
     if !has_no_reparse_in_chain(consent_path) {
         return Err(format!(
@@ -411,13 +794,18 @@ fn write_consent_map_atomic(
         ));
     }
 
-    let mut body = String::with_capacity(map.len() * 88 + 48);
-    body.push_str("# id\tsha256\tapproved\n");
-    for (id, hash) in map {
-        if is_valid_plugin_id(id) && is_valid_sha256_hex(hash) {
+    let mut body = String::with_capacity(map.len() * 160 + 64);
+    body.push_str("# id\ttoml_sha256\texe_sha256\tapproved\n");
+    for (id, pin) in map {
+        if is_valid_plugin_id(id)
+            && is_valid_sha256_hex(&pin.toml_sha256)
+            && is_valid_sha256_hex(&pin.exe_sha256)
+        {
             body.push_str(id);
             body.push('\t');
-            body.push_str(hash);
+            body.push_str(&pin.toml_sha256);
+            body.push('\t');
+            body.push_str(&pin.exe_sha256);
             body.push_str("\t1\n");
         }
     }
@@ -802,7 +1190,7 @@ fn parse_plugin_toml(expected_stem: &str, raw: &str) -> Result<ParsedPluginManif
 
 fn load_single_plugin_file(
     toml_path: &Path,
-    consent_map: &BTreeMap<String, String>,
+    consent_map: &BTreeMap<String, ConsentPin>,
 ) -> LocalPlugin {
     let stem = toml_path
         .file_stem()
@@ -820,6 +1208,7 @@ fn load_single_plugin_file(
         args: Vec::new(),
         toml_path: toml_path.to_path_buf(),
         sha256,
+        exe_sha256: String::new(),
         approved: false,
         invalid_reason: Some(reason),
     };
@@ -840,21 +1229,19 @@ fn load_single_plugin_file(
         Err(e) => return make_invalid(digest, e),
     };
 
-    let exe_err = if !has_no_reparse_in_chain(&parsed.exe) {
-        Some("'[launch].exe' path contains an NTFS reparse point / junction".to_string())
-    } else if !is_safe_local_path(&parsed.exe, false) {
-        Some(format!(
-            "target executable not found or unsafe: {}",
-            parsed.exe.display()
-        ))
-    } else {
-        None
+    let (exe_sha256, exe_err) = match validate_live_exe_against_denylist(&parsed.exe) {
+        Ok(long_exe) => match hash_bounded_file_sha256(&long_exe, MAX_PLUGIN_EXE_BYTES) {
+            Ok(h) => (h, None),
+            Err(e) => (String::new(), Some(e)),
+        },
+        Err(e) => (String::new(), Some(e)),
     };
 
     let approved = exe_err.is_none()
-        && consent_map
-            .get(&parsed.id)
-            .is_some_and(|saved_hash| saved_hash == &digest);
+        && is_valid_sha256_hex(&exe_sha256)
+        && consent_map.get(&parsed.id).is_some_and(|pin| {
+            pin.toml_sha256 == digest && pin.exe_sha256 == exe_sha256
+        });
 
     LocalPlugin {
         id: parsed.id,
@@ -866,6 +1253,7 @@ fn load_single_plugin_file(
         args: parsed.args,
         toml_path: toml_path.to_path_buf(),
         sha256: digest,
+        exe_sha256,
         approved,
         invalid_reason: exe_err,
     }
@@ -948,29 +1336,49 @@ fn set_plugin_approval_at(
             .and_then(|s| s.to_str())
             .unwrap_or("");
         let parsed = parse_plugin_toml(stem, &raw)?;
-        if parsed.id != plugin.id || !is_safe_local_path(&parsed.exe, false) {
+        if parsed.id != plugin.id {
             return Err("plugin manifest failed live validation before approval".into());
         }
+        let long_exe = validate_live_exe_against_denylist(&parsed.exe)?;
+        let live_exe_hash = hash_bounded_file_sha256(&long_exe, MAX_PLUGIN_EXE_BYTES)?;
+        if live_exe_hash != plugin.exe_sha256 {
+            return Err(
+                "plugin executable changed on disk before approval (reload and re-review)".into(),
+            );
+        }
+        let prev_val = consent
+            .get(&parsed.id)
+            .map(|p| format!("{}:{}", p.toml_sha256, p.exe_sha256));
+        let next_val = format!("{live_hash}:{live_exe_hash}");
         if record_journal {
             journal::record_before_mutation(
                 "plugins",
                 "approve",
                 &parsed.id,
                 "PLUGIN_CONSENT",
-                consent.get(&parsed.id).map_or(VALUE_ABSENT, String::as_str),
-                &live_hash,
+                prev_val.as_deref().unwrap_or(VALUE_ABSENT),
+                &next_val,
             )
             .map_err(|e| format!("journal pre-commit failed: {e}"))?;
         }
-        consent.insert(parsed.id, live_hash);
+        consent.insert(
+            parsed.id,
+            ConsentPin {
+                toml_sha256: live_hash,
+                exe_sha256: live_exe_hash,
+            },
+        );
     } else {
+        let prev_val = consent
+            .get(&plugin.id)
+            .map(|p| format!("{}:{}", p.toml_sha256, p.exe_sha256));
         if record_journal {
             journal::record_before_mutation(
                 "plugins",
                 "revoke",
                 &plugin.id,
                 "PLUGIN_CONSENT",
-                consent.get(&plugin.id).map_or(VALUE_ABSENT, String::as_str),
+                prev_val.as_deref().unwrap_or(VALUE_ABSENT),
                 VALUE_ABSENT,
             )
             .map_err(|e| format!("journal pre-commit failed: {e}"))?;
@@ -984,7 +1392,7 @@ fn verify_plugin_ready_for_launch(
     dir: &Path,
     consent_path: &Path,
     plugin: &LocalPlugin,
-) -> Result<(ParsedPluginManifest, String), String> {
+) -> Result<(ParsedPluginManifest, PathBuf, String, String), String> {
     if let Some(reason) = &plugin.invalid_reason {
         return Err(format!("refusing to launch invalid plugin: {reason}"));
     }
@@ -1016,25 +1424,27 @@ fn verify_plugin_ready_for_launch(
         return Err("in-memory plugin command does not match on-disk manifest".into());
     }
 
+    let long_exe = validate_live_exe_against_denylist(&parsed.exe)?;
+    let live_exe_hash = hash_bounded_file_sha256(&long_exe, MAX_PLUGIN_EXE_BYTES)?;
+    if live_exe_hash != plugin.exe_sha256 {
+        return Err(
+            "plugin executable binary changed on disk (EXE SHA-256 mismatch; re-approval required)"
+                .into(),
+        );
+    }
+
     let consent = read_consent_map(consent_path)?;
     match consent.get(&parsed.id) {
-        Some(approved_hash) if approved_hash == &live_hash => {}
+        Some(pin) if pin.toml_sha256 == live_hash && pin.exe_sha256 == live_exe_hash => {}
         _ => {
             return Err(format!(
-                "plugin '{}' consent missing or stale after manifest edit (re-approval required)",
+                "plugin '{}' consent missing or stale after manifest/binary edit (re-approval required)",
                 parsed.id
             ));
         }
     }
 
-    if !is_safe_local_path(&parsed.exe, false) {
-        return Err(format!(
-            "plugin executable missing or unsafe/reparse: {}",
-            parsed.exe.display()
-        ));
-    }
-
-    Ok((parsed, live_hash))
+    Ok((parsed, long_exe, live_hash, live_exe_hash))
 }
 
 // ---------------------------------------------------------------------------
@@ -1104,6 +1514,21 @@ mod tests {
             r"C:\Windows\System32\regsvr32.exe",
             r"C:\Windows\System32\conhost.exe",
             r"C:\Windows\System32\wsl.exe",
+            r"C:\Python313\python.exe",
+            r"C:\Python313\pythonw.exe",
+            r"C:\Python313\python3.exe",
+            r"C:\Program Files\nodejs\node.exe",
+            r"C:\Program Files\BuildTools\msbuild.exe",
+            r"C:\Program Files\dotnet\dotnet.exe",
+            r"C:\Program Files\WindowsApps\wt.exe",
+            r"C:\Windows\System32\certutil.exe",
+            r"C:\Windows\System32\schtasks.exe",
+            r"C:\Windows\explorer.exe",
+            r"C:\Program Files\Git\cmd\git.exe",
+            r"C:\Windows\System32\bash.exe",
+            r"C:\Program Files\Git\usr\bin\sh.exe",
+            r"C:\Windows\System32\bitsadmin.exe",
+            r"C:\Windows\System32\msiexec.exe",
             r"C:\Program Files\Example\cmd.exe.",
             r"C:\Program Files\Example\run.bat",
             r"C:\Program Files\Example\run.ps1",
@@ -1246,6 +1671,116 @@ mod tests {
 
         let loaded = load_local_plugins_from(&pdir, &consent).expect("load capped plugins");
         assert_eq!(loaded.len(), MAX_PLUGIN_FILES);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streaming_sha256_matches_nist_vectors_and_one_shot_hasher() {
+        for payload in [
+            b"".as_slice(),
+            b"abc".as_slice(),
+            &[b'A'; 55],
+            &[b'B'; 56],
+            &[b'C'; 64],
+            &[b'D'; 131_077],
+        ] {
+            let mut st = Sha256Stream::new();
+            for piece in payload.chunks(37) {
+                st.update(piece);
+            }
+            assert_eq!(st.finalize_hex(), sha256_hex(payload));
+        }
+    }
+
+    #[test]
+    fn exe_swap_tamper_revokes_consent_and_rejects_legacy_three_column_rows() {
+        let root = temp_test_root("exe-pin");
+        let pdir = root.join("plugins");
+        let consent = root.join("data").join(CONSENT_FILENAME);
+        let target_exe = root.join("safe_tool.exe");
+        fs::create_dir_all(&pdir).expect("create plugins dir");
+        fs::write(&target_exe, b"MZ-original-safe-binary-v1").expect("write v1 exe");
+
+        let toml_path = pdir.join("safe_tool.toml");
+        let manifest = sample_manifest("safe_tool", &target_exe.to_string_lossy(), "");
+        fs::write(&toml_path, &manifest).expect("write manifest");
+
+        // 1. Load & approve -> pins BOTH toml_sha256 and exe_sha256 in 4-column TSV.
+        let list1 = load_local_plugins_from(&pdir, &consent).expect("load v1");
+        let p1 = &list1[0];
+        assert!(p1.invalid_reason.is_none(), "unexpected invalid: {:?}", p1.invalid_reason);
+        assert!(is_valid_sha256_hex(&p1.exe_sha256));
+        assert!(!p1.approved);
+
+        set_plugin_approval_at(&pdir, &consent, p1, true, false).expect("approve v1");
+        let consent_raw = fs::read_to_string(&consent).expect("read consent tsv");
+        assert!(
+            consent_raw.contains(&format!("safe_tool\t{}\t{}\t1", p1.sha256, p1.exe_sha256)),
+            "expected 4-column dual-pinned consent row, got: {consent_raw}"
+        );
+
+        let list2 = load_local_plugins_from(&pdir, &consent).expect("reload approved");
+        assert!(list2[0].approved);
+        assert!(verify_plugin_ready_for_launch(&pdir, &consent, &list2[0]).is_ok());
+
+        // 2. Swap the target .exe binary on disk WITHOUT modifying the .toml!
+        fs::write(&target_exe, b"MZ-swapped-malicious-binary-v2").expect("swap exe");
+
+        // Cached approved LocalPlugin MUST be blocked before spawn!
+        assert!(verify_plugin_ready_for_launch(&pdir, &consent, &list2[0]).is_err());
+
+        // Reloaded catalog MUST flip approved back to false and report the new exe_sha256!
+        let list3 = load_local_plugins_from(&pdir, &consent).expect("reload after exe swap");
+        assert!(!list3[0].approved);
+        assert_eq!(list3[0].sha256, list2[0].sha256);
+        assert_ne!(list3[0].exe_sha256, list2[0].exe_sha256);
+
+        // 3. Older 3-column consent row (`<id>\t<toml_sha256>\t1`) MUST be treated as unapproved!
+        fs::write(&consent, format!("safe_tool\t{}\t1\n", list3[0].sha256))
+            .expect("write legacy 3-col consent");
+        let list4 = load_local_plugins_from(&pdir, &consent).expect("reload with 3-col row");
+        assert!(!list4[0].approved);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_example_plugin_generates_valid_unapproved_calc_manifest() {
+        let root = temp_test_root("example-calc");
+        let pdir = root.join("plugins");
+        let consent = root.join("data").join(CONSENT_FILENAME);
+        fs::create_dir_all(&pdir).expect("create plugins dir");
+
+        let created = create_example_plugin_in(&pdir).expect("create example_calc.toml");
+        assert_eq!(created, pdir.join("example_calc.toml"));
+        assert!(created.is_file());
+
+        // Idempotent second call returns the same path without error.
+        let again = create_example_plugin_in(&pdir).expect("idempotent example_calc.toml");
+        assert_eq!(again, created);
+
+        let loaded = load_local_plugins_from(&pdir, &consent).expect("load example plugin");
+        assert_eq!(loaded.len(), 1);
+        let p = &loaded[0];
+        assert_eq!(p.id, "example_calc");
+        assert_eq!(p.name, "Calculator Example");
+        assert_eq!(p.exe, PathBuf::from(r"C:\Windows\System32\calc.exe"));
+        assert!(p.args.is_empty());
+        assert!(!p.approved, "example plugin must be disabled/unapproved by default");
+        assert!(
+            p.invalid_reason.is_none(),
+            "example_calc.toml should validate cleanly against C:\\Windows\\System32\\calc.exe, got: {:?}",
+            p.invalid_reason
+        );
+        assert!(is_valid_sha256_hex(&p.exe_sha256));
+
+        if !crate::nt_basis::is_confirmed_unprivileged() {
+            assert!(
+                create_example_plugin().is_err(),
+                "create_example_plugin must refuse when elevated"
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

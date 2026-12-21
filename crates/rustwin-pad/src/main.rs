@@ -168,6 +168,7 @@ const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_NOTIFY: u32 = 0x004E;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_COMMAND: u32 = 0x0111;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
 const WM_DROPFILES: u32 = 0x0233;
@@ -1901,6 +1902,27 @@ fn paint_chrome(hwnd: isize) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveChord {
+    Save,
+    SaveAs,
+}
+
+/// Maps `Ctrl+S` -> Save, and BOTH `Ctrl+Shift+S` and `Ctrl+Alt+S` -> Save As
+/// (so users who bind `Ctrl+Shift+S` globally to Snip & Annotate still have a 1-chord Save As).
+fn classify_save_shortcut(wparam: usize, ctrl: bool, shift: bool, alt: bool) -> Option<SaveChord> {
+    if wparam != ('S' as usize) || !ctrl {
+        return None;
+    }
+    if alt != shift {
+        Some(SaveChord::SaveAs)
+    } else if !shift && !alt {
+        Some(SaveChord::Save)
+    } else {
+        None
+    }
+}
+
 fn handle_shortcut(msg: &Msg) -> bool {
     if msg.message == WM_MOUSEWHEEL && key_down(VK_CONTROL) {
         let delta = ((msg.wparam >> 16) & 0xFFFF) as u16 as i16;
@@ -1916,7 +1938,7 @@ fn handle_shortcut(msg: &Msg) -> bool {
             return true;
         }
     }
-    if msg.message != WM_KEYDOWN {
+    if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
         return false;
     }
     let ctrl = key_down(VK_CONTROL);
@@ -1927,7 +1949,7 @@ fn handle_shortcut(msg: &Msg) -> bool {
         return false;
     };
 
-    if msg.hwnd == h.bar {
+    if !alt && msg.hwnd == h.bar {
         if msg.wparam == VK_ESCAPE {
             close_bar();
             return true;
@@ -1943,11 +1965,11 @@ fn handle_shortcut(msg: &Msg) -> bool {
         }
     }
 
-    if msg.wparam == VK_ESCAPE && bar_mode != BarMode::Hidden {
+    if !alt && msg.wparam == VK_ESCAPE && bar_mode != BarMode::Hidden {
         close_bar();
         return true;
     }
-    if msg.wparam == VK_F3 {
+    if !alt && msg.wparam == VK_F3 {
         if bar_mode == BarMode::Hidden {
             open_bar(BarMode::Find);
         } else {
@@ -1974,12 +1996,12 @@ fn handle_shortcut(msg: &Msg) -> bool {
         refresh_metrics();
         return true;
     }
+    if let Some(chord) = classify_save_shortcut(msg.wparam, ctrl, shift, alt) {
+        let _ = do_save(chord == SaveChord::SaveAs);
+        return true;
+    }
     if ctrl && !alt {
         match msg.wparam {
-            w if w == ('S' as usize) => {
-                let _ = do_save(shift);
-                return true;
-            }
             w if w == ('O' as usize) => {
                 let ru = STATE.with(|c| c.borrow().as_ref().is_some_and(|s| s.ru));
                 if confirm_discard_if_dirty()
@@ -2337,7 +2359,15 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                     } else {
                         let entries: [(usize, u32, &str); 9] = [
                             (1, MF_STRING, if ru { "Сохранить\tCtrl+S" } else { "Save\tCtrl+S" }),
-                            (2, MF_STRING, if ru { "Сохранить как…\tCtrl+Shift+S" } else { "Save As…\tCtrl+Shift+S" }),
+                            (
+                                2,
+                                MF_STRING,
+                                if ru {
+                                    "Сохранить как…\tCtrl+Alt+S / Ctrl+Shift+S"
+                                } else {
+                                    "Save As…\tCtrl+Alt+S / Ctrl+Shift+S"
+                                },
+                            ),
                             (3, MF_STRING, if ru { "Открыть…\tCtrl+O" } else { "Open…\tCtrl+O" }),
                             (0, MF_SEPARATOR, ""),
                             (4, MF_STRING, if ru { "Найти\tCtrl+F" } else { "Find\tCtrl+F" }),
@@ -2771,5 +2801,16 @@ mod tests {
         let (txt4, s0_4, s1_4) = compute_replace_bar_state(None, "needle => repl");
         assert_eq!(txt4, "needle => repl");
         assert_eq!((s0_4, s1_4), (10, 14));
+    }
+
+    #[test]
+    fn save_as_supports_both_ctrl_alt_s_and_ctrl_shift_s() {
+        assert_eq!(classify_save_shortcut('S' as usize, true, false, false), Some(SaveChord::Save));
+        assert_eq!(classify_save_shortcut('S' as usize, true, true, false), Some(SaveChord::SaveAs));
+        assert_eq!(classify_save_shortcut('S' as usize, true, false, true), Some(SaveChord::SaveAs));
+        assert_eq!(classify_save_shortcut('S' as usize, false, false, true), None);
+        assert_eq!(classify_save_shortcut('S' as usize, false, true, false), None);
+        assert_eq!(classify_save_shortcut('S' as usize, true, true, true), None);
+        assert_eq!(classify_save_shortcut('F' as usize, true, false, true), None);
     }
 }

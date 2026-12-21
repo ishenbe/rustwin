@@ -110,6 +110,13 @@ const WM_APP_SUBSYSTEM_DONE: u32 = 0x8007;
 const WM_APP_SUBSYSTEM_MUTATION_DONE: u32 = 0x8008;
 const WM_APP_PACK_QUEUE_UPDATE: u32 = 0x8009;
 const WM_APP_UPDATE_STATE: u32 = 0x800A;
+const WM_APP_ICONS_READY: u32 = 0x800B;
+const MB_YESNO: u32 = 0x0000_0004;
+const MB_ICONQUESTION: u32 = 0x0000_0020;
+const MB_DEFBUTTON2: u32 = 0x0000_0100;
+const IDYES: i32 = 6;
+const HUB_SEARCH_MAX_CHARS: usize = 48;
+const HUB_RUN_INPUT_MAX_CHARS: usize = 160;
 const SMTO_BLOCK: u32 = 0x0001;
 const SMTO_ABORTIFHUNG: u32 = 0x0002;
 const WAIT_OBJECT_0: u32 = 0;
@@ -296,6 +303,7 @@ unsafe extern "system" {
         lpdw_result: *mut usize,
     ) -> isize;
     fn PostMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i32;
+    fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
     fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
     fn SetWindowTextW(hwnd: isize, text: *const u16) -> i32;
@@ -514,6 +522,173 @@ pub(crate) enum ModuleToggleKind {
     Border,
     Pad,
     GpuShield,
+}
+
+/// Real 8-EXE RustWin OS release allowlist (every built-in Hub module launcher MUST stay inside this set).
+const REAL_RUSTWIN_EXES: &[&str] = &[
+    "rustwin.exe",
+    "rustwind.exe",
+    "rustwin-bar.exe",
+    "rustwin-hub.exe",
+    "rustwin-palette.exe",
+    "rustwin-pad.exe",
+    "rustwin-setup.exe",
+    "rustwin-mcp.exe",
+];
+
+/// Canonical executable + CLI arguments for built-in RustWin OS module cards.
+const fn module_launch_target(kind: ModuleToggleKind) -> Option<(&'static str, &'static [&'static str])> {
+    match kind {
+        ModuleToggleKind::Snip => Some(("rustwin-palette.exe", &["--snip"])),
+        ModuleToggleKind::Palette => Some(("rustwin-palette.exe", &[])),
+        ModuleToggleKind::Bar => Some(("rustwin-bar.exe", &[])),
+        ModuleToggleKind::Pad => Some(("rustwin-pad.exe", &[])),
+        ModuleToggleKind::Border | ModuleToggleKind::GpuShield => None,
+    }
+}
+
+type FileStamp = (bool, Option<std::time::SystemTime>, u64);
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ThemeFileStamp {
+    dc: FileStamp,
+    hub: FileStamp,
+}
+
+fn file_stamp(path: &std::path::Path) -> FileStamp {
+    match std::fs::metadata(path) {
+        Ok(m) => (true, m.modified().ok(), m.len()),
+        Err(_) => (false, None, 0),
+    }
+}
+
+fn current_theme_file_stamp() -> ThemeFileStamp {
+    let dir = rustwin_vram::data_dir();
+    ThemeFileStamp {
+        dc: file_stamp(&dir.join("display-comfort.toml")),
+        hub: file_stamp(&dir.join("hub-theme.txt")),
+    }
+}
+
+/// Sanitizes clipboard text into a single line (strips control chars, maps tabs to spaces,
+/// collapses redundant spaces, caps at `max_chars` Unicode scalars).
+pub(crate) fn sanitize_search_paste(raw: &str, max_chars: usize) -> String {
+    let first_line = raw
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    let mut out = String::new();
+    let mut prev_space = false;
+    let mut count = 0usize;
+    for ch in first_line.chars() {
+        let mapped = if ch == '\t' { ' ' } else { ch };
+        if mapped.is_control() {
+            continue;
+        }
+        if mapped == ' ' {
+            if prev_space || out.is_empty() {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(mapped);
+        count += 1;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Appends sanitized clipboard text into `dst` without exceeding `max_chars` Unicode scalar values.
+pub(crate) fn append_sanitized_search_paste(dst: &mut String, raw: &str, max_chars: usize) -> bool {
+    let cur = dst.chars().count();
+    if cur >= max_chars {
+        return false;
+    }
+    let cleaned = sanitize_search_paste(raw, max_chars - cur);
+    if cleaned.is_empty() {
+        return false;
+    }
+    dst.push_str(&cleaned);
+    true
+}
+
+/// Formats the calm anti-cheat governor-paused status text for `Панель` / `Процессы`.
+pub(crate) fn format_anti_cheat_banner(exe: &str, lang: Lang) -> String {
+    match lang {
+        Lang::Ru => format!("Античит активен ({exe}): оптимизация временно на паузе"),
+        Lang::En => format!("Anti-cheat active ({exe}): governor safely paused"),
+    }
+}
+
+/// Builds the full un-truncated native consent confirmation dialog title & body for a custom plugin.
+pub(crate) fn format_plugin_consent_prompt(
+    plugin: &rustwin_vram::plugins::LocalPlugin,
+    lang: Lang,
+) -> (String, String) {
+    let args_full = if plugin.args.is_empty() {
+        tr(lang, "(нет аргументов)", "(none)").to_string()
+    } else {
+        plugin
+            .args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| format!("  [{}] {}", i + 1, a))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let title = tr(
+        lang,
+        "Подтверждение одобрения локального плагина — RustWin OS",
+        "Confirm Local Plugin Approval — RustWin OS",
+    )
+    .to_string();
+    let body = match lang {
+        Lang::Ru => format!(
+            "Вы действительно хотите одобрить и разрешить запуск этого плагина?\n\n\
+             Плагин: {} (id: {}, v{})\n\
+             Манифест (.toml):\n{}\n\n\
+             Исполняемый файл (полный путь):\n{}\n\n\
+             Аргументы (без сокращений):\n{}\n\n\
+             SHA-256 файла .toml:\n{}\n\n\
+             SHA-256 исполняемого файла (.exe):\n{}\n\n\
+             Одобряйте только программы, которым полностью доверяете.",
+            plugin.name,
+            plugin.id,
+            plugin.version,
+            plugin.toml_path.display(),
+            plugin.exe.display(),
+            args_full,
+            plugin.sha256,
+            plugin.exe_sha256,
+        ),
+        Lang::En => format!(
+            "Do you want to approve and allow launching this local plugin?\n\n\
+             Plugin: {} (id: {}, v{})\n\
+             Manifest (.toml):\n{}\n\n\
+             Executable (full path):\n{}\n\n\
+             Arguments (untruncated):\n{}\n\n\
+             .toml SHA-256:\n{}\n\n\
+             .exe SHA-256:\n{}\n\n\
+             Only approve executables and arguments that you explicitly trust.",
+            plugin.name,
+            plugin.id,
+            plugin.version,
+            plugin.toml_path.display(),
+            plugin.exe.display(),
+            args_full,
+            plugin.sha256,
+            plugin.exe_sha256,
+        ),
+    };
+    (title, body)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -751,7 +926,7 @@ pub(crate) enum HitAction {
     HeaderMoreTabs,
     DismissUpdatedBanner,
     ToggleModule(ModuleToggleKind),
-    LaunchModuleApp(&'static str),
+    LaunchModuleApp(&'static str, &'static [&'static str]),
     SetupMcp,
     OpenPrivacyTools,
     SuiteStatusFilter(SuiteStatusFilter),
@@ -759,6 +934,7 @@ pub(crate) enum HitAction {
     CancelPackQueue,
     AppsScopeFilter(AppsScopeFilter),
     OpenPluginsFolder,
+    CreateExamplePlugin,
     RefreshCustomPlugins,
     TogglePluginApproval(usize),
     LaunchCustomPlugin(usize),
@@ -1014,6 +1190,7 @@ struct SharedWorkerData {
     paused: AtomicBool,
     stop: AtomicBool,
     force_refresh: AtomicBool,
+    probe_ddc_requested: AtomicBool,
     active_tab: AtomicU8,
     minimized: AtomicBool,
     entered_settings: AtomicBool,
@@ -1046,6 +1223,7 @@ struct HubApp {
     lang: Lang,
     theme: UiTheme,
     theme_locked: bool,
+    theme_stamp: Option<ThemeFileStamp>,
     onboarding_active: bool,
     updated_banner_visible: bool,
     tab: HubTab,
@@ -1053,6 +1231,7 @@ struct HubApp {
     sort_col: SortCol,
     sort_asc: bool,
     tree_view: bool,
+    search_focused: bool,
     search_query: String,
     startup_search: String,
     run_bar_active: bool,
@@ -1105,6 +1284,7 @@ struct HubApp {
     cache_selection_seeded: bool,
     pending_hz_op: Option<PendingHzOp>,
     pending_hz_confirm: Option<PendingHzConfirm>,
+    pending_plugin_approval: Option<rustwin_vram::plugins::LocalPlugin>,
     hz_seq: u64,
     look_revert_secs_left: Option<u8>,
     look_switch_until: Option<Instant>,
@@ -1336,7 +1516,8 @@ impl HubApp {
                     }
                     SystemSubTab::Crashes if !self.events_loading => self.start_events_scan_bg(),
                     SystemSubTab::Doctor if !self.doctor_v2_loading => {
-                        self.start_doctor_v2_scan_bg();
+                        // Never trigger DDC/CI I2C monitor probes on window re-activation (alt-tab).
+                        self.start_doctor_v2_scan_bg(!self.doctor_v2_loaded);
                     }
                     SystemSubTab::Tools => {
                         self.start_active_tools_section_scan_bg(true);
@@ -1560,6 +1741,240 @@ impl HubApp {
                     let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 19, 0);
                 }
             });
+    }
+
+    fn start_toggle_startup_bg(&mut self, row: StartupRow) {
+        let lang = self.lang;
+        let hwnd = self.hwnd;
+        if hwnd == 0 {
+            match toggle_startup_row(&row, lang) {
+                Ok(m) => self.set_toast(m, false),
+                Err(e) => self.set_toast(e, true),
+            }
+            return;
+        }
+        let slot = Arc::clone(&self.subsystem_mutation_result);
+        let name = row.name.clone();
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-startup-toggle".into())
+            .spawn(move || {
+                let (msg, is_err, refresh_kind) = match toggle_startup_row(&row, lang) {
+                    Ok(m) => (m, false, 16),
+                    Err(e) => (e, true, 0),
+                };
+                if let Ok(mut g) = slot.lock() {
+                    g.push_back((msg, is_err, refresh_kind));
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                }
+            });
+        self.set_toast(
+            format!("{} {name}...", tr(lang, "Обновление автозагрузки", "Updating startup")),
+            false,
+        );
+    }
+
+    fn start_purge_standby_bg(&mut self) {
+        let lang = self.lang;
+        let hwnd = self.hwnd;
+        let slot = Arc::clone(&self.subsystem_mutation_result);
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-purge-standby".into())
+            .spawn(move || {
+                let (msg, is_err, refresh_kind) =
+                    match rustwin_vram::ipc::send_request("{\"cmd\":\"basis.purge_standby\"}", 1200)
+                    {
+                        Ok(j) if j.contains("\"ok\":true") => {
+                            let mb = rustwin_vram::ipc::ipc_get_u64(&j, "freed_mib").unwrap_or(0);
+                            (
+                                format!(
+                                    "{}: +{mb} MiB",
+                                    tr(lang, "Standby RAM очищен", "Standby RAM purged")
+                                ),
+                                false,
+                                17,
+                            )
+                        }
+                        Ok(j) => {
+                            let err =
+                                rustwin_vram::ipc::ipc_get_str(&j, "error").unwrap_or_else(|| {
+                                    tr(lang, "ограничение частоты (60 с)", "cooldown active (60s)")
+                                        .into()
+                                });
+                            (err, true, 0)
+                        }
+                        Err(e) => (e, true, 0),
+                    };
+                if let Ok(mut g) = slot.lock() {
+                    g.push_back((msg, is_err, refresh_kind));
+                }
+                if hwnd != 0 {
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                    }
+                }
+            });
+        self.set_toast(
+            tr(lang, "Очистка Standby RAM...", "Purging Standby RAM..."),
+            false,
+        );
+    }
+
+    fn start_plugin_approval_bg(
+        &mut self,
+        plugin: rustwin_vram::plugins::LocalPlugin,
+        approve: bool,
+    ) {
+        let lang = self.lang;
+        let hwnd = self.hwnd;
+        let slot = Arc::clone(&self.subsystem_mutation_result);
+        let pname = plugin.name.clone();
+        let _ = std::thread::Builder::new()
+            .name("rustwin-hub-plugin-consent".into())
+            .spawn(move || {
+                let (msg, is_err) = match rustwin_vram::plugins::set_plugin_approval(&plugin, approve)
+                {
+                    Ok(()) => (
+                        format!(
+                            "{pname} → {}",
+                            if approve {
+                                tr(lang, "ОДОБРЕНО", "APPROVED")
+                            } else {
+                                tr(lang, "ОТКЛЮЧЕНО", "REVOKED")
+                            }
+                        ),
+                        false,
+                    ),
+                    Err(e) => (e, true),
+                };
+                if let Ok(mut g) = slot.lock() {
+                    g.push_back((msg, is_err, 15));
+                }
+                if hwnd != 0 {
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                    }
+                }
+            });
+    }
+
+    fn has_active_search_field(&self) -> bool {
+        match self.tab {
+            HubTab::Processes => true,
+            HubTab::Apps => matches!(self.apps_subtab, AppsSubTab::Installed | AppsSubTab::DreamSuite),
+            HubTab::Notifications | HubTab::Startup => true,
+            HubTab::System => matches!(
+                self.system_subtab,
+                SystemSubTab::Services
+                    | SystemSubTab::Tasks
+                    | SystemSubTab::NetDisk
+                    | SystemSubTab::Crashes
+            ),
+            HubTab::Audio | HubTab::Settings | HubTab::About => false,
+        }
+    }
+
+    fn paste_clipboard_into_active_search(&mut self) -> bool {
+        let max_read = if self.tab == HubTab::Processes && self.run_bar_active {
+            512
+        } else {
+            256
+        };
+        let Some(raw) = rustwin_vram::clipboard_io::read_clipboard_text(self.hwnd, max_read) else {
+            return false;
+        };
+        match self.tab {
+            HubTab::Processes if self.run_bar_active => {
+                append_sanitized_search_paste(&mut self.run_input, &raw, HUB_RUN_INPUT_MAX_CHARS)
+            }
+            HubTab::Processes => {
+                self.search_focused = true;
+                if append_sanitized_search_paste(&mut self.search_query, &raw, HUB_SEARCH_MAX_CHARS) {
+                    self.proc_cache_dirty = true;
+                    self.proc_scroll = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+            HubTab::Apps if self.apps_subtab == AppsSubTab::DreamSuite => {
+                self.search_focused = true;
+                if append_sanitized_search_paste(&mut self.suite_search, &raw, HUB_SEARCH_MAX_CHARS) {
+                    self.suite_scroll = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+            HubTab::Apps if self.apps_subtab == AppsSubTab::Installed => {
+                self.search_focused = true;
+                if append_sanitized_search_paste(&mut self.apps_search, &raw, HUB_SEARCH_MAX_CHARS) {
+                    self.apps_scroll = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+            HubTab::Notifications => {
+                self.search_focused = true;
+                if append_sanitized_search_paste(&mut self.notifs_search, &raw, HUB_SEARCH_MAX_CHARS) {
+                    self.notifs_scroll = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+            HubTab::Startup => {
+                self.search_focused = true;
+                if append_sanitized_search_paste(&mut self.startup_search, &raw, HUB_SEARCH_MAX_CHARS) {
+                    self.startup_scroll = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+            HubTab::System => match self.system_subtab {
+                SystemSubTab::Services => {
+                    self.search_focused = true;
+                    if append_sanitized_search_paste(&mut self.services_search, &raw, HUB_SEARCH_MAX_CHARS) {
+                        self.services_scroll = 0;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                SystemSubTab::Tasks => {
+                    self.search_focused = true;
+                    if append_sanitized_search_paste(&mut self.tasks_search, &raw, HUB_SEARCH_MAX_CHARS) {
+                        self.tasks_scroll = 0;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                SystemSubTab::NetDisk => {
+                    self.search_focused = true;
+                    if append_sanitized_search_paste(&mut self.net_disk_search, &raw, HUB_SEARCH_MAX_CHARS) {
+                        self.net_disk_scroll = 0;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                SystemSubTab::Crashes => {
+                    self.search_focused = true;
+                    if append_sanitized_search_paste(&mut self.events_search, &raw, HUB_SEARCH_MAX_CHARS) {
+                        self.events_scroll = 0;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     fn toggle_rustwin_module(&mut self, kind: ModuleToggleKind) {
@@ -3136,21 +3551,31 @@ impl HubApp {
             });
     }
 
-    fn start_doctor_v2_scan_bg(&mut self) {
+    fn start_doctor_v2_scan_bg(&mut self, probe_monitors: bool) {
         if self.doctor_v2_loading || self.hwnd == 0 {
             return;
         }
         self.doctor_v2_loading = true;
         let slot = Arc::clone(&self.doctor_v2_bg);
+        let existing_monitors = if probe_monitors {
+            Vec::new()
+        } else {
+            self.doctor_v2.monitors.clone()
+        };
         let hwnd = self.hwnd;
         if std::thread::Builder::new()
             .name("rustwin-hub-doctor-v2".into())
             .spawn(move || {
+                let monitors = if probe_monitors {
+                    rustwin_vram::display::list_physical_monitors()
+                } else {
+                    existing_monitors
+                };
                 let snap = DoctorV2Snapshot {
                     breakers: Some(rustwin_vram::doctor::read_circuit_breakers()),
                     problem_devices: rustwin_vram::doctor::scan_problem_devices(),
                     cards: rustwin_vram::doctor::triage_all(),
-                    monitors: rustwin_vram::display::list_physical_monitors(),
+                    monitors,
                     sovereignty: Some(rustwin_vram::doctor::read_sovereignty_status()),
                     path_audit: Some(rustwin_vram::doctor::audit_user_path()),
                 };
@@ -3650,10 +4075,14 @@ impl HubApp {
             self.startup = g.startup.clone();
         }
         if !self.theme_locked {
-            let next = read_active_theme();
-            if next != self.theme {
-                self.theme = next;
-                self.apply_dwm_chrome();
+            let stamp = current_theme_file_stamp();
+            if self.theme_stamp.as_ref() != Some(&stamp) {
+                self.theme_stamp = Some(stamp);
+                let next = read_active_theme();
+                if next != self.theme {
+                    self.theme = next;
+                    self.apply_dwm_chrome();
+                }
             }
         }
     }
@@ -3794,13 +4223,9 @@ impl HubApp {
                     self.set_toast(tr(lang, "Команда скопирована", "Command copied"), false);
                 }
             }
-            CTX_ST_TOGGLE => match toggle_startup_row(row, lang) {
-                Ok(m) => {
-                    self.set_toast(m, false);
-                    self.start_startup_scan_bg();
-                }
-                Err(e) => self.set_toast(e, true),
-            },
+            CTX_ST_TOGGLE => {
+                self.start_toggle_startup_bg(row.clone());
+            }
             CTX_ST_DELETE => {
                 // Re-locate exact cloned row by stable identity in case background worker refreshed `self.startup`
                 let sid = row.stable_id();
@@ -4495,6 +4920,7 @@ impl HubApp {
                 self.clear_tooltip_state();
                 self.tab = t;
                 self.run_bar_active = false;
+                self.search_focused = false;
                 self.confirm = None;
                 if let Ok(g) = self.shared.lock() {
                     g.active_tab.store(t as u8, Ordering::Release);
@@ -4556,7 +4982,7 @@ impl HubApp {
                             self.start_events_scan_bg();
                         }
                         SystemSubTab::Doctor if !self.doctor_v2_loaded && !self.doctor_v2_loading => {
-                            self.start_doctor_v2_scan_bg();
+                            self.start_doctor_v2_scan_bg(true);
                         }
                         SystemSubTab::Tools => {
                             self.start_active_tools_section_scan_bg(false);
@@ -4624,6 +5050,7 @@ impl HubApp {
             HitAction::FocusSearch => {
                 self.run_bar_active = false;
                 self.confirm = None;
+                self.search_focused = true;
             }
             HitAction::SelectProc(pid) => {
                 self.selected_pid = Some(pid);
@@ -4702,6 +5129,7 @@ impl HubApp {
             }
             HitAction::ToggleRunBar => {
                 self.confirm = None;
+                self.search_focused = false;
                 self.run_bar_active = !self.run_bar_active;
                 if self.run_bar_active && self.run_input.is_empty() {
                     self.run_input = "explorer.exe".into();
@@ -4887,6 +5315,7 @@ impl HubApp {
                 self.theme = t;
                 self.theme_locked = false;
                 persist_hub_theme(t);
+                self.theme_stamp = Some(current_theme_file_stamp());
                 self.apply_dwm_chrome();
                 run_cli_bg(vec!["style".into(), t.as_str().into()]);
                 self.set_toast(
@@ -4913,15 +5342,27 @@ impl HubApp {
                 mark_onboarding_done();
                 self.onboarding_active = false;
                 self.settings.os_mode = "workstation".into();
-                ensure_rustwind_running();
                 let hwnd = self.hwnd;
-                run_cli_bg_checked(vec!["mode".into(), "workstation".into()], move |ok| {
-                    if !ok {
-                        unsafe {
-                            let _ = PostMessageW(hwnd, WM_APP_CLI_ERR, 0, 0);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-onboarding-apply".into())
+                    .spawn(move || {
+                        ensure_rustwind_running();
+                        let cli = rustwin_vram::paths::sibling_exe("rustwin.exe");
+                        let ok = cli.is_file()
+                            && Command::new(&cli)
+                                .args(["mode", "workstation"])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .creation_flags(0x0800_0000)
+                                .status()
+                                .is_ok_and(|s| s.success());
+                        if !ok && hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_CLI_ERR, 0, 0);
+                            }
                         }
-                    }
-                });
+                    });
                 self.tab = HubTab::Processes;
                 self.set_toast(
                     tr(
@@ -4948,32 +5389,7 @@ impl HubApp {
                 );
             }
             HitAction::PurgeStandby => {
-                match rustwin_vram::ipc::send_request("{\"cmd\":\"basis.purge_standby\"}", 1200) {
-                    Ok(j) if j.contains("\"ok\":true") => {
-                        let mb = rustwin_vram::ipc::ipc_get_u64(&j, "freed_mib").unwrap_or(0);
-                        self.set_toast(
-                            format!(
-                                "{}: +{mb} MiB",
-                                tr(self.lang, "Standby RAM очищен", "Standby RAM purged")
-                            ),
-                            false,
-                        );
-                        if self.tab == HubTab::System
-                            && self.system_subtab == SystemSubTab::Tools
-                            && self.tools_state.section == tools_panel::ToolsSection::Diagnostics
-                        {
-                            self.start_diagnostics_scan_bg(false);
-                        }
-                    }
-                    Ok(j) => {
-                        let err = rustwin_vram::ipc::ipc_get_str(&j, "error").unwrap_or_else(|| {
-                            tr(self.lang, "ограничение частоты (60 с)", "cooldown active (60s)")
-                                .into()
-                        });
-                        self.set_toast(err, true);
-                    }
-                    Err(e) => self.set_toast(e, true),
-                }
+                self.start_purge_standby_bg();
             }
             HitAction::LockPc => lock_workstation(),
             HitAction::OpenRecovery => {
@@ -5009,13 +5425,7 @@ impl HubApp {
             }
             HitAction::ToggleStartupSelected => {
                 if let Some(row) = self.selected_startup_row().cloned() {
-                    match toggle_startup_row(&row, self.lang) {
-                        Ok(m) => {
-                            self.set_toast(m, false);
-                            self.start_startup_scan_bg();
-                        }
-                        Err(e) => self.set_toast(e, true),
-                    }
+                    self.start_toggle_startup_bg(row);
                 } else {
                     self.set_toast(
                         tr(
@@ -5359,17 +5769,19 @@ impl HubApp {
                             self.start_net_disk_scan_bg(drv);
                         }
                         SystemSubTab::Crashes => self.start_events_scan_bg(),
-                        SystemSubTab::Doctor => self.start_doctor_v2_scan_bg(),
+                        SystemSubTab::Doctor => self.start_doctor_v2_scan_bg(true),
                         SystemSubTab::Tools => self.start_active_tools_section_scan_bg(true),
                     }
                 }
                 if let Ok(g) = self.shared.lock() {
+                    g.probe_ddc_requested.store(true, Ordering::Release);
                     g.force_refresh.store(true, Ordering::Release);
                 }
                 self.set_toast(tr(self.lang, "Данные обновлены", "Data refreshed"), false);
             }
             HitAction::SystemSubTab(sub) => {
                 self.system_subtab = sub;
+                self.search_focused = false;
                 self.confirm = None;
                 match sub {
                     SystemSubTab::Overview if !self.drift_loaded && !self.drift_loading => {
@@ -5388,7 +5800,7 @@ impl HubApp {
                         self.start_events_scan_bg();
                     }
                     SystemSubTab::Doctor if !self.doctor_v2_loaded && !self.doctor_v2_loading => {
-                        self.start_doctor_v2_scan_bg();
+                        self.start_doctor_v2_scan_bg(true);
                     }
                     SystemSubTab::Tools => {
                         self.start_active_tools_section_scan_bg(false);
@@ -5549,6 +5961,7 @@ impl HubApp {
             HitAction::AppsSubTab(sub) => {
                 self.clear_tooltip_state();
                 self.apps_subtab = sub;
+                self.search_focused = false;
                 self.confirm = None;
                 match sub {
                     AppsSubTab::Modules if !self.modules_loaded && !self.modules_loading => {
@@ -5845,7 +6258,7 @@ impl HubApp {
                 self.set_autopilot_bg(next, true);
             }
             HitAction::RefreshDoctor => {
-                self.start_doctor_v2_scan_bg();
+                self.start_doctor_v2_scan_bg(true);
                 self.set_toast(tr(self.lang, "Сканирование Доктора v2...", "Scanning Doctor v2..."), false);
             }
             HitAction::RunDoctorRepair(id) => {
@@ -5982,19 +6395,37 @@ impl HubApp {
             HitAction::ToggleModule(kind) => {
                 self.toggle_rustwin_module(kind);
             }
-            HitAction::LaunchModuleApp(exe_name) => {
+            HitAction::LaunchModuleApp(exe_name, args) => {
+                if !REAL_RUSTWIN_EXES.contains(&exe_name) {
+                    self.set_toast(
+                        format!(
+                            "{}: {exe_name}",
+                            tr(self.lang, "Неизвестный бинарник модуля", "Unknown module binary")
+                        ),
+                        true,
+                    );
+                    return;
+                }
                 let exe = rustwin_vram::paths::sibling_exe(exe_name);
                 if exe.is_file() {
                     match Command::new(&exe)
+                        .args(args)
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .spawn()
                     {
-                        Ok(_) => self.set_toast(
-                            format!("{}: {exe_name}", tr(self.lang, "Запущено", "Launched")),
-                            false,
-                        ),
+                        Ok(_) => {
+                            let label = if args.is_empty() {
+                                exe_name.to_string()
+                            } else {
+                                format!("{exe_name} {}", args.join(" "))
+                            };
+                            self.set_toast(
+                                format!("{}: {label}", tr(self.lang, "Запущено", "Launched")),
+                                false,
+                            );
+                        }
                         Err(e) => self.set_toast(format!("{exe_name}: {e}"), true),
                     }
                 } else {
@@ -6079,6 +6510,45 @@ impl HubApp {
                 }
                 Err(e) => self.set_toast(e, true),
             },
+            HitAction::CreateExamplePlugin => {
+                let lang = self.lang;
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-plugin-example".into())
+                    .spawn(move || {
+                        let (msg, is_err, refresh_kind) =
+                            match rustwin_vram::plugins::create_example_plugin() {
+                                Ok(path) => {
+                                    let fname = path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "example_calc.toml".to_string());
+                                    (
+                                        match lang {
+                                            Lang::Ru => format!(
+                                                "Создан пример плагина {fname} (выключен до вашего одобрения)"
+                                            ),
+                                            Lang::En => format!(
+                                                "Created example plugin {fname} (disabled until you approve it)"
+                                            ),
+                                        },
+                                        false,
+                                        15,
+                                    )
+                                }
+                                Err(e) => (e, true, 0),
+                            };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, refresh_kind));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+            }
             HitAction::RefreshCustomPlugins => {
                 self.start_custom_plugins_scan_bg();
                 self.set_toast(
@@ -6106,37 +6576,12 @@ impl HubApp {
                         );
                         return;
                     }
-                    let next = !plugin.approved;
-                    let lang = self.lang;
-                    let hwnd = self.hwnd;
-                    let slot = Arc::clone(&self.subsystem_mutation_result);
-                    let pname = plugin.name.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("rustwin-hub-plugin-consent".into())
-                        .spawn(move || {
-                            let (msg, is_err) = match rustwin_vram::plugins::set_plugin_approval(&plugin, next) {
-                                Ok(()) => (
-                                    format!(
-                                        "{pname} → {}",
-                                        if next {
-                                            tr(lang, "ОДОБРЕНО", "APPROVED")
-                                        } else {
-                                            tr(lang, "ОТКЛЮЧЕНО", "REVOKED")
-                                        }
-                                    ),
-                                    false,
-                                ),
-                                Err(e) => (e, true),
-                            };
-                            if let Ok(mut g) = slot.lock() {
-                                g.push_back((msg, is_err, 15));
-                            }
-                            if hwnd != 0 {
-                                unsafe {
-                                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
-                                }
-                            }
-                        });
+                    if !plugin.approved {
+                        // OFF -> ON requires explicit native MessageBoxW confirmation outside RefCell borrow!
+                        self.pending_plugin_approval = Some(plugin);
+                    } else {
+                        self.start_plugin_approval_bg(plugin, false);
+                    }
                 }
             }
             HitAction::LaunchCustomPlugin(idx) => {
@@ -6946,8 +7391,31 @@ impl HubApp {
             }
         }
 
+        // 1a. Calm amber Anti-Cheat status banner (only shown when daemon reports an active protected game)
+        let ac_exe = self.snap.as_ref().and_then(|s| s.anti_cheat_paused_by.clone());
+        let ac_y = area.top + kpi_h + gap;
+        let ac_h = if ac_exe.is_some() { self.dip(28) } else { 0 };
+        if let Some(ref exe) = ac_exe {
+            let ac_rc = Rect::new(area.left, ac_y, area.width(), ac_h);
+            draw_round_box(hdc, ac_rc, p.safety_amber_bg, p.warm, self.dip(8));
+            let ac_msg = format_anti_cheat_banner(exe, lang);
+            draw_text(
+                hdc,
+                f_small,
+                p.safety_amber_fg,
+                &ac_msg,
+                Rect::new(
+                    ac_rc.left + self.dip(12),
+                    ac_rc.top,
+                    (ac_rc.width() - self.dip(24)).max(80),
+                    ac_h,
+                ),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+
         // 1b. Collapsible "Why Is My PC Lagging?" / Top-3 Resource Consumers Banner
-        let lag_y = area.top + kpi_h + gap;
+        let lag_y = ac_y + if ac_h > 0 { ac_h + gap } else { 0 };
         let lag_h = if self.lag_banner_open { self.dip(62) } else { self.dip(30) };
         let lag_rc = Rect::new(area.left, lag_y, area.width(), lag_h);
         draw_round_box(hdc, lag_rc, p.surface, p.border, self.dip(9));
@@ -7141,27 +7609,39 @@ impl HubApp {
         let tb_h = self.dip(36);
         let search_w = self.dip(280).min(area.width() / 3);
         let search_rc = Rect::new(area.left, tb_y, search_w, tb_h);
-        draw_round_box(
-            hdc,
-            search_rc,
-            p.track,
-            if !self.run_bar_active { p.accent } else { p.border },
-            self.dip(8),
-        );
-        let search_txt = if self.search_query.is_empty() {
-            tr(
-                lang,
-                "Поиск процесса (печатайте имя или PID)...",
-                "Filter processes (type name or PID)...",
-            )
+        let search_active = self.search_focused && !self.run_bar_active;
+        if search_active {
+            draw_round_box_stroke(hdc, search_rc, p.track, p.accent, self.dip(8), self.dip(2).max(2));
         } else {
-            &self.search_query
+            draw_round_box(
+                hdc,
+                search_rc,
+                p.track,
+                if !self.run_bar_active && !self.search_query.is_empty() { p.accent } else { p.border },
+                self.dip(8),
+            );
+        }
+        let search_txt = if self.search_query.is_empty() {
+            let ph = tr(
+                lang,
+                "Поиск процесса (печатайте имя или PID · Ctrl+F)...",
+                "Filter processes (type name or PID · Ctrl+F)...",
+            );
+            if search_active {
+                format!("| {ph}")
+            } else {
+                ph.to_string()
+            }
+        } else if search_active {
+            format!("{}|", self.search_query)
+        } else {
+            self.search_query.clone()
         };
         draw_text(
             hdc,
             f_body,
             if self.search_query.is_empty() { p.muted } else { p.text },
-            search_txt,
+            &search_txt,
             Rect::new(
                 search_rc.left + self.dip(10),
                 search_rc.top,
@@ -7923,21 +8403,38 @@ impl HubApp {
         }
         let search_w = self.dip(340).min((area.width() - scope_total_w - self.dip(120)).max(self.dip(180)));
         let search_rc = Rect::new(area.left, tb_y, search_w, tb_h);
-        draw_round_box(hdc, search_rc, p.track, p.accent, self.dip(8));
+        if self.search_focused {
+            draw_round_box_stroke(hdc, search_rc, p.track, p.accent, self.dip(8), self.dip(2).max(2));
+        } else {
+            draw_round_box(
+                hdc,
+                search_rc,
+                p.track,
+                if self.apps_search.is_empty() { p.border } else { p.accent },
+                self.dip(8),
+            );
+        }
         let placeholder = if self.apps_search.is_empty() {
-            tr(
+            let ph = tr(
                 lang,
                 "Поиск программ (имя, издатель, версия) · Ctrl+F...",
                 "Filter programs (name, publisher, version) · Ctrl+F...",
-            )
+            );
+            if self.search_focused {
+                format!("| {ph}")
+            } else {
+                ph.to_string()
+            }
+        } else if self.search_focused {
+            format!("{}|", self.apps_search)
         } else {
-            &self.apps_search
+            self.apps_search.clone()
         };
         draw_text(
             hdc,
             f_body,
             if self.apps_search.is_empty() { p.muted } else { p.text },
-            placeholder,
+            &placeholder,
             Rect::new(
                 search_rc.left + self.dip(10),
                 search_rc.top,
@@ -8346,16 +8843,30 @@ impl HubApp {
         let search_max_w = (area.width() - pack_btn_w - self.dip(130)).max(self.dip(180));
         let search_w = self.dip(340).min(search_max_w);
         let search_rc = Rect::new(area.left, tb_y, search_w, tb_h);
-        draw_round_box(hdc, search_rc, p.track, p.accent, self.dip(8));
         let has_q = !self.suite_search.is_empty();
+        if self.search_focused {
+            draw_round_box_stroke(hdc, search_rc, p.track, p.accent, self.dip(8), self.dip(2).max(2));
+        } else {
+            draw_round_box(
+                hdc,
+                search_rc,
+                p.track,
+                if has_q { p.accent } else { p.border },
+                self.dip(8),
+            );
+        }
         let clear_w = if has_q { self.dip(26) } else { 0 };
         let placeholder = if !has_q {
-            tr(
+            let ph = tr(
                 lang,
-                "Поиск программ (VS Code, Office, Blender, Docker)...",
-                "Filter apps (VS Code, Office, Blender, Docker)...",
-            )
-            .to_string()
+                "Поиск программ (VS Code, Office, Blender, Docker) · Ctrl+F...",
+                "Filter apps (VS Code, Office, Blender, Docker) · Ctrl+F...",
+            );
+            if self.search_focused {
+                format!("| {ph}")
+            } else {
+                ph.to_string()
+            }
         } else {
             format!("{}|", self.suite_search)
         };
@@ -9087,6 +9598,10 @@ impl HubApp {
             tip: TipKey,
             ctrl: ModControl,
         }
+        let launch_btn = |kind: ModuleToggleKind| -> Option<(&'static str, HitAction)> {
+            module_launch_target(kind)
+                .map(|(exe, args)| (tr(lang, "Открыть", "Open"), HitAction::LaunchModuleApp(exe, args)))
+        };
         let cards = [
             ModCardSpec {
                 title: tr(lang, "Скриншотер и редактор", "Snip & Annotate"),
@@ -9100,7 +9615,7 @@ impl HubApp {
                 ctrl: ModControl::Toggle(
                     ModuleToggleKind::Snip,
                     ms.snip_annotate,
-                    Some((tr(lang, "Открыть", "Open"), HitAction::LaunchModuleApp("rustwin-snip.exe"))),
+                    launch_btn(ModuleToggleKind::Snip),
                 ),
             },
             ModCardSpec {
@@ -9115,7 +9630,7 @@ impl HubApp {
                 ctrl: ModControl::Toggle(
                     ModuleToggleKind::Palette,
                     ms.palette_hotkeys,
-                    Some((tr(lang, "Открыть", "Open"), HitAction::LaunchModuleApp("rustwin-palette.exe"))),
+                    launch_btn(ModuleToggleKind::Palette),
                 ),
             },
             ModCardSpec {
@@ -9130,7 +9645,7 @@ impl HubApp {
                 ctrl: ModControl::Toggle(
                     ModuleToggleKind::Bar,
                     ms.stage_a_floating_wings,
-                    Some((tr(lang, "Открыть", "Open"), HitAction::LaunchModuleApp("rustwin-bar.exe"))),
+                    launch_btn(ModuleToggleKind::Bar),
                 ),
             },
             ModCardSpec {
@@ -9160,7 +9675,7 @@ impl HubApp {
                 ctrl: ModControl::Toggle(
                     ModuleToggleKind::Pad,
                     ms.pad_registered,
-                    Some((tr(lang, "Открыть", "Open"), HitAction::LaunchModuleApp("rustwin-pad.exe"))),
+                    launch_btn(ModuleToggleKind::Pad),
                 ),
             },
             ModCardSpec {
@@ -9434,7 +9949,25 @@ impl HubApp {
             folder_w,
             self.dip(30),
         );
+        let example_lbl = tr(lang, "+ Создать пример", "+ Create Example");
+        let example_w = (measure_text_width(hdc, f_small, example_lbl) + self.dip(22)).max(self.dip(132));
+        let example_rc = Rect::new(
+            folder_rc.left - self.dip(8) - example_w,
+            area.top + self.dip(2),
+            example_w,
+            self.dip(30),
+        );
         if !is_elevated_blocked {
+            self.draw_btn(
+                hdc,
+                f_small,
+                p,
+                example_rc,
+                example_lbl,
+                p.pill_bg,
+                p.accent,
+                HitAction::CreateExamplePlugin,
+            );
             self.draw_btn(
                 hdc,
                 f_small,
@@ -9448,7 +9981,7 @@ impl HubApp {
         }
 
         let title = tr(lang, "Пользовательские плагины (.toml)", "Custom Local Plugins (.toml)");
-        let title_limit = (if is_elevated_blocked { ref_rc.left } else { folder_rc.left })
+        let title_limit = (if is_elevated_blocked { ref_rc.left } else { example_rc.left })
             - area.left
             - self.dip(32);
         let title_w = measure_text_width(hdc, f_title, title).min(title_limit.max(120));
@@ -9896,21 +10429,38 @@ impl HubApp {
         let sb_h = self.dip(34);
         let search_w = self.dip(380).min((area.width() * 52) / 100);
         let search_rc = Rect::new(area.left, sb_y, search_w, sb_h);
-        draw_round_box(hdc, search_rc, p.track, p.accent, self.dip(8));
-        let ph = if self.notifs_search.is_empty() {
-            tr(
-                lang,
-                "Поиск приложения уведомлений (имя или AppId)...",
-                "Filter notification senders (name or AppId)...",
-            )
+        if self.search_focused {
+            draw_round_box_stroke(hdc, search_rc, p.track, p.accent, self.dip(8), self.dip(2).max(2));
         } else {
-            &self.notifs_search
+            draw_round_box(
+                hdc,
+                search_rc,
+                p.track,
+                if self.notifs_search.is_empty() { p.border } else { p.accent },
+                self.dip(8),
+            );
+        }
+        let ph = if self.notifs_search.is_empty() {
+            let base = tr(
+                lang,
+                "Поиск приложения уведомлений (имя или AppId) · Ctrl+F...",
+                "Filter notification senders (name or AppId) · Ctrl+F...",
+            );
+            if self.search_focused {
+                format!("| {base}")
+            } else {
+                base.to_string()
+            }
+        } else if self.search_focused {
+            format!("{}|", self.notifs_search)
+        } else {
+            self.notifs_search.clone()
         };
         draw_text(
             hdc,
             f_body,
             if self.notifs_search.is_empty() { p.muted } else { p.text },
-            ph,
+            &ph,
             Rect::new(search_rc.left + self.dip(10), sb_y, search_rc.width() - self.dip(16), sb_h),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
@@ -10152,6 +10702,9 @@ impl HubApp {
         let has_hz_confirm = self.pending_hz_confirm.is_some();
         let has_cli_err = self.display_cli_error.is_some();
         let show_night_slider = !self.settings.hdr_active && self.settings.night_on;
+        let ac_exe = self.snap.as_ref().and_then(|s| s.anti_cheat_paused_by.clone());
+        let ac_banner_h = if ac_exe.is_some() { self.dip(30) } else { 0 };
+        let ac_banner_extra = if ac_banner_h > 0 { ac_banner_h + gap } else { 0 };
 
         // Calculate natural card heights for responsive 2x2 Bento grid (1-col below 888 DIP)
         let c1_h = self.dip(224)
@@ -10164,11 +10717,12 @@ impl HubApp {
 
         let row1_h = c1_h.max(c2_h);
         let row2_h = c3_h.max(c4_h);
-        let total_nat_h = if single_col {
-            c1_h + gap + c2_h + gap + c3_h + gap + c4_h + gap + bot_h + self.dip(4)
-        } else {
-            row1_h + gap + row2_h + gap + bot_h + self.dip(4)
-        };
+        let total_nat_h = ac_banner_extra
+            + if single_col {
+                c1_h + gap + c2_h + gap + c3_h + gap + c4_h + gap + bot_h + self.dip(4)
+            } else {
+                row1_h + gap + row2_h + gap + bot_h + self.dip(4)
+            };
 
         let vp_h = area.height().max(160);
         let max_scroll = (total_nat_h - vp_h).max(0);
@@ -10190,9 +10744,29 @@ impl HubApp {
         let hits_start = self.hits.len();
         let tips_start = self.tips.len();
 
+        if let Some(ref exe) = ac_exe {
+            let ac_rc = Rect::new(clip_rc.left, scrolled_top, clip_rc.width(), ac_banner_h);
+            draw_round_box(hdc, ac_rc, p.safety_amber_bg, p.warm, self.dip(8));
+            let ac_msg = format_anti_cheat_banner(exe, lang);
+            draw_text(
+                hdc,
+                f_small,
+                p.safety_amber_fg,
+                &ac_msg,
+                Rect::new(
+                    ac_rc.left + self.dip(12),
+                    ac_rc.top,
+                    (ac_rc.width() - self.dip(24)).max(80),
+                    ac_banner_h,
+                ),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+        let cards_top = scrolled_top + ac_banner_extra;
+
         let (rc1, rc2, rc3, rc4, rc_bot) = if single_col {
             let w = clip_rc.width();
-            let r1 = Rect::new(clip_rc.left, scrolled_top, w, c1_h);
+            let r1 = Rect::new(clip_rc.left, cards_top, w, c1_h);
             let r2 = Rect::new(clip_rc.left, r1.bottom + gap, w, c2_h);
             let r3 = Rect::new(clip_rc.left, r2.bottom + gap, w, c3_h);
             let r4 = Rect::new(clip_rc.left, r3.bottom + gap, w, c4_h);
@@ -10202,9 +10776,9 @@ impl HubApp {
             let col_w = (clip_rc.width() - gap) / 2;
             let lx = clip_rc.left;
             let rx = clip_rc.left + col_w + gap;
-            let r1 = Rect::new(lx, scrolled_top, col_w, row1_h);
-            let r2 = Rect::new(rx, scrolled_top, col_w, row1_h);
-            let y2 = scrolled_top + row1_h + gap;
+            let r1 = Rect::new(lx, cards_top, col_w, row1_h);
+            let r2 = Rect::new(rx, cards_top, col_w, row1_h);
+            let y2 = cards_top + row1_h + gap;
             let r3 = Rect::new(lx, y2, col_w, row2_h);
             let r4 = Rect::new(rx, y2, col_w, row2_h);
             let rb = Rect::new(lx, y2 + row2_h + gap, clip_rc.width(), bot_h);
@@ -11777,20 +12351,41 @@ impl HubApp {
         let top_h = self.dip(36);
         let search_w = self.dip(290).min(area.width() / 3);
         let search_rc = Rect::new(area.left, area.top, search_w, top_h);
-        draw_round_box(hdc, search_rc, p.track, p.accent, self.dip(8));
-        let st_placeholder = if self.startup_search.is_empty() {
-            tr(lang, "Поиск автозагрузки (имя / путь)...", "Filter startup (name / path)...")
+        if self.search_focused {
+            draw_round_box_stroke(hdc, search_rc, p.track, p.accent, self.dip(8), self.dip(2).max(2));
         } else {
-            &self.startup_search
+            draw_round_box(
+                hdc,
+                search_rc,
+                p.track,
+                if self.startup_search.is_empty() { p.border } else { p.accent },
+                self.dip(8),
+            );
+        }
+        let st_placeholder = if self.startup_search.is_empty() {
+            let ph = tr(lang, "Поиск автозагрузки (имя / путь) · Ctrl+F...", "Filter startup (name / path) · Ctrl+F...");
+            if self.search_focused {
+                format!("| {ph}")
+            } else {
+                ph.to_string()
+            }
+        } else if self.search_focused {
+            format!("{}|", self.startup_search)
+        } else {
+            self.startup_search.clone()
         };
         draw_text(
             hdc,
             f_body,
             if self.startup_search.is_empty() { p.muted } else { p.text },
-            st_placeholder,
+            &st_placeholder,
             Rect::new(search_rc.left + self.dip(10), search_rc.top, search_rc.width() - self.dip(16), top_h),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
+        self.hits.push(HitZone {
+            rect: search_rc,
+            action: HitAction::FocusSearch,
+        });
         let hdr = format!(
             "{}: {enabled_n} · {}: {disabled_n} · {}",
             tr(lang, "Активных", "Active"),
@@ -12916,9 +13511,24 @@ impl HubApp {
 
         let search_w = self.dip(250).min((card.width() * 36) / 100);
         let search_rc = Rect::new(card.left + ip, tb_y, search_w, tb_h);
-        draw_round_box(hdc, search_rc, p.track, p.border, self.dip(7));
+        if self.search_focused {
+            draw_round_box_stroke(hdc, search_rc, p.track, p.accent, self.dip(7), self.dip(2).max(2));
+        } else {
+            draw_round_box(
+                hdc,
+                search_rc,
+                p.track,
+                if self.services_search.is_empty() { p.border } else { p.accent },
+                self.dip(7),
+            );
+        }
         let search_txt = if self.services_search.is_empty() {
-            tr(lang, "Поиск служб (начните ввод)...", "Filter services (type to search)...").to_string()
+            let ph = tr(lang, "Поиск служб (Ctrl+F)...", "Filter services (Ctrl+F)...");
+            if self.search_focused {
+                format!("| {ph}")
+            } else {
+                ph.to_string()
+            }
         } else {
             format!("{}|", self.services_search)
         };
@@ -12930,6 +13540,10 @@ impl HubApp {
             Rect::new(search_rc.left + self.dip(10), search_rc.top, search_rc.width() - self.dip(16), tb_h),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
+        self.hits.push(HitZone {
+            rect: search_rc,
+            action: HitAction::FocusSearch,
+        });
 
         let stat_x = search_rc.right + self.dip(12);
         let stat_w = (ref_rc.left - stat_x - self.dip(8)).max(120);
@@ -13267,9 +13881,24 @@ impl HubApp {
 
         let search_w = self.dip(250).min((card.width() * 36) / 100);
         let search_rc = Rect::new(card.left + ip, tb_y, search_w, tb_h);
-        draw_round_box(hdc, search_rc, p.track, p.border, self.dip(7));
+        if self.search_focused {
+            draw_round_box_stroke(hdc, search_rc, p.track, p.accent, self.dip(7), self.dip(2).max(2));
+        } else {
+            draw_round_box(
+                hdc,
+                search_rc,
+                p.track,
+                if self.tasks_search.is_empty() { p.border } else { p.accent },
+                self.dip(7),
+            );
+        }
         let search_txt = if self.tasks_search.is_empty() {
-            tr(lang, "Поиск задач (начните ввод)...", "Filter tasks (type to search)...").to_string()
+            let ph = tr(lang, "Поиск задач (Ctrl+F)...", "Filter tasks (Ctrl+F)...");
+            if self.search_focused {
+                format!("| {ph}")
+            } else {
+                ph.to_string()
+            }
         } else {
             format!("{}|", self.tasks_search)
         };
@@ -13281,6 +13910,10 @@ impl HubApp {
             Rect::new(search_rc.left + self.dip(10), search_rc.top, search_rc.width() - self.dip(16), tb_h),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
+        self.hits.push(HitZone {
+            rect: search_rc,
+            action: HitAction::FocusSearch,
+        });
 
         let stat_x = search_rc.right + self.dip(12);
         let stat_w = (ref_rc.left - stat_x - self.dip(8)).max(120);
@@ -13918,12 +14551,27 @@ impl HubApp {
         let search_x = p_ports_rc.right + self.dip(8);
         let search_w = self.dip(216).min((card.width() * 26) / 100);
         let search_rc = Rect::new(search_x, tb_y, search_w, tb_h);
-        draw_round_box(hdc, search_rc, p.track, p.border, self.dip(7));
+        if self.search_focused {
+            draw_round_box_stroke(hdc, search_rc, p.track, p.accent, self.dip(7), self.dip(2).max(2));
+        } else {
+            draw_round_box(
+                hdc,
+                search_rc,
+                p.track,
+                if self.net_disk_search.is_empty() { p.border } else { p.accent },
+                self.dip(7),
+            );
+        }
         let search_txt = if self.net_disk_search.is_empty() {
-            if self.net_ports_mode {
-                tr(lang, "Фильтр портов (порт, IP, PID)...", "Filter ports (port, IP, PID)...").to_string()
+            let ph = if self.net_ports_mode {
+                tr(lang, "Фильтр портов (порт, IP, PID)...", "Filter ports (port, IP, PID)...")
             } else {
-                tr(lang, "Фильтр сети (процесс, IP, PID)...", "Filter network (process, IP, PID)...").to_string()
+                tr(lang, "Фильтр сети (процесс, IP, PID)...", "Filter network (process, IP, PID)...")
+            };
+            if self.search_focused {
+                format!("| {ph}")
+            } else {
+                ph.to_string()
             }
         } else {
             format!("{}|", self.net_disk_search)
@@ -13936,6 +14584,10 @@ impl HubApp {
             Rect::new(search_rc.left + self.dip(10), search_rc.top, search_rc.width() - self.dip(16), tb_h),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
+        self.hits.push(HitZone {
+            rect: search_rc,
+            action: HitAction::FocusSearch,
+        });
 
         let hdr_y = tb_y + tb_h + self.dip(6);
         let hdr_h = self.dip(24);
@@ -14533,9 +15185,24 @@ impl HubApp {
 
         let search_w = self.dip(250).min((card.width() * 36) / 100);
         let search_rc = Rect::new(card.left + ip, tb_y, search_w, tb_h);
-        draw_round_box(hdc, search_rc, p.track, p.border, self.dip(7));
+        if self.search_focused {
+            draw_round_box_stroke(hdc, search_rc, p.track, p.accent, self.dip(7), self.dip(2).max(2));
+        } else {
+            draw_round_box(
+                hdc,
+                search_rc,
+                p.track,
+                if self.events_search.is_empty() { p.border } else { p.accent },
+                self.dip(7),
+            );
+        }
         let search_txt = if self.events_search.is_empty() {
-            tr(lang, "Фильтр сбоев (источник, ID)...", "Filter crashes (provider, ID)...").to_string()
+            let ph = tr(lang, "Фильтр сбоев (источник, ID)...", "Filter crashes (provider, ID)...");
+            if self.search_focused {
+                format!("| {ph}")
+            } else {
+                ph.to_string()
+            }
         } else {
             format!("{}|", self.events_search)
         };
@@ -14547,6 +15214,10 @@ impl HubApp {
             Rect::new(search_rc.left + self.dip(10), search_rc.top, search_rc.width() - self.dip(16), tb_h),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
+        self.hits.push(HitZone {
+            rect: search_rc,
+            action: HitAction::FocusSearch,
+        });
 
         let stat_x = search_rc.right + self.dip(12);
         let has_leak = !self.handle_anomalies.is_empty();
@@ -16088,6 +16759,43 @@ fn maybe_run_revert_watchdog() -> bool {
     true
 }
 
+/// Runs the native `MessageBoxW(MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2)` confirmation
+/// for approving a custom `.toml` plugin (OFF -> ON) strictly OUTSIDE any `RefCell<HubApp>` borrow
+/// so nested `WM_PAINT` / `WM_ACTIVATE` messages during the modal dialog never fail `try_borrow_mut`.
+fn execute_pending_plugin_approval(hwnd: isize, cell: &RefCell<HubApp>) {
+    let pending = cell.try_borrow_mut().ok().and_then(|mut app| {
+        let plugin = app.pending_plugin_approval.take()?;
+        Some((plugin, app.lang))
+    });
+    let Some((plugin, lang)) = pending else {
+        return;
+    };
+    let (title, body) = format_plugin_consent_prompt(&plugin, lang);
+    let title_w = to_wide_nul(&title);
+    let body_w = to_wide_nul(&body);
+    let choice = unsafe {
+        MessageBoxW(
+            hwnd,
+            body_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        )
+    };
+    if let Ok(mut app) = cell.try_borrow_mut() {
+        if choice == IDYES {
+            app.start_plugin_approval_bg(plugin, true);
+        } else {
+            app.set_toast(
+                tr(lang, "Одобрение плагина отменено", "Plugin approval cancelled"),
+                false,
+            );
+        }
+    }
+    unsafe {
+        let _ = InvalidateRect(hwnd, null(), 0);
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<HubApp> };
     if ptr.is_null() {
@@ -16280,6 +16988,17 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             }
             0
         }
+        WM_APP_ICONS_READY => {
+            let changed = cell
+                .try_borrow_mut()
+                .is_ok_and(|mut app| app.icon_cache.drain_ready());
+            if changed {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            0
+        }
         WM_APP_CLI_ERR => {
             if let Ok(mut app) = cell.try_borrow_mut() {
                 let lang = app.lang;
@@ -16429,7 +17148,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             app.doctor_last_repair = Some(res);
                         }
                         app.doctor_busy_card = None;
-                        app.start_doctor_v2_scan_bg();
+                        app.start_doctor_v2_scan_bg(true);
                     }
                     10 => {
                         if let Some(mons) = app.doctor_monitors_bg.lock().ok().and_then(|mut g| g.take()) {
@@ -16584,7 +17303,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             app.start_apps_scan_bg();
                         }
                         7 => app.start_drift_scan_bg(),
-                        8 => app.start_doctor_v2_scan_bg(),
+                        8 => app.start_doctor_v2_scan_bg(true),
                         9 => app.start_tools_scan_bg(),
                         10 => {
                             app.tools_state.clear_locksmith_results_after_delete();
@@ -16598,6 +17317,18 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         13 => app.start_diagnostics_scan_bg(false),
                         14 => app.start_modules_scan_bg(),
                         15 => app.start_custom_plugins_scan_bg(),
+                        16 => app.start_startup_scan_bg(),
+                        17 => {
+                            if app.tab == HubTab::System
+                                && app.system_subtab == SystemSubTab::Tools
+                                && app.tools_state.section == tools_panel::ToolsSection::Diagnostics
+                            {
+                                app.start_diagnostics_scan_bg(false);
+                            }
+                            if let Ok(g) = app.shared.lock() {
+                                g.force_refresh.store(true, Ordering::Release);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -17226,6 +17957,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                 }
             }
             execute_pending_hz_op(hwnd, cell);
+            execute_pending_plugin_approval(hwnd, cell);
             if repaint {
                 unsafe {
                     let _ = InvalidateRect(hwnd, null(), 0);
@@ -17384,6 +18116,15 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                 } else if ctrl && wp == VK_F {
                     app.run_bar_active = false;
                     app.confirm = None;
+                    app.clear_tooltip_state();
+                    if app.has_active_search_field() {
+                        app.search_focused = true;
+                    }
+                } else if ctrl
+                    && wp == VK_V
+                    && !(app.tab == HubTab::System && app.system_subtab == SystemSubTab::Tools)
+                {
+                    let _ = app.paste_clipboard_into_active_search();
                 } else if ctrl && wp == VK_C && app.tab == HubTab::Apps {
                     app.trigger_action(HitAction::CopyAppInfo);
                 } else if ctrl && wp == VK_C && app.tab == HubTab::Processes && !app.run_bar_active {
@@ -17421,6 +18162,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                     match wp {
                         VK_ESCAPE => {
                             app.search_query.clear();
+                            app.search_focused = false;
                             app.proc_cache_dirty = true;
                             app.proc_scroll = 0;
                         }
@@ -17429,7 +18171,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             app.proc_cache_dirty = true;
                             app.proc_scroll = 0;
                         }
-                        VK_SPACE if app.search_query.is_empty() => {
+                        VK_SPACE if app.search_query.is_empty() && !app.search_focused => {
                             app.trigger_action(HitAction::TogglePause);
                         }
                         VK_DELETE => {
@@ -17511,6 +18253,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                     match wp {
                         VK_ESCAPE => {
                             app.suite_search.clear();
+                            app.search_focused = false;
                             app.suite_scroll = 0;
                         }
                         VK_BACK => {
@@ -17527,6 +18270,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                     match wp {
                         VK_ESCAPE => {
                             app.apps_search.clear();
+                            app.search_focused = false;
                             app.apps_scroll = 0;
                         }
                         VK_BACK => {
@@ -17562,6 +18306,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                     match wp {
                         VK_ESCAPE => {
                             app.notifs_search.clear();
+                            app.search_focused = false;
                             app.notifs_scroll = 0;
                         }
                         VK_BACK => {
@@ -17578,6 +18323,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                     match wp {
                         VK_ESCAPE => {
                             app.startup_search.clear();
+                            app.search_focused = false;
                             app.startup_scroll = 0;
                         }
                         VK_BACK => {
@@ -17605,7 +18351,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             }
                         }
                         VK_RETURN => app.trigger_action(HitAction::ToggleStartupSelected),
-                        VK_SPACE if app.startup_search.is_empty() => {
+                        VK_SPACE if app.startup_search.is_empty() && !app.search_focused => {
                             app.trigger_action(HitAction::ToggleStartupSelected);
                         }
                         VK_DELETE => app.trigger_action(HitAction::RequestDeleteStartup),
@@ -17672,6 +18418,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             match wp {
                                 VK_ESCAPE => {
                                     app.services_search.clear();
+                                    app.search_focused = false;
                                     app.services_scroll = 0;
                                 }
                                 VK_BACK => {
@@ -17709,6 +18456,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             match wp {
                                 VK_ESCAPE => {
                                     app.tasks_search.clear();
+                                    app.search_focused = false;
                                     app.tasks_scroll = 0;
                                 }
                                 VK_BACK => {
@@ -17747,6 +18495,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                                 match wp {
                                     VK_ESCAPE => {
                                         app.net_disk_search.clear();
+                                        app.search_focused = false;
                                         app.net_disk_scroll = 0;
                                     }
                                     VK_BACK => {
@@ -17782,6 +18531,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                                 match wp {
                                     VK_ESCAPE => {
                                         app.net_disk_search.clear();
+                                        app.search_focused = false;
                                         app.net_disk_scroll = 0;
                                     }
                                     VK_BACK => {
@@ -17820,6 +18570,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             match wp {
                                 VK_ESCAPE => {
                                     app.events_search.clear();
+                                    app.search_focused = false;
                                     app.events_scroll = 0;
                                 }
                                 VK_BACK => {
@@ -17914,6 +18665,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                 }
             }
             execute_pending_hz_op(hwnd, cell);
+            execute_pending_plugin_approval(hwnd, cell);
             unsafe {
                 let _ = InvalidateRect(hwnd, null(), 0);
             }
@@ -18036,6 +18788,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                 if let Ok(g) = app.shared.lock() {
                     g.stop.store(true, Ordering::Release);
                 }
+                app.icon_cache.signal_stop();
                 app.display_cli.signal_stop();
                 app.tools_state.awake_guard = None;
                 let unconfirmed_look = app.look_revert_secs_left.take().is_some();
@@ -18343,6 +19096,100 @@ fn attach_parent_console_if_needed() {
     }
 }
 
+/// Builds a 100% synthetic, privacy-clean `SystemSnapshot` with neutral hardware metrics
+/// for public GitHub documentation renders (`system-tools-privacy-demo`, `settings-clean`).
+fn build_neutral_demo_snapshot() -> SystemSnapshot {
+    SystemSnapshot {
+        cpu_name: "Desktop CPU (8C/16T)".into(),
+        cpu_total_pct: 14.2,
+        ram_used_gb: 11.4,
+        ram_total_gb: 32.0,
+        ram_pct: 36,
+        vram_used_mb: 3_276.8,
+        vram_total_mb: 12_288.0,
+        vram_adapter: "NVIDIA GeForce RTX 4070".into(),
+        gpu_temp_c: Some(46),
+        gpu_power_w: Some(42.0),
+        gpu_power_limit_w: Some(200.0),
+        gpu_gfx_mhz: Some(1920),
+        gpu_mem_mhz: Some(5001),
+        gpu_pstate: Some("P8".into()),
+        timer_ms: 0.5,
+        ipc_online: true,
+        daemon_elevated: false,
+        fg_switches: 128,
+        anti_cheat_paused_by: None,
+        standby_mib: 4096,
+        free_mib: 16384,
+        disks: vec![data::DiskRow {
+            letter: 'C',
+            free_gb: 316.0,
+            total_gb: 500.0,
+            used_pct: 36.8,
+        }],
+        procs: Vec::new(),
+        basis: rustwin_vram::nt_basis::NtBasisAudit {
+            checks: Vec::new(),
+            applied_count: 6,
+            total_count: 6,
+            timer: rustwin_vram::nt_basis::TimerResolution {
+                min_100ns: 156_250,
+                max_100ns: 5_000,
+                current_100ns: 5_000,
+            },
+            memory: rustwin_vram::nt_basis::MemoryListSnapshot {
+                total_phys_mib: 32_768,
+                avail_phys_mib: 20_480,
+                memory_load_pct: 36,
+                lists_available: true,
+                zero_mib: 8_192,
+                free_mib: 8_192,
+                standby_mib: 4_096,
+                modified_mib: 256,
+            },
+            elevated: false,
+        },
+    }
+}
+
+/// Builds clean neutral `SettingsState` for `--test-render settings-clean` (0 personal hardware/monitor leaks).
+fn build_clean_demo_settings() -> SettingsState {
+    SettingsState {
+        volume_pct: 64,
+        muted: false,
+        brightness_pct: 75,
+        brightness_supported: true,
+        night_on: false,
+        night_strength: DEFAULT_NIGHT_STRENGTH,
+        hdr_active: false,
+        os_mode: "workstation".into(),
+        look_mode: "classic".into(),
+        dnd_on: false,
+        hotkeys_profile: "auto".into(),
+        altgr_detected: false,
+        display_mode: Some(rustwin_vram::display_mode::DisplayMode {
+            width: 2560,
+            height: 1440,
+            hz: 144,
+        }),
+        available_hz: vec![60, 120, 144],
+    }
+}
+
+/// Builds clean neutral `HardwareControlsSnapshot` for `--test-render settings-clean`.
+fn build_clean_demo_hw_controls() -> subsystems::HardwareControlsSnapshot {
+    subsystems::HardwareControlsSnapshot {
+        power_plan: subsystems::PowerPlan::Balanced,
+        bluetooth: Vec::new(),
+        network: subsystems::NetworkDnsInfo {
+            adapter_name: "Ethernet".into(),
+            dns_servers: "1.1.1.1".into(),
+            is_dhcp: false,
+        },
+        loaded: true,
+    }
+}
+
 /// Real diagnostic CLI modes (0 visible windows, 0.0 MiB GPU VRAM):
 /// - `--dump-apps-json`: enumerates real installed apps and prints JSON summary to stdout
 /// - `--dump-notifs-json`: enumerates real HKCU notification settings and prints JSON summary to stdout
@@ -18375,14 +19222,18 @@ fn maybe_run_diagnostic_cli() -> bool {
         "--test-render" => {
             attach_parent_console_if_needed();
             if args.len() < 3 {
-                eprintln!("Usage: rustwin-hub --test-render <apps|apps-suite|notifications|settings|processes|system|system-overview|system-services|system-tasks|system-netdisk|system-crashes|system-doctor|system-tools|system-tools-privacy|system-tools-diag|onboarding|about|audio|startup> <out.png> [--dpi <96|216>] [--lang <ru|en>] [--theme <name>] [--width <dip>] [--height <dip>]");
+                eprintln!("Usage: rustwin-hub --test-render <apps|apps-suite|notifications|settings|settings-clean|settings-tooltip|processes|system|system-overview|system-services|system-tasks|system-netdisk|system-crashes|system-doctor|system-tools|system-tools-privacy|system-tools-privacy-demo|system-tools-diag|onboarding|about|audio|startup> <out.png> [--dpi <96|216>] [--lang <ru|en>] [--theme <name>] [--width <dip>] [--height <dip>]");
                 std::process::exit(2);
             }
             let tab_arg = args[1].trim().to_ascii_lowercase();
+            let is_privacy_demo = tab_arg == "system-tools-privacy-demo";
+            let is_settings_clean = tab_arg == "settings-clean";
             let onboarding_active = matches!(tab_arg.as_str(), "onboarding" | "wizard");
             let net_ports_mode = tab_arg == "system-netdisk-ports";
             let tools_render_section = match tab_arg.as_str() {
-                "system-tools-privacy" => tools_panel::ToolsSection::FsPrivacy,
+                "system-tools-privacy" | "system-tools-privacy-demo" => {
+                    tools_panel::ToolsSection::FsPrivacy
+                }
                 "system-tools-diag" => tools_panel::ToolsSection::Diagnostics,
                 _ => tools_panel::ToolsSection::System,
             };
@@ -18393,7 +19244,7 @@ fn maybe_run_diagnostic_cli() -> bool {
                 "apps-suite" | "apps-suite-heavy" | "apps-suite-queue" => {
                     (HubTab::Apps, AppsSubTab::DreamSuite, SystemSubTab::Overview)
                 }
-                "settings-look-revert" | "settings-tooltip" => {
+                "settings-look-revert" | "settings-tooltip" | "settings-clean" => {
                     (HubTab::Settings, AppsSubTab::Modules, SystemSubTab::Overview)
                 }
                 "system-overview" => (HubTab::System, AppsSubTab::Modules, SystemSubTab::Overview),
@@ -18404,7 +19255,10 @@ fn maybe_run_diagnostic_cli() -> bool {
                 }
                 "system-crashes" => (HubTab::System, AppsSubTab::Modules, SystemSubTab::Crashes),
                 "system-doctor" => (HubTab::System, AppsSubTab::Modules, SystemSubTab::Doctor),
-                "system-tools" | "system-tools-privacy" | "system-tools-diag" => {
+                "system-tools"
+                | "system-tools-privacy"
+                | "system-tools-privacy-demo"
+                | "system-tools-diag" => {
                     (HubTab::System, AppsSubTab::Modules, SystemSubTab::Tools)
                 }
                 "about-update-available"
@@ -18478,22 +19332,48 @@ fn maybe_run_diagnostic_cli() -> bool {
             let width = ((width_dip * i64::from(dpi)) / 96).clamp(640, 3840) as i32;
             let height = ((height_dip * i64::from(dpi)) / 96).clamp(480, 2400) as i32;
 
-            // Load REAL live system state from this PC
-            let live_apps = apps::collect_installed_apps();
-            let live_notifs = notifs::collect_notif_state();
-            let live_audio = if matches!(tab, HubTab::Audio | HubTab::Settings) {
+            // Load live system state (strictly synthetic & privacy-clean for `-demo` / `settings-clean` modes)
+            let is_clean_synthetic = is_privacy_demo || is_settings_clean;
+            let live_apps = if is_clean_synthetic {
+                Vec::new()
+            } else {
+                apps::collect_installed_apps()
+            };
+            let live_notifs = if is_clean_synthetic {
+                notifs::NotifState::default()
+            } else {
+                notifs::collect_notif_state()
+            };
+            let live_audio = if is_clean_synthetic {
+                audio::AudioSnapshot::default()
+            } else if matches!(tab, HubTab::Audio | HubTab::Settings) {
                 audio::query_audio_snapshot()
             } else {
                 audio::AudioSnapshot::default()
             };
-            let live_hz = rustwin_vram::display_mode::list_refresh_rates_for_current_res();
-            let mut live_settings = read_settings_snapshot(&live_audio, false, (true, 80), &live_hz);
-            live_settings.dnd_on = !live_notifs.banners_enabled;
-            let live_startup = collect_startup_rows();
+            let mut live_settings = if is_settings_clean {
+                build_clean_demo_settings()
+            } else if is_privacy_demo {
+                SettingsState::default()
+            } else {
+                let live_hz = rustwin_vram::display_mode::list_refresh_rates_for_current_res();
+                let mut s = read_settings_snapshot(&live_audio, false, (true, 80), &live_hz);
+                s.dnd_on = !live_notifs.banners_enabled;
+                s
+            };
+            let live_startup = if is_clean_synthetic {
+                Vec::new()
+            } else {
+                collect_startup_rows()
+            };
 
-            let mut tracker = CpuDeltaTracker::default();
-            std::thread::sleep(Duration::from_millis(80));
-            let live_snap = tracker.capture(tab == HubTab::System);
+            let live_snap = if is_clean_synthetic {
+                build_neutral_demo_snapshot()
+            } else {
+                let mut tracker = CpuDeltaTracker::default();
+                std::thread::sleep(Duration::from_millis(80));
+                tracker.capture(tab == HubTab::System)
+            };
             let vram_pct = if live_snap.vram_total_mb > 0.0 {
                 (live_snap.vram_used_mb / live_snap.vram_total_mb * 100.0) as f32
             } else {
@@ -18542,7 +19422,9 @@ fn maybe_run_diagnostic_cli() -> bool {
             } else {
                 net_disk::NetDiskSnapshot::default()
             };
-            let live_hw = if tab == HubTab::Settings {
+            let live_hw = if is_settings_clean {
+                build_clean_demo_hw_controls()
+            } else if tab == HubTab::Settings {
                 subsystems::collect_hardware_controls()
             } else {
                 subsystems::HardwareControlsSnapshot::default()
@@ -18556,9 +19438,13 @@ fn maybe_run_diagnostic_cli() -> bool {
                 } else {
                     (None, None)
                 };
-            let live_autopilot = rustwin_vram::ipc::query_autopilot_status_via_ipc()
-                .map(|s| s.enabled)
-                .unwrap_or_else(|_| rustwin_vram::policy::read_vram_autopilot_enabled());
+            let live_autopilot = if is_clean_synthetic {
+                true
+            } else {
+                rustwin_vram::ipc::query_autopilot_status_via_ipc()
+                    .map(|s| s.enabled)
+                    .unwrap_or_else(|_| rustwin_vram::policy::read_vram_autopilot_enabled())
+            };
             let live_doctor_v2 = if tab == HubTab::System && system_subtab == SystemSubTab::Doctor {
                 DoctorV2Snapshot {
                     breakers: Some(rustwin_vram::doctor::read_circuit_breakers()),
@@ -18576,9 +19462,14 @@ fn maybe_run_diagnostic_cli() -> bool {
                     tools_panel::ToolsSection::System => {
                         tools_panel::ToolsState::with_snapshot(tools_panel::collect_tools_snapshot())
                     }
-                    tools_panel::ToolsSection::FsPrivacy => tools_panel::ToolsState::with_fs_privacy(
-                        tools_panel::collect_fs_privacy_snapshot(),
-                    ),
+                    tools_panel::ToolsSection::FsPrivacy => {
+                        let fs_snap = if is_privacy_demo {
+                            privacy_panel::build_demo_fs_privacy_snapshot()
+                        } else {
+                            tools_panel::collect_fs_privacy_snapshot()
+                        };
+                        tools_panel::ToolsState::with_fs_privacy(fs_snap)
+                    }
                     tools_panel::ToolsSection::Diagnostics => {
                         tools_panel::ToolsState::with_diagnostics(
                             tools_panel::collect_diagnostics_snapshot(true),
@@ -18598,6 +19489,7 @@ fn maybe_run_diagnostic_cli() -> bool {
                 paused: AtomicBool::new(false),
                 stop: AtomicBool::new(true),
                 force_refresh: AtomicBool::new(false),
+                probe_ddc_requested: AtomicBool::new(false),
                 active_tab: AtomicU8::new(tab as u8),
                 minimized: AtomicBool::new(false),
                 entered_settings: AtomicBool::new(false),
@@ -18675,6 +19567,7 @@ fn maybe_run_diagnostic_cli() -> bool {
                 lang,
                 theme,
                 theme_locked: true,
+                theme_stamp: None,
                 onboarding_active,
                 updated_banner_visible: tab_arg == "about-updated",
                 tab,
@@ -18682,6 +19575,7 @@ fn maybe_run_diagnostic_cli() -> bool {
                 sort_col: SortCol::Cpu,
                 sort_asc: false,
                 tree_view: false,
+                search_focused: false,
                 search_query: String::new(),
                 startup_search: String::new(),
                 run_bar_active: false,
@@ -18734,6 +19628,7 @@ fn maybe_run_diagnostic_cli() -> bool {
                 cache_selection_seeded: false,
                 pending_hz_op: None,
                 pending_hz_confirm: None,
+                pending_plugin_approval: None,
                 hz_seq: 0,
                 look_revert_secs_left: test_look_revert,
                 look_switch_until: None,
@@ -18949,7 +19844,8 @@ fn main() {
         startup: initial_startup.clone(),
         paused: AtomicBool::new(false),
         stop: AtomicBool::new(false),
-        force_refresh: AtomicBool::new(true),
+        force_refresh: AtomicBool::new(false),
+        probe_ddc_requested: AtomicBool::new(false),
         active_tab: AtomicU8::new(initial_tab as u8),
         minimized: AtomicBool::new(false),
         entered_settings: AtomicBool::new(initial_tab == HubTab::Settings),
@@ -19082,10 +19978,11 @@ fn main() {
         height: cr.height(),
         fonts_pair,
         surface: GdiSurface::default(),
-        icon_cache: IconCache::default(),
+        icon_cache: IconCache::new_async(hwnd, WM_APP_ICONS_READY),
         lang: initial_lang,
         theme: initial_theme,
         theme_locked,
+        theme_stamp: Some(current_theme_file_stamp()),
         onboarding_active: initial_onboarding,
         updated_banner_visible: opts.just_updated,
         tab: initial_tab,
@@ -19093,6 +19990,7 @@ fn main() {
         sort_col: SortCol::Cpu,
         sort_asc: false,
         tree_view: false,
+        search_focused: false,
         search_query: String::new(),
         startup_search: String::new(),
         run_bar_active: false,
@@ -19145,6 +20043,7 @@ fn main() {
         cache_selection_seeded: false,
         pending_hz_op: None,
         pending_hz_confirm: None,
+        pending_plugin_approval: None,
         hz_seq: 0,
         look_revert_secs_left: None,
         look_switch_until: None,
@@ -19268,7 +20167,7 @@ fn main() {
         } else if opts.system_subtab == Some(SystemSubTab::Crashes) {
             app.borrow_mut().start_events_scan_bg();
         } else if opts.system_subtab == Some(SystemSubTab::Doctor) {
-            app.borrow_mut().start_doctor_v2_scan_bg();
+            app.borrow_mut().start_doctor_v2_scan_bg(true);
         } else if opts.system_subtab == Some(SystemSubTab::Tools) {
             app.borrow_mut().start_active_tools_section_scan_bg(true);
         } else {
@@ -19298,9 +20197,10 @@ fn main() {
         let _ = SetForegroundWindow(hwnd);
     }
 
-    // Tab- and minimized-aware background worker:
+    // Tab- and minimized-aware staged background worker:
+    // - Zero artificial startup sleep: Stage 1 posts fast process rows immediately, Stage 2 loads settings/startup
     // - Zero polling when minimized
-    // - Zero periodic 4.5s DDC/CI I2C stutters (DDC probed ONLY on startup, Refresh, or entering Settings)
+    // - Zero DDC/CI I2C probes on WM_ACTIVATE window re-activation (DDC probed ONLY on explicit F5/Refresh or initial Settings entry)
     // - Smooth 200ms live WASAPI peak meters when viewing the Audio tab!
     let bg_shared = Arc::clone(&shared);
     let bg_hwnd = hwnd;
@@ -19308,38 +20208,84 @@ fn main() {
         .name("rustwin-hub-worker".into())
         .spawn(move || {
             let mut tracker = CpuDeltaTracker::default();
-            std::thread::sleep(Duration::from_millis(100));
             let mut tick: u64 = 0;
             let mut last_sys_capture = Instant::now() - Duration::from_secs(10);
             let mut last_audio_snap = audio::AudioSnapshot::default();
             let mut cached_br: (bool, u32) = (false, 80);
             let mut cached_hz: Vec<u32> = Vec::new();
+            let mut ddc_probed_once = false;
             loop {
-                let (stop, paused, force, tab_u8, minimized, entered_settings) = if let Ok(g) = bg_shared.lock() {
-                    (
-                        g.stop.load(Ordering::Acquire),
-                        g.paused.load(Ordering::Acquire),
-                        g.force_refresh.swap(false, Ordering::AcqRel),
-                        g.active_tab.load(Ordering::Acquire),
-                        g.minimized.load(Ordering::Acquire),
-                        g.entered_settings.swap(false, Ordering::AcqRel),
-                    )
-                } else {
-                    (true, false, false, 0, false, false)
-                };
+                let (stop, paused, force, probe_ddc_req, tab_u8, minimized, entered_settings) =
+                    if let Ok(g) = bg_shared.lock() {
+                        (
+                            g.stop.load(Ordering::Acquire),
+                            g.paused.load(Ordering::Acquire),
+                            g.force_refresh.swap(false, Ordering::AcqRel),
+                            g.probe_ddc_requested.swap(false, Ordering::AcqRel),
+                            g.active_tab.load(Ordering::Acquire),
+                            g.minimized.load(Ordering::Acquire),
+                            g.entered_settings.swap(false, Ordering::AcqRel),
+                        )
+                    } else {
+                        (true, false, false, false, 0, false, false)
+                    };
                 if stop {
                     break;
                 }
-                if minimized && !force && tick > 0 {
+                if minimized && !force && !probe_ddc_req && tick > 0 {
                     std::thread::sleep(Duration::from_millis(200));
                     continue;
                 }
 
                 let cur_tab = HubTab::from_u8(tab_u8);
-                let sys_due = tick == 0 || force || last_sys_capture.elapsed() >= Duration::from_millis(1500);
+
+                if tick == 0 {
+                    // Stage 1: fast process snapshot posted IMMEDIATELY so rows appear with zero startup latency!
+                    last_sys_capture = Instant::now();
+                    let snap = tracker.capture(cur_tab == HubTab::System);
+                    let vram_pct = if snap.vram_total_mb > 0.0 {
+                        (snap.vram_used_mb / snap.vram_total_mb * 100.0) as f32
+                    } else {
+                        0.0
+                    };
+                    if let Ok(mut g) = bg_shared.lock() {
+                        g.history
+                            .push(snap.cpu_total_pct as f32, snap.ram_pct as f32, vram_pct);
+                        g.snapshot = Some(snap);
+                    }
+                    unsafe {
+                        let _ = PostMessageW(bg_hwnd, WM_APP_DATA, 0, 0);
+                    }
+
+                    // Stage 2: audio + settings (DDC probed only if initial tab is Settings!) + startup rows
+                    let probe_ddc = probe_ddc_req || (entered_settings && !ddc_probed_once);
+                    if probe_ddc {
+                        ddc_probed_once = true;
+                    }
+                    last_audio_snap = audio::query_audio_snapshot();
+                    let hw = read_settings_snapshot(&last_audio_snap, probe_ddc, cached_br, &cached_hz);
+                    cached_br = (hw.brightness_supported, hw.brightness_pct);
+                    cached_hz = hw.available_hz.clone();
+                    let st = collect_startup_rows();
+                    if let Ok(mut g) = bg_shared.lock() {
+                        g.audio = last_audio_snap.clone();
+                        g.settings = hw;
+                        g.startup = st;
+                    }
+                    unsafe {
+                        let _ = PostMessageW(bg_hwnd, WM_APP_DATA, 0, 0);
+                    }
+                    tick += 1;
+                    continue;
+                }
+
+                let sys_due = force
+                    || probe_ddc_req
+                    || entered_settings
+                    || last_sys_capture.elapsed() >= Duration::from_millis(1500);
                 let mut updated = false;
 
-                if cur_tab == HubTab::Audio || cur_tab == HubTab::Settings || tick == 0 || force {
+                if cur_tab == HubTab::Audio || cur_tab == HubTab::Settings || force || probe_ddc_req {
                     last_audio_snap = audio::query_audio_snapshot();
                     if let Ok(mut g) = bg_shared.lock() {
                         g.audio = last_audio_snap.clone();
@@ -19347,17 +20293,21 @@ fn main() {
                     updated = true;
                 }
 
-                if (!paused || force || tick == 0) && sys_due {
+                if (!paused || force || probe_ddc_req || entered_settings) && sys_due {
                     last_sys_capture = Instant::now();
-                    let full_audit = tick == 0 || force || cur_tab == HubTab::System;
+                    let full_audit = force || probe_ddc_req || cur_tab == HubTab::System;
                     let snap = tracker.capture(full_audit);
                     let vram_pct = if snap.vram_total_mb > 0.0 {
                         (snap.vram_used_mb / snap.vram_total_mb * 100.0) as f32
                     } else {
                         0.0
                     };
-                    let probe_ddc = tick == 0 || force || entered_settings;
-                    let hw = if tick == 0 || force || entered_settings || cur_tab == HubTab::Settings {
+                    // DDC/CI probed ONLY on explicit Refresh (F5/button) or initial entry into Settings (NEVER on WM_ACTIVATE!)
+                    let probe_ddc = probe_ddc_req || (entered_settings && !ddc_probed_once);
+                    if probe_ddc {
+                        ddc_probed_once = true;
+                    }
+                    let hw = if probe_ddc || force || entered_settings || cur_tab == HubTab::Settings {
                         let s = read_settings_snapshot(&last_audio_snap, probe_ddc, cached_br, &cached_hz);
                         cached_br = (s.brightness_supported, s.brightness_pct);
                         cached_hz = s.available_hz.clone();
@@ -19365,7 +20315,7 @@ fn main() {
                     } else {
                         None
                     };
-                    let st = if tick == 0 || force {
+                    let st = if force || probe_ddc_req {
                         Some(collect_startup_rows())
                     } else {
                         None
@@ -19396,6 +20346,7 @@ fn main() {
                     let should_wake = bg_shared.lock().is_ok_and(|g| {
                         g.stop.load(Ordering::Acquire)
                             || g.force_refresh.load(Ordering::Acquire)
+                            || g.probe_ddc_requested.load(Ordering::Acquire)
                             || g.entered_settings.load(Ordering::Acquire)
                     });
                     if should_wake {
@@ -19738,5 +20689,106 @@ mod tests {
         let cyr_48: String = "абвгдеёжзийклмнопрстуфхцчшщъыьэюяабвгдеёжзийклмн".into();
         assert_eq!(cyr_48.chars().count(), 48);
         assert!(cyr_48.len() > 48);
+    }
+
+    #[test]
+    fn all_module_card_targets_are_in_real_8_exe_allowlist() {
+        assert_eq!(REAL_RUSTWIN_EXES.len(), 8);
+        assert_eq!(
+            module_launch_target(ModuleToggleKind::Snip),
+            Some(("rustwin-palette.exe", &["--snip"][..]))
+        );
+        let all_kinds = [
+            ModuleToggleKind::Snip,
+            ModuleToggleKind::Palette,
+            ModuleToggleKind::Bar,
+            ModuleToggleKind::Border,
+            ModuleToggleKind::Pad,
+            ModuleToggleKind::GpuShield,
+        ];
+        let mut launchable_count = 0usize;
+        for kind in all_kinds {
+            if let Some((exe, _args)) = module_launch_target(kind) {
+                launchable_count += 1;
+                assert_ne!(exe, "rustwin-snip.exe", "broken nonexistent rustwin-snip.exe must never be referenced");
+                assert!(
+                    REAL_RUSTWIN_EXES.contains(&exe),
+                    "module target `{exe}` is not in the real 8-EXE allowlist"
+                );
+            }
+        }
+        assert_eq!(launchable_count, 4);
+        assert!(REAL_RUSTWIN_EXES.contains(&"rustwin-mcp.exe"));
+    }
+
+    #[test]
+    fn search_paste_helper_sanitizes_multiline_control_chars_and_enforces_limit() {
+        assert_eq!(
+            sanitize_search_paste("\r\n  chrome\t.exe\x00\x07  \r\nsecond_line", 48),
+            "chrome .exe"
+        );
+        assert_eq!(sanitize_search_paste("   \r\n\t\x1b  ", 48), "");
+
+        let mut query = "rust".to_string();
+        assert!(append_sanitized_search_paste(&mut query, "win-hub\nignored", 48));
+        assert_eq!(query, "rustwin-hub");
+
+        let mut capped = "абвгд".to_string();
+        let long_cyr = "еёжзийклмнопрстуфхцчшщъыьэюяабвгдеёжзийклмнопрстуфхцч";
+        assert!(append_sanitized_search_paste(&mut capped, long_cyr, HUB_SEARCH_MAX_CHARS));
+        assert_eq!(capped.chars().count(), HUB_SEARCH_MAX_CHARS);
+        assert!(!append_sanitized_search_paste(&mut capped, "extra", HUB_SEARCH_MAX_CHARS));
+    }
+
+    #[test]
+    fn plugin_consent_prompt_includes_full_untruncated_exe_args_and_both_sha256() {
+        let toml_sha = "a".repeat(64);
+        let exe_sha = "b".repeat(64);
+        let long_exe = r"C:\Program Files\CustomTools\VeryLongDirectoryName\MyTrustedUtility.exe";
+        let long_arg = "--config=C:\\ProgramData\\MyTrustedUtility\\settings-verbose-untruncated.json";
+        let plugin = rustwin_vram::plugins::LocalPlugin {
+            id: "my_util".into(),
+            name: "My Trusted Utility".into(),
+            version: "1.2.3".into(),
+            category: "tools".into(),
+            description: "Test plugin".into(),
+            exe: std::path::PathBuf::from(long_exe),
+            args: vec!["--safe".into(), long_arg.into()],
+            toml_path: std::path::PathBuf::from(r"C:\DemoAppData\RustWin\plugins\my_util.toml"),
+            sha256: toml_sha.clone(),
+            exe_sha256: exe_sha.clone(),
+            approved: false,
+            invalid_reason: None,
+        };
+        for lang in [Lang::Ru, Lang::En] {
+            let (title, body) = format_plugin_consent_prompt(&plugin, lang);
+            assert!(!title.is_empty());
+            assert!(body.contains(long_exe), "full exe path must not be truncated");
+            assert!(body.contains("--safe"), "args must be present");
+            assert!(body.contains(long_arg), "full args must not be truncated");
+            assert!(body.contains(&toml_sha), "full .toml SHA-256 must be present");
+            assert!(body.contains(&exe_sha), "full .exe SHA-256 must be present");
+        }
+    }
+
+    #[test]
+    fn anti_cheat_banner_and_demo_renders_are_clean() {
+        let ru = format_anti_cheat_banner("vgc.exe", Lang::Ru);
+        let en = format_anti_cheat_banner("vgc.exe", Lang::En);
+        assert_eq!(ru, "Античит активен (vgc.exe): оптимизация временно на паузе");
+        assert_eq!(en, "Anti-cheat active (vgc.exe): governor safely paused");
+
+        let demo_snap = build_neutral_demo_snapshot();
+        let demo_settings = build_clean_demo_settings();
+        let demo_hw = build_clean_demo_hw_controls();
+        let demo_priv = privacy_panel::build_demo_fs_privacy_snapshot();
+        let combined = format!("{demo_snap:?} {demo_settings:?} {demo_hw:?} {demo_priv:?}")
+            .to_ascii_lowercase();
+        for forbidden in ["google drive", "unprotected", "administrator", "users\\"] {
+            assert!(
+                !combined.contains(forbidden),
+                "demo render state must never contain `{forbidden}`"
+            );
+        }
     }
 }

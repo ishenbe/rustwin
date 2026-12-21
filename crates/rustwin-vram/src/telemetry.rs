@@ -22,6 +22,8 @@ const PDH_FMT_LARGE: u32 = 0x0000_0400;
 const PDH_MORE_DATA: u32 = 0x8000_07D2;
 const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
 const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0;
+const DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL: u32 = 1;
+const PCI_VENDOR_NVIDIA: u32 = 0x10DE;
 
 #[repr(C)]
 #[derive(Default)]
@@ -147,9 +149,11 @@ unsafe extern "system" {
 struct PersistentPdh {
     query: isize,
     h_adp: isize,
+    h_adp_shr: isize,
     h_loc: isize,
     h_shr: isize,
     ok_adp: bool,
+    ok_adp_shr: bool,
     ok_loc: bool,
     ok_shr: bool,
 }
@@ -163,19 +167,23 @@ impl PersistentPdh {
             return None;
         }
         let mut h_adp: isize = 0;
+        let mut h_adp_shr: isize = 0;
         let mut h_loc: isize = 0;
         let mut h_shr: isize = 0;
 
         let p_adp = to_wide(r"\GPU Adapter Memory(*)\Dedicated Usage");
+        let p_adp_shr = to_wide(r"\GPU Adapter Memory(*)\Shared Usage");
         let p_loc = to_wide(r"\GPU Process Memory(*)\Local Usage");
         let p_shr = to_wide(r"\GPU Process Memory(*)\Shared Usage");
 
         // SAFETY: Valid PDH query handle and null-terminated UTF-16 counter paths.
         let ok_adp = unsafe { PdhAddEnglishCounterW(query, p_adp.as_ptr(), 0, &mut h_adp) == 0 };
+        let ok_adp_shr =
+            unsafe { PdhAddEnglishCounterW(query, p_adp_shr.as_ptr(), 0, &mut h_adp_shr) == 0 };
         let ok_loc = unsafe { PdhAddEnglishCounterW(query, p_loc.as_ptr(), 0, &mut h_loc) == 0 };
         let ok_shr = unsafe { PdhAddEnglishCounterW(query, p_shr.as_ptr(), 0, &mut h_shr) == 0 };
 
-        if !ok_adp && !ok_loc && !ok_shr {
+        if !ok_adp && !ok_adp_shr && !ok_loc && !ok_shr {
             // SAFETY: Valid PDH query handle opened above.
             unsafe {
                 let _ = PdhCloseQuery(query);
@@ -185,9 +193,11 @@ impl PersistentPdh {
         Some(Self {
             query,
             h_adp,
+            h_adp_shr,
             h_loc,
             h_shr,
             ok_adp,
+            ok_adp_shr,
             ok_loc,
             ok_shr,
         })
@@ -207,6 +217,7 @@ impl Drop for PersistentPdh {
 }
 
 static PERSISTENT_PDH: Mutex<Option<PersistentPdh>> = Mutex::new(None);
+static LAST_DXGI_ADAPTERS: Mutex<Vec<DxgiAdapterInfo>> = Mutex::new(Vec::new());
 
 struct ComPtr(*mut c_void);
 impl ComPtr {
@@ -264,6 +275,168 @@ fn utf16_ptr_in_buf(ptr: *const u16, buf_start: usize, buf_end: usize) -> String
     }
 }
 
+/// Detailed per-adapter DXGI hardware telemetry covering discrete GPUs and integrated UMA APUs
+/// (including hybrid Optimus / AMD Switchable laptops where iGPU and dGPU coexist).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DxgiAdapterInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub luid_high: i32,
+    pub luid_low: u32,
+    pub dedicated_total_mib: u64,
+    pub shared_system_mib: u64,
+    pub local_budget_mib: u64,
+    pub local_usage_mib: u64,
+    pub non_local_budget_mib: u64,
+    pub non_local_usage_mib: u64,
+    pub available_for_reservation_mib: u64,
+    pub is_uma: bool,
+}
+
+impl DxgiAdapterInfo {
+    /// Returns the PDH instance LUID substring `luid_0xHHHHHHHH_0xLLLLLLLL`.
+    pub fn pdh_luid_tag(&self) -> String {
+        format!("luid_0x{:08x}_0x{:08x}", self.luid_high as u32, self.luid_low)
+    }
+
+    /// Total effective memory budget in MiB (dedicated VRAM on discrete GPUs, combined local +
+    /// shared WDDM budget on integrated UMA GPUs).
+    pub fn effective_total_mib(&self) -> u64 {
+        if self.is_uma {
+            self.local_budget_mib
+                .saturating_add(self.non_local_budget_mib)
+                .max(self.shared_system_mib)
+                .max(self.dedicated_total_mib)
+        } else {
+            self.dedicated_total_mib
+        }
+    }
+
+    /// Effective current GPU memory usage in MiB (dedicated + shared on UMA; local on discrete).
+    pub fn effective_used_mib(&self) -> u64 {
+        if self.is_uma {
+            self.local_usage_mib.saturating_add(self.non_local_usage_mib)
+        } else {
+            self.local_usage_mib
+        }
+    }
+
+    /// Effective GPU memory pressure percentage (`0..=100`).
+    pub fn usage_pct(&self) -> u32 {
+        let total = self.effective_total_mib();
+        if total == 0 {
+            return 0;
+        }
+        (self
+            .effective_used_mib()
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(0) as u32)
+            .min(100)
+    }
+}
+
+/// Returns `true` when `name` explicitly identifies a known discrete GPU line (NVIDIA GeForce/RTX/
+/// GTX/Quadro, AMD Radeon RX/PRO, Intel Arc A/B/Pro) so 4 GB discrete GPUs are never misclassified
+/// as integrated UMA.
+pub fn is_explicit_discrete_gpu_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("nvidia")
+        || low.contains("geforce")
+        || low.contains("quadro")
+        || low.contains("rtx ")
+        || low.contains("gtx ")
+        || low.contains("radeon rx")
+        || low.contains("radeon(tm) rx")
+        || low.contains("radeon pro")
+        || low.contains("arc a")
+        || low.contains("arc b")
+        || low.contains("arc(tm) a")
+        || low.contains("arc(tm) b")
+        || low.contains("arc pro")
+}
+
+/// Returns `true` when `name` matches a known integrated UMA GPU (AMD Radeon 780M / 890M /
+/// Strix Halo / `Radeon(TM) Graphics`, Intel UHD / Iris Xe / Arc iGPU, Qualcomm Adreno).
+pub fn is_integrated_uma_name(name: &str) -> bool {
+    if is_explicit_discrete_gpu_name(name) {
+        return false;
+    }
+    let low = name.to_ascii_lowercase();
+    // AMD Ryzen / Strix Point / Strix Halo APUs
+    if low.contains("radeon(tm) graphics")
+        || low.contains("amd radeon graphics")
+        || low.contains("radeon 780m")
+        || low.contains("radeon(tm) 780m")
+        || low.contains("radeon 760m")
+        || low.contains("radeon(tm) 760m")
+        || low.contains("radeon 740m")
+        || low.contains("radeon(tm) 740m")
+        || low.contains("radeon 680m")
+        || low.contains("radeon(tm) 680m")
+        || low.contains("radeon 660m")
+        || low.contains("radeon 610m")
+        || low.contains("radeon 890m")
+        || low.contains("radeon(tm) 890m")
+        || low.contains("radeon 880m")
+        || low.contains("radeon(tm) 880m")
+        || low.contains("radeon 860m")
+        || low.contains("radeon 840m")
+        || low.contains("radeon 8060s")
+        || low.contains("radeon(tm) 8060s")
+        || low.contains("radeon 8050s")
+        || low.contains("radeon(tm) 8050s")
+        || low.contains("radeon 8040s")
+        || low.contains("vega 8")
+        || low.contains("vega 7")
+        || low.contains("vega 6")
+        || low.contains("vega 3")
+        || low.contains("vega 11")
+    {
+        return true;
+    }
+    // Intel UHD / HD / Iris Xe / Meteor-Lunar-Arrow Lake Arc iGPU (discrete A/B/Pro excluded above)
+    if low.contains("uhd graphics")
+        || low.contains("hd graphics")
+        || low.contains("iris(r) xe")
+        || low.contains("iris xe")
+        || low.contains("iris(r) plus")
+        || low.contains("iris plus")
+        || low.contains("intel(r) arc(tm) graphics")
+        || low.contains("intel arc graphics")
+        || low.contains("arc(tm) 140v")
+        || low.contains("arc(tm) 130v")
+        || low.contains("arc(tm) 140t")
+        || low.contains("arc(tm) 130t")
+        || low.contains("adreno")
+    {
+        return true;
+    }
+    false
+}
+
+/// Pure UMA classifier combining adapter description, PCI vendor ID, dedicated carve-out,
+/// shared system memory, and presence of a higher-VRAM discrete GPU on the system.
+pub fn is_uma_adapter_desc(
+    name: &str,
+    vendor_id: u32,
+    dedicated_mib: u64,
+    shared_system_mib: u64,
+    has_higher_vram_discrete: bool,
+) -> bool {
+    if is_integrated_uma_name(name) {
+        return true;
+    }
+    if has_higher_vram_discrete || vendor_id == PCI_VENDOR_NVIDIA || is_explicit_discrete_gpu_name(name) {
+        return false;
+    }
+    // Recognize APUs with up to 4 GB BIOS carve-out when SharedSystemMemory >= 2x DedicatedVideoMemory
+    dedicated_mib <= 4096
+        && shared_system_mib > 0
+        && shared_system_mib >= dedicated_mib.saturating_mul(2)
+}
+
 /// Hardware DXGI adapter summary (discrete GPU + WARP detection).
 #[derive(Debug, Clone)]
 pub struct AdapterSummary {
@@ -282,20 +455,31 @@ impl AdapterSummary {
     pub fn pdh_luid_tag(&self) -> String {
         format!("luid_0x{:08x}_0x{:08x}", self.luid_high as u32, self.luid_low)
     }
+
+    /// Returns `true` if this adapter summary represents an integrated UMA GPU.
+    pub fn is_uma(&self) -> bool {
+        if is_integrated_uma_name(&self.name) {
+            return true;
+        }
+        if is_explicit_discrete_gpu_name(&self.name) {
+            return false;
+        }
+        self.dedicated_total_mib <= 4096
+            && self.wddm_budget_mib > self.dedicated_total_mib
+            && self.wddm_budget_mib >= self.dedicated_total_mib.saturating_mul(2)
+    }
 }
 
-/// Queries DXGI adapters and WDDM local video memory budget (zero subprocesses).
-pub fn query_dxgi_adapter() -> Option<AdapterSummary> {
+fn enumerate_dxgi_adapters_raw() -> (Vec<DxgiAdapterInfo>, bool) {
     let mut factory_raw: *mut c_void = std::ptr::null_mut();
     // SAFETY: Standard DXGI COM factory creation; wrapped immediately in ComPtr Drop guard.
     let hr = unsafe { CreateDXGIFactory1(&IID_IDXGIFACTORY1, &mut factory_raw) };
     if hr < 0 || factory_raw.is_null() {
-        return None;
+        return (Vec::new(), false);
     }
     let factory = ComPtr(factory_raw);
-    let mut primary: Option<AdapterSummary> = None;
+    let mut adapters: Vec<DxgiAdapterInfo> = Vec::new();
     let mut has_warp = false;
-    let mut hw_count = 0u32;
 
     for idx in 0u32..16 {
         let mut adp_raw: *mut c_void = std::ptr::null_mut();
@@ -338,10 +522,11 @@ pub fn query_dxgi_adapter() -> Option<AdapterSummary> {
             has_warp = true;
             continue;
         }
-        hw_count += 1;
 
         let ded_mib = (desc.dedicated_video_memory as u64) / (1024 * 1024);
-        let mut vmi = DxgiQueryVideoMemoryInfo::default();
+        let shared_mib = (desc.shared_system_memory as u64) / (1024 * 1024);
+        let mut vmi_local = DxgiQueryVideoMemoryInfo::default();
+        let mut vmi_non_local = DxgiQueryVideoMemoryInfo::default();
         let mut adp3_raw: *mut c_void = std::ptr::null_mut();
         // SAFETY: IUnknown::QueryInterface is slot 0; IDXGIAdapter3::QueryVideoMemoryInfo is slot 14.
         unsafe {
@@ -357,7 +542,13 @@ pub fn query_dxgi_adapter() -> Option<AdapterSummary> {
                     u32,
                     *mut DxgiQueryVideoMemoryInfo,
                 ) -> i32 = std::mem::transmute(*vt3.add(14));
-                let _ = qvmi(adp3.0, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut vmi);
+                let _ = qvmi(adp3.0, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut vmi_local);
+                let _ = qvmi(
+                    adp3.0,
+                    0,
+                    DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                    &mut vmi_non_local,
+                );
             }
         }
 
@@ -368,29 +559,123 @@ pub fn query_dxgi_adapter() -> Option<AdapterSummary> {
             .unwrap_or(desc.description.len());
         let name = String::from_utf16_lossy(&desc.description[..len]);
 
-        let cand = AdapterSummary {
+        adapters.push(DxgiAdapterInfo {
             name,
+            vendor_id: desc.vendor_id,
+            device_id: desc.device_id,
             luid_high: desc.adapter_luid_high,
             luid_low: desc.adapter_luid_low,
             dedicated_total_mib: ded_mib,
-            wddm_budget_mib: vmi.budget / (1024 * 1024),
-            available_for_reservation_mib: vmi.available_for_reservation / (1024 * 1024),
-            has_warp_adapter: false,
-            hardware_adapter_count: 0,
-        };
-        if primary
-            .as_ref()
-            .is_none_or(|p| cand.dedicated_total_mib > p.dedicated_total_mib)
-        {
-            primary = Some(cand);
-        }
+            shared_system_mib: shared_mib,
+            local_budget_mib: vmi_local.budget / (1024 * 1024),
+            local_usage_mib: vmi_local.current_usage / (1024 * 1024),
+            non_local_budget_mib: vmi_non_local.budget / (1024 * 1024),
+            non_local_usage_mib: vmi_non_local.current_usage / (1024 * 1024),
+            available_for_reservation_mib: vmi_local.available_for_reservation / (1024 * 1024),
+            is_uma: false,
+        });
     }
 
-    if let Some(ref mut p) = primary {
-        p.has_warp_adapter = has_warp;
-        p.hardware_adapter_count = hw_count;
+    // Second pass: classify each adapter's `is_uma` with full knowledge of whether a higher-VRAM
+    // discrete GPU also exists in the system (hybrid Optimus / AMD Switchable laptop support).
+    let max_discrete_mib = adapters
+        .iter()
+        .filter(|a| !is_integrated_uma_name(&a.name))
+        .filter(|a| {
+            a.vendor_id == PCI_VENDOR_NVIDIA
+                || is_explicit_discrete_gpu_name(&a.name)
+                || a.dedicated_total_mib > 4096
+        })
+        .map(|a| a.dedicated_total_mib)
+        .max()
+        .unwrap_or(0);
+
+    for adp in &mut adapters {
+        let has_higher_discrete = max_discrete_mib > adp.dedicated_total_mib;
+        adp.is_uma = is_uma_adapter_desc(
+            &adp.name,
+            adp.vendor_id,
+            adp.dedicated_total_mib,
+            adp.shared_system_mib,
+            has_higher_discrete,
+        );
     }
-    primary
+
+    if let Ok(mut cache) = LAST_DXGI_ADAPTERS.lock() {
+        *cache = adapters.clone();
+    }
+    (adapters, has_warp)
+}
+
+/// Enumerates ALL hardware DXGI adapters (primary discrete + secondary integrated GPUs on hybrid
+/// Optimus / Switchable laptops) with local and non-local video memory telemetry.
+pub fn query_all_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
+    enumerate_dxgi_adapters_raw().0
+}
+
+/// Returns the most recently enumerated list of all hardware DXGI adapters without issuing a new
+/// DXGI enumeration.
+pub fn cached_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
+    LAST_DXGI_ADAPTERS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Returns `true` when at least one hardware adapter exists and EVERY hardware adapter is an
+/// integrated UMA GPU (i.e. no discrete GPU is installed on the system).
+pub fn is_uma_only_system_from(adapters: &[DxgiAdapterInfo]) -> bool {
+    !adapters.is_empty() && adapters.iter().all(|a| a.is_uma)
+}
+
+/// Queries DXGI adapters and returns `true` if the machine is a UMA-only system (no discrete GPU).
+pub fn is_uma_only_system() -> bool {
+    let adapters = query_all_dxgi_adapters();
+    is_uma_only_system_from(&adapters)
+}
+
+/// Picks the primary adapter index (preferring discrete over UMA, then highest dedicated VRAM).
+pub fn select_primary_adapter_index(adapters: &[DxgiAdapterInfo]) -> Option<usize> {
+    adapters
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, a)| (!a.is_uma, a.dedicated_total_mib, a.effective_total_mib()))
+        .map(|(i, _)| i)
+}
+
+/// Returns `true` when any secondary (non-primary) adapter on a hybrid laptop (e.g. Intel/AMD iGPU
+/// paired with an NVIDIA Optimus dGPU) is experiencing memory pressure `>= threshold_pct`.
+pub fn has_secondary_adapter_pressure(adapters: &[DxgiAdapterInfo], threshold_pct: u32) -> bool {
+    let Some(primary_idx) = select_primary_adapter_index(adapters) else {
+        return false;
+    };
+    adapters
+        .iter()
+        .enumerate()
+        .any(|(i, a)| i != primary_idx && a.usage_pct() >= threshold_pct)
+}
+
+/// Queries DXGI adapters and WDDM local video memory budget (zero subprocesses).
+pub fn query_dxgi_adapter() -> Option<AdapterSummary> {
+    let (adapters, has_warp) = enumerate_dxgi_adapters_raw();
+    let hw_count = adapters.len() as u32;
+    let primary_idx = select_primary_adapter_index(&adapters)?;
+    let p = &adapters[primary_idx];
+    let wddm_budget_mib = if p.is_uma {
+        p.effective_total_mib()
+    } else {
+        p.local_budget_mib
+    };
+    Some(AdapterSummary {
+        name: p.name.clone(),
+        luid_high: p.luid_high,
+        luid_low: p.luid_low,
+        dedicated_total_mib: p.dedicated_total_mib,
+        wddm_budget_mib,
+        available_for_reservation_mib: p.available_for_reservation_mib,
+        has_warp_adapter: has_warp,
+        hardware_adapter_count: hw_count,
+    })
 }
 
 /// Lists all running processes `(pid, parent_pid, exe_name)` via Toolhelp32.
@@ -546,12 +831,10 @@ pub struct VramSnapshot {
 }
 
 impl VramSnapshot {
-    /// Returns `true` for integrated UMA GPUs (e.g. Intel UHD/Iris/Arc iGPU or AMD Radeon 780M
-    /// with a small 128-512 MiB dedicated carve-out and primary memory in shared system RAM).
+    /// Returns `true` for integrated UMA GPUs (e.g. AMD Radeon 780M / 890M / Strix Halo with up to
+    /// 4 GB BIOS carve-out, or Intel UHD / Iris Xe / Arc iGPU whose primary pool is shared RAM).
     pub fn is_integrated_uma(&self) -> bool {
-        self.adapter.as_ref().is_some_and(|a| {
-            a.dedicated_total_mib <= 1024 && a.wddm_budget_mib > a.dedicated_total_mib.saturating_mul(2)
-        })
+        self.adapter.as_ref().is_some_and(AdapterSummary::is_uma)
     }
     pub fn total_mib(&self) -> u64 {
         self.adapter.as_ref().map_or(0, |a| {
@@ -563,6 +846,16 @@ impl VramSnapshot {
         })
     }
     pub fn used_mib(&self) -> u64 {
+        if self.is_integrated_uma() {
+            // On UMA GPUs, combine dedicated carve-out + shared system RAM allocations so the
+            // numerator matches the combined UMA budget denominator (no bogus ~0% mismatch).
+            let proc_total_bytes: u64 = self
+                .processes
+                .iter()
+                .map(|p| p.local_bytes.saturating_add(p.shared_bytes))
+                .sum();
+            return self.adapter_dedicated_bytes.max(proc_total_bytes) / (1024 * 1024);
+        }
         if self.adapter_dedicated_bytes > 0 {
             self.adapter_dedicated_bytes / (1024 * 1024)
         } else {
@@ -720,7 +1013,9 @@ pub fn collect_vram_snapshot() -> VramSnapshot {
         .collect();
 
     let mut adapter_dedicated_bytes = 0u64;
+    let mut adapter_shared_bytes = 0u64;
     let mut by_pid: HashMap<u32, (u64, u64)> = HashMap::new();
+    let primary_is_uma = adapter.as_ref().is_some_and(AdapterSummary::is_uma);
 
     if let Ok(mut guard) = PERSISTENT_PDH.lock() {
         let luid_filter = adapter.as_ref().map(|a| a.pdh_luid_tag());
@@ -754,6 +1049,18 @@ pub fn collect_vram_snapshot() -> VramSnapshot {
                             if matches_luid(&inst) {
                                 adapter_dedicated_bytes =
                                     adapter_dedicated_bytes.saturating_add(bytes);
+                            }
+                        }
+                    }
+                    Err(_) => had_err = true,
+                }
+            }
+            if primary_is_uma && pdh.ok_adp_shr {
+                match read_pdh_large_array_checked(pdh.h_adp_shr) {
+                    Ok(items) => {
+                        for (inst, bytes) in items {
+                            if matches_luid(&inst) {
+                                adapter_shared_bytes = adapter_shared_bytes.saturating_add(bytes);
                             }
                         }
                     }
@@ -794,11 +1101,27 @@ pub fn collect_vram_snapshot() -> VramSnapshot {
                 *guard = None;
                 if attempt == 0 {
                     adapter_dedicated_bytes = 0;
+                    adapter_shared_bytes = 0;
                     by_pid.clear();
                     continue;
                 }
             }
             break;
+        }
+    }
+
+    if primary_is_uma {
+        adapter_dedicated_bytes = adapter_dedicated_bytes.saturating_add(adapter_shared_bytes);
+        if adapter_dedicated_bytes == 0
+            && let Some(ref a) = adapter
+        {
+            let tag = a.pdh_luid_tag();
+            if let Some(info) = cached_dxgi_adapters()
+                .into_iter()
+                .find(|x| x.pdh_luid_tag() == tag)
+            {
+                adapter_dedicated_bytes = info.effective_used_mib().saturating_mul(1024 * 1024);
+            }
         }
     }
 
@@ -979,5 +1302,162 @@ mod tests {
                 assert!(snap2.used_mib() > 0, "expected persistent PDH query reuse to return live VRAM");
             }
         }
+    }
+
+    #[test]
+    fn detects_amd_780m_890m_strix_intel_arc_igpu_uma_and_excludes_discrete_gpus() {
+        // AMD Radeon 780M with 4 GB BIOS carve-out + 16 GB shared RAM (no discrete GPU)
+        assert!(is_uma_adapter_desc(
+            "AMD Radeon(TM) 780M Graphics",
+            0x1002,
+            4096,
+            16384,
+            false
+        ));
+        assert!(is_uma_adapter_desc(
+            "AMD Radeon(TM) 890M Graphics",
+            0x1002,
+            4096,
+            16384,
+            false
+        ));
+        assert!(is_uma_adapter_desc(
+            "AMD Radeon(TM) 8060S Graphics",
+            0x1002,
+            4096,
+            49152,
+            false
+        ));
+        assert!(is_uma_adapter_desc(
+            "AMD Radeon(TM) Graphics",
+            0x1002,
+            512,
+            15872,
+            false
+        ));
+        assert!(is_uma_adapter_desc(
+            "Intel(R) Iris(R) Xe Graphics",
+            0x8086,
+            128,
+            16256,
+            false
+        ));
+        assert!(is_uma_adapter_desc(
+            "Intel(R) Arc(TM) Graphics",
+            0x8086,
+            2048,
+            16384,
+            false
+        ));
+        assert!(is_uma_adapter_desc(
+            "Generic Integrated APU",
+            0x1002,
+            4096,
+            8192,
+            false
+        ));
+
+        // Discrete GPUs (including 4 GB discrete GTX 1650 / RX 6400 / Arc A770 / RTX 5060 Ti)
+        // MUST NEVER be misclassified as UMA.
+        assert!(!is_uma_adapter_desc(
+            "NVIDIA GeForce GTX 1650",
+            0x10DE,
+            4096,
+            16384,
+            false
+        ));
+        assert!(!is_uma_adapter_desc(
+            "AMD Radeon RX 6400",
+            0x1002,
+            4096,
+            16384,
+            false
+        ));
+        assert!(!is_uma_adapter_desc(
+            "Intel(R) Arc(TM) A770 Graphics",
+            0x8086,
+            16384,
+            16384,
+            false
+        ));
+        assert!(!is_uma_adapter_desc(
+            "NVIDIA GeForce RTX 5060 Ti",
+            0x10DE,
+            16050,
+            16384,
+            false
+        ));
+
+        // UMA VramSnapshot computes effective usage cleanly (dedicated + shared vs total budget)
+        // instead of bogus ~0% mismatch when only the small carve-out is reported as dedicated.
+        let uma_snap = VramSnapshot {
+            adapter: Some(AdapterSummary {
+                name: "AMD Radeon(TM) 780M Graphics".into(),
+                luid_high: 0,
+                luid_low: 7,
+                dedicated_total_mib: 4096,
+                wddm_budget_mib: 16384,
+                available_for_reservation_mib: 8192,
+                has_warp_adapter: true,
+                hardware_adapter_count: 1,
+            }),
+            adapter_dedicated_bytes: 256 * 1024 * 1024,
+            desktop_local_bytes: 0,
+            compositor_local_bytes: 0,
+            shell_local_bytes: 0,
+            compute_local_bytes: 0,
+            other_local_bytes: 0,
+            processes: vec![ProcVramEntry {
+                pid: 1001,
+                name: "game.exe".into(),
+                category: ProcCategory::Other,
+                local_bytes: 512 * 1024 * 1024,
+                shared_bytes: 3584 * 1024 * 1024,
+            }],
+            active_leases: Vec::new(),
+            gpu_owners: Vec::new(),
+        };
+        assert!(uma_snap.is_integrated_uma());
+        assert_eq!(uma_snap.total_mib(), 16384);
+        assert_eq!(uma_snap.used_mib(), 4096);
+        assert_eq!(uma_snap.vram_pct(), 25);
+
+        // Hybrid Optimus laptop: primary is dGPU, secondary is pressured iGPU
+        let optimus = vec![
+            DxgiAdapterInfo {
+                name: "Intel(R) Iris(R) Xe Graphics".into(),
+                vendor_id: 0x8086,
+                device_id: 1,
+                luid_high: 0,
+                luid_low: 1,
+                dedicated_total_mib: 128,
+                shared_system_mib: 8192,
+                local_budget_mib: 8192,
+                local_usage_mib: 7200,
+                non_local_budget_mib: 0,
+                non_local_usage_mib: 0,
+                available_for_reservation_mib: 4096,
+                is_uma: true,
+            },
+            DxgiAdapterInfo {
+                name: "NVIDIA GeForce RTX 4060 Laptop GPU".into(),
+                vendor_id: 0x10DE,
+                device_id: 2,
+                luid_high: 0,
+                luid_low: 2,
+                dedicated_total_mib: 8192,
+                shared_system_mib: 8192,
+                local_budget_mib: 7500,
+                local_usage_mib: 1000,
+                non_local_budget_mib: 8192,
+                non_local_usage_mib: 0,
+                available_for_reservation_mib: 3500,
+                is_uma: false,
+            },
+        ];
+        assert!(!is_uma_only_system_from(&optimus));
+        assert_eq!(select_primary_adapter_index(&optimus), Some(1));
+        assert!(has_secondary_adapter_pressure(&optimus, 80));
+        assert!(is_uma_only_system_from(&optimus[..1]));
     }
 }

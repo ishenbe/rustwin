@@ -2,15 +2,22 @@
 //!
 //! 1. **Fail-Closed Taint-Barrier & Read-Only Default (`TaintPolicy`)**:
 //!    - Every tool is tagged `ReadOnly` or `Mutating`.
-//!    - Strict fail-closed allowlist: omitted taint (`&[]`), `null`, or any taint value other than
-//!      `false` or `"trusted"` (case-insensitive) is treated as `TaintLevel::Untrusted` and HARD
-//!      DENIED on any mutating call (`TAINT_BARRIER_BLOCKED`). Read-only tools remain allowed.
+//!    - Strict fail-closed allowlist for live mutations: omitted taint (`&[]`), `null`, or any
+//!      taint value other than `false` or `"trusted"` (case-insensitive) is classified as
+//!      `TaintLevel::Untrusted` and HARD DENIED on any live (`dry_run: false`) mutating call
+//!      (`TAINT_BARRIER_BLOCKED`).
+//!    - Real-world MCP interoperability: omitted taint (`&[]`) is allowed to inspect side-effect-free
+//!      `dry_run: true` previews on mutating tools (never live mutations!), whereas explicitly
+//!      untrusted taint (`"untrusted"`, `"web"`, `"document"`, `true`, `null`, shadowed keys)
+//!      remains HARD DENIED on both dry-run and live mutating calls. Read-only tools remain allowed.
 //!    - Default server mode is safe read-only + `dry_run: true`; live mutations require `--allow-mutations`.
 //! 2. **Immutable Control Plane Guard (`ImmutableControlPlaneGuard`)**:
 //!    - Rejects UNC paths, device paths, relative paths, NTFS ADS (`:` after drive letter),
-//!      trailing dots/spaces per segment, and protects MCP configs, `.claude` configs, RustWin
-//!      install/data/exe dirs, `Windows\System32`, Windows Startup folders
-//!      (`\Start Menu\Programs\Startup`), registry `\Run` startup keys, and `.git/hooks`.
+//!      trailing dots/spaces per segment, and protects MCP configs, `.claude*`, `.claude.json`,
+//!      `.cursor`, `.codex`, `.mei`, `.vscode`, `.cargo`, `.git/hooks`, `.git/config`,
+//!      PowerShell profiles (`Microsoft.PowerShell_profile.ps1`, `profile.ps1`), RustWin
+//!      install/data/exe/plugins dirs, `plugins-consent.tsv`, `Windows\System32`, Windows Startup
+//!      folders (`\Start Menu\Programs\Startup`), and registry `\Run` startup keys.
 //! 3. **Deterministic Tool Manifest Fingerprint (`sha256_hex`)**:
 //!    - Pure-Rust, zero-dependency SHA-256 over the canonical tool catalog so clients can pin
 //!      schemas against MCP rug-pulls (`--print-manifest`).
@@ -101,14 +108,23 @@ pub enum TaintLevel {
     Untrusted,
 }
 
+/// Three-state taint verdict distinguishing explicitly trusted, omitted (default MCP clients),
+/// and explicitly untrusted/unrecognized taint values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaintVerdict {
+    Trusted,
+    Omitted,
+    ExplicitlyUntrusted,
+}
+
 /// Constitutional Fail-Closed Taint-Barrier & Read-Only Mode Policy evaluator.
 pub struct TaintPolicy;
 
 impl TaintPolicy {
     /// Strict fail-closed taint allowlist: only `false` or `"trusted"` (case-insensitive)
-    /// is permitted to pass through to a mutating tool. Everything else (omitted, `null`,
+    /// is permitted to pass through to a live mutating tool. Everything else (omitted, `null`,
     /// `"untrusted"`, `"web"`, `"document"`, `"external"`, `""`, `true`, numbers, objects,
-    /// arrays) is classified as `TaintLevel::Untrusted` and denied.
+    /// arrays) is classified as `TaintLevel::Untrusted`.
     pub fn is_taint_value_trusted(val: &JsonVal) -> bool {
         match val {
             JsonVal::Bool(false) => true,
@@ -117,12 +133,21 @@ impl TaintPolicy {
         }
     }
 
+    /// Classifies caller-supplied taint values into the 3-state verdict used by the policy kernel.
+    pub(crate) fn classify_taint_verdict(taint_values: &[&JsonVal]) -> TaintVerdict {
+        if taint_values.is_empty() {
+            TaintVerdict::Omitted
+        } else if taint_values.iter().all(|v| Self::is_taint_value_trusted(v)) {
+            TaintVerdict::Trusted
+        } else {
+            TaintVerdict::ExplicitlyUntrusted
+        }
+    }
+
     /// Classifies caller-supplied taint values fail-closed:
     /// omitted taint (`taint_values.is_empty()`) defaults to `TaintLevel::Untrusted`!
     pub fn classify_taint_values(taint_values: &[&JsonVal]) -> TaintLevel {
-        if !taint_values.is_empty()
-            && taint_values.iter().all(|v| Self::is_taint_value_trusted(v))
-        {
+        if Self::classify_taint_verdict(taint_values) == TaintVerdict::Trusted {
             TaintLevel::Trusted
         } else {
             TaintLevel::Untrusted
@@ -130,18 +155,33 @@ impl TaintPolicy {
     }
 
     /// Pure zero-allocation policy kernel verified directly by Amazon Kani (CBMC).
+    ///
+    /// - Read-only calls (`!is_mutating`) are always `Ok(ExecutionMode::ReadOnly)`.
+    /// - Explicitly untrusted taint is ALWAYS denied (`Err(TaintBarrierBlocked)`) on mutating
+    ///   tools, including `dry_run: true`.
+    /// - Omitted taint allows side-effect-free `dry_run: true` previews so real MCP clients
+    ///   (Claude Desktop, Cursor, Codex) can inspect plans, while STILL hard-blocking ALL live
+    ///   (`dry_run: false`) mutations (`Err(TaintBarrierBlocked)`).
+    /// - Live mutations (`dry_run: false`) succeed ONLY when `taint == Trusted && allow_mutations_flag`.
     #[inline]
     pub(crate) fn evaluate_policy_pure(
         is_mutating: bool,
         allow_mutations_flag: bool,
         dry_run: bool,
-        all_taint_trusted: bool,
+        taint: TaintVerdict,
     ) -> Result<ExecutionMode, PolicyDenialKind> {
-        if !all_taint_trusted && is_mutating {
-            return Err(PolicyDenialKind::TaintBarrierBlocked);
-        }
         if !is_mutating {
             return Ok(ExecutionMode::ReadOnly);
+        }
+        match taint {
+            TaintVerdict::ExplicitlyUntrusted => return Err(PolicyDenialKind::TaintBarrierBlocked),
+            TaintVerdict::Omitted => {
+                if dry_run {
+                    return Ok(ExecutionMode::DryRun);
+                }
+                return Err(PolicyDenialKind::TaintBarrierBlocked);
+            }
+            TaintVerdict::Trusted => {}
         }
         if dry_run {
             return Ok(ExecutionMode::DryRun);
@@ -153,8 +193,8 @@ impl TaintPolicy {
     }
 
     /// Evaluates a tool call against ALL collected taint values (including duplicate JSON keys
-    /// across `params._meta` and `arguments`). Omitted taint defaults fail-closed to `Untrusted`
-    /// on mutating tools while keeping read-only tools accessible.
+    /// across `params._meta` and `arguments`). Omitted taint allows side-effect-free `dry_run: true`
+    /// preview calls while STILL hard-blocking all live (`dry_run: false`) mutations.
     pub fn evaluate_call_values(
         tool_name: &str,
         is_mutating: bool,
@@ -162,12 +202,12 @@ impl TaintPolicy {
         dry_run: bool,
         taint_values: &[&JsonVal],
     ) -> Result<ExecutionMode, PolicyDenial> {
-        let all_taint_trusted = Self::classify_taint_values(taint_values) == TaintLevel::Trusted;
+        let verdict = Self::classify_taint_verdict(taint_values);
         match Self::evaluate_policy_pure(
             is_mutating,
             allow_mutations_flag,
             dry_run,
-            all_taint_trusted,
+            verdict,
         ) {
             Ok(mode) => Ok(mode),
             Err(PolicyDenialKind::TaintBarrierBlocked) => Err(PolicyDenial {
@@ -265,6 +305,26 @@ impl ImmutableControlPlaneGuard {
         Self::check_raw_namespace_and_ads_bytes(trimmed.as_bytes()).map(RawPathReject::reason)
     }
 
+    /// Pure zero-allocation check over normalized lowercase Windows basenames, shared with
+    /// Amazon Kani proofs (`kani_verify.rs`).
+    pub(crate) fn protected_basename_reason(basename: &str) -> Option<&'static str> {
+        if matches!(
+            basename,
+            "mcp_config.json"
+                | ".mcp.json"
+                | "claude_desktop_config.json"
+                | ".claude.json"
+                | "rustwin-os.toml"
+                | "plugins-consent.tsv"
+        ) {
+            return Some("MCP or RustWin control-plane configuration file is immutable");
+        }
+        if matches!(basename, "microsoft.powershell_profile.ps1" | "profile.ps1") {
+            return Some("PowerShell profile persistence script is immutable");
+        }
+        None
+    }
+
     /// Pure zero-allocation check over normalized lowercase Windows path segments, shared with
     /// Amazon Kani proofs (`kani_verify.rs`).
     pub(crate) fn protected_segments_reason(segs: &[&str]) -> Option<&'static str> {
@@ -288,7 +348,7 @@ impl ImmutableControlPlaneGuard {
             return Some("Windows system directory (Windows\\System32) is immutable");
         }
 
-        // Protected persistence key segments, Windows Startup folders, Claude configs, & Git hooks.
+        // Protected persistence key segments, Windows Startup folders, client configs, & Git hooks/config.
         if segs_contains_seq(segs, &["currentversion", "run"])
             || segs_contains_seq(segs, &["currentversion", "runonce"])
         {
@@ -304,8 +364,26 @@ impl ImmutableControlPlaneGuard {
         if segs_contains_seq(segs, &[".git", "hooks"]) {
             return Some("Git hooks directory (.git/hooks) is immutable");
         }
+        if segs_contains_seq(segs, &[".git", "config"]) {
+            return Some("Git repository configuration (.git/config) is immutable");
+        }
         if segs.iter().any(|s| *s == ".claude" || s.starts_with(".claude-")) {
             return Some("Claude configuration directory (.claude*) is immutable");
+        }
+        if segs_contains_seq(segs, &[".cursor"]) {
+            return Some("Cursor configuration directory (.cursor) is immutable");
+        }
+        if segs_contains_seq(segs, &[".codex"]) {
+            return Some("Codex configuration directory (.codex) is immutable");
+        }
+        if segs_contains_seq(segs, &[".mei"]) {
+            return Some("Mei configuration directory (.mei) is immutable");
+        }
+        if segs_contains_seq(segs, &[".vscode"]) {
+            return Some("VS Code configuration directory (.vscode) is immutable");
+        }
+        if segs_contains_seq(segs, &[".cargo"]) {
+            return Some("Cargo configuration directory (.cargo) is immutable");
         }
         None
     }
@@ -350,17 +428,10 @@ impl ImmutableControlPlaneGuard {
         let slash_norm = trimmed.replace('/', "\\");
         let norm = normalize_windows_path_lower(&slash_norm);
 
-        // 6. Protected MCP & RustWin control-plane filenames.
+        // 6. Protected MCP, RustWin control-plane, and PowerShell profile filenames.
         let basename = norm.rsplit('\\').next().unwrap_or("");
-        if matches!(
-            basename,
-            "mcp_config.json"
-                | ".mcp.json"
-                | "claude_desktop_config.json"
-                | "rustwin-os.toml"
-                | "plugins-consent.tsv"
-        ) {
-            return Some("MCP or RustWin control-plane configuration file is immutable");
+        if let Some(reason) = Self::protected_basename_reason(basename) {
+            return Some(reason);
         }
 
         // 7-8. Protected install/data/system dirs, Startup folders, persistence keys, .git/hooks, .claude.
@@ -594,14 +665,24 @@ mod tests {
             assert_eq!(err.code, "TAINT_BARRIER_BLOCKED");
         }
 
-        // Omitted taint on a mutating call MUST fail closed as Untrusted!
+        // Omitted taint classifies fail-closed as Untrusted, hard-blocks ALL live mutations,
+        // while allowing side-effect-free dry_run: true previews for standard MCP clients!
         assert_eq!(TaintPolicy::classify_taint_values(&[]), TaintLevel::Untrusted);
+        assert_eq!(TaintPolicy::classify_taint_verdict(&[]), TaintVerdict::Omitted);
         let err_omitted = TaintPolicy::evaluate_call("rustwin_profile", true, true, false, None)
-            .expect_err("omitted taint on mutating tool must be hard denied");
+            .expect_err("omitted taint on live mutating tool must be hard denied");
         assert_eq!(err_omitted.code, "TAINT_BARRIER_BLOCKED");
-        let err_omitted_dry = TaintPolicy::evaluate_call("rustwin_profile", true, false, true, None)
-            .expect_err("omitted taint on mutating dry_run must also be hard denied");
-        assert_eq!(err_omitted_dry.code, "TAINT_BARRIER_BLOCKED");
+        let err_omitted_ro = TaintPolicy::evaluate_call("rustwin_profile", true, false, false, None)
+            .expect_err("omitted taint on live mutating tool in read-only mode must be hard denied");
+        assert_eq!(err_omitted_ro.code, "TAINT_BARRIER_BLOCKED");
+        assert_eq!(
+            TaintPolicy::evaluate_call("rustwin_profile", true, false, true, None),
+            Ok(ExecutionMode::DryRun)
+        );
+        assert_eq!(
+            TaintPolicy::evaluate_call("rustwin_profile", true, true, true, None),
+            Ok(ExecutionMode::DryRun)
+        );
 
         // Duplicate / mixed values: trusted + untrusted MUST still deny!
         let trusted = JsonVal::str("trusted");
@@ -713,6 +794,20 @@ mod tests {
             r"D:\Portable\RustWin\plugins\custom.toml",
             r"D:\Portable\RustWin.\plugins.\custom.toml",
             r"D:\CustomData\plugins-consent.tsv",
+            // Client config & shell/build persistence holes (v2.3.0)
+            r"C:\Users\Alice\.claude.json",
+            r"C:\Users\Alice\.claude.json.",
+            r"C:\Users\Alice\.cursor\mcp.json",
+            r"C:\Users\Alice\.codex\config.toml",
+            r"C:\Users\Alice\.mei\mcp_servers.json",
+            r"C:\Users\Alice\Documents\PowerShell\Microsoft.PowerShell_profile.ps1",
+            r"C:\Users\Alice\Documents\WindowsPowerShell\profile.ps1",
+            r"C:\Users\Alice\Documents\PowerShell\Microsoft.PowerShell_profile.ps1 ",
+            r"D:\Repo\.git\config",
+            r"D:\Repo\src\..\.git\config",
+            r"D:\Repo\.vscode\tasks.json",
+            r"C:\Users\Alice\.cargo\config.toml",
+            r"D:\Repo\.cargo\config.toml",
             "bad\0path.txt",
         ] {
             assert!(
@@ -751,37 +846,58 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
-    /// Formally proves across all combinations of `(allow_mutations, dry_run, all_taint_trusted)`
-    /// with ZERO heap allocations that whenever `all_taint_trusted == false`, any mutating call
-    /// ALWAYS returns `Err("TAINT_BARRIER_BLOCKED")` and never returns `Ok(_)`.
+    /// Formally proves across all combinations of `(allow_mutations, dry_run, taint)`
+    /// with ZERO heap allocations that:
+    /// - Explicitly untrusted taint ALWAYS returns `Err(TaintBarrierBlocked)` on mutating tools.
+    /// - Omitted taint ALWAYS returns `Err(TaintBarrierBlocked)` on live (`dry_run == false`)
+    ///   mutating tools and NEVER returns `Ok(ExecutionMode::Mutate)`.
     #[kani::proof]
     fn prove_taint_barrier_never_allows_untrusted_mutation() {
         let allow_mutations: bool = kani::any();
         let dry_run: bool = kani::any();
-        let all_taint_trusted: bool = kani::any();
+        let taint_code: u8 = kani::any();
+        kani::assume(taint_code <= 2);
+        let taint = match taint_code {
+            0 => TaintVerdict::Trusted,
+            1 => TaintVerdict::Omitted,
+            _ => TaintVerdict::ExplicitlyUntrusted,
+        };
 
-        let res = TaintPolicy::evaluate_policy_pure(
-            true,
-            allow_mutations,
-            dry_run,
-            all_taint_trusted,
-        );
+        let res = TaintPolicy::evaluate_policy_pure(true, allow_mutations, dry_run, taint);
 
-        if !all_taint_trusted {
+        if taint == TaintVerdict::ExplicitlyUntrusted {
             kani::assert(
                 res == Err(PolicyDenialKind::TaintBarrierBlocked),
-                "untrusted taint on mutating tool must return TaintBarrierBlocked",
+                "explicitly untrusted taint on mutating tool must return TaintBarrierBlocked",
+            );
+        }
+        if taint == TaintVerdict::Omitted && !dry_run {
+            kani::assert(
+                res == Err(PolicyDenialKind::TaintBarrierBlocked),
+                "omitted taint on live mutating tool must return TaintBarrierBlocked",
+            );
+        }
+        if taint != TaintVerdict::Trusted {
+            kani::assert(
+                res != Ok(ExecutionMode::Mutate),
+                "non-trusted taint must NEVER authorize live ExecutionMode::Mutate",
             );
         }
     }
 
     /// Formally proves with ZERO heap allocations that when `allow_mutations == false && dry_run == false`,
-    /// a mutating tool is NEVER allowed regardless of `all_taint_trusted`.
+    /// a mutating tool is NEVER allowed regardless of `taint`.
     #[kani::proof]
     fn prove_read_only_mode_blocks_live_mutations() {
-        let all_taint_trusted: bool = kani::any();
+        let taint_code: u8 = kani::any();
+        kani::assume(taint_code <= 2);
+        let taint = match taint_code {
+            0 => TaintVerdict::Trusted,
+            1 => TaintVerdict::Omitted,
+            _ => TaintVerdict::ExplicitlyUntrusted,
+        };
 
-        let res = TaintPolicy::evaluate_policy_pure(true, false, false, all_taint_trusted);
+        let res = TaintPolicy::evaluate_policy_pure(true, false, false, taint);
 
         kani::assert(
             matches!(

@@ -245,13 +245,13 @@ jobs:
 
           try {
             # 1. Negative test: --expect-sha256 MUST fail closed on wrong 64-hex hash (zero files written!)
-            Write-Host "[E2E 1/7] Verify --expect-sha256 rejects wrong hash (fail-closed)..."
+            Write-Host "[E2E 1/8] Verify --expect-sha256 rejects wrong hash (fail-closed)..."
             $pBadHash = Start-Process -FilePath $soloExe -ArgumentList '--install','--scope',$scope,'--expect-sha256',$wrongSha,'--quiet' -Wait -PassThru
             if ($pBadHash.ExitCode -eq 0) { throw "SECURITY REGRESSION: --expect-sha256 accepted wrong SHA-256 hash!" }
             if (Test-Path $targetDir) { throw "SECURITY REGRESSION: wrong --expect-sha256 wrote files to $targetDir!" }
 
             # 2. Clean silent 1-file install with --look full --no-autostart (no ZIP extraction, no --source)
-            Write-Host "[E2E 2/7] Silent 1-file install (--look full --no-autostart)..."
+            Write-Host "[E2E 2/8] Silent 1-file install (--look full --no-autostart)..."
             $pInst = Start-Process -FilePath $soloExe -ArgumentList '--install','--scope',$scope,'--look','full','--no-autostart','--quiet' -Wait -PassThru
             if ($pInst.ExitCode -ne 0) { throw "1-file install failed with exit $($pInst.ExitCode)" }
             if (-not (Test-Path (Join-Path $targetDir 'rustwin-hub.exe'))) { throw "Missing installed rustwin-hub.exe" }
@@ -269,13 +269,13 @@ jobs:
 
             # 3. Verify elevated user-scope refusal (LPE guard negative test!)
             if ($isAdmin) {
-              Write-Host "[E2E 3/7] Verify elevated --scope user refusal..."
+              Write-Host "[E2E 3/8] Verify elevated --scope user refusal..."
               $pDeny = Start-Process -FilePath $soloExe -ArgumentList '--install','--scope','user','--quiet' -Wait -PassThru
               if ($pDeny.ExitCode -eq 0) { throw "SECURITY REGRESSION: elevated --scope user MUST fail closed!" }
             }
 
             # 4. In-place upgrade with --expect-sha256 <realSha> (no --look, no --autostart) MUST preserve look & autostart!
-            Write-Host "[E2E 4/7] Silent in-place upgrade (--expect-sha256, preserving look & autostart)..."
+            Write-Host "[E2E 4/8] Silent in-place upgrade (--expect-sha256, preserving look & autostart)..."
             $pUpg = Start-Process -FilePath $soloExe -ArgumentList '--install','--scope',$scope,'--expect-sha256',$realSha,'--quiet' -Wait -PassThru
             if ($pUpg.ExitCode -ne 0) { throw "In-place upgrade failed with exit $($pUpg.ExitCode)" }
             $runAfterUpg = (Get-ItemProperty $runReg -Name RustWinOS -ErrorAction SilentlyContinue).RustWinOS
@@ -288,15 +288,20 @@ jobs:
             if ($manifestRaw -notmatch 'look_mode\s*=\s*"full"') { throw "UPGRADE REGRESSION: $manifestPath did not preserve look_mode = `"full`"" }
 
             # 5. Verify CLI integrity & benchmark card from installed location
-            Write-Host "[E2E 5/7] rustwin update --check..."
+            Write-Host "[E2E 5/8] rustwin update --check..."
             & (Join-Path $targetDir 'rustwin.exe') update --check
             if ($LASTEXITCODE -ne 0) { throw "rustwin update --check failed" }
-            Write-Host "[E2E 6/7] rustwin bench --card..."
+            Write-Host "[E2E 6/8] rustwin bench --card..."
             & (Join-Path $targetDir 'rustwin.exe') bench --card (Join-Path $env:TEMP 'ci-bench.md')
             if ($LASTEXITCODE -ne 0) { throw "rustwin bench --card failed" }
 
-            # 6. Clean silent 0-diff uninstall
-            Write-Host "[E2E 7/7] Silent 0-diff uninstall..."
+            # 6. Verify `rustwin.exe restore` exits 0 cleanly before uninstall
+            Write-Host "[E2E 7/8] rustwin.exe restore (exit-0 smoke check)..."
+            & (Join-Path $targetDir 'rustwin.exe') restore
+            if ($LASTEXITCODE -ne 0) { throw "rustwin.exe restore failed with exit $LASTEXITCODE" }
+
+            # 7. Clean silent 0-diff uninstall
+            Write-Host "[E2E 8/8] Silent 0-diff uninstall..."
             $pUninst = Start-Process -FilePath $soloExe -ArgumentList '--uninstall','--scope',$scope,'--quiet' -Wait -PassThru
             if ($pUninst.ExitCode -ne 0) { throw "Uninstall failed with exit $($pUninst.ExitCode)" }
             if (Test-Path $arp) { throw "ARP key leaked after uninstall!" }
@@ -340,12 +345,14 @@ jobs:
           }
           Write-Host "Confirmed genuine non-Win11 NT kernel/UI/DWM codebase (Build $build < 22000)."
 
-      - name: Workspace Unit & ABI Tests on Non-Win11 Kernel (< 22000)
+      - name: Workspace Unit & ABI Tests on Non-Win11 Kernel (< 22000, clean Core + all-features)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --all-features --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Release Build (+crt-static + /DEPENDENTLOADFLAG:0x800) on Non-Win11 Runner

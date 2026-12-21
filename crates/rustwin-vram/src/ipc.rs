@@ -9,7 +9,7 @@ use std::ffi::{OsStr, c_void};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -17,6 +17,7 @@ use crate::json_escape;
 
 pub const OS_PIPE_NAME: &str = r"\\.\pipe\rustwin-os";
 pub const OS_PROTOCOL: &str = "rustwin-os/1";
+pub const OSD_NOTIFY_EVENT_NAME: &str = "Local\\RustWinOsdEvent";
 
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
 const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
@@ -115,6 +116,7 @@ unsafe extern "system" {
         bInitialState: i32,
         lpName: *const u16,
     ) -> isize;
+    fn SetEvent(hEvent: isize) -> i32;
     fn WaitForSingleObject(hHandle: isize, dwMilliseconds: u32) -> u32;
     fn GetOverlappedResult(
         hFile: isize,
@@ -268,6 +270,55 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
+static OSD_NOTIFY_EVENT_HANDLE: AtomicIsize = AtomicIsize::new(0);
+
+/// Signals the cross-process auto-reset Win32 named event (`Local\RustWinOsdEvent`) so
+/// `rustwin-bar`'s background OSD listener wakes immediately (`< 1 ms`) without idle polling.
+///
+/// Uses a cross-IL same-user security descriptor so Medium-IL `rustwin-bar` and High-IL
+/// `rustwind` synchronize cleanly without `ERROR_ACCESS_DENIED`, and caches the event handle
+/// lock-free after first creation.
+pub fn signal_osd_event() {
+    let mut h = OSD_NOTIFY_EVENT_HANDLE.load(Ordering::Acquire);
+    if h == 0 {
+        let name_w = to_wide_nul(OSD_NOTIFY_EVENT_NAME);
+        let sd = build_cross_il_user_mutex_sd();
+        let sa = sd
+            .as_ref()
+            .map(OwnedSecurityDescriptor::as_security_attributes);
+        let sa_ptr = sa
+            .as_ref()
+            .map_or(null::<c_void>(), |s| (s as *const SecurityAttributes).cast());
+        // SAFETY: Auto-reset named event (`bManualReset = 0`, `bInitialState = 0`), valid UTF-16
+        // NUL-terminated name and optional lifetime-valid `SecurityAttributes`.
+        let created = unsafe { CreateEventW(sa_ptr, 0, 0, name_w.as_ptr()) };
+        if created == 0 || created == INVALID_HANDLE_VALUE {
+            return;
+        }
+        match OSD_NOTIFY_EVENT_HANDLE.compare_exchange(
+            0,
+            created,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => h = created,
+            Err(existing) => {
+                // Another thread won the initialization race; close duplicate handle and use existing.
+                unsafe {
+                    let _ = CloseHandle(created);
+                }
+                h = existing;
+            }
+        }
+    }
+    if h != 0 && h != INVALID_HANDLE_VALUE {
+        // SAFETY: Valid cached process-lifetime Win32 event handle.
+        unsafe {
+            let _ = SetEvent(h);
+        }
+    }
+}
+
 /// Queued OSD event (replaces single-slot `osd-trigger.tsv` overwrite races!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OsdEvent {
@@ -291,6 +342,7 @@ impl OsdRingQueue {
             }
             q.push_back(ev);
         }
+        signal_osd_event();
     }
 
     pub fn drain_all(&self) -> Vec<OsdEvent> {
@@ -1735,5 +1787,30 @@ mod tests {
             "short 60ms IPC poll stalled for {:?} (expected << 3000ms)",
             elapsed
         );
+    }
+
+    #[test]
+    fn osd_notify_event_wakes_listener_immediately_on_push() {
+        assert_eq!(OSD_NOTIFY_EVENT_NAME, "Local\\RustWinOsdEvent");
+        let name_w = to_wide_nul(OSD_NOTIFY_EVENT_NAME);
+        let h = unsafe { CreateEventW(null(), 0, 0, name_w.as_ptr()) };
+        assert!(h != 0 && h != INVALID_HANDLE_VALUE, "CreateEventW must open/create OSD event");
+
+        // Drain any preexisting signaled state so the wait below observes our fresh push.
+        let _ = unsafe { WaitForSingleObject(h, 0) };
+
+        let queue = OsdRingQueue::default();
+        queue.push(OsdEvent {
+            title: "TEST".into(),
+            value: "EVENT".into(),
+            pct: 50,
+            tone: "cyan".into(),
+        });
+        let wr = unsafe { WaitForSingleObject(h, 500) };
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        assert_eq!(wr, WAIT_OBJECT_0, "OsdRingQueue::push must signal Local\\RustWinOsdEvent");
+        assert_eq!(queue.drain_all().len(), 1);
     }
 }

@@ -18,31 +18,40 @@ pub(crate) fn runtime_protected_roots() -> Vec<std::path::PathBuf> {
 
 #[cfg(kani)]
 mod kani_control_plane_extensions {
-    use super::security::{ImmutableControlPlaneGuard, PolicyDenialKind, TaintLevel, TaintPolicy};
+    use super::security::{
+        ExecutionMode, ImmutableControlPlaneGuard, PolicyDenialKind, TaintLevel, TaintPolicy,
+        TaintVerdict,
+    };
 
     /// Formally proves with ZERO heap allocations that Windows Startup folder segments
     /// (`\start menu\programs\startup`) and Claude config segments (`\.claude\settings.json`)
     /// are ALWAYS rejected regardless of surrounding drive/user/file segments, AND that omitted
-    /// taint (`&[]`) is classified fail-closed as `TaintLevel::Untrusted`.
+    /// taint (`&[]`) classifies fail-closed as `TaintLevel::Untrusted` and ALWAYS blocks live
+    /// (`dry_run: false`) mutations while permitting side-effect-free `dry_run: true` previews.
     #[kani::proof]
-    #[kani::unwind(24)]
+    #[kani::unwind(36)]
     fn prove_startup_folder_claude_config_and_omitted_taint_fail_closed() {
-        // 1. Omitted taint must classify as Untrusted and block any mutating call.
+        // 1. Omitted taint must classify as Untrusted / Omitted, ALWAYS block live mutations,
+        //    and NEVER authorize ExecutionMode::Mutate.
         kani::assert(
             TaintPolicy::classify_taint_values(&[]) == TaintLevel::Untrusted,
             "omitted taint must default fail-closed to Untrusted",
         );
-        let allow_mutations: bool = kani::any();
-        let dry_run: bool = kani::any();
-        let omitted_mut = TaintPolicy::evaluate_policy_pure(
-            true,
-            allow_mutations,
-            dry_run,
-            TaintPolicy::classify_taint_values(&[]) == TaintLevel::Trusted,
-        );
+        let verdict = TaintPolicy::classify_taint_verdict(&[]);
         kani::assert(
-            omitted_mut == Err(PolicyDenialKind::TaintBarrierBlocked),
-            "omitted taint on mutating tool must return TaintBarrierBlocked",
+            verdict == TaintVerdict::Omitted,
+            "empty taint slice must classify as TaintVerdict::Omitted",
+        );
+        let allow_mutations: bool = kani::any();
+        let omitted_live = TaintPolicy::evaluate_policy_pure(true, allow_mutations, false, verdict);
+        kani::assert(
+            omitted_live == Err(PolicyDenialKind::TaintBarrierBlocked),
+            "omitted taint on live mutating tool must return TaintBarrierBlocked",
+        );
+        let omitted_dry = TaintPolicy::evaluate_policy_pure(true, allow_mutations, true, verdict);
+        kani::assert(
+            omitted_dry == Ok(ExecutionMode::DryRun),
+            "omitted taint on dry_run preview must return ExecutionMode::DryRun (never Mutate)",
         );
 
         // 2. Windows Startup folder (`\start menu\programs\startup`) is ALWAYS blocked.
@@ -82,7 +91,7 @@ mod kani_control_plane_extensions {
     /// `RustWin\plugins` segment sequence (both `%LOCALAPPDATA%\RustWin\plugins` and
     /// portable/custom RustWin roots) is ALWAYS rejected by `ImmutableControlPlaneGuard`.
     #[kani::proof]
-    #[kani::unwind(24)]
+    #[kani::unwind(36)]
     fn prove_rustwin_plugins_dir_always_protected() {
         let prefix: &str = if kani::any() { "c:" } else { "d:" };
         let parent: &str = if kani::any() { "local" } else { "portable" };
@@ -91,6 +100,54 @@ mod kani_control_plane_extensions {
         kani::assert(
             ImmutableControlPlaneGuard::protected_segments_reason(&plugin_segs).is_some(),
             "RustWin\\plugins path must always be protected",
+        );
+    }
+
+    /// Formally proves with ZERO heap allocations (with unwind 36 strictly exceeding the 32-byte
+    /// `"microsoft.powershell_profile.ps1"` literal) that ALL AI client config directories
+    /// (`.cursor`, `.codex`, `.mei`, `.vscode`, `.cargo`), `.git/config`, and persistence
+    /// basenames (`.claude.json`, `microsoft.powershell_profile.ps1`, `profile.ps1`,
+    /// `plugins-consent.tsv`) are ALWAYS rejected by `ImmutableControlPlaneGuard`.
+    #[kani::proof]
+    #[kani::unwind(36)]
+    fn prove_client_configs_and_persistence_holes_always_protected() {
+        let prefix: &str = if kani::any() { "c:" } else { "d:" };
+
+        // 1. Protected single-segment client / toolchain config directories.
+        let dir_choice: u8 = kani::any();
+        kani::assume(dir_choice < 5);
+        let protected_dir: &str = match dir_choice {
+            0 => ".cursor",
+            1 => ".codex",
+            2 => ".mei",
+            3 => ".vscode",
+            _ => ".cargo",
+        };
+        let dir_segs = [prefix, "users", "alice", protected_dir, "config.toml"];
+        kani::assert(
+            ImmutableControlPlaneGuard::protected_segments_reason(&dir_segs).is_some(),
+            "protected client/toolchain config directory must always be rejected",
+        );
+
+        // 2. Protected `.git/config` segment sequence.
+        let git_segs = [prefix, "repo", ".git", "config"];
+        kani::assert(
+            ImmutableControlPlaneGuard::protected_segments_reason(&git_segs).is_some(),
+            ".git/config path must always be protected",
+        );
+
+        // 3. Protected persistence and control-plane basenames (longest = 32 bytes < unwind 36).
+        let base_choice: u8 = kani::any();
+        kani::assume(base_choice < 4);
+        let protected_base: &str = match base_choice {
+            0 => ".claude.json",
+            1 => "microsoft.powershell_profile.ps1",
+            2 => "profile.ps1",
+            _ => "plugins-consent.tsv",
+        };
+        kani::assert(
+            ImmutableControlPlaneGuard::protected_basename_reason(protected_base).is_some(),
+            "protected client/PowerShell/consent basename must always be rejected",
         );
     }
 }

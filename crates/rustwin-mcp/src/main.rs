@@ -253,7 +253,7 @@ const TOOL_CATALOG: &[ToolDef] = &[
         name: "rustwin_atlas_oracle",
         category: "atlas",
         keywords: &["atlas", "oracle", "lean4", "z3", "pytest", "cargo", "verify", "formal", "proof"],
-        description: "Deterministic allowlisted mechanical oracle (lean4, z3, pytest, python-script, rust-check, rust-test) with fail-closed Lean 4 anti-cheat scanner. dry_run defaults to true (plan + static scan); live execution requires --allow-mutations, clean taint, and a cap-lease/1 ProcessControl lease.",
+        description: "Deterministic allowlisted mechanical oracle (lean4, z3, pytest, rust-check, rust-test) with fail-closed Lean 4 anti-cheat scanner. Unsandboxed python-script execution is blocked over MCP. dry_run defaults to true (plan + static scan); live execution requires --allow-mutations, clean taint, and a cap-lease/1 ProcessControl lease.",
         access: ToolAccess::Mutating,
         destructive: true,
         schema_fn: schema_atlas_oracle,
@@ -358,10 +358,24 @@ fn schema_gpu_lease() -> JsonVal {
                     ]),
                 ),
                 (
+                    "gpu_lease_id",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("integer")),
+                        ("description", JsonVal::str("GPU gpu-lease/1 lease ID required for action='renew' or 'release' (distinct from capability lease_id).")),
+                    ]),
+                ),
+                (
                     "lease_id",
                     JsonVal::obj(vec![
                         ("type", JsonVal::str("integer")),
-                        ("description", JsonVal::str("Lease ID required for renew or release.")),
+                        ("description", JsonVal::str("Broker-issued cap-lease/1 capability lease_id required for live (dry_run: false) ProcessControl GPU lease mutations.")),
+                    ]),
+                ),
+                (
+                    "broker_mac",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Broker-issued cap-lease/1 HMAC-SHA256 MAC hex required for live (dry_run: false) ProcessControl GPU lease mutations.")),
                     ]),
                 ),
                 (
@@ -456,6 +470,20 @@ fn schema_profile() -> JsonVal {
                     ]),
                 ),
                 (
+                    "lease_id",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("integer")),
+                        ("description", JsonVal::str("Broker-issued cap-lease/1 lease_id required for live (dry_run: false) ReversibleRegistry profile apply.")),
+                    ]),
+                ),
+                (
+                    "broker_mac",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Broker-issued HMAC-SHA256 MAC hex required for live (dry_run: false) ReversibleRegistry profile apply.")),
+                    ]),
+                ),
+                (
                     "dry_run",
                     JsonVal::obj(vec![
                         ("type", JsonVal::str("boolean")),
@@ -489,6 +517,20 @@ fn schema_autopilot() -> JsonVal {
                     JsonVal::obj(vec![
                         ("type", JsonVal::str("boolean")),
                         ("description", JsonVal::str("Desired VRAM Autopilot state when action is 'set'.")),
+                    ]),
+                ),
+                (
+                    "lease_id",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("integer")),
+                        ("description", JsonVal::str("Broker-issued cap-lease/1 lease_id required for live (dry_run: false) ReversibleRegistry autopilot set.")),
+                    ]),
+                ),
+                (
+                    "broker_mac",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Broker-issued HMAC-SHA256 MAC hex required for live (dry_run: false) ReversibleRegistry autopilot set.")),
                     ]),
                 ),
                 (
@@ -571,7 +613,7 @@ fn schema_policy_check() -> JsonVal {
                     JsonVal::obj(vec![
                         ("type", JsonVal::str("array")),
                         ("items", JsonVal::obj(vec![("type", JsonVal::str("string"))])),
-                        ("description", JsonVal::str("Allowed EffectClass values (default: [read_only, reversible_fs, process_control]).")),
+                        ("description", JsonVal::str("Allowed EffectClass values (default: [read_only, reversible_fs, reversible_registry, process_control]). Unrecognized values fail closed with INVALID_EFFECT.")),
                     ]),
                 ),
                 (
@@ -607,6 +649,20 @@ fn schema_doctor() -> JsonVal {
                     JsonVal::obj(vec![
                         ("type", JsonVal::str("string")),
                         ("description", JsonVal::str("Optional card ID for triage (omit for all), required for repair: store_winget, windows_update, audio_bt_spooler, network_dns_smb, wsl_vmmem, gaming_focus.")),
+                    ]),
+                ),
+                (
+                    "lease_id",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("integer")),
+                        ("description", JsonVal::str("Broker-issued cap-lease/1 lease_id required for live (dry_run: false) ReversibleRegistry doctor repair.")),
+                    ]),
+                ),
+                (
+                    "broker_mac",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Broker-issued HMAC-SHA256 MAC hex required for live (dry_run: false) ReversibleRegistry doctor repair.")),
                     ]),
                 ),
                 (
@@ -664,6 +720,20 @@ fn schema_display_control() -> JsonVal {
                     JsonVal::obj(vec![
                         ("type", JsonVal::str("integer")),
                         ("description", JsonVal::str("DDC/CI VCP 0x60 input source code (e.g. 15=DP1, 17=HDMI1) for set_input.")),
+                    ]),
+                ),
+                (
+                    "lease_id",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("integer")),
+                        ("description", JsonVal::str("Broker-issued cap-lease/1 lease_id required for live (dry_run: false) display/layout mutations.")),
+                    ]),
+                ),
+                (
+                    "broker_mac",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Broker-issued HMAC-SHA256 MAC hex required for live (dry_run: false) display/layout mutations.")),
                     ]),
                 ),
                 (
@@ -951,6 +1021,20 @@ fn schema_radar_hung() -> JsonVal {
                     ]),
                 ),
                 (
+                    "lease_id",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("integer")),
+                        ("description", JsonVal::str("Broker-issued cap-lease/1 lease_id required for live (dry_run: false) ProcessControl graceful_close.")),
+                    ]),
+                ),
+                (
+                    "broker_mac",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Broker-issued HMAC-SHA256 MAC hex required for live (dry_run: false) ProcessControl graceful_close.")),
+                    ]),
+                ),
+                (
                     "dry_run",
                     JsonVal::obj(vec![
                         ("type", JsonVal::str("boolean")),
@@ -1018,12 +1102,11 @@ fn schema_atlas_oracle() -> JsonVal {
                                 JsonVal::str("lean4"),
                                 JsonVal::str("z3"),
                                 JsonVal::str("pytest"),
-                                JsonVal::str("python-script"),
                                 JsonVal::str("rust-check"),
                                 JsonVal::str("rust-test"),
                             ]),
                         ),
-                        ("description", JsonVal::str("Optional explicit allowlisted oracle kind (auto-detects from .verify-oracle.toml, lakefile, or Cargo.toml when omitted).")),
+                        ("description", JsonVal::str("Optional explicit allowlisted oracle kind (auto-detects from .verify-oracle.toml, lakefile, or Cargo.toml when omitted; unsandboxed python-script is blocked over MCP).")),
                     ]),
                 ),
                 (
@@ -1679,10 +1762,22 @@ fn exec_gpu_lease(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -> J
             ])
         }
         "renew" => {
-            let Some(lease_id) = args.get("lease_id").and_then(JsonVal::as_u64) else {
+            let has_cap_mac =
+                args.get("broker_mac").is_some() || args.get("broker_mac_hex").is_some();
+            let Some(gpu_lease_id) = args
+                .get("gpu_lease_id")
+                .and_then(JsonVal::as_u64)
+                .or_else(|| {
+                    if !has_cap_mac {
+                        args.get("lease_id").and_then(JsonVal::as_u64)
+                    } else {
+                        None
+                    }
+                })
+            else {
                 return tool_call_result(
-                    "Missing required integer 'lease_id' for action='renew'.".into(),
-                    JsonVal::obj(vec![("ok", JsonVal::Bool(false)), ("error", JsonVal::str("missing_lease_id"))]),
+                    "Missing required integer 'gpu_lease_id' for action='renew' (distinct from capability 'lease_id').".into(),
+                    JsonVal::obj(vec![("ok", JsonVal::Bool(false)), ("error", JsonVal::str("missing_gpu_lease_id"))]),
                     true,
                 );
             };
@@ -1696,21 +1791,33 @@ fn exec_gpu_lease(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -> J
                 );
             JsonVal::obj(vec![
                 ("cmd", JsonVal::str("gpu.lease.renew")),
-                ("lease_id", JsonVal::uint(lease_id)),
+                ("lease_id", JsonVal::uint(gpu_lease_id)),
                 ("ttl_secs", JsonVal::uint(ttl_secs)),
             ])
         }
         "release" => {
-            let Some(lease_id) = args.get("lease_id").and_then(JsonVal::as_u64) else {
+            let has_cap_mac =
+                args.get("broker_mac").is_some() || args.get("broker_mac_hex").is_some();
+            let Some(gpu_lease_id) = args
+                .get("gpu_lease_id")
+                .and_then(JsonVal::as_u64)
+                .or_else(|| {
+                    if !has_cap_mac {
+                        args.get("lease_id").and_then(JsonVal::as_u64)
+                    } else {
+                        None
+                    }
+                })
+            else {
                 return tool_call_result(
-                    "Missing required integer 'lease_id' for action='release'.".into(),
-                    JsonVal::obj(vec![("ok", JsonVal::Bool(false)), ("error", JsonVal::str("missing_lease_id"))]),
+                    "Missing required integer 'gpu_lease_id' for action='release' (distinct from capability 'lease_id').".into(),
+                    JsonVal::obj(vec![("ok", JsonVal::Bool(false)), ("error", JsonVal::str("missing_gpu_lease_id"))]),
                     true,
                 );
             };
             JsonVal::obj(vec![
                 ("cmd", JsonVal::str("gpu.lease.release")),
-                ("lease_id", JsonVal::uint(lease_id)),
+                ("lease_id", JsonVal::uint(gpu_lease_id)),
             ])
         }
         other => {
@@ -1789,7 +1896,39 @@ fn exec_gguf_fit(args: &JsonVal) -> JsonVal {
         );
     };
 
-    match rustwin_vram::gguf::check_gguf_fit_live(Path::new(path_str), ctx, kv_quant) {
+    let trimmed_path = path_str.trim();
+    if let Some(reason) = ImmutableControlPlaneGuard::check_raw_namespace_and_ads(trimmed_path) {
+        let msg = format!("INVALID_GGUF_PATH: rejected '{path_str}' -- {reason}");
+        return tool_call_result(
+            msg.clone(),
+            JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(false)),
+                ("denied", JsonVal::Bool(true)),
+                ("code", JsonVal::str("INVALID_GGUF_PATH")),
+                ("error", JsonVal::str(msg)),
+            ]),
+            true,
+        );
+    }
+    if !is_strict_local_path_no_traversal(trimmed_path)
+        || !rustwin_vram::paths::has_no_reparse_in_chain(Path::new(trimmed_path))
+    {
+        let msg = format!(
+            "INVALID_GGUF_PATH: rejected '{path_str}' -- must be a strict local drive path without traversal or reparse points."
+        );
+        return tool_call_result(
+            msg.clone(),
+            JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(false)),
+                ("denied", JsonVal::Bool(true)),
+                ("code", JsonVal::str("INVALID_GGUF_PATH")),
+                ("error", JsonVal::str(msg)),
+            ]),
+            true,
+        );
+    }
+
+    match rustwin_vram::gguf::check_gguf_fit_live(Path::new(trimmed_path), ctx, kv_quant) {
         Ok(report) => {
             let text = format!(
                 "{} | {} ({}, {} layers) | need {:.1} MiB (weights {:.1} + KV {:.1} + runtime {:.1}) vs {} free {} MiB | recommended -ngl {}",
@@ -2303,28 +2442,79 @@ fn exec_policy_check(state: &ServerState, params: &JsonVal, args: &JsonVal) -> J
                 _ => EnforcementMode::OsEnforcedAppContainer,
             };
 
-            let allowed_effects = match args.get("allowed_effects").and_then(JsonVal::as_array) {
-                Some(arr) if !arr.is_empty() => {
-                    let parsed: Vec<EffectClass> = arr
-                        .iter()
-                        .filter_map(JsonVal::as_str)
-                        .filter_map(parse_effect_class)
-                        .collect();
-                    if parsed.is_empty() {
-                        vec![
-                            EffectClass::ReadOnly,
-                            EffectClass::ReversibleFs,
-                            EffectClass::ProcessControl,
-                        ]
-                    } else {
-                        parsed
-                    }
-                }
-                _ => vec![
+            let default_effects = || {
+                vec![
                     EffectClass::ReadOnly,
                     EffectClass::ReversibleFs,
+                    EffectClass::ReversibleRegistry,
                     EffectClass::ProcessControl,
-                ],
+                ]
+            };
+            let allowed_effects = match args.get("allowed_effects") {
+                None | Some(JsonVal::Null) => default_effects(),
+                Some(JsonVal::Array(arr)) => {
+                    if arr.is_empty() {
+                        let msg = "INVALID_EFFECT: 'allowed_effects' array must not be empty."
+                            .to_string();
+                        return tool_call_result(
+                            msg.clone(),
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(false)),
+                                ("denied", JsonVal::Bool(true)),
+                                ("code", JsonVal::str("INVALID_EFFECT")),
+                                ("error", JsonVal::str(msg)),
+                            ]),
+                            true,
+                        );
+                    }
+                    let mut parsed = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(raw_eff) = item.as_str() else {
+                            let msg = "INVALID_EFFECT: every entry in 'allowed_effects' must be a valid effect name string.".to_string();
+                            return tool_call_result(
+                                msg.clone(),
+                                JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(false)),
+                                    ("denied", JsonVal::Bool(true)),
+                                    ("code", JsonVal::str("INVALID_EFFECT")),
+                                    ("error", JsonVal::str(msg)),
+                                ]),
+                                true,
+                            );
+                        };
+                        let Some(eff) = parse_effect_class(raw_eff) else {
+                            let msg = format!(
+                                "INVALID_EFFECT: unrecognized effect '{raw_eff}' (expected read_only, reversible_fs, reversible_registry, process_control, or irreversible_external)."
+                            );
+                            return tool_call_result(
+                                msg.clone(),
+                                JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(false)),
+                                    ("denied", JsonVal::Bool(true)),
+                                    ("code", JsonVal::str("INVALID_EFFECT")),
+                                    ("error", JsonVal::str(msg)),
+                                ]),
+                                true,
+                            );
+                        };
+                        parsed.push(eff);
+                    }
+                    parsed
+                }
+                Some(_) => {
+                    let msg = "INVALID_EFFECT: 'allowed_effects' must be an array of effect strings."
+                        .to_string();
+                    return tool_call_result(
+                        msg.clone(),
+                        JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("denied", JsonVal::Bool(true)),
+                            ("code", JsonVal::str("INVALID_EFFECT")),
+                            ("error", JsonVal::str(msg)),
+                        ]),
+                        true,
+                    );
+                }
             };
 
             let Ok(mut broker) = state.broker.lock() else {
@@ -2346,12 +2536,20 @@ fn exec_policy_check(state: &ServerState, params: &JsonVal, args: &JsonVal) -> J
                 Vec::new(),
                 max_actions,
             );
+            let effects_str = lease
+                .allowed_effects
+                .iter()
+                .map(|e| e.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
             let text = format!(
-                "Issued {} lease_id={} (enforcement={}, taint_source={}, ttl={}s, max_actions={}).",
+                "Issued {} lease_id={} broker_mac={} (enforcement={}, taint_source={}, effects=[{}], ttl={}s, max_actions={}).",
                 CAP_LEASE_PROTOCOL,
                 lease.lease_id,
+                lease.broker_mac_hex,
                 lease.enforcement.as_str(),
                 lease.taint_source.as_str(),
+                effects_str,
                 ttl_secs,
                 lease.max_actions
             );
@@ -2359,11 +2557,22 @@ fn exec_policy_check(state: &ServerState, params: &JsonVal, args: &JsonVal) -> J
                 ("ok", JsonVal::Bool(true)),
                 ("protocol", JsonVal::str(CAP_LEASE_PROTOCOL)),
                 ("lease_id", JsonVal::uint(lease.lease_id)),
+                ("broker_mac", JsonVal::str(&lease.broker_mac_hex)),
                 ("broker_mac_hex", JsonVal::str(&lease.broker_mac_hex)),
                 ("issued_at", JsonVal::uint(lease.issued_at)),
                 ("expires_at", JsonVal::uint(lease.expires_at)),
                 ("enforcement", JsonVal::str(lease.enforcement.as_str())),
                 ("taint_source", JsonVal::str(lease.taint_source.as_str())),
+                (
+                    "allowed_effects",
+                    JsonVal::Array(
+                        lease
+                            .allowed_effects
+                            .iter()
+                            .map(|e| JsonVal::str(e.as_str()))
+                            .collect(),
+                    ),
+                ),
             ]);
             tool_call_result(text, structured, false)
         }
@@ -3154,10 +3363,18 @@ fn exec_sandbox_run(state: &ServerState, args: &JsonVal, mode: ExecutionMode) ->
                 memory_limit_mb,
             };
             let res = rustwin_vram::sandbox::run_in_appcontainer(&spec);
-            let text = format!(
+            let mut text = format!(
                 "AppContainer ({}) ok={} exit_code={:?} timed_out={} note={}",
                 res.enforcement, res.ok, res.exit_code, res.timed_out, res.note
             );
+            if !res.stdout.is_empty() {
+                text.push_str("\nstdout:\n");
+                text.push_str(&res.stdout);
+            }
+            if !res.stderr.is_empty() {
+                text.push_str("\nstderr:\n");
+                text.push_str(&res.stderr);
+            }
             let structured = JsonVal::obj(vec![
                 ("ok", JsonVal::Bool(res.ok)),
                 ("action", JsonVal::str("appcontainer")),
@@ -3856,6 +4073,19 @@ fn exec_atlas_oracle(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -
     };
     let explicit_kind = match args.get("kind").and_then(JsonVal::as_str) {
         Some(raw) if !raw.trim().is_empty() => match rustwin_vram::atlas::OracleKind::parse(raw) {
+            Some(rustwin_vram::atlas::OracleKind::PythonScript) => {
+                let msg = "ORACLE_KIND_FORBIDDEN: unsandboxed 'python-script' oracle is blocked over MCP to prevent arbitrary host script execution; use rustwin_sandbox_run or a formal/build oracle (lean4, rust-check, rust-test).".to_string();
+                return tool_call_result(
+                    msg.clone(),
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("denied", JsonVal::Bool(true)),
+                        ("code", JsonVal::str("ORACLE_KIND_FORBIDDEN")),
+                        ("error", JsonVal::str(msg)),
+                    ]),
+                    true,
+                );
+            }
             Some(k) => Some(k),
             None => {
                 let msg = format!("INVALID_ORACLE_KIND: unsupported oracle kind '{raw}'.");
@@ -3909,6 +4139,20 @@ fn exec_atlas_oracle(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -
             );
         }
     };
+
+    if plan.kind == rustwin_vram::atlas::OracleKind::PythonScript {
+        let msg = "ORACLE_KIND_FORBIDDEN: project '.verify-oracle.toml' resolved to unsandboxed 'python-script', which is blocked over MCP to prevent arbitrary host script execution.".to_string();
+        return tool_call_result(
+            msg.clone(),
+            JsonVal::obj(vec![
+                ("ok", JsonVal::Bool(false)),
+                ("denied", JsonVal::Bool(true)),
+                ("code", JsonVal::str("ORACLE_KIND_FORBIDDEN")),
+                ("error", JsonVal::str(msg)),
+            ]),
+            true,
+        );
+    }
 
     if mode == ExecutionMode::DryRun {
         let static_cheats = match &plan.lean_scan_path {
@@ -4248,9 +4492,9 @@ fn print_help() {
            rustwin-mcp [OPTIONS]\n\
          \n\
          OPTIONS:\n\
-           --allow-mutations   Allow live mutating OS tool calls (default: read-only + dry_run)\n\
-           --allow-self-lease  Allow in-band MCP lease minting via rustwin_policy_check(issue_lease)\n\
-                               (default: disabled; issue leases out-of-band via `rustwin lease ...`)\n\
+           --allow-mutations   Allow live mutating OS tool calls (default: read-only + dry_run preview)\n\
+           --allow-self-lease  Allow in-session cap-lease/1 minting via rustwin_policy_check(action='issue_lease')\n\
+                               (default: disabled; combine --allow-mutations --allow-self-lease for live MCP sessions)\n\
            --print-manifest    Print canonical tool manifest JSON + SHA-256 fingerprint and exit\n\
            --version, -V       Print version and exit\n\
            --help, -h          Print this help and exit"
@@ -5387,6 +5631,19 @@ mod tests {
                 stdout.to_ascii_lowercase().contains("ok"),
                 "expected AppContainer stdout to contain 'ok', got: {stdout:?}"
             );
+            let sb_text = r_sb_live
+                .get("result")
+                .and_then(|r| r.get("content"))
+                .and_then(JsonVal::as_array)
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("text"))
+                .and_then(JsonVal::as_str)
+                .unwrap_or("");
+            assert!(
+                sb_text.to_ascii_lowercase().contains("stdout:")
+                    && sb_text.to_ascii_lowercase().contains("ok"),
+                "expected AppContainer human-readable content text to include stdout, got: {sb_text:?}"
+            );
         }
 
         let _ = std::fs::remove_file(&temp_path);
@@ -5576,14 +5833,34 @@ mod tests {
     fn p1_11_hardening_omitted_taint_self_lease_denial_delete_posix_lease_and_new_guards() {
         let default_mut = ServerState::new(true);
 
-        // (a) Omitted taint on ANY mutating tool call is rejected fail-closed (TAINT_BARRIER_BLOCKED),
-        // while read-only calls still succeed without supplying taint.
-        let mut_omitted_taint = r#"{"jsonrpc":"2.0","id":301,"method":"tools/call","params":{"name":"rustwin_profile","arguments":{"action":"apply","profile":"gaming","dry_run":true}}}"#;
-        let r_omit =
-            parse_json(&handle_rpc_line(&default_mut, mut_omitted_taint).expect("reply"))
+        // (a) Omitted taint allows side-effect-free dry_run: true previews (real MCP client interop),
+        // while STILL hard-blocking ALL live (dry_run: false) mutations fail-closed!
+        let mut_omitted_dry = r#"{"jsonrpc":"2.0","id":301,"method":"tools/call","params":{"name":"rustwin_profile","arguments":{"action":"apply","profile":"gaming","dry_run":true}}}"#;
+        let r_omit_dry =
+            parse_json(&handle_rpc_line(&default_mut, mut_omitted_dry).expect("reply"))
                 .expect("json");
         assert_eq!(
-            r_omit
+            r_omit_dry
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonVal::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            r_omit_dry
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("dry_run"))
+                .and_then(JsonVal::as_bool),
+            Some(true)
+        );
+
+        let mut_omitted_live = r#"{"jsonrpc":"2.0","id":3011,"method":"tools/call","params":{"name":"rustwin_profile","arguments":{"action":"apply","profile":"gaming","dry_run":false}}}"#;
+        let r_omit_live =
+            parse_json(&handle_rpc_line(&default_mut, mut_omitted_live).expect("reply"))
+                .expect("json");
+        assert_eq!(
+            r_omit_live
                 .get("result")
                 .and_then(|r| r.get("structuredContent"))
                 .and_then(|s| s.get("code"))
@@ -5794,5 +6071,271 @@ mod tests {
             r_del_ok.to_json()
         );
         assert!(!scratch.exists(), "file should be deleted once valid ReversibleFs lease is presented");
+    }
+
+    #[test]
+    fn v23_mcp_interop_gguf_unc_guard_lease_text_schemas_effects_and_oracle_block() {
+        let state = ServerState::new_with_options(true, true);
+
+        // 1. rustwin_gguf_fit blocks UNC, device, and relative paths BEFORE opening any file.
+        for bad in [
+            r"\\attacker\share\model.gguf",
+            "//attacker/share/model.gguf",
+            r"\\?\C:\Models\model.gguf",
+            r"\\.\PhysicalDrive0",
+            r"relative\model.gguf",
+        ] {
+            let req = JsonVal::obj(vec![
+                ("jsonrpc", JsonVal::str("2.0")),
+                ("id", JsonVal::int(401)),
+                ("method", JsonVal::str("tools/call")),
+                (
+                    "params",
+                    JsonVal::obj(vec![
+                        ("name", JsonVal::str("rustwin_gguf_fit")),
+                        ("arguments", JsonVal::obj(vec![("path", JsonVal::str(bad))])),
+                    ]),
+                ),
+            ])
+            .to_json();
+            let resp = parse_json(&handle_rpc_line(&state, &req).expect("reply")).expect("json");
+            assert_eq!(
+                resp.get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|s| s.get("code"))
+                    .and_then(JsonVal::as_str),
+                Some("INVALID_GGUF_PATH"),
+                "gguf_fit must reject {bad} before filesystem open"
+            );
+        }
+
+        // 2. Omitted taint allows dry_run previews across doctor / profile / display without TAINT_BARRIER_BLOCKED.
+        for req in [
+            r#"{"jsonrpc":"2.0","id":402,"method":"tools/call","params":{"name":"rustwin_doctor","arguments":{"action":"repair","card":"store_winget"}}}"#,
+            r#"{"jsonrpc":"2.0","id":403,"method":"tools/call","params":{"name":"rustwin_display_control","arguments":{"action":"set_brightness","monitor_index":0,"percent":60}}}"#,
+        ] {
+            let resp = parse_json(&handle_rpc_line(&state, req).expect("reply")).expect("json");
+            assert_eq!(
+                resp.get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(JsonVal::as_bool),
+                Some(false),
+                "expected omitted-taint dry_run preview to succeed: {}",
+                resp.to_json()
+            );
+        }
+
+        // 3. issue_lease exposes lease_id & broker_mac in human-readable content text, includes
+        //    reversible_registry in defaults, and fails closed (INVALID_EFFECT) on typos.
+        let mint_req = r#"{"jsonrpc":"2.0","id":404,"method":"tools/call","params":{"name":"rustwin_policy_check","_meta":{"taint":"trusted"},"arguments":{"action":"issue_lease","ttl_secs":60,"max_actions":5}}}"#;
+        let mint_resp =
+            parse_json(&handle_rpc_line(&state, mint_req).expect("reply")).expect("json");
+        let mint_res = mint_resp.get("result").expect("result");
+        let content_text = mint_res
+            .get("content")
+            .and_then(JsonVal::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonVal::as_str)
+            .expect("content text");
+        let sc = mint_res.get("structuredContent").expect("sc");
+        let lid = sc.get("lease_id").and_then(JsonVal::as_u64).expect("lease_id");
+        let mac = sc
+            .get("broker_mac_hex")
+            .and_then(JsonVal::as_str)
+            .expect("broker_mac_hex");
+        assert!(
+            content_text.contains(&format!("lease_id={lid}")),
+            "content text must contain lease_id: {content_text}"
+        );
+        assert!(
+            content_text.contains(&format!("broker_mac={mac}")),
+            "content text must contain broker_mac: {content_text}"
+        );
+        assert!(
+            content_text.contains("reversible_registry"),
+            "default lease must include reversible_registry: {content_text}"
+        );
+        // Verify default lease directly authorizes ReversibleRegistry live operations (doctor/profile/autopilot).
+        let reg_args = JsonVal::obj(vec![
+            ("lease_id", JsonVal::uint(lid)),
+            ("broker_mac", JsonVal::str(mac)),
+        ]);
+        assert!(
+            authorize_live_lease(&state, &reg_args, EffectClass::ReversibleRegistry).is_ok(),
+            "default lease must authorize EffectClass::ReversibleRegistry"
+        );
+
+        let bad_eff_req = r#"{"jsonrpc":"2.0","id":405,"method":"tools/call","params":{"name":"rustwin_policy_check","_meta":{"taint":"trusted"},"arguments":{"action":"issue_lease","allowed_effects":["reversable_fs"]}}}"#;
+        let bad_eff_resp =
+            parse_json(&handle_rpc_line(&state, bad_eff_req).expect("reply")).expect("json");
+        assert_eq!(
+            bad_eff_resp
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("INVALID_EFFECT")
+        );
+
+        // 4. Schemas for doctor/profile/autopilot/display/radar/gpu_lease expose lease_id & broker_mac
+        //    (and gpu_lease exposes gpu_lease_id without colliding with capability lease_id).
+        let list_resp = parse_json(
+            &handle_rpc_line(&state, r#"{"jsonrpc":"2.0","id":406,"method":"tools/list"}"#)
+                .expect("reply"),
+        )
+        .expect("json");
+        let tools = list_resp
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(JsonVal::as_array)
+            .expect("tools");
+        for name in [
+            "rustwin_doctor",
+            "rustwin_profile",
+            "rustwin_autopilot",
+            "rustwin_display_control",
+            "rustwin_radar_hung",
+            "rustwin_gpu_lease",
+        ] {
+            let t = tools
+                .iter()
+                .find(|t| t.get("name").and_then(JsonVal::as_str) == Some(name))
+                .expect("tool present");
+            let props = t
+                .get("inputSchema")
+                .and_then(|s| s.get("properties"))
+                .expect("properties");
+            assert!(props.get("lease_id").is_some(), "{name} missing lease_id schema");
+            assert!(props.get("broker_mac").is_some(), "{name} missing broker_mac schema");
+            if name == "rustwin_gpu_lease" {
+                assert!(
+                    props.get("gpu_lease_id").is_some(),
+                    "rustwin_gpu_lease missing gpu_lease_id schema"
+                );
+            }
+        }
+
+        // Verify gpu_lease disambiguates gpu_lease_id vs capability lease_id.
+        let gpu_rel_collision = format!(
+            r#"{{"jsonrpc":"2.0","id":407,"method":"tools/call","params":{{"name":"rustwin_gpu_lease","_meta":{{"taint":"trusted"}},"arguments":{{"action":"release","lease_id":{lid},"broker_mac":"{mac}","dry_run":true}}}}}}"#
+        );
+        let r_col =
+            parse_json(&handle_rpc_line(&state, &gpu_rel_collision).expect("reply")).expect("json");
+        assert_eq!(
+            r_col
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("error"))
+                .and_then(JsonVal::as_str),
+            Some("missing_gpu_lease_id")
+        );
+
+        let gpu_rel_ok = format!(
+            r#"{{"jsonrpc":"2.0","id":408,"method":"tools/call","params":{{"name":"rustwin_gpu_lease","_meta":{{"taint":"trusted"}},"arguments":{{"action":"release","gpu_lease_id":42,"lease_id":{lid},"broker_mac":"{mac}","dry_run":true}}}}}}"#
+        );
+        let r_gpu_ok =
+            parse_json(&handle_rpc_line(&state, &gpu_rel_ok).expect("reply")).expect("json");
+        assert_eq!(
+            r_gpu_ok
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("planned_ipc_request"))
+                .and_then(|p| p.get("lease_id"))
+                .and_then(JsonVal::as_u64),
+            Some(42)
+        );
+
+        // 5. rustwin_atlas_oracle blocks python-script both explicitly AND via .verify-oracle.toml.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("rustwin-mcp-oracle-py-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        std::fs::write(tmp_dir.join("pwn.py"), "print('hi')\n").expect("write py");
+        let tmp_esc = tmp_dir.to_string_lossy().replace('\\', "\\\\");
+
+        let explicit_py = format!(
+            r#"{{"jsonrpc":"2.0","id":409,"method":"tools/call","params":{{"name":"rustwin_atlas_oracle","_meta":{{"taint":"trusted"}},"arguments":{{"project_dir":"{tmp_esc}","kind":"python-script","target":"pwn.py"}}}}}}"#
+        );
+        let r_ep =
+            parse_json(&handle_rpc_line(&state, &explicit_py).expect("reply")).expect("json");
+        assert_eq!(
+            r_ep.get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("ORACLE_KIND_FORBIDDEN")
+        );
+
+        std::fs::write(
+            tmp_dir.join(".verify-oracle.toml"),
+            "kind = \"python-script\"\ntarget = \"pwn.py\"\n",
+        )
+        .expect("write manifest");
+        let auto_py = format!(
+            r#"{{"jsonrpc":"2.0","id":410,"method":"tools/call","params":{{"name":"rustwin_atlas_oracle","_meta":{{"taint":"trusted"}},"arguments":{{"project_dir":"{tmp_esc}"}}}}}}"#
+        );
+        let r_ap = parse_json(&handle_rpc_line(&state, &auto_py).expect("reply")).expect("json");
+        assert_eq!(
+            r_ap.get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("ORACLE_KIND_FORBIDDEN")
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 6. Verify schema_atlas_oracle omits "python-script" and rustwin_policy_check blocks all new persistence holes.
+        let oracle_tool = tools
+            .iter()
+            .find(|t| t.get("name").and_then(JsonVal::as_str) == Some("rustwin_atlas_oracle"))
+            .expect("rustwin_atlas_oracle present");
+        let oracle_enum = oracle_tool
+            .get("inputSchema")
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.get("kind"))
+            .and_then(|k| k.get("enum"))
+            .and_then(JsonVal::as_array)
+            .expect("oracle kind enum");
+        assert!(
+            !oracle_enum
+                .iter()
+                .any(|v| v.as_str() == Some("python-script")),
+            "python-script must NOT appear in MCP rustwin_atlas_oracle schema"
+        );
+        for hole in [
+            r"C:\Users\Alice\.claude.json",
+            r"C:\Users\Alice\.cursor\mcp.json",
+            r"C:\Users\Alice\.codex\config.toml",
+            r"C:\Users\Alice\.mei\mcp_servers.json",
+            r"C:\Users\Alice\Documents\PowerShell\Microsoft.PowerShell_profile.ps1",
+            r"C:\Users\Alice\Documents\WindowsPowerShell\profile.ps1",
+            r"D:\Repo\.git\config",
+            r"D:\Repo\.vscode\tasks.json",
+            r"C:\Users\Alice\.cargo\config.toml",
+        ] {
+            let req = JsonVal::obj(vec![
+                ("jsonrpc", JsonVal::str("2.0")),
+                ("id", JsonVal::int(411)),
+                ("method", JsonVal::str("tools/call")),
+                (
+                    "params",
+                    JsonVal::obj(vec![
+                        ("name", JsonVal::str("rustwin_policy_check")),
+                        ("arguments", JsonVal::obj(vec![("path", JsonVal::str(hole))])),
+                    ]),
+                ),
+            ])
+            .to_json();
+            let resp = parse_json(&handle_rpc_line(&state, &req).expect("reply")).expect("json");
+            assert_eq!(
+                resp.get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|s| s.get("protected"))
+                    .and_then(JsonVal::as_bool),
+                Some(true),
+                "expected protected=true for {hole}"
+            );
+        }
     }
 }

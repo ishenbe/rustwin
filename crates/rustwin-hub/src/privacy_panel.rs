@@ -6,7 +6,7 @@
 //! 2. Windows Explorer / Filesystem Privacy Traces Audit & Cleanup (all 8 HKCU + User categories)
 //! 3. Disks & Removable USB Security Guard (UASP USB SSD/HDD badge, AutoRun, WriteProtect, Clean, NTFS Scrub, Eject)
 
-use rustwin_vram::fs_privacy::{DiskSecurityEntry, TraceCategory};
+use rustwin_vram::fs_privacy::{DiskSecurityEntry, TraceCategory, UsbSecurityPosture};
 
 use crate::gdi::{
     PixelCanvas, Rect, draw_round_box, draw_scrollbar, draw_text, draw_top_specular,
@@ -136,6 +136,115 @@ pub(crate) fn localize_trace_detail(cat: &TraceCategory, lang: Lang) -> String {
             .replace("subkeys", "подразделов")
             .replace("keys", "разделов")
             .replace("values", "значений"),
+    }
+}
+
+/// Builds a 100% synthetic, privacy-clean `FsPrivacySnapshot` for public documentation screenshots
+/// (`--test-render system-tools-privacy-demo`) containing ZERO real machine drives, cloud mounts,
+/// personal user paths, or unprotected BitLocker states.
+pub(crate) fn build_demo_fs_privacy_snapshot() -> crate::tools_panel::FsPrivacySnapshot {
+    crate::tools_panel::FsPrivacySnapshot {
+        traces: vec![
+            TraceCategory {
+                id: "recent_links",
+                title_ru: "Ярлыки Recent (.lnk)",
+                title_en: "Recent Shortcuts (.lnk)",
+                item_count: 14,
+                total_bytes: 18_432,
+                detail: "14 .lnk shortcuts in Recent".into(),
+            },
+            TraceCategory {
+                id: "jump_lists",
+                title_ru: "Списки переходов (Jump Lists)",
+                title_en: "Jump Lists (Auto/Custom)",
+                item_count: 6,
+                total_bytes: 196_608,
+                detail: "AutomaticDestinations: 4, CustomDestinations: 2".into(),
+            },
+            TraceCategory {
+                id: "thumb_cache",
+                title_ru: "Кэш эскизов Explorer",
+                title_en: "Explorer Thumbnail Cache",
+                item_count: 8,
+                total_bytes: 12_582_912,
+                detail: "8 thumbcache files".into(),
+            },
+            TraceCategory {
+                id: "explorer_mru",
+                title_ru: "История поиска и путей (MRU)",
+                title_en: "Explorer Search & Path MRU",
+                item_count: 9,
+                total_bytes: 0,
+                detail: "9 RunMRU / TypedPaths / WordWheelQuery entries".into(),
+            },
+            TraceCategory {
+                id: "downloads_motw",
+                title_ru: "Метки загрузок (Zone.Identifier)",
+                title_en: "Downloads Mark-of-the-Web",
+                item_count: 5,
+                total_bytes: 2_048,
+                detail: "5 files with Zone.Identifier ADS".into(),
+            },
+            TraceCategory {
+                id: "shellbags",
+                title_ru: "История папок (ShellBags)",
+                title_en: "Folder History (ShellBags)",
+                item_count: 12,
+                total_bytes: 0,
+                detail: "BagMRU: 4 keys / 5 values, Bags: 1 keys / 2 values".into(),
+            },
+            TraceCategory {
+                id: "mount_points",
+                title_ru: "История дисков (MountPoints2)",
+                title_en: "Mounted Volumes (MountPoints2)",
+                item_count: 3,
+                total_bytes: 0,
+                detail: "3 MountPoints2 entries".into(),
+            },
+            TraceCategory {
+                id: "recent_docs",
+                title_ru: "Недавние документы (RecentDocs)",
+                title_en: "Recent Documents (RecentDocs)",
+                item_count: 11,
+                total_bytes: 0,
+                detail: "RecentDocs: 3 subkeys / 8 values".into(),
+            },
+        ],
+        usb_posture: Some(UsbSecurityPosture {
+            autorun_blocked_hkcu: true,
+            autorun_blocked_hklm: false,
+            usb_write_protect: false,
+            usbstor_enabled: true,
+            usb_history_count: 2,
+            drives: vec![
+                DiskSecurityEntry {
+                    letter: "C:".into(),
+                    drive_kind: "Fixed".into(),
+                    is_removable: false,
+                    label: "Windows".into(),
+                    filesystem: "NTFS".into(),
+                    total_gb: 500.0,
+                    free_gb: 316.0,
+                    read_only_volume: false,
+                    is_ssd: Some(true),
+                    bitlocker_status: "Protected".into(),
+                    bus_type: "NVMe".into(),
+                },
+                DiskSecurityEntry {
+                    letter: "E:".into(),
+                    drive_kind: "Removable (USB)".into(),
+                    is_removable: true,
+                    label: "USB Drive".into(),
+                    filesystem: "exFAT".into(),
+                    total_gb: 64.0,
+                    free_gb: 50.0,
+                    read_only_volume: false,
+                    is_ssd: None,
+                    bitlocker_status: "Protected".into(),
+                    bus_type: "USB".into(),
+                },
+            ],
+        }),
     }
 }
 
@@ -1068,5 +1177,42 @@ mod tests {
         assert_eq!(ordered[0].drive_kind, "USB SSD");
         assert!(ordered[0].is_removable);
         assert_eq!(ordered[1].letter, "C:");
+    }
+
+    #[test]
+    fn demo_fs_privacy_snapshot_is_100_percent_synthetic_and_privacy_clean() {
+        let demo = build_demo_fs_privacy_snapshot();
+        assert_eq!(demo.traces.len(), 8);
+        let posture = demo.usb_posture.as_ref().expect("demo posture must be present");
+        assert!(posture.autorun_blocked_hkcu);
+        assert_eq!(posture.drives.len(), 2);
+
+        let c_drive = posture.drives.iter().find(|d| d.letter == "C:").expect("C: drive");
+        assert_eq!(c_drive.label, "Windows");
+        assert_eq!(c_drive.filesystem, "NTFS");
+        assert_eq!(c_drive.is_ssd, Some(true));
+        assert_eq!(c_drive.bitlocker_status, "Protected");
+        assert!(((c_drive.total_gb - c_drive.free_gb) - 184.0).abs() < 0.01);
+
+        let usb = posture.drives.iter().find(|d| d.letter == "E:").expect("E: USB drive");
+        assert!(usb.is_removable);
+        assert_eq!(usb.label, "USB Drive");
+        assert_eq!(usb.filesystem, "exFAT");
+        assert!(((usb.total_gb - usb.free_gb) - 14.0).abs() < 0.01);
+
+        let serialized = format!("{demo:?}").to_ascii_lowercase();
+        for forbidden in [
+            "google drive",
+            "unprotected",
+            "administrator",
+            "users\\",
+            "onedrive",
+            "dropbox",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "demo privacy snapshot must never contain personal/sensitive marker `{forbidden}`"
+            );
+        }
     }
 }

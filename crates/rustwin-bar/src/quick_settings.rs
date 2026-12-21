@@ -24,7 +24,7 @@ use crate::comfort::{
     ComfortState, apply_night_light, load_comfort_config, save_active_border_setting,
     save_comfort_config, strength_to_kelvin,
 };
-use crate::hw_worker::{HwSnapshot, HwWorker};
+use crate::hw_worker::{HwSnapshot, HwWorker, format_net_speed};
 use crate::telemetry::AudioInfo;
 use crate::theme::{FontFaces, ThemePalette, UiTheme};
 
@@ -96,7 +96,7 @@ const FW_BOLD: i32 = 700;
 const PS_SOLID: i32 = 0;
 
 const BASE_W: i32 = 412;
-const BASE_H: i32 = 626;
+const BASE_H: i32 = 648;
 const QS_CLASS: &str = "RustWinQuickSettingsClass";
 
 #[repr(C)]
@@ -594,6 +594,8 @@ struct QsInner {
     bt_label: String,
     vpn_active: bool,
     vpn_label: String,
+    net_down_kbps: f64,
+    net_up_kbps: f64,
     comfort: ComfortState,
     mode: String,
     border_enabled: bool,
@@ -689,8 +691,8 @@ impl QsInner {
             rc: Rect { left: pad, top: y_aud, right: pad + inner_w, bottom: y_aud + aud_h },
         });
 
-        // Native Bluetooth + VPN + Microphone Mute Connectivity Pills (3-column strip)
-        let y_net = y_aud + aud_h + self.scale(8);
+        // Native Bluetooth + VPN + Microphone Mute Connectivity Strip (with live net-speed header above)
+        let y_net = y_aud + aud_h + self.scale(30);
         let net_h = self.scale(32);
         let net_gap = self.scale(6);
         let net_w = (inner_w - net_gap * 2) / 3;
@@ -1287,6 +1289,40 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 if ru { "ВЫБОР ▾" } else { "PICK ▾" },
                 Rect { left: arc.right - st.scale(82), top: arc.top, right: arc.right - st.scale(12), bottom: arc.bottom },
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+
+        // Live Network Speed Connectivity Header directly above BT / VPN / MIC strip
+        if let Some(bt_rc) = st.zone_rect(HitZone::ConnBt) {
+            let hdr_top = bt_rc.top - st.scale(22);
+            let hdr_bot = bt_rc.top - st.scale(4);
+            let net_txt = format_net_speed(st.net_down_kbps, st.net_up_kbps);
+            let net_active = st.net_down_kbps >= 1.0 || st.net_up_kbps >= 1.0;
+            draw_txt(
+                mem_dc,
+                st.font_sub,
+                p.muted,
+                if ru { "СЕТЬ И СВЯЗЬ" } else { "CONNECTIVITY" },
+                Rect {
+                    left: pad + st.scale(2),
+                    top: hdr_top,
+                    right: pad + st.scale(136),
+                    bottom: hdr_bot,
+                },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_txt(
+                mem_dc,
+                st.font_val,
+                if net_active { p.secondary } else { p.muted },
+                &net_txt,
+                Rect {
+                    left: pad + st.scale(136),
+                    top: hdr_top,
+                    right: w - pad - st.scale(2),
+                    bottom: hdr_bot,
+                },
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         }
 
@@ -2423,6 +2459,8 @@ impl QuickSettingsFlyout {
                 bt_label: snap.bt_label,
                 vpn_active: snap.vpn_active,
                 vpn_label: snap.vpn_label,
+                net_down_kbps: snap.net_down_kbps,
+                net_up_kbps: snap.net_up_kbps,
                 comfort: ComfortState {
                     cfg,
                     brightness_pct: snap.ddc_brightness.unwrap_or(100),
@@ -2484,29 +2522,64 @@ impl QuickSettingsFlyout {
     }
 
     pub fn sync_hw_snapshot(&mut self, snap: &HwSnapshot) {
-        let vis = unsafe {
+        let should_repaint = unsafe {
             if let Ok(mut st) = (*self.inner).try_borrow_mut() {
+                let mut changed = false;
                 if st.dragging.is_none() {
-                    st.audio = snap.audio;
-                    if let Some(b) = snap.ddc_brightness {
+                    if st.audio.volume_pct != snap.audio.volume_pct
+                        || st.audio.muted != snap.audio.muted
+                        || st.audio.available != snap.audio.available
+                    {
+                        st.audio = snap.audio;
+                        changed = true;
+                    }
+                    if let Some(b) = snap.ddc_brightness
+                        && (st.comfort.brightness_pct != b || !st.comfort.ddc_supported)
+                    {
                         st.comfort.brightness_pct = b;
                         st.comfort.ddc_supported = true;
+                        changed = true;
                     }
                 }
-                st.mic_muted = snap.mic_muted;
-                st.audio_device_name.clone_from(&snap.audio_device_name);
-                st.audio_outputs.clone_from(&snap.audio_outputs);
-                st.bt_available = snap.bt_available;
-                st.bt_connected = snap.bt_connected;
-                st.bt_label.clone_from(&snap.bt_label);
-                st.vpn_active = snap.vpn_active;
-                st.vpn_label.clone_from(&snap.vpn_label);
-                st.visible
+                if st.mic_muted != snap.mic_muted {
+                    st.mic_muted = snap.mic_muted;
+                    changed = true;
+                }
+                if st.audio_device_name != snap.audio_device_name {
+                    st.audio_device_name.clone_from(&snap.audio_device_name);
+                    changed = true;
+                }
+                if st.audio_outputs != snap.audio_outputs {
+                    st.audio_outputs.clone_from(&snap.audio_outputs);
+                    changed = true;
+                }
+                if st.bt_available != snap.bt_available
+                    || st.bt_connected != snap.bt_connected
+                    || st.bt_label != snap.bt_label
+                {
+                    st.bt_available = snap.bt_available;
+                    st.bt_connected = snap.bt_connected;
+                    st.bt_label.clone_from(&snap.bt_label);
+                    changed = true;
+                }
+                if st.vpn_active != snap.vpn_active || st.vpn_label != snap.vpn_label {
+                    st.vpn_active = snap.vpn_active;
+                    st.vpn_label.clone_from(&snap.vpn_label);
+                    changed = true;
+                }
+                let prev_net = format_net_speed(st.net_down_kbps, st.net_up_kbps);
+                let next_net = format_net_speed(snap.net_down_kbps, snap.net_up_kbps);
+                st.net_down_kbps = snap.net_down_kbps;
+                st.net_up_kbps = snap.net_up_kbps;
+                if prev_net != next_net {
+                    changed = true;
+                }
+                st.visible && changed
             } else {
                 false
             }
         };
-        if vis {
+        if should_repaint {
             unsafe {
                 let _ = InvalidateRect(self.hwnd, null(), 0);
             }
@@ -2572,6 +2645,8 @@ impl QuickSettingsFlyout {
                 st.bt_label = snap.bt_label;
                 st.vpn_active = snap.vpn_active;
                 st.vpn_label = snap.vpn_label;
+                st.net_down_kbps = snap.net_down_kbps;
+                st.net_up_kbps = snap.net_up_kbps;
                 st.pal = cfg.ui_theme.palette();
                 st.comfort.cfg = cfg;
                 if let Some(b) = snap.ddc_brightness {

@@ -21,7 +21,87 @@ static ANTICHEAT_PAUSES: AtomicU64 = AtomicU64::new(0);
 static ANTICHEAT_HANDLES_OPENED: AtomicU64 = AtomicU64::new(0);
 static ANTICHEAT_HANDLES_BLOCKED: AtomicU64 = AtomicU64::new(0);
 
-/// Canonical user-mode anti-cheat process list shared across `rustwind` and the Handle Ledger.
+/// Idle tray icons / launchers / background services associated with anti-cheat suites.
+/// These often sit in the system tray all day while the user is NOT playing a protected game.
+/// They remain strictly protected from `OpenProcess` mutations (via [`is_anticheat_exe_name`]),
+/// but NEVER pause the whole governor, starvation shield, or hotkeys on their own.
+pub fn is_anticheat_tray_helper(base_lower: &str) -> bool {
+    matches!(
+        base_lower,
+        "vgtray.exe"
+            | "riotclientservices.exe"
+            | "faceitservice.exe"
+            | "epicgameslauncher.exe"
+    )
+}
+
+/// Active anti-cheat protected game executables whose presence proves a real protected
+/// game session is currently running (e.g. Vanguard, EAC, BattlEye, FACEIT, EA AC, Ricochet).
+pub fn is_anticheat_protected_game_exe(base_lower: &str) -> bool {
+    matches!(
+        base_lower,
+        "valorant-win64-shipping.exe"
+            | "valorant.exe"
+            | "league of legends.exe"
+            | "2xko-win64-shipping.exe"
+            | "cs2.exe"
+            | "fortniteclient-win64-shipping.exe"
+            | "r5apex.exe"
+            | "r5apex_dx12.exe"
+            | "tslgame.exe"
+            | "pubg.exe"
+            | "cod.exe"
+            | "modernwarfare.exe"
+            | "blackops6.exe"
+            | "escapefromtarkov.exe"
+            | "escapefromtarkov_be.exe"
+            | "helldivers2.exe"
+            | "rustclient.exe"
+            | "destiny2.exe"
+            | "rainbowsix.exe"
+            | "rainbowsix_be.exe"
+            | "rainbowsix_vulkan.exe"
+            | "dayz_x64.exe"
+            | "dayz_be.exe"
+            | "arma3_x64.exe"
+            | "arma3battleye.exe"
+            | "bf2042.exe"
+            | "fc24.exe"
+            | "fc25.exe"
+            | "thefinals.exe"
+            | "discovery.exe"
+            | "deadbydaylight-win64-shipping.exe"
+            | "lostark.exe"
+            | "genshinimpact.exe"
+            | "yuanshen.exe"
+            | "starrail.exe"
+            | "vrchat.exe"
+            | "eldenring.exe"
+    )
+}
+
+/// Session-scoped kernel anti-cheat user-mode helpers that only run while a protected game
+/// session is active (as opposed to idle always-on tray helpers like `vgtray.exe`).
+pub fn is_active_anticheat_session_helper(base_lower: &str) -> bool {
+    matches!(
+        base_lower,
+        "easyanticheat.exe"
+            | "easyanticheat_eos.exe"
+            | "beservice.exe"
+            | "beservice_x64.exe"
+            | "eaanticheat.gameservice.exe"
+            | "eaanticheat.gameservicelauncher.exe"
+            | "gamemon.des"
+            | "sguard64.exe"
+            | "xxd-0.xem"
+    )
+}
+
+/// Canonical untouchable anti-cheat process skip-list shared across `rustwind` and the Handle
+/// Ledger. Every executable here (including idle tray helpers like `vgtray.exe` /
+/// `riotclientservices.exe` / `faceitservice.exe`, kernel anti-cheat services, and protected
+/// games) is ALWAYS refused mutating `OpenProcess` handles and NEVER throttled.
+///
 /// Note: kernel drivers (e.g. `bedaisy.sys`, `vgk.sys`) never appear as user-mode processes;
 /// their user-mode services (`beservice.exe`, `beservice_x64.exe`, `vgc.exe`, etc.) are listed here.
 pub fn is_anticheat_exe_name(base_lower: &str) -> bool {
@@ -34,13 +114,49 @@ pub fn is_anticheat_exe_name(base_lower: &str) -> bool {
             | "beservice.exe"
             | "beservice_x64.exe"
             | "faceitservice.exe"
+            | "faceitclient.exe"
             | "riotclientservices.exe"
             | "eaanticheat.gameservice.exe"
             | "eaanticheat.gameservicelauncher.exe"
             | "gamemon.des"
             | "sguard64.exe"
             | "xxd-0.xem"
-    )
+    ) || is_anticheat_protected_game_exe(base_lower)
+}
+
+/// Detects whether an **active** anti-cheat protected game session is currently running and
+/// returns the triggering executable name (for honest `"anti_cheat_paused_by"` UI reporting).
+///
+/// Idle tray/launcher helpers (`vgtray.exe`, `riotclientservices.exe`, `faceitservice.exe`,
+/// `epicgameslauncher.exe`) NEVER pause the governor on their own (they remain protected in
+/// [`is_anticheat_exe_name`]). `faceitclient.exe` pauses only while a game is actively running.
+pub fn detect_active_anticheat_session<'a, I>(
+    proc_names: I,
+    has_active_game: bool,
+) -> Option<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut active_helper: Option<String> = None;
+    let mut faceit_client_seen = false;
+    for raw in proc_names {
+        let base = crate::exe_basename_lower(raw);
+        if is_anticheat_protected_game_exe(&base) {
+            return Some(base);
+        }
+        if active_helper.is_none() && is_active_anticheat_session_helper(&base) {
+            active_helper = Some(base);
+        } else if base == "faceitclient.exe" {
+            faceit_client_seen = true;
+        }
+    }
+    if active_helper.is_some() {
+        return active_helper;
+    }
+    if has_active_game && faceit_client_seen {
+        return Some("faceitclient.exe".to_string());
+    }
+    None
 }
 
 /// Verifiable session audit snapshot of EVERY `OpenProcess` & priority write issued by `rustwind`
@@ -417,5 +533,73 @@ mod tests {
             before.anticheat_handles_blocked + 1
         );
         assert_eq!(after.open_set_info, before.open_set_info);
+    }
+
+    #[test]
+    fn idle_tray_anticheat_helpers_do_not_pause_governor_while_real_games_do() {
+        // Idle Vanguard / Riot / FACEIT / Epic helpers sitting in tray all day MUST NOT pause
+        // the governor, yet MUST remain strictly untouchable in `is_anticheat_exe_name`.
+        let idle_tray = [
+            "explorer.exe",
+            "vgtray.exe",
+            "RiotClientServices.exe",
+            "faceitservice.exe",
+            "EpicGamesLauncher.exe",
+            "vgc.exe",
+            "faceitclient.exe",
+        ];
+        assert_eq!(detect_active_anticheat_session(idle_tray, false), None);
+        assert!(is_anticheat_tray_helper("vgtray.exe"));
+        assert!(is_anticheat_tray_helper("riotclientservices.exe"));
+        assert!(is_anticheat_tray_helper("faceitservice.exe"));
+        assert!(is_anticheat_tray_helper("epicgameslauncher.exe"));
+        assert!(is_anticheat_exe_name("vgtray.exe"));
+        assert!(is_anticheat_exe_name("riotclientservices.exe"));
+        assert!(is_anticheat_exe_name("faceitservice.exe"));
+        assert!(is_anticheat_exe_name("faceitclient.exe"));
+
+        // Mutating OpenProcess to idle vgtray.exe is STILL blocked!
+        let h = audited_open_process(PROCESS_SET_INFORMATION, std::process::id(), Some("vgtray.exe"));
+        assert_eq!(h, 0);
+
+        // Launching a real protected game pauses the governor and reports the game executable
+        let valorant_session = [
+            "explorer.exe",
+            "vgtray.exe",
+            "vgc.exe",
+            "VALORANT-Win64-Shipping.exe",
+        ];
+        assert_eq!(
+            detect_active_anticheat_session(valorant_session, true).as_deref(),
+            Some("valorant-win64-shipping.exe")
+        );
+
+        let eac_session = ["explorer.exe", "EasyAntiCheat_EOS.exe"];
+        assert_eq!(
+            detect_active_anticheat_session(eac_session, false).as_deref(),
+            Some("easyanticheat_eos.exe")
+        );
+
+        let be_session = ["explorer.exe", "BEService.exe"];
+        assert_eq!(
+            detect_active_anticheat_session(be_session, false).as_deref(),
+            Some("beservice.exe")
+        );
+
+        // faceitclient.exe pauses only when an active game is running
+        assert_eq!(
+            detect_active_anticheat_session(["explorer.exe", "faceitclient.exe"], false),
+            None
+        );
+        assert_eq!(
+            detect_active_anticheat_session(["explorer.exe", "faceitclient.exe"], true).as_deref(),
+            Some("faceitclient.exe")
+        );
+
+        // Non-kernel-AC game (Dota 2) does not falsely trigger anti-cheat pause
+        assert_eq!(
+            detect_active_anticheat_session(["explorer.exe", "vgtray.exe", "dota2.exe"], true),
+            None
+        );
     }
 }

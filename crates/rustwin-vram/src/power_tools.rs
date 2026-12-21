@@ -49,6 +49,7 @@ const POWER_REQUEST_CONTEXT_VERSION: u32 = 0;
 const POWER_REQUEST_CONTEXT_SIMPLE_STRING: u32 = 0x0000_0001;
 const POWER_REQUEST_DISPLAY_REQUIRED: u32 = 0;
 const POWER_REQUEST_SYSTEM_REQUIRED: u32 = 1;
+const POWER_REQUEST_EXECUTION_REQUIRED: u32 = 3;
 
 const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
 const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
@@ -370,6 +371,7 @@ fn read_reg_multi_sz_raw(root: isize, subkey: &str, value_name: &str) -> Option<
 pub struct AwakeGuard {
     request_handle: isize,
     keep_display: bool,
+    execution_required: bool,
 }
 
 impl AwakeGuard {
@@ -377,12 +379,22 @@ impl AwakeGuard {
     pub fn keep_display(&self) -> bool {
         self.keep_display
     }
+
+    /// Returns `true` if `PowerRequestExecutionRequired` was acquired to prevent Modern Standby
+    /// (S0ix) process suspension after display-off.
+    pub fn execution_required(&self) -> bool {
+        self.execution_required
+    }
 }
 
 impl Drop for AwakeGuard {
     fn drop(&mut self) {
         unsafe {
             if self.request_handle != 0 && self.request_handle != INVALID_HANDLE_VALUE {
+                if self.execution_required {
+                    let _ =
+                        PowerClearRequest(self.request_handle, POWER_REQUEST_EXECUTION_REQUIRED);
+                }
                 if self.keep_display {
                     let _ = PowerClearRequest(self.request_handle, POWER_REQUEST_DISPLAY_REQUIRED);
                 }
@@ -395,7 +407,8 @@ impl Drop for AwakeGuard {
     }
 }
 
-/// Acquires a system keep-awake guard (`PowerRequestSystemRequired`, plus
+/// Acquires a system keep-awake guard (`PowerRequestSystemRequired` +
+/// `PowerRequestExecutionRequired` for Modern Standby S0ix laptops, plus
 /// `PowerRequestDisplayRequired` when `keep_display` is `true`) paired with
 /// `SetThreadExecutionState`.
 pub fn acquire_awake(keep_display: bool, reason: &str) -> Result<AwakeGuard, String> {
@@ -432,9 +445,17 @@ pub fn acquire_awake(keep_display: bool, reason: &str) -> Result<AwakeGuard, Str
         ));
     }
 
+    // Acquire PowerRequestExecutionRequired (Win8+ / Win10 22H2+ / Win11 Modern Standby S0ix) so
+    // overnight jobs are NOT suspended by Modern Standby 5 minutes after display-off.
+    let execution_required =
+        unsafe { PowerSetRequest(handle, POWER_REQUEST_EXECUTION_REQUIRED) } != 0;
+
     if keep_display && unsafe { PowerSetRequest(handle, POWER_REQUEST_DISPLAY_REQUIRED) } == 0 {
         let err = unsafe { GetLastError() };
         unsafe {
+            if execution_required {
+                let _ = PowerClearRequest(handle, POWER_REQUEST_EXECUTION_REQUIRED);
+            }
             let _ = PowerClearRequest(handle, POWER_REQUEST_SYSTEM_REQUIRED);
             let _ = CloseHandle(handle);
         }
@@ -450,6 +471,9 @@ pub fn acquire_awake(keep_display: bool, reason: &str) -> Result<AwakeGuard, Str
     if unsafe { SetThreadExecutionState(es_flags) } == 0 {
         let err = unsafe { GetLastError() };
         unsafe {
+            if execution_required {
+                let _ = PowerClearRequest(handle, POWER_REQUEST_EXECUTION_REQUIRED);
+            }
             if keep_display {
                 let _ = PowerClearRequest(handle, POWER_REQUEST_DISPLAY_REQUIRED);
             }
@@ -462,6 +486,7 @@ pub fn acquire_awake(keep_display: bool, reason: &str) -> Result<AwakeGuard, Str
     Ok(AwakeGuard {
         request_handle: handle,
         keep_display,
+        execution_required,
     })
 }
 
@@ -1272,10 +1297,15 @@ mod tests {
         let cbs = inspect_cbs_log_faults(64 * 1024);
         assert!(cbs.scanned_bytes <= 64 * 1024);
 
-        // Live acquire + immediate drop of AwakeGuard (verifies kernel PowerRequest + cleanup)
+        // Live acquire + immediate drop of AwakeGuard (verifies kernel PowerCreateRequest +
+        // PowerRequestExecutionRequired + cleanup)
         let guard = acquire_awake(false, "RustWin power_tools unit smoke")
             .expect("acquire_awake should succeed on Windows");
         assert!(!guard.keep_display());
+        assert!(
+            guard.execution_required(),
+            "PowerSetRequest(PowerRequestExecutionRequired) must succeed on Windows 10/11"
+        );
         drop(guard);
     }
 }

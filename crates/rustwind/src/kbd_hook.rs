@@ -16,7 +16,7 @@
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -244,12 +244,28 @@ impl KbdStateMachine {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerCmd {
+    Action(HookAction),
+    Shutdown,
+}
+
+#[derive(Default)]
+struct KbdSupervisorState {
+    alt_tab: bool,
+    win_key: bool,
+    stock_mode: bool,
+    shutdown: bool,
+    generation: u64,
+}
+
 static ALT_TAB_ENABLED: AtomicBool = AtomicBool::new(false);
 static WIN_KEY_ENABLED: AtomicBool = AtomicBool::new(false);
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
-static ACTION_TX: OnceLock<SyncSender<HookAction>> = OnceLock::new();
+static ACTION_TX: OnceLock<SyncSender<WorkerCmd>> = OnceLock::new();
 static KBD_SM: OnceLock<Mutex<KbdStateMachine>> = OnceLock::new();
+static ACTIVE_CTRL: OnceLock<Mutex<Option<Weak<KbdHookController>>>> = OnceLock::new();
 
 fn sm_lock() -> &'static Mutex<KbdStateMachine> {
     KBD_SM.get_or_init(|| Mutex::new(KbdStateMachine::default()))
@@ -281,7 +297,7 @@ unsafe extern "system" fn ll_kbd_proc(n_code: i32, wparam: usize, lparam: isize)
                     mask_stock_start_menu();
                 }
                 if let Some(tx) = ACTION_TX.get() {
-                    let _ = tx.try_send(act);
+                    let _ = tx.try_send(WorkerCmd::Action(act));
                 }
             }
             if dec.swallow {
@@ -329,55 +345,75 @@ fn mask_stock_start_menu() {
 }
 
 /// Shared controller managing the opt-in `WH_KEYBOARD_LL` hook lifecycle inside `rustwind`.
+///
+/// Both background threads (`rustwind-kbd-worker` and `rustwind-kbd-supervisor`) block cleanly
+/// on `mpsc::Receiver::recv()` and `Condvar::wait()` — **zero periodic wakeups when idle**.
 pub struct KbdHookController {
     stop_flag: Arc<AtomicBool>,
     stock_mode: AtomicBool,
+    state: Mutex<KbdSupervisorState>,
+    cv: Condvar,
+    worker_tx: SyncSender<WorkerCmd>,
+}
+
+/// Wakes any active `KbdHookController` supervisor and worker threads immediately on daemon shutdown.
+pub fn notify_shutdown() {
+    if let Some(slot) = ACTIVE_CTRL.get()
+        && let Ok(guard) = slot.lock()
+        && let Some(ctrl) = guard.as_ref().and_then(Weak::upgrade)
+    {
+        ctrl.shutdown();
+    }
+    detach_ll_hook_pump();
 }
 
 impl KbdHookController {
     pub fn spawn(stop_flag: Arc<AtomicBool>) -> Arc<Self> {
-        let (tx, rx) = sync_channel::<HookAction>(16);
+        let (tx, rx) = sync_channel::<WorkerCmd>(16);
+        let worker_tx = tx.clone();
         let _ = ACTION_TX.set(tx);
 
-        // Dedicated action worker thread — spawns palette off the hook callback with 180 ms debounce.
+        // Dedicated action worker thread — blocks on `rx.recv()` (0 idle wakeups/sec) and spawns
+        // palette off the hook callback with 180 ms debounce.
         let worker_stop = Arc::clone(&stop_flag);
         let _ = thread::Builder::new()
             .name("rustwind-kbd-worker".into())
             .spawn(move || {
                 let mut last_fire: Option<Instant> = None;
-                while !worker_stop.load(Ordering::Acquire) {
-                    match rx.recv_timeout(Duration::from_millis(250)) {
-                        Ok(act) => {
-                            let now = Instant::now();
-                            if last_fire.is_some_and(|prev| {
-                                now.duration_since(prev) < Duration::from_millis(180)
-                            }) {
-                                continue;
-                            }
-                            last_fire = Some(now);
-                            let exe = sibling_exe("rustwin-palette.exe");
-                            if !exe.is_file() {
-                                continue;
-                            }
-                            match act {
-                                HookAction::OpenWindowSwitcher => {
-                                    let _ = rustwin_vram::nt_basis::spawn_medium_integrity(
-                                        &exe,
-                                        &["--windows"],
-                                        false,
-                                    );
-                                }
-                                HookAction::OpenPalette => {
-                                    let _ = rustwin_vram::nt_basis::spawn_medium_integrity(
-                                        &exe,
-                                        &[],
-                                        false,
-                                    );
-                                }
-                            }
+                while let Ok(cmd) = rx.recv() {
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let act = match cmd {
+                        WorkerCmd::Action(a) => a,
+                        WorkerCmd::Shutdown => break,
+                    };
+                    let now = Instant::now();
+                    if last_fire.is_some_and(|prev| {
+                        now.duration_since(prev) < Duration::from_millis(180)
+                    }) {
+                        continue;
+                    }
+                    last_fire = Some(now);
+                    let exe = sibling_exe("rustwin-palette.exe");
+                    if !exe.is_file() {
+                        continue;
+                    }
+                    match act {
+                        HookAction::OpenWindowSwitcher => {
+                            let _ = rustwin_vram::nt_basis::spawn_medium_integrity(
+                                &exe,
+                                &["--windows"],
+                                false,
+                            );
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        HookAction::OpenPalette => {
+                            let _ = rustwin_vram::nt_basis::spawn_medium_integrity(
+                                &exe,
+                                &[],
+                                false,
+                            );
+                        }
                     }
                 }
             });
@@ -385,22 +421,50 @@ impl KbdHookController {
         let ctrl = Arc::new(Self {
             stop_flag,
             stock_mode: AtomicBool::new(false),
+            state: Mutex::new(KbdSupervisorState::default()),
+            cv: Condvar::new(),
+            worker_tx,
         });
+        if let Ok(mut slot) = ACTIVE_CTRL.get_or_init(|| Mutex::new(None)).lock() {
+            *slot = Some(Arc::downgrade(&ctrl));
+        }
+
         let sup_ctrl = Arc::clone(&ctrl);
         let _ = thread::Builder::new()
             .name("rustwind-kbd-supervisor".into())
             .spawn(move || {
-                while !sup_ctrl.stop_flag.load(Ordering::Acquire) {
-                    let want_hook = !sup_ctrl.stock_mode.load(Ordering::Acquire)
-                        && (ALT_TAB_ENABLED.load(Ordering::Acquire)
-                            || WIN_KEY_ENABLED.load(Ordering::Acquire));
+                let mut seen_gen = 0u64;
+                loop {
+                    let (want_hook, should_stop) = {
+                        let Ok(mut st) = sup_ctrl.state.lock() else {
+                            break;
+                        };
+                        loop {
+                            let stop_now =
+                                st.shutdown || sup_ctrl.stop_flag.load(Ordering::Acquire);
+                            if stop_now {
+                                break (false, true);
+                            }
+                            if st.generation != seen_gen {
+                                seen_gen = st.generation;
+                                let want = !st.stock_mode && (st.alt_tab || st.win_key);
+                                break (want, false);
+                            }
+                            match sup_ctrl.cv.wait(st) {
+                                Ok(guard) => st = guard,
+                                Err(_) => break (false, true),
+                            }
+                        }
+                    };
+                    if should_stop {
+                        break;
+                    }
                     let is_active = HOOK_ACTIVE.load(Ordering::Acquire);
                     if want_hook && !is_active {
                         spawn_ll_hook_pump();
                     } else if !want_hook && is_active {
                         detach_ll_hook_pump();
                     }
-                    thread::sleep(Duration::from_millis(250));
                 }
                 detach_ll_hook_pump();
             });
@@ -412,9 +476,34 @@ impl KbdHookController {
         ALT_TAB_ENABLED.store(alt_tab, Ordering::Release);
         WIN_KEY_ENABLED.store(win_key, Ordering::Release);
         self.stock_mode.store(is_stock, Ordering::Release);
-        if is_stock || (!alt_tab && !win_key) {
+        let want_hook = !is_stock && (alt_tab || win_key);
+        if !want_hook {
             detach_ll_hook_pump();
         }
+        if let Ok(mut st) = self.state.lock() {
+            let changed =
+                st.alt_tab != alt_tab || st.win_key != win_key || st.stock_mode != is_stock;
+            st.alt_tab = alt_tab;
+            st.win_key = win_key;
+            st.stock_mode = is_stock;
+            // Only wake the blocking supervisor when config actually changed or hook state diverged.
+            if changed || (want_hook != HOOK_ACTIVE.load(Ordering::Acquire)) {
+                st.generation = st.generation.wrapping_add(1);
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    /// Cleanly wakes and terminates both blocking background threads and detaches any active hook.
+    pub fn shutdown(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Ok(mut st) = self.state.lock() {
+            st.shutdown = true;
+            st.generation = st.generation.wrapping_add(1);
+            self.cv.notify_all();
+        }
+        let _ = self.worker_tx.try_send(WorkerCmd::Shutdown);
+        detach_ll_hook_pump();
     }
 
     pub fn status_json(&self) -> String {
@@ -425,6 +514,12 @@ impl KbdHookController {
             WIN_KEY_ENABLED.load(Ordering::Acquire),
             self.stock_mode.load(Ordering::Acquire),
         )
+    }
+}
+
+impl Drop for KbdHookController {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -588,5 +683,17 @@ mod tests {
             sm.process_key(WM_KEYDOWN, VK_TAB, 0, 200, false, true, false),
             HookDecision { swallow: false, action: None }
         );
+    }
+
+    #[test]
+    fn blocking_kbd_controller_shuts_down_immediately_without_polling() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let ctrl = KbdHookController::spawn(Arc::clone(&stop));
+        ctrl.sync_config(false, false, false);
+        assert!(ctrl.status_json().contains("\"hook_active\":false"));
+        let t0 = Instant::now();
+        ctrl.shutdown();
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        assert!(stop.load(Ordering::Acquire));
     }
 }

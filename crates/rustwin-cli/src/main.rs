@@ -2084,52 +2084,138 @@ fn cmd_tray(rest: &[String]) -> i32 {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RestoreOutcome {
+    exit_code: i32,
+    should_archive_journal: bool,
+    failed_steps: Vec<&'static str>,
+}
+
+fn restore_code_to_result(step: &str, code: i32) -> Result<(), String> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("{step} exited with code {code}"))
+    }
+}
+
+fn aggregate_restore_steps(steps: &[(&'static str, Result<(), String>)]) -> RestoreOutcome {
+    let mut failed_steps = Vec::new();
+    for (name, res) in steps {
+        if res.is_err() {
+            failed_steps.push(*name);
+        }
+    }
+    let all_ok = failed_steps.is_empty();
+    RestoreOutcome {
+        exit_code: i32::from(!all_ok),
+        should_archive_journal: all_ok,
+        failed_steps,
+    }
+}
+
 fn cmd_restore() -> i32 {
     println!("=== RustWin Restore ===");
-    let mut exit_code = 0;
     let restored_wins = rustwin_vram::vdesk::restore_all_desktop_windows();
     if restored_wins > 0 {
         println!("  [OK] Unhid {restored_wins} virtual-desktop window(s)");
     }
     let _ = hardware::set_night_light(false, 0);
     let _ = rustwin_vram::ipc::signal_bar_stop_via_ipc();
-    let _ = cmd_bar(&["stop".into()]);
-    let _ = daemon::stop_daemon();
-    let _ = daemon::uninstall_startup();
-    if shell_boot::disable_primary_shell() != 0 {
-        exit_code = 1;
-    }
-    let _ = theme_os::rollback_os_theme();
-    let _ = pad_assoc::unregister_associations();
-    if vram::restore_all() != 0 {
-        exit_code = 1;
-    }
+
+    let mut steps: Vec<(&'static str, Result<(), String>)> = Vec::with_capacity(10);
+
+    let bar_res = if rustwin_vram::paths::sibling_exe("rustwin-bar.exe").is_file() {
+        restore_code_to_result("bar_stop", cmd_bar(&["stop".into()]))
+    } else {
+        Ok(())
+    };
+    steps.push(("bar_stop", bar_res));
+
+    steps.push((
+        "stop_daemon",
+        restore_code_to_result("stop_daemon", daemon::stop_daemon()),
+    ));
+    steps.push((
+        "uninstall_startup",
+        restore_code_to_result("uninstall_startup", daemon::uninstall_startup()),
+    ));
+    steps.push((
+        "disable_primary_shell",
+        restore_code_to_result("disable_primary_shell", shell_boot::disable_primary_shell()),
+    ));
+    steps.push((
+        "rollback_os_theme",
+        restore_code_to_result("rollback_os_theme", theme_os::rollback_os_theme()),
+    ));
+    steps.push((
+        "unregister_associations",
+        restore_code_to_result("unregister_associations", pad_assoc::unregister_associations()),
+    ));
+    steps.push((
+        "vram_restore",
+        restore_code_to_result("vram_restore", vram::restore_all()),
+    ));
+
     let rf = rustwin_vram::paths::sibling_exe("rustyfiles.exe");
-    if rf.is_file() {
-        let status = Command::new(&rf).arg("--unset-default").status();
-        match status {
-            Ok(s) if s.success() => println!("  [OK] Default file manager restored to Windows Explorer"),
-            _ => {
-                eprintln!("  [ERR] Failed to run rustyfiles --unset-default");
-                exit_code = 1;
+    let rf_res = if rf.is_file() {
+        match Command::new(&rf).arg("--unset-default").status() {
+            Ok(s) if s.success() => {
+                println!("  [OK] Default file manager restored to Windows Explorer");
+                Ok(())
+            }
+            Ok(s) => {
+                let msg = format!("rustyfiles --unset-default exited with {:?}", s.code());
+                eprintln!("  [ERR] {msg}");
+                Err(msg)
+            }
+            Err(e) => {
+                let msg = format!("Failed to run rustyfiles --unset-default: {e}");
+                eprintln!("  [ERR] {msg}");
+                Err(msg)
             }
         }
-    }
+    } else {
+        Ok(())
+    };
+    steps.push(("rustyfiles_unset_default", rf_res));
+
     display::restore_display_defaults();
     let (rolled, failed) = fixes::rollback_all();
-    let _ = os_mode::switch_mode(os_mode::OsMode::Stock);
-    if failed > 0 {
-        eprintln!("  [WARN] Rolled back {rolled} HKCU fixes ({failed} had errors).");
-        exit_code = 1;
+    let fixes_res = if failed > 0 {
+        let msg = format!("Rolled back {rolled} HKCU fixes ({failed} had errors)");
+        eprintln!("  [WARN] {msg}.");
+        Err(msg)
     } else {
         println!("  [OK] Rolled back {rolled} HKCU Windows 11 fixes + display defaults.");
         println!("  Note: MenuShowDelay/TaskbarAnimations take full effect after Explorer restart or sign-out.");
+        Ok(())
+    };
+    steps.push(("fixes_rollback", fixes_res));
+
+    steps.push((
+        "switch_mode",
+        restore_code_to_result("switch_mode", os_mode::switch_mode(os_mode::OsMode::Stock)),
+    ));
+
+    for (name, res) in &steps {
+        if let Err(err) = res {
+            eprintln!("  [ERR] Restore sub-step '{name}' failed: {err}");
+        }
     }
-    if exit_code == 0 {
+
+    let outcome = aggregate_restore_steps(&steps);
+    if outcome.should_archive_journal {
         rustwin_vram::journal::archive_journal_after_restore();
         println!("  [OK] Archived transactional OS change journal cleanly.");
+    } else {
+        eprintln!(
+            "  [WARN] Preserved transactional OS change journal because {} restore sub-step(s) failed: {}",
+            outcome.failed_steps.len(),
+            outcome.failed_steps.join(", ")
+        );
     }
-    exit_code
+    outcome.exit_code
 }
 
 fn main() {
@@ -8946,5 +9032,66 @@ mod tests {
         assert!(parse_usn_args(&s(&["F:", "status", "--confirm"])).is_err());
         assert!(parse_usn_args(&s(&["F:", "bogus"])).is_err());
         assert!(parse_usn_args(&s(&[])).is_err());
+    }
+
+    #[test]
+    fn restore_outcome_aggregates_all_substeps_and_guards_journal_archive() {
+        // 1. All steps Ok (including "nothing to undo / already stock" returning code 0) -> exit 0 & archive journal!
+        let all_ok = [
+            ("stop_daemon", restore_code_to_result("stop_daemon", 0)),
+            ("uninstall_startup", restore_code_to_result("uninstall_startup", 0)),
+            ("rollback_os_theme", restore_code_to_result("rollback_os_theme", 0)),
+            ("unregister_associations", restore_code_to_result("unregister_associations", 0)),
+            ("switch_mode", restore_code_to_result("switch_mode", 0)),
+        ];
+        let ok_out = aggregate_restore_steps(&all_ok);
+        assert_eq!(ok_out.exit_code, 0);
+        assert!(ok_out.should_archive_journal);
+        assert!(ok_out.failed_steps.is_empty());
+
+        // 2. Any single failing sub-step -> non-zero exit code & journal MUST NOT be archived!
+        for failing in [
+            "stop_daemon",
+            "uninstall_startup",
+            "rollback_os_theme",
+            "unregister_associations",
+            "switch_mode",
+        ] {
+            let steps: Vec<(&'static str, Result<(), String>)> = [
+                "stop_daemon",
+                "uninstall_startup",
+                "rollback_os_theme",
+                "unregister_associations",
+                "switch_mode",
+            ]
+            .into_iter()
+            .map(|name| {
+                let code = if name == failing { 1 } else { 0 };
+                (name, restore_code_to_result(name, code))
+            })
+            .collect();
+            let out = aggregate_restore_steps(&steps);
+            assert_ne!(out.exit_code, 0, "expected non-zero exit when {failing} fails");
+            assert!(
+                !out.should_archive_journal,
+                "journal must NOT be archived when {failing} fails"
+            );
+            assert_eq!(out.failed_steps, vec![failing]);
+        }
+
+        // 3. Multiple failing sub-steps are all recorded.
+        let multi = [
+            ("stop_daemon", restore_code_to_result("stop_daemon", 1)),
+            ("uninstall_startup", restore_code_to_result("uninstall_startup", 0)),
+            ("rollback_os_theme", restore_code_to_result("rollback_os_theme", 1)),
+            ("switch_mode", restore_code_to_result("switch_mode", 2)),
+        ];
+        let multi_out = aggregate_restore_steps(&multi);
+        assert_eq!(multi_out.exit_code, 1);
+        assert!(!multi_out.should_archive_journal);
+        assert_eq!(
+            multi_out.failed_steps,
+            vec!["stop_daemon", "rollback_os_theme", "switch_mode"]
+        );
     }
 }

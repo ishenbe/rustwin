@@ -418,6 +418,7 @@ pub struct SystemSnapshot {
     pub ipc_online: bool,
     pub daemon_elevated: bool,
     pub fg_switches: u64,
+    pub anti_cheat_paused_by: Option<String>,
     pub standby_mib: u64,
     pub free_mib: u64,
     pub disks: Vec<DiskRow>,
@@ -708,6 +709,7 @@ impl CpuDeltaTracker {
             ipc_online,
             daemon_elevated,
             fg_switches,
+            anti_cheat_paused_by: gpu_ext.anti_cheat_paused_by,
             standby_mib: basis.memory.standby_mib,
             free_mib: basis.memory.free_plus_zero_mib(),
             disks: query_disks(),
@@ -1326,6 +1328,15 @@ struct GpuExtendedTelemetry {
     gfx_mhz: Option<u32>,
     mem_mhz: Option<u32>,
     pstate: Option<String>,
+    anti_cheat_paused_by: Option<String>,
+}
+
+/// Parses `"anti_cheat_paused_by"` from daemon `status` / `ping` / `os.snapshot` JSON.
+/// Returns `None` when the key is missing, `null`, or blank.
+pub fn parse_anti_cheat_paused_by(raw_json: &str) -> Option<String> {
+    rustwin_vram::ipc::ipc_get_str(raw_json, "anti_cheat_paused_by")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn parse_json_f32(raw: &str, key: &str) -> Option<f32> {
@@ -1352,6 +1363,15 @@ fn read_gpu_extended_telemetry(ipc_online: bool) -> GpuExtendedTelemetry {
     .or_else(|| rustwin_vram::paths::read_daemon_state_file("rustwind-telemetry.json"))
     .unwrap_or_default();
 
+    let mut anti_cheat_paused_by = parse_anti_cheat_paused_by(&raw);
+    if anti_cheat_paused_by.is_none()
+        && ipc_online
+        && !raw.contains("\"anti_cheat_paused_by\"")
+        && let Ok(status_json) = rustwin_vram::ipc::send_request("{\"cmd\":\"status\"}", 60)
+    {
+        anti_cheat_paused_by = parse_anti_cheat_paused_by(&status_json);
+    }
+
     GpuExtendedTelemetry {
         temp_c: rustwin_vram::ipc::ipc_get_u32(&raw, "gpu_temp_c").filter(|&t| t > 0),
         power_w: parse_json_f32(&raw, "gpu_power_w"),
@@ -1359,6 +1379,7 @@ fn read_gpu_extended_telemetry(ipc_online: bool) -> GpuExtendedTelemetry {
         gfx_mhz: rustwin_vram::ipc::ipc_get_u32(&raw, "gpu_gfx_mhz").filter(|&m| m > 0),
         mem_mhz: rustwin_vram::ipc::ipc_get_u32(&raw, "gpu_mem_mhz").filter(|&m| m > 0),
         pstate: rustwin_vram::ipc::ipc_get_str(&raw, "gpu_pstate").filter(|s| !s.is_empty()),
+        anti_cheat_paused_by,
     }
 }
 
@@ -2618,5 +2639,29 @@ mod tests {
         assert!(!parsed.snip_annotate);
         assert!(parsed.clipboard_history);
         assert_eq!(parsed.snip_shortcut, "—");
+    }
+
+    #[test]
+    fn anti_cheat_paused_by_json_parsing_handles_active_null_and_missing() {
+        let active = r#"{"ok":true,"pid":42,"mode":"gaming","anti_cheat_paused_by":"EasyAntiCheat_EOS.exe"}"#;
+        assert_eq!(
+            parse_anti_cheat_paused_by(active).as_deref(),
+            Some("EasyAntiCheat_EOS.exe")
+        );
+
+        let snap_active = r#"{"ok":true,"anti_cheat":true,"anti_cheat_paused_by":"vgc.exe","fullscreen":true}"#;
+        assert_eq!(
+            parse_anti_cheat_paused_by(snap_active).as_deref(),
+            Some("vgc.exe")
+        );
+
+        let null_val = r#"{"ok":true,"anti_cheat_paused_by":null}"#;
+        assert_eq!(parse_anti_cheat_paused_by(null_val), None);
+
+        let empty_val = r#"{"ok":true,"anti_cheat_paused_by":"   "}"#;
+        assert_eq!(parse_anti_cheat_paused_by(empty_val), None);
+
+        let missing = r#"{"ok":true,"mode":"workstation"}"#;
+        assert_eq!(parse_anti_cheat_paused_by(missing), None);
     }
 }

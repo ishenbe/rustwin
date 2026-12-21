@@ -165,6 +165,7 @@ impl HotkeyProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotkeyModuleFlags {
     pub snip_annotate: bool,
+    pub snip_ctrl_shift_s: bool,
     pub palette_hotkeys: bool,
     pub ai_ecosystem: bool,
 }
@@ -173,13 +174,15 @@ impl Default for HotkeyModuleFlags {
     fn default() -> Self {
         Self {
             snip_annotate: true,
+            snip_ctrl_shift_s: true,
             palette_hotkeys: true,
             ai_ecosystem: false,
         }
     }
 }
 
-/// Filters profile hotkey bindings by live module toggles (`snip_annotate`, `palette_hotkeys`, `ai_ecosystem`).
+/// Filters profile hotkey bindings by live module toggles (`snip_annotate`, `snip_ctrl_shift_s`,
+/// `palette_hotkeys`, `ai_ecosystem`).
 pub fn filter_bindings_for_modules(
     bindings: Vec<(i32, &'static str, u32, u32)>,
     flags: HotkeyModuleFlags,
@@ -193,6 +196,9 @@ pub fn filter_bindings_for_modules(
                     HOTKEY_SNIP_PRIMARY | HOTKEY_SNIP_FALLBACK | HOTKEY_SNIP_PRTSC
                 )
             {
+                return false;
+            }
+            if !flags.snip_ctrl_shift_s && *id == HOTKEY_SNIP_PRIMARY {
                 return false;
             }
             if !flags.palette_hotkeys
@@ -411,6 +417,7 @@ struct HotkeySnapshot {
     effective: HotkeyProfile,
     altgr_detected: bool,
     snip_annotate: bool,
+    snip_ctrl_shift_s: bool,
     palette_hotkeys: bool,
     registered_count: usize,
     failed_count: usize,
@@ -426,6 +433,7 @@ impl Default for HotkeySnapshot {
             effective: HotkeyProfile::Auto,
             altgr_detected: false,
             snip_annotate: true,
+            snip_ctrl_shift_s: true,
             palette_hotkeys: true,
             registered_count: 0,
             failed_count: 0,
@@ -546,6 +554,7 @@ unsafe fn apply_profile_bindings(
 
     let module_flags = HotkeyModuleFlags {
         snip_annotate: manifest.snip_annotate,
+        snip_ctrl_shift_s: manifest.snip_ctrl_shift_s,
         palette_hotkeys: manifest.palette_hotkeys,
         ai_ecosystem: manifest.ai_ecosystem,
     };
@@ -627,6 +636,9 @@ unsafe fn apply_profile_bindings(
         g.effective = effective;
         g.altgr_detected = altgr;
         g.snip_annotate = module_flags.snip_annotate && effective != HotkeyProfile::Off;
+        g.snip_ctrl_shift_s = module_flags.snip_annotate
+            && module_flags.snip_ctrl_shift_s
+            && effective != HotkeyProfile::Off;
         g.palette_hotkeys = module_flags.palette_hotkeys && effective != HotkeyProfile::Off;
         g.registered_count = prev_registered.len();
         g.failed_count = failed_labels.len();
@@ -878,11 +890,12 @@ impl HotkeyGuard {
             })
             .collect();
         format!(
-            "{{\"ok\":true,\"configured\":\"{}\",\"effective\":\"{}\",\"altgr_detected\":{},\"snip_annotate\":{},\"palette_hotkeys\":{},\"registered\":{},\"failed\":{},\"conflicts\":[{}],\"entries\":[{}]}}",
+            "{{\"ok\":true,\"configured\":\"{}\",\"effective\":\"{}\",\"altgr_detected\":{},\"snip_annotate\":{},\"snip_ctrl_shift_s\":{},\"palette_hotkeys\":{},\"registered\":{},\"failed\":{},\"conflicts\":[{}],\"entries\":[{}]}}",
             s.configured.as_str(),
             s.effective.as_str(),
             s.altgr_detected,
             s.snip_annotate,
+            s.snip_ctrl_shift_s,
             s.palette_hotkeys,
             s.registered_count,
             s.failed_count,
@@ -1024,11 +1037,13 @@ mod tests {
 
     #[test]
     fn snip_annotate_and_palette_hotkeys_toggles_gate_exact_bindings() {
+        assert!(HotkeyModuleFlags::default().snip_ctrl_shift_s);
         for profile in [HotkeyProfile::Safe, HotkeyProfile::Classic] {
             let all = filter_bindings_for_modules(
                 build_bindings(profile),
                 HotkeyModuleFlags {
                     snip_annotate: true,
+                    snip_ctrl_shift_s: true,
                     palette_hotkeys: true,
                     ai_ecosystem: false,
                 },
@@ -1040,10 +1055,24 @@ mod tests {
             assert!(all.iter().any(|&(id, _, _, _)| id == HOTKEY_OCR_SNIP));
             assert!(all.iter().any(|&(id, _, _, _)| id == HOTKEY_SCRATCHPAD));
 
+            // Opting out of Ctrl+Shift+S removes HOTKEY_SNIP_PRIMARY while keeping Win+Shift+Alt+S!
+            let no_ctrl_shift_s = filter_bindings_for_modules(
+                build_bindings(profile),
+                HotkeyModuleFlags {
+                    snip_annotate: true,
+                    snip_ctrl_shift_s: false,
+                    palette_hotkeys: true,
+                    ai_ecosystem: false,
+                },
+            );
+            assert!(no_ctrl_shift_s.iter().all(|&(id, _, _, _)| id != HOTKEY_SNIP_PRIMARY));
+            assert!(no_ctrl_shift_s.iter().any(|&(id, _, _, _)| id == HOTKEY_SNIP_FALLBACK));
+
             let no_snip = filter_bindings_for_modules(
                 build_bindings(profile),
                 HotkeyModuleFlags {
                     snip_annotate: false,
+                    snip_ctrl_shift_s: true,
                     palette_hotkeys: true,
                     ai_ecosystem: false,
                 },
@@ -1058,6 +1087,7 @@ mod tests {
                 build_bindings(profile),
                 HotkeyModuleFlags {
                     snip_annotate: true,
+                    snip_ctrl_shift_s: true,
                     palette_hotkeys: false,
                     ai_ecosystem: false,
                 },

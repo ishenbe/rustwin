@@ -20,9 +20,19 @@ if (-not $setup) { throw "rustwin-setup.exe not found. Build with 'cargo build -
 $argsList = @('--install', '--scope', $Scope.ToLowerInvariant())
 if ($SourceDir) {
   if ($SourceDir.Contains('"')) { throw "SourceDir must not contain quotes: $SourceDir" }
-  $argsList += @('--source', "`"$SourceDir`"")
+  $escapedSource = $SourceDir -replace '(\\+)$', '$1$1'
+  $argsList += @('--source', "`"$escapedSource`"")
 }
 if ($AutoStart) { $argsList += '--autostart' }
 if ($Quiet) { $argsList += '--quiet' }
-$p = Start-Process -FilePath $setup -ArgumentList $argsList -Wait -PassThru
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = $setup
+$psi.Arguments = ($argsList -join ' ')
+$psi.UseShellExecute = $false
+$p = [System.Diagnostics.Process]::Start($psi)
+if (-not $p) { throw "Failed to start $setup" }
+if (-not $p.WaitForExit(120000)) {
+  try { $p.Kill() } catch {}
+  throw "rustwin-setup.exe timed out after 120 seconds."
+}
 exit $p.ExitCode

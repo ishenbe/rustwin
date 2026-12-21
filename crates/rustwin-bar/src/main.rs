@@ -26,8 +26,9 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dock_slots::{BottomDockLayout, SlotRect, discover_bottom_dock_layout};
@@ -80,6 +81,8 @@ const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_TOGGLE_QS: u32 = 0x8004; // WM_APP + 4
 const WM_RELOAD_LOOK: u32 = 0x8005; // WM_APP + 5 (instant Dual-Look / Panic Rescue sync)
+const WM_APP_OSD_READY: u32 = 0x8006; // WM_APP + 6 (push-driven OSD wake from Local\RustWinOsdEvent)
+const WAIT_OBJECT_0: u32 = 0;
 
 const TIMER_REFRESH_ID: usize = 1;
 const TIMER_OSD_ID: usize = 2;
@@ -202,6 +205,14 @@ unsafe extern "system" {
     fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
     fn CreateMutexW(lpAttr: *const c_void, bInitialOwner: i32, lpName: *const u16) -> isize;
     fn ReleaseMutex(hMutex: isize) -> i32;
+    fn CreateEventW(
+        lpEventAttributes: *const c_void,
+        bManualReset: i32,
+        bInitialState: i32,
+        lpName: *const u16,
+    ) -> isize;
+    fn SetEvent(hEvent: isize) -> i32;
+    fn WaitForSingleObject(hHandle: isize, dwMilliseconds: u32) -> u32;
     fn CloseHandle(hObject: isize) -> i32;
     fn GetLastError() -> u32;
     fn GetLocalTime(lpSystemTime: *mut SystemTimeWin);
@@ -513,9 +524,196 @@ enum PillId {
     Desk(u8),
     Windows,
     AiHub,
+    Net,
     Vram,
     Dnd,
     QuickSettings,
+}
+
+type OsdInbox = Arc<Mutex<Vec<(String, String, u32, String)>>>;
+
+/// Lightweight push-driven OSD watcher thread waiting on Win32 auto-reset event
+/// `"Local\\RustWinOsdEvent"` (matching `rustwind`'s push signal) so `rustwin-bar` does
+/// ZERO idle `osd.drain` pipe polls on the UI thread!
+struct OsdPushWatcher {
+    event_handle: isize,
+    stop: Arc<AtomicBool>,
+    inbox: OsdInbox,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl OsdPushWatcher {
+    fn spawn(target_hwnd: isize) -> Self {
+        let name_w = to_wide_nul("Local\\RustWinOsdEvent");
+        let sd = rustwin_vram::ipc::build_cross_il_user_mutex_sd();
+        let sa = sd.as_ref().map(|d| d.as_security_attributes());
+        let sa_ptr = sa
+            .as_ref()
+            .map_or(null::<c_void>(), |s| (s as *const rustwin_vram::ipc::SecurityAttributes).cast());
+        let ev = unsafe { CreateEventW(sa_ptr, 0, 0, name_w.as_ptr()) };
+        let stop = Arc::new(AtomicBool::new(false));
+        let inbox: OsdInbox = Arc::new(Mutex::new(Vec::with_capacity(8)));
+
+        let bg_stop = Arc::clone(&stop);
+        let bg_inbox = Arc::clone(&inbox);
+        let handle = thread::Builder::new()
+            .name("rustwin-bar-osd-watch".into())
+            .spawn(move || {
+                let deliver = |batch: Vec<(String, String, u32, String)>| {
+                    if batch.is_empty() || bg_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Ok(mut q) = bg_inbox.lock() {
+                        q.extend(batch);
+                    }
+                    unsafe {
+                        let _ = PostMessageW(target_hwnd, WM_APP_OSD_READY, 0, 0);
+                    }
+                };
+
+                // One-time startup drain for any events queued right before bar started
+                let mut init_batch: Vec<(String, String, u32, String)> =
+                    rustwin_vram::ipc::drain_osd_via_ipc()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|e| (e.title, e.value, e.pct, e.tone))
+                        .collect();
+                if let Some(legacy) = osd::take_external_osd_trigger() {
+                    init_batch.push(legacy);
+                }
+                deliver(init_batch);
+
+                while !bg_stop.load(Ordering::Acquire) {
+                    let signaled = if ev != 0 && ev != INVALID_HANDLE_VALUE {
+                        unsafe { WaitForSingleObject(ev, 2500) == WAIT_OBJECT_0 }
+                    } else {
+                        thread::sleep(Duration::from_millis(2500));
+                        false
+                    };
+                    if bg_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut batch = Vec::new();
+                    if signaled {
+                        // Event pushed by rustwind / palette timer -> drain IPC off the UI thread!
+                        if let Some(evts) = rustwin_vram::ipc::drain_osd_via_ipc() {
+                            batch.extend(
+                                evts.into_iter()
+                                    .map(|e| (e.title, e.value, e.pct, e.tone)),
+                            );
+                        }
+                    }
+                    // Also check legacy file trigger off the UI thread on every wake (0 pipe calls on timeout!)
+                    if let Some(legacy) = osd::take_external_osd_trigger() {
+                        batch.push(legacy);
+                    }
+                    deliver(batch);
+                }
+            })
+            .ok();
+
+        Self {
+            event_handle: ev,
+            stop,
+            inbox,
+            handle,
+        }
+    }
+
+    fn take_pending(&self) -> Vec<(String, String, u32, String)> {
+        self.inbox
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if self.event_handle != 0 && self.event_handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = SetEvent(self.event_handle);
+            }
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        if self.event_handle != 0 && self.event_handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = CloseHandle(self.event_handle);
+            }
+            self.event_handle = 0;
+        }
+    }
+}
+
+impl Drop for OsdPushWatcher {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn fnv1a_u64(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+}
+
+fn pill_id_tag(id: PillId) -> u16 {
+    match id {
+        PillId::Brand => 1,
+        PillId::Desk(d) => 100 + u16::from(d),
+        PillId::Windows => 2,
+        PillId::AiHub => 3,
+        PillId::Net => 4,
+        PillId::Vram => 5,
+        PillId::Dnd => 6,
+        PillId::QuickSettings => 7,
+    }
+}
+
+/// Deterministic display fingerprint of a Bar wing's geometry, style, hover, and pill labels/colors.
+/// Allows `TIMER_REFRESH_ID` to skip `InvalidateRect` whenever nothing visible changed.
+#[allow(clippy::too_many_arguments)]
+fn compute_wing_fingerprint(
+    rect: Option<SlotRect>,
+    dock_attached: bool,
+    dock_bg_col: u32,
+    ui_theme: UiTheme,
+    ui_font: &str,
+    dpi: i32,
+    hover: Option<PillId>,
+    pills: &[PillSlot],
+) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    if let Some(r) = rect {
+        fnv1a_u64(&mut h, &[1]);
+        fnv1a_u64(&mut h, &r.left.to_le_bytes());
+        fnv1a_u64(&mut h, &r.top.to_le_bytes());
+        fnv1a_u64(&mut h, &r.right.to_le_bytes());
+        fnv1a_u64(&mut h, &r.bottom.to_le_bytes());
+    } else {
+        fnv1a_u64(&mut h, &[0]);
+    }
+    fnv1a_u64(&mut h, &[u8::from(dock_attached)]);
+    fnv1a_u64(&mut h, &dock_bg_col.to_le_bytes());
+    fnv1a_u64(&mut h, ui_theme.label().as_bytes());
+    fnv1a_u64(&mut h, ui_font.as_bytes());
+    fnv1a_u64(&mut h, &dpi.to_le_bytes());
+    fnv1a_u64(&mut h, &hover.map_or(0u16, pill_id_tag).to_le_bytes());
+    fnv1a_u64(&mut h, &(pills.len() as u32).to_le_bytes());
+    for p in pills {
+        fnv1a_u64(&mut h, &pill_id_tag(p.id).to_le_bytes());
+        fnv1a_u64(&mut h, &p.rc.left.to_le_bytes());
+        fnv1a_u64(&mut h, &p.rc.top.to_le_bytes());
+        fnv1a_u64(&mut h, &p.rc.right.to_le_bytes());
+        fnv1a_u64(&mut h, &p.rc.bottom.to_le_bytes());
+        fnv1a_u64(&mut h, &p.color.to_le_bytes());
+        fnv1a_u64(&mut h, &[u8::from(p.mono), u8::from(p.active)]);
+        fnv1a_u64(&mut h, p.text.as_bytes());
+        fnv1a_u64(&mut h, &[0xFF]);
+    }
+    h
 }
 
 #[derive(Debug, Clone)]
@@ -596,6 +794,7 @@ struct BarState {
     tel: BarTelemetry,
     ai_live: Arc<AtomicU8>,
     hw: Arc<hw_worker::HwWorker>,
+    osd_watcher: Option<OsdPushWatcher>,
     osd: Option<osd::FloatingOsd>,
     border: Option<border::ActiveWindowBorder>,
     qs: Option<quick_settings::QuickSettingsFlyout>,
@@ -607,6 +806,8 @@ struct BarState {
     pal: ThemePalette,
     faces: FontFaces,
     last_audio: AudioInfo,
+    net_down_kbps: f64,
+    net_up_kbps: f64,
     last_auto_window: Option<bool>,
     gpu_hot_since: Option<Instant>,
     last_gpu_alert: Option<Instant>,
@@ -624,6 +825,8 @@ struct BarState {
     tracking_right: bool,
     left_pills: Vec<PillSlot>,
     right_pills: Vec<PillSlot>,
+    last_left_fp: u64,
+    last_right_fp: u64,
     left_buf: WingBuffer,
     right_buf: WingBuffer,
     font_ui: isize,
@@ -853,6 +1056,24 @@ impl BarState {
                 mono: true,
                 active: false,
             });
+            rx = v0 - gap;
+        }
+
+        if let Some(net_txt) =
+            hw_worker::format_net_speed_compact(self.net_down_kbps, self.net_up_kbps)
+        {
+            let net_w = self.scale(102);
+            if rx - net_w >= pad {
+                let n0 = rx - net_w;
+                self.right_pills.push(PillSlot {
+                    id: PillId::Net,
+                    rc: Rect { left: n0, top, right: rx, bottom: bot },
+                    text: net_txt,
+                    color: p.secondary,
+                    mono: true,
+                    active: false,
+                });
+            }
         }
     }
 
@@ -867,6 +1088,40 @@ impl BarState {
         } else {
             self.right_pills.clear();
         }
+    }
+
+    /// Computes current left/right wing display fingerprints and returns `(left_dirty, right_dirty)`.
+    fn check_and_mark_wings_dirty(&mut self) -> (bool, bool) {
+        let l_fp = compute_wing_fingerprint(
+            self.left_rect,
+            self.dock_attached,
+            self.dock_bg_col,
+            self.ui_theme,
+            &self.ui_font,
+            self.dpi,
+            self.hover_left,
+            &self.left_pills,
+        );
+        let r_fp = compute_wing_fingerprint(
+            self.right_rect,
+            self.dock_attached,
+            self.dock_bg_col,
+            self.ui_theme,
+            &self.ui_font,
+            self.dpi,
+            self.hover_right,
+            &self.right_pills,
+        );
+        let l_dirty = l_fp != self.last_left_fp;
+        let r_dirty = r_fp != self.last_right_fp;
+        self.last_left_fp = l_fp;
+        self.last_right_fp = r_fp;
+        (l_dirty, r_dirty)
+    }
+
+    fn invalidate_wing_fingerprints(&mut self) {
+        self.last_left_fp = 0;
+        self.last_right_fp = 0;
     }
 }
 
@@ -965,6 +1220,7 @@ unsafe fn sync_bottom_wings(cell: &RefCell<BarState>, force_apply: bool) {
             border_col,
             stage_a_wings,
             look_classic,
+            net_active,
         )) = cell.try_borrow().map(|st| {
             (
                 st.hwnd_right,
@@ -977,6 +1233,7 @@ unsafe fn sync_bottom_wings(cell: &RefCell<BarState>, force_apply: bool) {
                 st.pal.border,
                 st.tel.stage_a_floating_wings,
                 st.tel.look_mode == LookMode::Classic,
+                hw_worker::format_net_speed_compact(st.net_down_kbps, st.net_up_kbps).is_some(),
             )
         }) else {
             return;
@@ -1008,7 +1265,7 @@ unsafe fn sync_bottom_wings(cell: &RefCell<BarState>, force_apply: bool) {
             None
         } else {
             lay.right_slot.map(|s| {
-                let ideal_w = sc(258).min(s.width());
+                let ideal_w = sc(if net_active { 364 } else { 258 }).min(s.width());
                 SlotRect { left: s.left, top: s.top, right: s.left + ideal_w, bottom: s.bottom }
             })
         };
@@ -1359,7 +1616,7 @@ unsafe fn handle_pill_click(id: PillId, cell: &RefCell<BarState>) {
             }
             PillId::Windows => spawn_tool("rustwin-palette.exe", &["--windows"], false),
             PillId::AiHub => spawn_tool("rustwin.exe", &["ai-ui"], true),
-            PillId::Vram => spawn_tool("rustwin.exe", &["taskmgr"], true),
+            PillId::Net | PillId::Vram => spawn_tool("rustwin.exe", &["taskmgr"], true),
             PillId::Dnd => spawn_tool("rustwin.exe", &["notify", "dnd", "toggle"], true),
             PillId::QuickSettings => toggle_qs_panel(cell),
         }
@@ -1368,7 +1625,9 @@ unsafe fn handle_pill_click(id: PillId, cell: &RefCell<BarState>) {
 
 fn handle_pill_rclick(id: PillId) {
     match id {
-        PillId::Brand | PillId::QuickSettings | PillId::Dnd => spawn_tool("rustwin.exe", &["settings-ui"], true),
+        PillId::Brand | PillId::QuickSettings | PillId::Dnd | PillId::Net => {
+            spawn_tool("rustwin.exe", &["settings-ui"], true)
+        }
         PillId::Desk(_) => spawn_tool("rustwin.exe", &["desk", "show-all"], true),
         PillId::Windows => spawn_tool("rustwin-palette.exe", &["--clip"], false),
         PillId::AiHub => spawn_tool("rustwin-palette.exe", &["--ai"], false),
@@ -1426,6 +1685,8 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                         let hw_snap = state.hw.snapshot();
                         state.tel.audio = hw_snap.audio;
                         state.last_audio = hw_snap.audio;
+                        state.net_down_kbps = hw_snap.net_down_kbps;
+                        state.net_up_kbps = hw_snap.net_up_kbps;
                         if let Some(ref mut qs) = state.qs {
                             qs.sync_hw_snapshot(&hw_snap);
                         }
@@ -1528,25 +1789,21 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                         return 0;
                     };
                     sync_bottom_wings(cell, yield_change.is_some() || look_changed);
-                    let _ = InvalidateRect(hwnd, null(), 0);
-                    if hl != 0 {
+                    let (left_dirty, right_dirty) = cell
+                        .try_borrow_mut()
+                        .map_or((true, true), |mut st| st.check_and_mark_wings_dirty());
+                    let force_paint = yield_change.is_some() || look_changed;
+                    if right_dirty || force_paint {
+                        let _ = InvalidateRect(hwnd, null(), 0);
+                    }
+                    if hl != 0 && (left_dirty || force_paint) {
                         let _ = InvalidateRect(hl, null(), 0);
                     }
                 } else if wparam == TIMER_OSD_ID {
-                    // Drain named-pipe OSD queue BEFORE acquiring `RefMut<BarState>` so blocking IPC
-                    // never holds a RefCell borrow across potential re-entrant Win32 calls (Fable P2).
-                    let mut pending: Vec<(String, String, u32, String)> =
-                        rustwin_vram::ipc::drain_osd_via_ipc()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|e| (e.title, e.value, e.pct, e.tone))
-                            .collect();
-                    if let Some(legacy) = osd::take_external_osd_trigger() {
-                        pending.push(legacy);
-                    }
+                    // ZERO pipe calls or disk polls on the 160 ms UI timer!
+                    // OSD push events arrive asynchronously via `WM_APP_OSD_READY` from `OsdPushWatcher`.
                     let Ok((do_sync, force_apply)) = cell.try_borrow_mut().map(|mut state| {
                         state.osd_tick = state.osd_tick.wrapping_add(1);
-                        // Evaluate fullscreen BEFORE draining IPC toasts so nothing flashes on fullscreen entry.
                         let fs_changed = compute_fullscreen_yield(state.hwnd_right, state.hwnd_left, &mut state);
                         if let Some(is_fs) = fs_changed {
                             if let Some(ref mut osd) = state.osd {
@@ -1560,62 +1817,20 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                                 brd.update_policy(show_border, &mode_s);
                             }
                         }
-                        let pal = state.pal;
                         let fs_yielded = state.fullscreen_yielded;
-                        let mut had_events = false;
                         if let Some(ref mut osd) = state.osd {
                             osd.set_fullscreen_suppressed(fs_yielded);
                             osd.tick_hide();
-                            had_events = !pending.is_empty();
-                            for (title, val, pct, tone) in pending {
-                                if let Some(detail_lvl) = tone.strip_prefix("toast:") {
-                                    osd.enqueue_intercepted_toast(&title, &val, detail_lvl, pal.secondary);
-                                } else if let Some(banner_tone) = tone.strip_prefix("banner:") {
-                                    let col = match banner_tone {
-                                        "coral" => pal.coral,
-                                        "green" => pal.green,
-                                        "warm" => pal.warm,
-                                        "amber" | "accent" => pal.accent,
-                                        _ => pal.secondary,
-                                    };
-                                    osd.enqueue_banner(&title, &val, None, col, 2800);
-                                } else {
-                                    let col = match tone.as_str() {
-                                        "coral" => pal.coral,
-                                        "green" => pal.green,
-                                        "warm" => pal.warm,
-                                        "amber" | "accent" => pal.accent,
-                                        _ => pal.secondary,
-                                    };
-                                    osd.enqueue_banner(&title, &val, Some(pct), col, 1600);
-                                }
-                            }
-                        }
-                        let mut look_changed = false;
-                        if had_events {
-                            look_changed = refresh_look_from_disk(&mut state.tel, false);
-                            if look_changed {
-                                let show_border = !state.tel.mode.eq_ignore_ascii_case("stock")
-                                    && state.tel.active_border_enabled
-                                    && !state.fullscreen_yielded;
-                                let mode_s = state.tel.mode.clone();
-                                if let Some(ref mut brd) = state.border {
-                                    brd.update_policy(show_border, &mode_s);
-                                }
-                            }
-                            state.active_desk = read_active_vdesk();
-                            state.rebuild_layouts();
-                            let _ = InvalidateRect(state.hwnd_right, null(), 0);
-                            if state.hwnd_left != 0 {
-                                let _ = InvalidateRect(state.hwnd_left, null(), 0);
-                            }
                         }
                         if let Some(toast) = state.qs.as_mut().and_then(|q| q.take_pending_toast()) {
                             let cfg = comfort::load_comfort_config();
                             state.apply_theme_and_font(cfg.ui_theme, cfg.ui_font);
                             state.rebuild_layouts();
-                            let _ = InvalidateRect(state.hwnd_right, null(), 0);
-                            if state.hwnd_left != 0 {
+                            let (ld, rd) = state.check_and_mark_wings_dirty();
+                            if rd {
+                                let _ = InvalidateRect(state.hwnd_right, null(), 0);
+                            }
+                            if ld && state.hwnd_left != 0 {
                                 let _ = InvalidateRect(state.hwnd_left, null(), 0);
                             }
                             if let Some(ref mut osd) = state.osd {
@@ -1656,8 +1871,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                             }
                         }
                         let changed_fs = fs_changed.is_some();
-                        let need_sync = changed_fs || look_changed;
-                        (need_sync, need_sync)
+                        (changed_fs, changed_fs)
                     }) else {
                         return 0;
                     };
@@ -1667,8 +1881,79 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                 }
                 0
             }
+            WM_APP_OSD_READY if !is_left => {
+                // Push-driven OSD batch drained off the UI thread by `OsdPushWatcher`.
+                let pending = cell
+                    .try_borrow()
+                    .ok()
+                    .and_then(|st| st.osd_watcher.as_ref().map(OsdPushWatcher::take_pending))
+                    .unwrap_or_default();
+                if pending.is_empty() {
+                    return 0;
+                }
+                let Ok((do_sync, hl, l_dirty, r_dirty)) = cell.try_borrow_mut().map(|mut state| {
+                    let fs_changed = compute_fullscreen_yield(state.hwnd_right, state.hwnd_left, &mut state);
+                    let pal = state.pal;
+                    let fs_yielded = state.fullscreen_yielded;
+                    if let Some(ref mut osd) = state.osd {
+                        osd.set_fullscreen_suppressed(fs_yielded);
+                        for (title, val, pct, tone) in pending {
+                            if let Some(detail_lvl) = tone.strip_prefix("toast:") {
+                                osd.enqueue_intercepted_toast(&title, &val, detail_lvl, pal.secondary);
+                            } else if let Some(banner_tone) = tone.strip_prefix("banner:") {
+                                let col = match banner_tone {
+                                    "coral" => pal.coral,
+                                    "green" => pal.green,
+                                    "warm" => pal.warm,
+                                    "amber" | "accent" => pal.accent,
+                                    _ => pal.secondary,
+                                };
+                                osd.enqueue_banner(&title, &val, None, col, 2800);
+                            } else {
+                                let col = match tone.as_str() {
+                                    "coral" => pal.coral,
+                                    "green" => pal.green,
+                                    "warm" => pal.warm,
+                                    "amber" | "accent" => pal.accent,
+                                    _ => pal.secondary,
+                                };
+                                osd.enqueue_banner(&title, &val, Some(pct), col, 1600);
+                            }
+                        }
+                    }
+                    let look_changed = refresh_look_from_disk(&mut state.tel, false);
+                    if look_changed || fs_changed.is_some() {
+                        let show_border = !state.tel.mode.eq_ignore_ascii_case("stock")
+                            && state.tel.active_border_enabled
+                            && !state.fullscreen_yielded;
+                        let mode_s = state.tel.mode.clone();
+                        if let Some(ref mut brd) = state.border {
+                            brd.update_policy(show_border, &mode_s);
+                        }
+                    }
+                    state.active_desk = read_active_vdesk();
+                    state.rebuild_layouts();
+                    let (ld, rd) = state.check_and_mark_wings_dirty();
+                    (look_changed || fs_changed.is_some(), state.hwnd_left, ld, rd)
+                }) else {
+                    return 0;
+                };
+                if do_sync {
+                    sync_bottom_wings(cell, true);
+                }
+                if r_dirty || do_sync {
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+                if hl != 0 && (l_dirty || do_sync) {
+                    let _ = InvalidateRect(hl, null(), 0);
+                }
+                0
+            }
             WM_DISPLAYCHANGE if !is_left => {
                 release_legacy_top_workarea();
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.invalidate_wing_fingerprints();
+                }
                 sync_bottom_wings(cell, true);
                 let _ = InvalidateRect(hwnd, null(), 0);
                 let hl = cell.try_borrow().map_or(0, |st| st.hwnd_left);
@@ -1721,6 +2006,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                     if let Some(ref mut brd) = state.border {
                         brd.update_policy(show_border, &mode_s);
                     }
+                    state.invalidate_wing_fingerprints();
                     state.hwnd_left
                 });
                 sync_bottom_wings(cell, true);
@@ -1748,6 +2034,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                     let changed = hit != *hover_slot;
                     if changed {
                         *hover_slot = hit;
+                        let _ = state.check_and_mark_wings_dirty();
                     }
                     (track, hit.is_some(), changed)
                 } else {
@@ -1772,13 +2059,17 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
             }
             WM_MOUSELEAVE => {
                 let need_paint = if let Ok(mut state) = cell.try_borrow_mut() {
-                    if is_left {
+                    let had = if is_left {
                         state.tracking_left = false;
                         state.hover_left.take().is_some()
                     } else {
                         state.tracking_right = false;
                         state.hover_right.take().is_some()
+                    };
+                    if had {
+                        let _ = state.check_and_mark_wings_dirty();
                     }
+                    had
                 } else {
                     false
                 };
@@ -1858,9 +2149,15 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                 } else {
                     let _ = KillTimer(hwnd, TIMER_REFRESH_ID);
                     let _ = KillTimer(hwnd, TIMER_OSD_ID);
-                    let hl = cell
-                        .try_borrow_mut()
-                        .map_or(0, |mut st| std::mem::replace(&mut st.hwnd_left, 0));
+                    let (hl, mut watcher) = cell.try_borrow_mut().map_or((0, None), |mut st| {
+                        (
+                            std::mem::replace(&mut st.hwnd_left, 0),
+                            st.osd_watcher.take(),
+                        )
+                    });
+                    if let Some(ref mut w) = watcher {
+                        w.shutdown();
+                    }
                     if hl != 0 {
                         let _ = SetWindowLongPtrW(hl, GWLP_USERDATA, 0);
                         let _ = DestroyWindow(hl);
@@ -1995,6 +2292,7 @@ fn main() {
             tel,
             ai_live,
             hw: Arc::clone(&hw),
+            osd_watcher: Some(OsdPushWatcher::spawn(hwnd_r)),
             osd: osd::FloatingOsd::create(init_cfg.ui_theme, init_faces),
             border: border::ActiveWindowBorder::create(initial_border_enabled),
             qs: quick_settings::QuickSettingsFlyout::create(init_faces, Arc::clone(&hw)),
@@ -2006,6 +2304,8 @@ fn main() {
             pal: init_pal,
             faces: init_faces,
             last_audio: init_audio,
+            net_down_kbps: 0.0,
+            net_up_kbps: 0.0,
             last_auto_window: None,
             gpu_hot_since: None,
             last_gpu_alert: None,
@@ -2023,6 +2323,8 @@ fn main() {
             tracking_right: false,
             left_pills: Vec::with_capacity(12),
             right_pills: Vec::with_capacity(8),
+            last_left_fp: 0,
+            last_right_fp: 0,
             left_buf: WingBuffer::empty(),
             right_buf: WingBuffer::empty(),
             font_ui: 0,
@@ -2151,5 +2453,67 @@ mod tests {
             full.stage_a_floating_wings,
         );
         assert!(lay_full.left_slot.is_some() && lay_full.right_slot.is_some());
+    }
+
+    #[test]
+    fn wing_fingerprint_is_stable_when_unchanged_and_detects_text_or_hover_changes() {
+        let sr = Some(SlotRect { left: 1200, top: 1032, right: 1458, bottom: 1080 });
+        let pills_a = vec![PillSlot {
+            id: PillId::Vram,
+            rc: Rect { left: 6, top: 7, right: 112, bottom: 41 },
+            text: "GPU 48° 6.2G".into(),
+            color: rgb(56, 224, 140),
+            mono: true,
+            active: false,
+        }];
+        let fp1 = compute_wing_fingerprint(
+            sr,
+            true,
+            DOCK_SOLID_DARK_BG,
+            UiTheme::SolarForge,
+            "unbounded",
+            96,
+            None,
+            &pills_a,
+        );
+        let fp2 = compute_wing_fingerprint(
+            sr,
+            true,
+            DOCK_SOLID_DARK_BG,
+            UiTheme::SolarForge,
+            "unbounded",
+            96,
+            None,
+            &pills_a,
+        );
+        assert_eq!(fp1, fp2, "identical wing state must yield identical fingerprint");
+
+        // Hover change must invalidate
+        let fp_hov = compute_wing_fingerprint(
+            sr,
+            true,
+            DOCK_SOLID_DARK_BG,
+            UiTheme::SolarForge,
+            "unbounded",
+            96,
+            Some(PillId::Vram),
+            &pills_a,
+        );
+        assert_ne!(fp1, fp_hov);
+
+        // Text change (e.g. GPU temp / net speed change) must invalidate
+        let mut pills_b = pills_a;
+        pills_b[0].text = "GPU 49° 6.2G".into();
+        let fp_txt = compute_wing_fingerprint(
+            sr,
+            true,
+            DOCK_SOLID_DARK_BG,
+            UiTheme::SolarForge,
+            "unbounded",
+            96,
+            None,
+            &pills_b,
+        );
+        assert_ne!(fp1, fp_txt);
     }
 }

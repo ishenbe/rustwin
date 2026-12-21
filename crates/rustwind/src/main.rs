@@ -1121,21 +1121,38 @@ fn spawn_call_scene_watcher(stop: Arc<AtomicBool>) -> Arc<AtomicBool> {
 }
 
 const FG_GPU_GAME_MIN_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB local VRAM = active 3D game
+const VRAM_STARVATION_PCT: u32 = 90;
+
+/// Detects severe discrete-GPU VRAM saturation or WDDM budget spillover into Shared RAM
+/// (`>= 90%` VRAM used OR `used_mib > wddm_budget_mib`), where elevated background compute
+/// would otherwise starve `dwm.exe` and foreground interactive desktop UI frames.
+fn is_vram_starvation(vram: &VramSnapshot) -> bool {
+    if vram.is_integrated_uma() {
+        return false;
+    }
+    let over_budget = vram
+        .adapter
+        .as_ref()
+        .is_some_and(|a| a.wddm_budget_mib > 0 && vram.used_mib() > a.wddm_budget_mib);
+    vram.vram_pct() >= VRAM_STARVATION_PCT || over_budget
+}
 
 /// Decides whether an active compute process (`python`, `llama-*`, `UnrealEditor`, `blender`)
 /// should receive WDDM `GpuSchedulingPriority::High`.
 ///
 /// - When a foreground 3D game (e.g. `dota2.exe`, `>= 256 MiB` local VRAM) is focused OR in
-///   `gaming` mode, background compute drops from `GPU High` to `GPU Normal` (never `Idle`) so
-///   the GPU runs at 100% combined utilization without starving the game's display queue.
-/// - When no foreground 3D game competes (or the compute app itself is focused), compute receives
-///   `GPU High` for 100% uninterrupted AI/3D throughput.
+///   `gaming` mode, background compute drops from `GPU High` so the game's display queue stays smooth.
+/// - In `workstation` mode under VRAM starvation (`>= 90%` or WDDM spillover), background compute
+///   NEVER holds `GPU High` — it yields to `BelowNormal` so the user's interactive desktop stays fluid.
+/// - When the compute app itself is focused, or in dedicated `compute` mode without a competing game,
+///   compute receives `GPU High` for uninterrupted AI/3D throughput.
 fn should_boost_compute_gpu_high(
     mode: &str,
     pid: u32,
     fg_pid: u32,
     holding_vram: bool,
     fg_is_gpu_game: bool,
+    vram_starvation: bool,
 ) -> bool {
     if !holding_vram {
         return false;
@@ -1146,7 +1163,55 @@ fn should_boost_compute_gpu_high(
     if mode.eq_ignore_ascii_case("gaming") || fg_is_gpu_game {
         return false;
     }
+    if vram_starvation && !mode.eq_ignore_ascii_case("compute") {
+        return false;
+    }
     true
+}
+
+/// Returns `true` when a background compute process holding VRAM in `workstation` mode should
+/// yield to WDDM `BelowNormal` (never `Idle`, avoiding CUDA/driver watchdogs) so the user's
+/// monitor compositor and foreground window stay responsive under VRAM saturation / spillover.
+fn should_demote_bg_compute_for_ui(
+    mode: &str,
+    pid: u32,
+    fg_pid: u32,
+    holding_vram: bool,
+    vram_starvation: bool,
+) -> bool {
+    holding_vram
+        && pid != fg_pid
+        && vram_starvation
+        && mode.eq_ignore_ascii_case("workstation")
+}
+
+/// Returns `true` when the active foreground desktop UI app (e.g. IDE, browser, editor) should
+/// temporarily receive WDDM `GpuSchedulingPriority::High` while VRAM is saturated in `workstation`
+/// mode so WDDM preempts background compute batches for interactive UI frames.
+fn should_boost_fg_ui_under_starvation(
+    mode: &str,
+    fg_pid: u32,
+    fg_exe: Option<&str>,
+    fg_vram_bytes: u64,
+    vram_starvation: bool,
+    anticheat_active: bool,
+    fg_is_gpu_game: bool,
+) -> bool {
+    if !vram_starvation
+        || !mode.eq_ignore_ascii_case("workstation")
+        || anticheat_active
+        || fg_is_gpu_game
+        || fg_pid <= 4
+        || fg_vram_bytes == 0
+    {
+        return false;
+    }
+    let Some(fg) = fg_exe else {
+        return false;
+    };
+    !is_compute_app(fg)
+        && !is_anticheat_process_name(fg)
+        && !matches!(fg, "dwm.exe" | "csrss.exe" | "system" | "registry")
 }
 
 /// Checks if the active foreground process is a non-compute 3D game holding `>= 256 MiB` VRAM.
@@ -1439,6 +1504,7 @@ struct GovernorPassOutcome {
     fg_is_gpu_game: bool,
     stage_b_rustyfiles_active: bool,
     build_process_seen: bool,
+    vram_starvation: bool,
 }
 
 fn run_governor_pass(
@@ -1481,6 +1547,7 @@ fn run_governor_pass(
             fg_is_gpu_game: false,
             stage_b_rustyfiles_active,
             build_process_seen,
+            vram_starvation: false,
         };
     }
     state.was_stock = false;
@@ -1499,9 +1566,40 @@ fn run_governor_pass(
         .collect();
     let fg_vram_bytes = vram_by_pid.get(&fg_pid).copied().unwrap_or(0);
     let fg_is_gpu_game = is_foreground_gpu_game(fg_pid, fg_exe.as_deref(), fg_vram_bytes);
+    let vram_starvation = is_vram_starvation(vram);
 
     let mut live_keys: HashSet<ProcKey> = HashSet::with_capacity(procs.len());
     let now = Instant::now();
+    // Anti-Stutter Desktop UI Shield: when VRAM is >=90% or spilling over WDDM budget in
+    // `workstation` mode (with zero anti-cheats active), temporarily promote the active foreground
+    // UI window to WDDM `HIGH` so interactive desktop frames preempt background compute batches.
+    if should_boost_fg_ui_under_starvation(
+        &cfg.mode,
+        fg_pid,
+        fg_exe.as_deref(),
+        fg_vram_bytes,
+        vram_starvation,
+        anticheat_active,
+        fg_is_gpu_game,
+    ) && let Some(ref fg_name) = fg_exe
+        && let Some(ctime) = state.cached_creation_time(fg_pid, fg_name, now)
+    {
+        let mut fg_key: ProcKey = (fg_pid, ctime);
+        live_keys.insert(fg_key);
+        if !state.gpu_boosted.contains(&fg_key)
+            && !state.is_failed_backoff(&fg_key, now)
+            && let Some(fresh_key) = state.verify_fresh_key(fg_pid, fg_name, ctime, now)
+        {
+            fg_key = fresh_key;
+            live_keys.insert(fg_key);
+            state.gpu_demoted.remove(&fg_key);
+            if set_gpu_priority(fg_pid, GpuSchedulingPriority::High) {
+                state.gpu_boosted.insert(fg_key);
+            } else {
+                state.failed_govern.insert(fg_key, now);
+            }
+        }
+    }
     // During active 3D gaming OR compute mode OR VRAM pressure, aggressively quarantine background
     // desktop hogs (including communication/media apps) so 100% of GPU & P-cores belong to the
     // active game or compute workload. In normal `workstation` mode, active communication & media
@@ -1612,25 +1710,51 @@ fn run_governor_pass(
         let mut key: ProcKey = (*pid, ctime);
         live_keys.insert(key);
 
-        // 1. Shield & boost active Compute / AI / 3D workloads (HighQoS P-core priority without
-        // capping all-core 20-thread compute + Normal I/O + WDDM HIGH GPU priority >= 128 MiB).
+        // 1. Shield & govern active Compute / AI / 3D workloads:
+        //    - Normally: HighQoS P-core priority + Normal I/O + WDDM HIGH GPU priority (>= 128 MiB).
+        //    - Under `workstation` VRAM starvation (>= 90% or over WDDM budget) while in background:
+        //      yield to WDDM `BELOW_NORMAL` (never `IDLE`) so the user's display & foreground UI
+        //      never turn into a slideshow; restore instantly when VRAM clears or window is focused.
         if is_compute {
-            // If previously governed as a hog before being moved to `extra_compute`, restore first!
-            if state.is_governed_key(&key) {
-                state.restore_governed_key(key, topo);
-                state.failed_govern.remove(&key);
-            }
             let holding_vram = vram_by_pid
                 .get(pid)
                 .is_some_and(|&b| b >= COMPUTE_BOOST_MIN_BYTES);
-            let want_gpu_high =
-                should_boost_compute_gpu_high(&cfg.mode, *pid, fg_pid, holding_vram, fg_is_gpu_game);
+            let want_gpu_high = should_boost_compute_gpu_high(
+                &cfg.mode,
+                *pid,
+                fg_pid,
+                holding_vram,
+                fg_is_gpu_game,
+                vram_starvation,
+            );
+            let want_bg_yield = !anticheat_active
+                && should_demote_bg_compute_for_ui(
+                    &cfg.mode,
+                    *pid,
+                    fg_pid,
+                    holding_vram,
+                    vram_starvation,
+                );
+            // If previously governed as a hog (eco/ecore/io/page), restore non-GPU throttles immediately;
+            // restore GPU demotion too unless we intentionally hold `BelowNormal` for anti-stutter.
+            if state.eco_throttled.contains(&key)
+                || state.ecore_quarantined.contains(&key)
+                || state.io_throttled.contains(&key)
+                || state.page_throttled.contains(&key)
+                || (!want_bg_yield && state.gpu_demoted.contains(&key))
+            {
+                state.restore_governed_key(key, topo);
+                state.failed_govern.remove(&key);
+            }
             let need_shield =
                 !state.pcore_shielded.contains(&key) && !state.is_failed_backoff(&key, now);
             let need_boost = want_gpu_high
                 && !state.gpu_boosted.contains(&key)
                 && !state.is_failed_backoff(&key, now);
-            if need_shield || need_boost {
+            let need_bg_yield = want_bg_yield
+                && !state.gpu_demoted.contains(&key)
+                && !state.is_failed_backoff(&key, now);
+            if need_shield || need_boost || need_bg_yield {
                 let Some(fresh_key) = state.verify_fresh_key(*pid, &base, ctime, now) else {
                     continue;
                 };
@@ -1644,7 +1768,14 @@ fn run_governor_pass(
                         state.failed_govern.insert(key, now);
                     }
                 }
-                if want_gpu_high
+                if want_bg_yield && !state.gpu_demoted.contains(&key) && !state.is_failed_backoff(&key, now) {
+                    state.gpu_boosted.remove(&key);
+                    if set_gpu_priority(*pid, GpuSchedulingPriority::BelowNormal) {
+                        state.gpu_demoted.insert(key);
+                    } else {
+                        state.failed_govern.insert(key, now);
+                    }
+                } else if want_gpu_high
                     && !state.gpu_boosted.contains(&key)
                     && !state.is_failed_backoff(&key, now)
                 {
@@ -1655,6 +1786,7 @@ fn run_governor_pass(
                     }
                 }
             } else if !want_gpu_high
+                && !want_bg_yield
                 && state.gpu_boosted.contains(&key)
                 && let Some(fresh_key) = state.verify_fresh_key(*pid, &base, ctime, now)
             {
@@ -1871,6 +2003,7 @@ fn run_governor_pass(
         fg_is_gpu_game,
         stage_b_rustyfiles_active,
         build_process_seen,
+        vram_starvation,
     }
 }
 
@@ -3148,6 +3281,7 @@ fn main() {
     let mut max_refit_attempts: nt_basis::RefitAttemptMap = HashMap::new();
     let mut last_auto_standby_purge: Option<Instant> = None;
     let mut last_auto_disk_clean: Option<Instant> = None;
+    let mut last_starvation_osd: Option<Instant> = None;
     let mut clip = clip_watch::ClipWatcher::new();
     let cli_exe = rustwin_vram::paths::sibling_exe("rustwin.exe");
     let mut tick: u64 = 0;
@@ -3322,12 +3456,27 @@ fn main() {
             fg_is_gpu_game,
             stage_b_rustyfiles_active,
             build_process_seen,
+            vram_starvation,
         } = run_governor_pass(&mut state, &cfg, &cached_vram, &topo);
         let active_scene = auto_scenes.step(
             &cfg.mode,
             build_process_seen,
             call_scene_active.load(Ordering::Acquire),
         );
+        if vram_starvation
+            && cfg.mode == "workstation"
+            && !anticheat_active
+            && active_scene != "call"
+            && last_starvation_osd.is_none_or(|t| t.elapsed() >= Duration::from_secs(180))
+        {
+            last_starvation_osd = Some(Instant::now());
+            osd_queue.push(rustwin_vram::ipc::OsdEvent {
+                title: "GPU VRAM 90%+ · ANTI-STUTTER".into(),
+                value: "UI -> GPU HIGH · фон -> BELOW_NORMAL".into(),
+                pct: cached_vram.vram_pct().min(100),
+                tone: "amber".into(),
+            });
+        }
         last_anticheat = anticheat_active;
         ANTICHEAT_ACTIVE_FLAG.store(anticheat_active, Ordering::Release);
 
@@ -3608,15 +3757,49 @@ mod tests {
         assert!(!is_foreground_gpu_game(1000, Some("brave.exe"), game_vram));
         assert!(!is_foreground_gpu_game(4308, Some("dota2.exe"), 64 * 1024 * 1024));
 
-        // Background compute gets GPU High when no 3D game is focused
-        assert!(should_boost_compute_gpu_high("compute", 13480, 9664, true, false));
-        assert!(should_boost_compute_gpu_high("workstation", 13480, 9664, true, false));
+        // Background compute gets GPU High when no 3D game is focused and VRAM is NOT starving
+        assert!(should_boost_compute_gpu_high("compute", 13480, 9664, true, false, false));
+        assert!(should_boost_compute_gpu_high("workstation", 13480, 9664, true, false, false));
         // Background compute yields GPU High -> Normal when a 3D game is focused or in gaming mode
-        assert!(!should_boost_compute_gpu_high("compute", 13480, 4308, true, true));
-        assert!(!should_boost_compute_gpu_high("gaming", 13480, 9664, true, false));
+        assert!(!should_boost_compute_gpu_high("compute", 13480, 4308, true, true, false));
+        assert!(!should_boost_compute_gpu_high("gaming", 13480, 9664, true, false, false));
+        // Anti-Stutter GPU-Starvation Shield: in `workstation` mode under VRAM >=90% / WDDM spillover,
+        // background compute NEVER holds GPU High and yields to BelowNormal while foreground UI gets High!
+        assert!(!should_boost_compute_gpu_high("workstation", 13480, 9664, true, false, true));
+        assert!(should_demote_bg_compute_for_ui("workstation", 13480, 9664, true, true));
+        assert!(!should_demote_bg_compute_for_ui("workstation", 13480, 13480, true, true));
+        assert!(!should_demote_bg_compute_for_ui("compute", 13480, 9664, true, true));
+        assert!(should_boost_compute_gpu_high("compute", 13480, 9664, true, false, true));
+        assert!(should_boost_fg_ui_under_starvation(
+            "workstation",
+            8772,
+            Some("antigravity.exe"),
+            512 * 1024 * 1024,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_boost_fg_ui_under_starvation(
+            "workstation",
+            8772,
+            Some("antigravity.exe"),
+            512 * 1024 * 1024,
+            true,
+            true, // anti-cheat active -> never touch
+            false
+        ));
+        assert!(!should_boost_fg_ui_under_starvation(
+            "workstation",
+            5664,
+            Some("python.exe"),
+            1024 * 1024 * 1024,
+            true,
+            false,
+            false
+        ));
         // Foreground compute app (e.g. UnrealEditor / Blender in focus) always keeps GPU High
-        assert!(should_boost_compute_gpu_high("gaming", 13480, 13480, true, false));
-        assert!(!should_boost_compute_gpu_high("compute", 13480, 9664, false, false));
+        assert!(should_boost_compute_gpu_high("gaming", 13480, 13480, true, false, true));
+        assert!(!should_boost_compute_gpu_high("compute", 13480, 9664, false, false, false));
     }
 
     #[test]

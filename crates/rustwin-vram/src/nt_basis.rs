@@ -1373,6 +1373,7 @@ unsafe fn try_spawn_with_primary_token(
     hide_window: bool,
     inherit_cwd: bool,
     wait_timeout_ms: Option<u32>,
+    logon_flags: u32,
 ) -> bool {
     let mut cmdline = quote_win32_arg(&exe.to_string_lossy());
     for a in args {
@@ -1393,7 +1394,7 @@ unsafe fn try_spawn_with_primary_token(
     let ok = unsafe {
         CreateProcessWithTokenW(
             primary,
-            LOGON_WITH_PROFILE,
+            logon_flags,
             null(),
             cmd_w.as_mut_ptr(),
             flags,
@@ -1512,6 +1513,7 @@ fn spawn_medium_integrity_inner(
                             hide_window,
                             inherit_cwd,
                             wait_timeout_ms,
+                            LOGON_WITH_PROFILE,
                         );
                     let _ = CloseHandle(primary);
                     if spawned {
@@ -1535,6 +1537,7 @@ fn spawn_medium_integrity_inner(
                         hide_window,
                         inherit_cwd,
                         wait_timeout_ms,
+                        LOGON_WITH_PROFILE,
                     );
                     let _ = CloseHandle(p);
                     if spawned {
@@ -1559,6 +1562,7 @@ fn spawn_medium_integrity_inner(
                         hide_window,
                         inherit_cwd,
                         wait_timeout_ms,
+                        LOGON_WITH_PROFILE,
                     );
                     let _ = CloseHandle(p);
                     if spawned {
@@ -1630,6 +1634,7 @@ fn spawn_medium_integrity_inner(
                             hide_window,
                             inherit_cwd,
                             wait_timeout_ms,
+                            0,
                         );
                     let _ = CloseHandle(primary);
                     let _ = CloseHandle(self_tok);

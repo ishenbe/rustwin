@@ -317,6 +317,7 @@ unsafe extern "system" {
         res: *mut usize,
     ) -> isize;
     fn EnumWindows(cb: EnumWindowsProc, lparam: isize) -> i32;
+    fn GetShellWindow() -> isize;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn DestroyWindow(hwnd: isize) -> i32;
@@ -1844,6 +1845,7 @@ struct InstallRequest {
     start_daemon: bool,
     launch_hub_immediately: bool,
     launch_onboarding: bool,
+    quiet: bool,
     ru: bool,
 }
 
@@ -2090,7 +2092,10 @@ where
         SetupLook::Classic => &["look", "classic", "--no-theme"],
         SetupLook::Full => &["look", "full"],
     };
-    if cli.is_file() && is_safe_non_reparse_path(&cli) {
+    let has_desktop_shell = unsafe { GetShellWindow() != 0 };
+    let skip_headless_default_look =
+        req.scope == InstallScope::Machine && req.quiet && req.look == SetupLook::Classic && !has_desktop_shell;
+    if !skip_headless_default_look && cli.is_file() && is_safe_non_reparse_path(&cli) {
         if req.scope == InstallScope::Machine {
             let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
                 &cli,
@@ -2173,7 +2178,11 @@ where
     match scope {
         InstallScope::Machine => {
             // Security: NEVER call Medium-IL user-profile mutations directly from elevated High-IL!
-            if cli.is_file() && is_safe_non_reparse_path(&cli) {
+            // On headless non-interactive CI/server sessions without a desktop shell or saved manifest,
+            // skip cross-token `seclogon` spawns so silent uninstall finishes immediately.
+            let has_desktop_shell = unsafe { GetShellWindow() != 0 };
+            let has_manifest = target_data.join("rustwin-os.toml").is_file();
+            if (has_desktop_shell || has_manifest) && cli.is_file() && is_safe_non_reparse_path(&cli) {
                 let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
                     &cli,
                     &["mode", "stock"],
@@ -2608,6 +2617,7 @@ impl SetupApp {
                     start_daemon: true,
                     launch_hub_immediately: false,
                     launch_onboarding: self.launch_onboarding,
+                    quiet: false,
                     ru: self.ru,
                 });
             }
@@ -3279,6 +3289,7 @@ fn main() {
             start_daemon: !quiet,
             launch_hub_immediately: !quiet,
             launch_onboarding: !quiet,
+            quiet,
             ru: ui_ru,
         };
         let code = match run_install(&req, |_, _, _| {}) {

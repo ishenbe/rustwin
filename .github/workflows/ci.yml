@@ -175,6 +175,7 @@ jobs:
           Write-Host "Packaged $exeName ($([Math]::Round((Get-Item $setupBundle).Length/1MB,2)) MiB) & $zipName ($([Math]::Round((Get-Item $zip).Length/1MB,2)) MiB)"
 
       - name: Automated 1-File Standalone 0-Diff Install -> Verify -> Uninstall E2E Gate
+        timeout-minutes: 5
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -208,11 +209,13 @@ jobs:
 
           try {
             # 1. Clean silent 1-file install (no ZIP extraction, no --source)
+            Write-Host "[E2E 1/5] Silent 1-file install..."
             $pInst = Start-Process -FilePath $soloExe -ArgumentList '--install','--scope',$scope,'--quiet' -Wait -PassThru
             if ($pInst.ExitCode -ne 0) { throw "1-file install failed with exit $($pInst.ExitCode)" }
             if (-not (Test-Path (Join-Path $targetDir 'rustwin-hub.exe'))) { throw "Missing installed rustwin-hub.exe" }
             if (-not (Test-Path (Join-Path $targetDir 'LICENSE'))) { throw "Missing installed LICENSE" }
             if (-not (Test-Path (Join-Path $targetDir 'themes\cosmic-carbon\rustwin-os.ico'))) { throw "Missing installed OS icon" }
+            if (-not (Test-Path (Join-Path $targetDir 'installed-manifest.txt'))) { throw "Missing owned installed-manifest.txt" }
             if (-not (Test-Path $lnk)) { throw "Missing Start Menu shortcut ($lnk)" }
             if (-not (Test-Path $arp)) { throw "Missing ARP Uninstall registry entry" }
             $regPath = (Get-ItemProperty $pathReg -Name Path -ErrorAction SilentlyContinue).Path
@@ -220,17 +223,21 @@ jobs:
 
             # Verify elevated user-scope refusal (LPE guard negative test!)
             if ($isAdmin) {
+              Write-Host "[E2E 2/5] Verify elevated --scope user refusal..."
               $pDeny = Start-Process -FilePath $soloExe -ArgumentList '--install','--scope','user','--quiet' -Wait -PassThru
               if ($pDeny.ExitCode -eq 0) { throw "SECURITY REGRESSION: elevated --scope user MUST fail closed!" }
             }
 
             # 2. Verify CLI integrity & benchmark card from installed location
+            Write-Host "[E2E 3/5] rustwin update --check..."
             & (Join-Path $targetDir 'rustwin.exe') update --check
             if ($LASTEXITCODE -ne 0) { throw "rustwin update --check failed" }
+            Write-Host "[E2E 4/5] rustwin bench --card..."
             & (Join-Path $targetDir 'rustwin.exe') bench --card (Join-Path $env:TEMP 'ci-bench.md')
             if ($LASTEXITCODE -ne 0) { throw "rustwin bench --card failed" }
 
             # 3. Clean silent 0-diff uninstall
+            Write-Host "[E2E 5/5] Silent 0-diff uninstall..."
             $pUninst = Start-Process -FilePath $soloExe -ArgumentList '--uninstall','--scope',$scope,'--quiet' -Wait -PassThru
             if ($pUninst.ExitCode -ne 0) { throw "Uninstall failed with exit $($pUninst.ExitCode)" }
             if (Test-Path $arp) { throw "ARP key leaked after uninstall!" }

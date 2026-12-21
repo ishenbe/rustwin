@@ -147,6 +147,48 @@ impl ImmutableControlPlaneGuard {
         Self::protection_reason(path).is_some()
     }
 
+    /// Zero-allocation byte-level pre-check for UNC, device/NT namespace, missing strict
+    /// local drive prefix (`^[A-Za-z]:[\\/]`), and NTFS Alternate Data Streams (`:` after
+    /// index 1). Called first in `protection_reason` (and verified symbolically by Kani).
+    pub(crate) fn check_raw_namespace_and_ads(trimmed: &str) -> Option<&'static str> {
+        let b = trimmed.as_bytes();
+        if b.len() >= 2 && (b[0] == b'\\' || b[0] == b'/') && (b[1] == b'\\' || b[1] == b'/') {
+            if b.len() >= 4 && (b[2] == b'.' || b[2] == b'?') && (b[3] == b'\\' || b[3] == b'/') {
+                return Some(
+                    "Windows device or NT namespace path is blocked by Immutable Control Plane Guard",
+                );
+            }
+            return Some("UNC network path is blocked by Immutable Control Plane Guard");
+        }
+        if b.len() >= 4
+            && (b[0] == b'\\' || b[0] == b'/')
+            && b[1] == b'?'
+            && b[2] == b'?'
+            && (b[3] == b'\\' || b[3] == b'/')
+        {
+            return Some(
+                "Windows device or NT namespace path is blocked by Immutable Control Plane Guard",
+            );
+        }
+        if b.len() < 3
+            || !b[0].is_ascii_alphabetic()
+            || b[1] != b':'
+            || (b[2] != b'\\' && b[2] != b'/')
+        {
+            return Some(
+                "relative or non-drive-letter path is blocked by Immutable Control Plane Guard",
+            );
+        }
+        let mut idx = 2;
+        while idx < b.len() {
+            if b[idx] == b':' {
+                return Some("NTFS Alternate Data Stream (':' after drive prefix) is blocked");
+            }
+            idx += 1;
+        }
+        None
+    }
+
     /// Returns a human-readable protection reason if `path` is protected, or `None` if allowed.
     pub fn protection_reason(path: &str) -> Option<&'static str> {
         let trimmed = path.trim_matches('"');
@@ -157,14 +199,16 @@ impl ImmutableControlPlaneGuard {
             return Some("embedded NUL byte in target path is rejected");
         }
 
-        let slash_norm = trimmed.replace('/', "\\");
-        let lower_raw = slash_norm.to_ascii_lowercase();
-
-        // 1. Explicit registry startup persistence keys (\Run / \RunOnce).
-        if lower_raw.starts_with("hkcu\\")
-            || lower_raw.starts_with("hklm\\")
-            || lower_raw.starts_with("hkey_")
+        // 1. Explicit registry startup persistence keys (\Run / \RunOnce) before drive check.
+        let b0 = trimmed.as_bytes();
+        if b0.len() >= 5
+            && (b0[..5].eq_ignore_ascii_case(b"hkcu\\")
+                || b0[..5].eq_ignore_ascii_case(b"hkcu/")
+                || b0[..5].eq_ignore_ascii_case(b"hklm\\")
+                || b0[..5].eq_ignore_ascii_case(b"hklm/")
+                || b0[..5].eq_ignore_ascii_case(b"hkey_"))
         {
+            let lower_raw = trimmed.replace('/', "\\").to_ascii_lowercase();
             if contains_path_segment_seq(&lower_raw, &["currentversion", "run"])
                 || contains_path_segment_seq(&lower_raw, &["currentversion", "runonce"])
                 || lower_raw.ends_with("\\run")
@@ -177,38 +221,12 @@ impl ImmutableControlPlaneGuard {
             return Some("registry path is outside allowed local drive filesystem paths");
         }
 
-        // 2. Hard-deny UNC paths (\\server\..., //server/..., \\?\UNC\...).
-        if lower_raw.starts_with("\\\\?\\unc\\")
-            || (slash_norm.starts_with("\\\\")
-                && !slash_norm.starts_with("\\\\.\\")
-                && !slash_norm.starts_with("\\\\?\\"))
-        {
-            return Some("UNC network path is blocked by Immutable Control Plane Guard");
+        // 2-5. Zero-allocation UNC, device/NT namespace, strict drive prefix, and NTFS ADS guard.
+        if let Some(reason) = Self::check_raw_namespace_and_ads(trimmed) {
+            return Some(reason);
         }
 
-        // 3. Hard-deny device / NT namespace paths (\\.\..., \??\..., \\?\GLOBALROOT\..., \\?\...).
-        if lower_raw.starts_with("\\\\.\\")
-            || lower_raw.starts_with("\\??\\")
-            || lower_raw.starts_with("\\\\?\\")
-        {
-            return Some("Windows device or NT namespace path is blocked by Immutable Control Plane Guard");
-        }
-
-        // 4. Hard-deny relative paths: require strict local drive prefix ^[A-Za-z]:[\\/].
-        let bytes = slash_norm.as_bytes();
-        if bytes.len() < 3
-            || !bytes[0].is_ascii_alphabetic()
-            || bytes[1] != b':'
-            || bytes[2] != b'\\'
-        {
-            return Some("relative or non-drive-letter path is blocked by Immutable Control Plane Guard");
-        }
-
-        // 5. Hard-deny NTFS Alternate Data Streams (`:` anywhere after drive letter index 1).
-        if slash_norm[2..].contains(':') {
-            return Some("NTFS Alternate Data Stream (':' after drive prefix) is blocked");
-        }
-
+        let slash_norm = trimmed.replace('/', "\\");
         let norm = normalize_windows_path_lower(&slash_norm);
 
         // 6. Protected MCP & RustWin control-plane filenames.
@@ -749,7 +767,7 @@ mod kani_proofs {
 
         let path = core::str::from_utf8(slice).expect("ASCII slice is valid UTF-8");
         kani::assert(
-            ImmutableControlPlaneGuard::protection_reason(path).is_some(),
+            ImmutableControlPlaneGuard::check_raw_namespace_and_ads(path).is_some(),
             "UNC, device, relative, or NTFS ADS path must always be rejected",
         );
     }

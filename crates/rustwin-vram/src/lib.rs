@@ -37,6 +37,7 @@ pub mod sandbox;
 pub mod space_clean;
 pub mod telemetry;
 pub mod tray_host;
+pub mod unattend;
 pub mod undo;
 pub mod vdesk;
 pub mod window_identity;

@@ -916,7 +916,7 @@ mod tests {
     #[test]
     fn wsb_honeypot_xml_escapes_path_and_disables_networking_and_vgpu() {
         let xml = render_wsb_honeypot_xml(
-            Path::new(r"C:\Temp\a&b<c>'d'"),
+            Path::new(r"C:\RustWinSandboxFixture\a&b<c>'d'"),
             false,
             false,
         )
@@ -925,7 +925,9 @@ mod tests {
         assert!(xml.contains("<VGpu>Disable</VGpu>"));
         assert!(xml.contains("<ReadOnly>true</ReadOnly>"));
         assert!(xml.contains("<ProtectedClient>Enable</ProtectedClient>"));
-        assert!(xml.contains(r"<HostFolder>C:\Temp\a&amp;b&lt;c&gt;&apos;d&apos;</HostFolder>"));
+        assert!(xml.contains(
+            r"<HostFolder>C:\RustWinSandboxFixture\a&amp;b&lt;c&gt;&apos;d&apos;</HostFolder>"
+        ));
     }
 
     #[test]

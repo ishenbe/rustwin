@@ -115,6 +115,10 @@ USAGE:
                                          Read-only NT process radar, <500ms hung-window scanner & graceful WM_CLOSE
   rustwin mcp-setup [status|--apply|--uninstall|--print-rules] [--exe <path>] [--json]
                                          Auto-detect & safely register/unregister rustwin-mcp.exe in AI clients
+  rustwin unattend [--preset workstation|gaming|minimal] [--user <name>] [--locale <en-US|ru-RU>] [--out <path>] [--json]
+                                         Generate clean Windows 11 autounattend.xml (interactive disk, 0 keys/bypasses)
+  rustwin debloat [audit|apply|rollback] [--preset minimal|gaming|privacy] [--apply] [--json]
+                                         Declarative reversible debloat profiles (dry-run by default; Defender/VBS/WU intact)
   rustwin benchmark [--json <path>]      Run automated n=3 median benchmark suite
   rustwin prove --process <exe> [--presentmon-a a.csv --presentmon-b b.csv ...] [--out card.md] [--json card.json]
                                          Self-falsifying Gate G3 receipt (0-VRAM, IPC, Handle Ledger, >=4 PresentMon pairs)
@@ -2241,6 +2245,8 @@ fn main() {
         "undo" => cmd_undo(rest),
         "radar" => cmd_radar(rest),
         "mcp-setup" => cmd_mcp_setup(rest),
+        "unattend" => cmd_unattend(rest),
+        "debloat" => cmd_debloat(rest),
         "benchmark" => {
             let json_path = rest
                 .iter()
@@ -4642,6 +4648,352 @@ fn cmd_mcp_setup(rest: &[String]) -> i32 {
         println!("\nRun `rustwin mcp-setup --apply` to register, `--uninstall` to remove, or `--print-rules` for AGENTS.md.");
     }
     0
+}
+
+fn cmd_unattend(args: &[String]) -> i32 {
+    use rustwin_vram::unattend::{
+        UnattendOptions, UnattendPreset, generate_autounattend_xml, write_autounattend_xml,
+    };
+
+    let mut preset = UnattendPreset::Workstation;
+    let mut username = "User".to_string();
+    let mut locale = "en-US".to_string();
+    let mut computer_name: Option<String> = None;
+    let mut timezone_override: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut want_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--json" => want_json = true,
+            "--preset" => {
+                let Some(val) = args.get(i + 1) else {
+                    let msg = "Missing value for --preset (expected workstation|gaming|minimal)";
+                    if want_json {
+                        println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(msg));
+                    } else {
+                        eprintln!("{msg}");
+                    }
+                    return 2;
+                };
+                let Some(p) = UnattendPreset::parse(val) else {
+                    let msg = format!("Unknown --preset '{val}' (expected workstation|gaming|minimal)");
+                    if want_json {
+                        println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                    } else {
+                        eprintln!("{msg}");
+                    }
+                    return 2;
+                };
+                preset = p;
+                i += 1;
+            }
+            "--user" => {
+                let Some(val) = args.get(i + 1) else {
+                    let msg = "Missing value for --user";
+                    if want_json {
+                        println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(msg));
+                    } else {
+                        eprintln!("{msg}");
+                    }
+                    return 2;
+                };
+                username = val.clone();
+                i += 1;
+            }
+            "--locale" => {
+                let Some(val) = args.get(i + 1) else {
+                    let msg = "Missing value for --locale (e.g. en-US or ru-RU)";
+                    if want_json {
+                        println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(msg));
+                    } else {
+                        eprintln!("{msg}");
+                    }
+                    return 2;
+                };
+                locale = val.clone();
+                i += 1;
+            }
+            "--computer" => {
+                let Some(val) = args.get(i + 1) else {
+                    let msg = "Missing value for --computer";
+                    if want_json {
+                        println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(msg));
+                    } else {
+                        eprintln!("{msg}");
+                    }
+                    return 2;
+                };
+                computer_name = Some(val.clone());
+                i += 1;
+            }
+            "--timezone" => {
+                let Some(val) = args.get(i + 1) else {
+                    let msg = "Missing value for --timezone";
+                    if want_json {
+                        println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(msg));
+                    } else {
+                        eprintln!("{msg}");
+                    }
+                    return 2;
+                };
+                timezone_override = Some(val.clone());
+                i += 1;
+            }
+            "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    let msg = "Missing value for --out <path>";
+                    if want_json {
+                        println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(msg));
+                    } else {
+                        eprintln!("{msg}");
+                    }
+                    return 2;
+                };
+                out_path = Some(PathBuf::from(val));
+                i += 1;
+            }
+            other => {
+                let msg = format!(
+                    "Usage: rustwin unattend [--preset workstation|gaming|minimal] [--user <name>] [--locale <en-US|ru-RU>] [--out <path>] [--json] (unknown: {other})"
+                );
+                if want_json {
+                    println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                } else {
+                    eprintln!("{msg}");
+                }
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let mut opts = UnattendOptions::for_preset(preset, username, locale);
+    opts.computer_name = computer_name;
+    if let Some(tz) = timezone_override {
+        opts.timezone = tz;
+    }
+
+    if let Some(path) = out_path {
+        match write_autounattend_xml(&path, &opts) {
+            Ok(bytes) => {
+                if want_json {
+                    println!(
+                        "{{\"ok\":true,\"preset\":\"{}\",\"username\":\"{}\",\"locale\":\"{}\",\"path\":\"{}\",\"bytes\":{bytes}}}",
+                        opts.preset.as_str(),
+                        rustwin_vram::json_escape(&opts.username),
+                        rustwin_vram::json_escape(&opts.locale),
+                        rustwin_vram::json_escape(&path.to_string_lossy())
+                    );
+                } else {
+                    println!(
+                        "Wrote clean autounattend.xml ({bytes} bytes, preset={}) -> {}",
+                        opts.preset.as_str(),
+                        path.display()
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                if want_json {
+                    println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&e));
+                } else {
+                    eprintln!("ERROR: {e}");
+                }
+                1
+            }
+        }
+    } else {
+        match generate_autounattend_xml(&opts) {
+            Ok(xml) => {
+                if want_json {
+                    println!(
+                        "{{\"ok\":true,\"preset\":\"{}\",\"username\":\"{}\",\"locale\":\"{}\",\"xml\":\"{}\"}}",
+                        opts.preset.as_str(),
+                        rustwin_vram::json_escape(&opts.username),
+                        rustwin_vram::json_escape(&opts.locale),
+                        rustwin_vram::json_escape(&xml)
+                    );
+                } else {
+                    print!("{xml}");
+                }
+                0
+            }
+            Err(e) => {
+                if want_json {
+                    println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&e));
+                } else {
+                    eprintln!("ERROR: {e}");
+                }
+                1
+            }
+        }
+    }
+}
+
+fn cmd_debloat(args: &[String]) -> i32 {
+    use rustwin_vram::unattend::{
+        DebloatItem, DebloatPreset, apply_debloat_preset, audit_debloat_preset,
+        rollback_debloat_hkcu,
+    };
+
+    let mut action = "audit";
+    let mut preset = DebloatPreset::Minimal;
+    let mut live_apply = false;
+    let mut want_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "audit" | "apply" | "rollback" => action = a,
+            "--apply" => live_apply = true,
+            "--dry-run" => live_apply = false,
+            "--json" => want_json = true,
+            "--preset" => {
+                let Some(val) = args.get(i + 1) else {
+                    let msg = "Missing value for --preset (expected minimal|gaming|privacy)";
+                    if want_json {
+                        println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(msg));
+                    } else {
+                        eprintln!("{msg}");
+                    }
+                    return 2;
+                };
+                let Some(p) = DebloatPreset::parse(val) else {
+                    let msg = format!("Unknown --preset '{val}' (expected minimal|gaming|privacy)");
+                    if want_json {
+                        println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                    } else {
+                        eprintln!("{msg}");
+                    }
+                    return 2;
+                };
+                preset = p;
+                i += 1;
+            }
+            other => {
+                let msg = format!(
+                    "Usage: rustwin debloat [audit|apply|rollback] [--preset minimal|gaming|privacy] [--apply] [--json] (unknown: {other})"
+                );
+                if want_json {
+                    println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                } else {
+                    eprintln!("{msg}");
+                }
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let dry_run = !live_apply;
+    match action {
+        "audit" => {
+            let items = audit_debloat_preset(preset);
+            let applied_cnt = items.iter().filter(|it| it.applied).count();
+            if want_json {
+                let json_items: Vec<String> = items.iter().map(DebloatItem::to_json).collect();
+                println!(
+                    "{{\"ok\":true,\"action\":\"audit\",\"preset\":\"{}\",\"applied\":{applied_cnt},\"total\":{},\"items\":[{}]}}",
+                    preset.as_str(),
+                    items.len(),
+                    json_items.join(",")
+                );
+            } else {
+                println!(
+                    "=== RustWin Reversible Debloat Audit (preset: {}, {applied_cnt}/{} applied) ===",
+                    preset.as_str(),
+                    items.len()
+                );
+                for it in &items {
+                    let state = if it.applied { "APPLIED" } else { "PENDING" };
+                    println!(
+                        "  [{state:<7}] [{:<4}] {:<28} -> {} = {}",
+                        it.scope, it.id, it.target, it.desired_value
+                    );
+                }
+                println!(
+                    "\nRun `rustwin debloat apply --preset {}` (dry-run) or add `--apply` to commit.",
+                    preset.as_str()
+                );
+            }
+            0
+        }
+        "apply" => match apply_debloat_preset(preset, dry_run) {
+            Ok(actions) => {
+                if want_json {
+                    let arr: Vec<String> = actions
+                        .iter()
+                        .map(|s| format!("\"{}\"", rustwin_vram::json_escape(s)))
+                        .collect();
+                    println!(
+                        "{{\"ok\":true,\"action\":\"apply\",\"preset\":\"{}\",\"dry_run\":{dry_run},\"actions\":[{}]}}",
+                        preset.as_str(),
+                        arr.join(",")
+                    );
+                } else {
+                    println!(
+                        "=== RustWin Debloat Apply (preset: {}, {}) ===",
+                        preset.as_str(),
+                        if dry_run { "DRY-RUN" } else { "LIVE" }
+                    );
+                    for a in &actions {
+                        println!("  {a}");
+                    }
+                    if dry_run {
+                        println!("\nPass `--apply` to commit these reversible policies.");
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                if want_json {
+                    println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&e));
+                } else {
+                    eprintln!("ERROR: {e}");
+                }
+                1
+            }
+        },
+        "rollback" => match rollback_debloat_hkcu(dry_run) {
+            Ok(actions) => {
+                if want_json {
+                    let arr: Vec<String> = actions
+                        .iter()
+                        .map(|s| format!("\"{}\"", rustwin_vram::json_escape(s)))
+                        .collect();
+                    println!(
+                        "{{\"ok\":true,\"action\":\"rollback\",\"dry_run\":{dry_run},\"actions\":[{}]}}",
+                        arr.join(",")
+                    );
+                } else {
+                    println!(
+                        "=== RustWin Debloat HKCU Rollback ({}) ===",
+                        if dry_run { "DRY-RUN" } else { "LIVE" }
+                    );
+                    for a in &actions {
+                        println!("  {a}");
+                    }
+                    if dry_run {
+                        println!("\nPass `--apply` to execute HKCU rollback.");
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                if want_json {
+                    println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&e));
+                } else {
+                    eprintln!("ERROR: {e}");
+                }
+                1
+            }
+        },
+        _ => 2,
+    }
 }
 
 #[cfg(test)]

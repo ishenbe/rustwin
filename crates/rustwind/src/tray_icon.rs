@@ -372,6 +372,11 @@ impl TrayState {
     }
 }
 
+fn request_tray_shutdown(shutdown_flag: &AtomicBool) {
+    shutdown_flag.store(true, Ordering::SeqCst);
+    crate::notify_shutdown_wake();
+}
+
 unsafe extern "system" fn tray_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
     // Use shared `&TrayState` (all mutated fields are atomics) so modal `TrackPopupMenu` and
     // synchronous `DestroyWindow` re-entrancy never create aliasing `&mut TrayState` UB.
@@ -422,7 +427,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: is
                 CMD_MODE_GAMING => spawn_sibling_medium("rustwin.exe", &["mode", "gaming"], true),
                 CMD_MODE_STOCK => spawn_sibling_medium("rustwin.exe", &["mode", "stock"], true),
                 CMD_EXIT => {
-                    st.shutdown_flag.store(true, Ordering::Release);
+                    request_tray_shutdown(st.shutdown_flag);
                     let _ = unsafe { DestroyWindow(hwnd) };
                 }
                 _ => {}
@@ -435,6 +440,15 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: is
                 spawn_sibling_medium("rustwin.exe", &["night", "reapply"], true);
             }
             1
+        }
+        WM_CLOSE => {
+            request_tray_shutdown(st.shutdown_flag);
+            unsafe {
+                if DestroyWindow(hwnd) == 0 {
+                    PostQuitMessage(0);
+                }
+            }
+            0
         }
         WM_DESTROY => {
             unsafe {
@@ -610,5 +624,80 @@ mod tests {
         assert_eq!(size_of::<NotifyIconDataW>(), 976);
         assert_eq!(size_of::<WndClassExW>(), 80);
         assert_eq!(size_of::<Msg>(), 48);
+    }
+
+    #[test]
+    fn tray_wm_close_sets_shutdown_flag_and_exits_message_loop() {
+        static TEST_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+        TEST_SHUTDOWN.store(false, Ordering::SeqCst);
+        let hwnd_cell = Arc::new(AtomicIsize::new(0));
+        let hwnd_bg = Arc::clone(&hwnd_cell);
+
+        let handle = std::thread::spawn(move || unsafe {
+            let hinst = GetModuleHandleW(null());
+            let cls = to_wide_nul("RustWinTrayWmCloseTest");
+            let wc = WndClassExW {
+                cb_size: size_of::<WndClassExW>() as u32,
+                style: 0,
+                lpfn_wnd_proc: tray_wnd_proc,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: hinst,
+                h_icon: 0,
+                h_cursor: 0,
+                hbr_background: 0,
+                lpsz_menu_name: null(),
+                lpsz_class_name: cls.as_ptr(),
+                h_icon_sm: 0,
+            };
+            let _ = RegisterClassExW(&wc);
+            let title = to_wide_nul("RustWin Tray WM_CLOSE Test");
+            let hwnd = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                hinst,
+                null(),
+            );
+            assert_ne!(hwnd, 0);
+            hwnd_bg.store(hwnd, Ordering::SeqCst);
+
+            let state = Box::new(TrayState {
+                hwnd,
+                hwnd_cell: Arc::clone(&hwnd_bg),
+                hicon: 0,
+                owned_icon: false,
+                taskbar_created_msg: 0,
+                retry_left: AtomicU32::new(0),
+                shutdown_flag: &TEST_SHUTDOWN,
+            });
+            let ptr = Box::into_raw(state);
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+            assert_ne!(PostMessageW(hwnd, WM_CLOSE, 0, 0), 0);
+
+            let mut msg: Msg = zeroed();
+            while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
+        });
+
+        handle
+            .join()
+            .expect("tray test thread should exit cleanly after WM_CLOSE");
+        assert!(
+            TEST_SHUTDOWN.load(Ordering::SeqCst),
+            "WM_CLOSE on tray window must set SHUTDOWN_REQUESTED"
+        );
+        assert_eq!(hwnd_cell.load(Ordering::SeqCst), 0);
     }
 }

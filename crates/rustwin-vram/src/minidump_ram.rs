@@ -181,7 +181,7 @@ impl Drop for ProcessHandle {
 // Part 1: Pure-Rust Windows BSOD Minidump (`MDMP`) Binary Parser
 // ---------------------------------------------------------------------------
 
-/// Parsed summary of a Windows crash minidump (`MDMP`).
+/// Parsed summary of a Windows crash minidump (`MDMP`) or kernel triage dump (`PAGEDU64`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MinidumpReport {
     pub file_name: String,
@@ -192,11 +192,23 @@ pub struct MinidumpReport {
     pub os_build: u32,
     pub exception_code: u32,
     pub exception_address: u64,
+    /// `DUMP_HEADER64.BugCheckParameter1` for kernel `PAGEDU64` dumps (`None` for user-mode `MDMP`).
+    /// Never conflated with `exception_address` because Parameter 1 is bugcheck-code specific.
+    pub bugcheck_param1: Option<u64>,
     pub faulting_module: Option<String>,
     pub bugcheck_name: String,
     pub explanation_ru: String,
     pub explanation_en: String,
     pub module_count: usize,
+}
+
+/// Full scan report for `%SystemRoot%\Minidump`, preserving honest counts of dump files
+/// (or the minidump directory itself) that could not be opened due to `PermissionDenied`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MinidumpScanReport {
+    pub dumps: Vec<MinidumpReport>,
+    pub access_denied_count: usize,
+    pub dir_access_denied: bool,
 }
 
 /// Decodes the top 25 Windows 11 bugcheck (BSOD) & NTSTATUS exception codes into
@@ -418,9 +430,9 @@ fn parse_pagedu64_bytes(bytes: &[u8], file_name: &str) -> Result<MinidumpReport,
 
     // Standard full 8192-byte DUMP_HEADER64 stores EXCEPTION_RECORD64.ExceptionAddress at +0xF10
     // and SystemTime (Windows FILETIME) at +0xFA8; read them only when safely in-bounds.
-    let exception_address = read_u64_le(bytes, PAGEDU64_EXCEPTION_ADDR_OFFSET)
-        .filter(|&addr| addr != 0)
-        .unwrap_or(param1);
+    // Do NOT mislabel `BugCheckParameter1` as `exception_address`: Parameter 1 is code-specific
+    // and is exposed separately as `bugcheck_param1` ("BugCheck Param 1").
+    let exception_address = read_u64_le(bytes, PAGEDU64_EXCEPTION_ADDR_OFFSET).unwrap_or(0);
     let timestamp_unix = read_u64_le(bytes, PAGEDU64_SYSTEM_TIME_OFFSET)
         .map(filetime_to_unix_u32)
         .unwrap_or(0);
@@ -444,6 +456,7 @@ fn parse_pagedu64_bytes(bytes: &[u8], file_name: &str) -> Result<MinidumpReport,
         os_build,
         exception_code: bugcheck_code,
         exception_address,
+        bugcheck_param1: Some(param1),
         faulting_module: None,
         bugcheck_name: bugcheck_name.to_string(),
         explanation_ru: explanation_ru.to_string(),
@@ -618,6 +631,7 @@ pub fn parse_minidump_bytes(bytes: &[u8], file_name: &str) -> Result<MinidumpRep
         os_build,
         exception_code,
         exception_address,
+        bugcheck_param1: None,
         faulting_module,
         bugcheck_name: bugcheck_name.to_string(),
         explanation_ru: explanation_ru.to_string(),
@@ -648,43 +662,71 @@ fn system_minidump_dir() -> Option<PathBuf> {
     Some(PathBuf::from(dir_os).join("Minidump"))
 }
 
-fn is_regular_non_reparse_file(path: &Path) -> Option<(SystemTime, u64)> {
+enum RegularFileCheck {
+    Regular(SystemTime, u64),
+    PermissionDenied,
+    Skip,
+}
+
+fn check_regular_non_reparse_file(path: &Path) -> RegularFileCheck {
     if !has_no_reparse_in_chain(path) {
-        return None;
+        return RegularFileCheck::Skip;
     }
-    let meta = fs::symlink_metadata(path).ok()?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return RegularFileCheck::PermissionDenied;
+        }
+        Err(_) => return RegularFileCheck::Skip,
+    };
     if meta.file_type().is_symlink()
         || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
         || !meta.is_file()
     {
-        return None;
+        return RegularFileCheck::Skip;
     }
     let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-    Some((modified, meta.len()))
+    RegularFileCheck::Regular(modified, meta.len())
 }
 
-/// Scans `%SystemRoot%\Minidump` (resolved dynamically via `GetSystemWindowsDirectoryW`),
-/// validates the path chain against NTFS reparse points, reads up to `4 MiB` per `.dmp` file
-/// sorted newest-first, and parses up to `max_dumps` valid `MDMP` or kernel `PAGEDU64` reports.
-///
-/// Missing directories, non-elevated access-denied files, and corrupt/unsupported dumps are
-/// skipped gracefully without panicking.
-pub fn scan_system_minidumps(max_dumps: usize) -> Vec<MinidumpReport> {
+fn scan_minidumps_in_dir_with_opener<F>(
+    dir: &Path,
+    max_dumps: usize,
+    mut open_dump: F,
+) -> MinidumpScanReport
+where
+    F: FnMut(&Path) -> std::io::Result<File>,
+{
     if max_dumps == 0 {
-        return Vec::new();
+        return MinidumpScanReport::default();
     }
-    let Some(dir) = system_minidump_dir() else {
-        return Vec::new();
-    };
-    if !has_no_reparse_in_chain(&dir) {
-        return Vec::new();
+    if !has_no_reparse_in_chain(dir) {
+        return MinidumpScanReport::default();
     }
-    let Ok(rd) = fs::read_dir(&dir) else {
-        return Vec::new();
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return MinidumpScanReport {
+                dumps: Vec::new(),
+                access_denied_count: 1,
+                dir_access_denied: true,
+            };
+        }
+        Err(_) => return MinidumpScanReport::default(),
     };
 
+    let mut access_denied_count = 0usize;
     let mut candidates: Vec<(SystemTime, u64, String, PathBuf)> = Vec::new();
-    for entry in rd.flatten() {
+    for entry_res in rd {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    access_denied_count += 1;
+                }
+                continue;
+            }
+        };
         let path = entry.path();
         if !path
             .extension()
@@ -692,11 +734,16 @@ pub fn scan_system_minidumps(max_dumps: usize) -> Vec<MinidumpReport> {
         {
             continue;
         }
-        let Some((modified, file_len)) = is_regular_non_reparse_file(&path) else {
-            continue;
-        };
-        let file_name = entry.file_name().to_string_lossy().into_owned();
-        candidates.push((modified, file_len, file_name, path));
+        match check_regular_non_reparse_file(&path) {
+            RegularFileCheck::Regular(modified, file_len) => {
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                candidates.push((modified, file_len, file_name, path));
+            }
+            RegularFileCheck::PermissionDenied => {
+                access_denied_count += 1;
+            }
+            RegularFileCheck::Skip => {}
+        }
     }
 
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
@@ -706,16 +753,21 @@ pub fn scan_system_minidumps(max_dumps: usize) -> Vec<MinidumpReport> {
         if reports.len() >= max_dumps {
             break;
         }
-        let Ok(file) = File::open(&path) else {
-            continue;
+        let file = match open_dump(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    access_denied_count += 1;
+                }
+                continue;
+            }
         };
         let initial_cap = (file_len.min(MAX_MINIDUMP_READ_BYTES)) as usize;
         let mut buf = Vec::with_capacity(initial_cap);
-        if file
-            .take(MAX_MINIDUMP_READ_BYTES)
-            .read_to_end(&mut buf)
-            .is_err()
-        {
+        if let Err(e) = file.take(MAX_MINIDUMP_READ_BYTES).read_to_end(&mut buf) {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                access_denied_count += 1;
+            }
             continue;
         }
         if let Ok(mut report) = parse_minidump_bytes(&buf, &file_name) {
@@ -731,7 +783,38 @@ pub fn scan_system_minidumps(max_dumps: usize) -> Vec<MinidumpReport> {
         }
     }
 
-    reports
+    MinidumpScanReport {
+        dumps: reports,
+        access_denied_count,
+        dir_access_denied: false,
+    }
+}
+
+/// Scans an arbitrary local directory for `.dmp` crash dumps (validating against reparse points)
+/// and reports both parsed dumps and any `PermissionDenied` failures honestly.
+pub fn scan_minidumps_in_dir(dir: &Path, max_dumps: usize) -> MinidumpScanReport {
+    scan_minidumps_in_dir_with_opener(dir, max_dumps, |p| File::open(p))
+}
+
+/// Scans `%SystemRoot%\Minidump` (resolved dynamically via `GetSystemWindowsDirectoryW`),
+/// validates the path chain against NTFS reparse points, reads up to `4 MiB` per `.dmp` file
+/// sorted newest-first, and returns both parsed reports and the exact count of dumps (or
+/// directory access) that failed with `PermissionDenied`.
+pub fn scan_system_minidumps_report(max_dumps: usize) -> MinidumpScanReport {
+    if max_dumps == 0 {
+        return MinidumpScanReport::default();
+    }
+    let Some(dir) = system_minidump_dir() else {
+        return MinidumpScanReport::default();
+    };
+    scan_minidumps_in_dir(&dir, max_dumps)
+}
+
+/// Scans `%SystemRoot%\Minidump` and returns up to `max_dumps` parsed `MDMP` or kernel `PAGEDU64`
+/// reports. Callers needing honest visibility into non-elevated `PermissionDenied` counts should
+/// prefer [`scan_system_minidumps_report`].
+pub fn scan_system_minidumps(max_dumps: usize) -> Vec<MinidumpReport> {
+    scan_system_minidumps_report(max_dumps).dumps
 }
 
 // ---------------------------------------------------------------------------
@@ -1046,10 +1129,19 @@ fn sanitize_f64(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
-/// Formats a slice of parsed [`MinidumpReport`] entries into JSON using `crate::json_escape`.
-pub fn format_minidumps_json(dumps: &[MinidumpReport]) -> String {
-    let mut out = String::with_capacity(dumps.len() * 256 + 48);
-    let _ = write!(out, "{{\"ok\":true,\"count\":{},\"dumps\":[", dumps.len());
+fn format_minidumps_json_inner(
+    dumps: &[MinidumpReport],
+    access_denied_count: usize,
+    dir_access_denied: bool,
+) -> String {
+    let mut out = String::with_capacity(dumps.len() * 320 + 96);
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"count\":{},\"access_denied_count\":{},\"dir_access_denied\":{},\"dumps\":[",
+        dumps.len(),
+        access_denied_count,
+        dir_access_denied,
+    );
     for (idx, d) in dumps.iter().enumerate() {
         if idx > 0 {
             out.push(',');
@@ -1058,6 +1150,10 @@ pub fn format_minidumps_json(dumps: &[MinidumpReport]) -> String {
             Some(m) => format!("\"{}\"", json_escape(m)),
             None => "null".to_string(),
         };
+        let (param1_json, param1_hex_json) = match d.bugcheck_param1 {
+            Some(p1) => (p1.to_string(), format!("\"0x{p1:016X}\"")),
+            None => ("null".to_string(), "null".to_string()),
+        };
         let _ = write!(
             out,
             concat!(
@@ -1065,6 +1161,7 @@ pub fn format_minidumps_json(dumps: &[MinidumpReport]) -> String {
                 "\"os_major\":{},\"os_minor\":{},\"os_build\":{},",
                 "\"exception_code\":{},\"exception_code_hex\":\"0x{:08X}\",",
                 "\"exception_address\":{},\"exception_address_hex\":\"0x{:016X}\",",
+                "\"bugcheck_param1\":{},\"bugcheck_param1_hex\":{},\"bugcheck_param1_label\":\"BugCheck Param 1\",",
                 "\"faulting_module\":{},\"bugcheck_name\":\"{}\",",
                 "\"explanation_ru\":\"{}\",\"explanation_en\":\"{}\",",
                 "\"module_count\":{}}}"
@@ -1079,6 +1176,8 @@ pub fn format_minidumps_json(dumps: &[MinidumpReport]) -> String {
             d.exception_code,
             d.exception_address,
             d.exception_address,
+            param1_json,
+            param1_hex_json,
             mod_json,
             json_escape(&d.bugcheck_name),
             json_escape(&d.explanation_ru),
@@ -1088,6 +1187,20 @@ pub fn format_minidumps_json(dumps: &[MinidumpReport]) -> String {
     }
     out.push_str("]}");
     out
+}
+
+/// Formats a full [`MinidumpScanReport`] (including `access_denied_count`) into JSON.
+pub fn format_minidump_scan_json(report: &MinidumpScanReport) -> String {
+    format_minidumps_json_inner(
+        &report.dumps,
+        report.access_denied_count,
+        report.dir_access_denied,
+    )
+}
+
+/// Formats a slice of parsed [`MinidumpReport`] entries into JSON using `crate::json_escape`.
+pub fn format_minidumps_json(dumps: &[MinidumpReport]) -> String {
+    format_minidumps_json_inner(dumps, 0, false)
 }
 
 /// Formats a [`RamCompositionSnapshot`] into JSON using `crate::json_escape`.
@@ -1371,12 +1484,14 @@ mod tests {
         assert_eq!(rep.os_build, 19045);
         assert_eq!(rep.exception_code, 0x0000_00EF);
         assert_eq!(rep.exception_address, 0xFFFF_F801_2345_6789);
+        assert_eq!(rep.bugcheck_param1, Some(0xFFFF_AA00_0000_1234));
         assert_eq!(rep.bugcheck_name, "CRITICAL_PROCESS_DIED");
         assert_eq!(rep.faulting_module, None);
         assert!(!rep.explanation_ru.is_empty());
         assert!(!rep.explanation_en.is_empty());
 
-        // Compact 256-byte PAGEDU64 header without optional 0xF10/0xFA8 fields falls back cleanly to Param1
+        // Compact 256-byte PAGEDU64 header without optional 0xF10/0xFA8 fields must NOT
+        // mislabel BugCheckParameter1 as `exception_address`; expose it strictly as `bugcheck_param1`.
         let mut compact = vec![0u8; PAGEDU64_MIN_HEADER_SIZE];
         compact[0..8].copy_from_slice(PAGEDU64_MAGIC);
         compact[0x08..0x0C].copy_from_slice(&15u32.to_le_bytes());
@@ -1390,8 +1505,77 @@ mod tests {
         assert_eq!(rep2.os_build, 26100);
         assert_eq!(rep2.timestamp_unix, 0);
         assert_eq!(rep2.exception_code, 0x0000_0116);
-        assert_eq!(rep2.exception_address, 0xFFFF_F804_DEAD_BEEF);
+        assert_eq!(
+            rep2.exception_address, 0,
+            "BugCheckParameter1 must not be mislabeled as exception_address"
+        );
+        assert_eq!(rep2.bugcheck_param1, Some(0xFFFF_F804_DEAD_BEEF));
         assert_eq!(rep2.bugcheck_name, "VIDEO_TDR_FAILURE");
+
+        let json = format_minidumps_json(&[rep2]);
+        assert!(json.contains("\"bugcheck_param1_label\":\"BugCheck Param 1\""));
+        assert!(json.contains("\"bugcheck_param1_hex\":\"0xFFFFF804DEADBEEF\""));
+        assert!(json.contains("\"exception_address\":0"));
+    }
+
+    #[test]
+    fn scan_minidumps_tracks_permission_denied_count_honestly_and_emits_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustwin_minidump_perm_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp minidump dir");
+
+        let valid_raw = build_synthetic_mdmp(
+            1_735_689_600,
+            10,
+            0,
+            26100,
+            0x0000_0116,
+            0xFFFF_F804_1234_5678,
+            &[(
+                0xFFFF_F804_1200_0000,
+                0x0400_0000,
+                r"\SystemRoot\System32\nvlddmkm.sys",
+            )],
+        );
+        let p_locked1 = dir.join("010126-1001-01.dmp");
+        let p_locked2 = dir.join("010126-1002-01.dmp");
+        let p_readable = dir.join("010126-1003-01.dmp");
+        let p_ignored = dir.join("readme.txt");
+        fs::write(&p_locked1, &valid_raw).expect("write locked1");
+        fs::write(&p_locked2, &valid_raw).expect("write locked2");
+        fs::write(&p_readable, &valid_raw).expect("write readable");
+        fs::write(&p_ignored, b"not a dump").expect("write ignored");
+
+        // All .dmp files fail with PermissionDenied -> dumps empty, access_denied_count == 3.
+        let all_denied = scan_minidumps_in_dir_with_opener(&dir, 5, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        assert!(all_denied.dumps.is_empty());
+        assert_eq!(all_denied.access_denied_count, 3);
+        assert!(!all_denied.dir_access_denied);
+        let denied_json = format_minidump_scan_json(&all_denied);
+        assert!(denied_json.contains("\"count\":0"));
+        assert!(denied_json.contains("\"access_denied_count\":3"));
+
+        // Mixed: 1 readable + 2 PermissionDenied -> 1 parsed dump, access_denied_count == 2.
+        let mixed = scan_minidumps_in_dir_with_opener(&dir, 5, |path| {
+            if path.file_name().and_then(|n| n.to_str()) == Some("010126-1003-01.dmp") {
+                File::open(path)
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            }
+        });
+        assert_eq!(mixed.dumps.len(), 1);
+        assert_eq!(mixed.dumps[0].file_name, "010126-1003-01.dmp");
+        assert_eq!(mixed.access_denied_count, 2);
+        let mixed_json = format_minidump_scan_json(&mixed);
+        assert!(mixed_json.contains("\"count\":1"));
+        assert!(mixed_json.contains("\"access_denied_count\":2"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

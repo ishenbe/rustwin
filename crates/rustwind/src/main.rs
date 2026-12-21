@@ -32,10 +32,52 @@ use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_WAKE: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
+
+pub(crate) fn notify_shutdown_wake() {
+    let (mu, cv) = SHUTDOWN_WAKE.get_or_init(|| (Mutex::new(()), Condvar::new()));
+    let _guard = mu.lock();
+    cv.notify_all();
+}
+
+fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    notify_shutdown_wake();
+}
+
+fn wait_for_shutdown_or_timeout(timeout: Duration) -> bool {
+    if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    let (mu, cv) = SHUTDOWN_WAKE.get_or_init(|| (Mutex::new(()), Condvar::new()));
+    let Ok(mut guard) = mu.lock() else {
+        std::thread::sleep(timeout);
+        return SHUTDOWN_REQUESTED.load(Ordering::SeqCst);
+    };
+    loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let Ok((g, res)) = cv.wait_timeout(guard, remaining) else {
+            return SHUTDOWN_REQUESTED.load(Ordering::SeqCst);
+        };
+        guard = g;
+        if res.timed_out() {
+            return SHUTDOWN_REQUESTED.load(Ordering::SeqCst);
+        }
+    }
+}
 static BAR_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static MANIFEST_RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// `0 = auto` (opt-in via `high_res_timer = true`, off on battery), `1 = force high (off on battery)`, `2 = force stock`.
@@ -224,7 +266,7 @@ fn is_anticheat_process_name(base_lower: &str) -> bool {
 }
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
-    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    request_shutdown();
     unpin_all_global();
     let _ = vdesk::restore_all_desktop_windows();
     1
@@ -245,14 +287,17 @@ unsafe extern "system" fn shutdown_wnd_proc(
         }
         WM_ENDSESSION => {
             if wparam != 0 {
-                SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+                request_shutdown();
                 unpin_all_global();
                 let _ = vdesk::restore_all_desktop_windows();
             }
             0
         }
         WM_CLOSE => unsafe {
-            let _ = DestroyWindow(hwnd);
+            request_shutdown();
+            if DestroyWindow(hwnd) == 0 {
+                PostQuitMessage(0);
+            }
             0
         },
         WM_DESTROY => unsafe {
@@ -1121,20 +1166,117 @@ fn spawn_call_scene_watcher(stop: Arc<AtomicBool>) -> Arc<AtomicBool> {
 }
 
 const FG_GPU_GAME_MIN_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB local VRAM = active 3D game
-const VRAM_STARVATION_PCT: u32 = 90;
+const VRAM_STARVATION_ENTER_PCT: u32 = 90;
+const VRAM_STARVATION_EXIT_PCT: u32 = 82;
+const FG_GPU_DESCENDANT_MAX_DEPTH: usize = 3;
 
-/// Detects severe discrete-GPU VRAM saturation or WDDM budget spillover into Shared RAM
-/// (`>= 90%` VRAM used OR `used_mib > wddm_budget_mib`), where elevated background compute
-/// would otherwise starve `dwm.exe` and foreground interactive desktop UI frames.
-fn is_vram_starvation(vram: &VramSnapshot) -> bool {
-    if vram.is_integrated_uma() {
+/// Computes the next discrete-GPU VRAM starvation state strictly from adapter-level VRAM usage
+/// percentage with hysteresis (enter at `>= 90%`, stay active until `<= 82%`).
+///
+/// Explicitly ignores per-process `DXGI_QUERY_VIDEO_MEMORY_INFO.Budget` (`wddm_budget_mib`),
+/// which reflects only the daemon's own process budget rather than total GPU capacity, and
+/// always resets to `false` on battery (where VRAM sampling is paused) or on integrated UMA.
+fn next_vram_starvation_state(
+    currently_active: bool,
+    vram: &VramSnapshot,
+    on_battery: bool,
+) -> bool {
+    if on_battery || vram.is_integrated_uma() {
         return false;
     }
-    let over_budget = vram
-        .adapter
-        .as_ref()
-        .is_some_and(|a| a.wddm_budget_mib > 0 && vram.used_mib() > a.wddm_budget_mib);
-    vram.vram_pct() >= VRAM_STARVATION_PCT || over_budget
+    let total = vram.total_mib();
+    if total == 0 {
+        return false;
+    }
+    let adapter_vram_pct = vram.vram_pct();
+    if currently_active {
+        adapter_vram_pct > VRAM_STARVATION_EXIT_PCT
+    } else {
+        adapter_vram_pct >= VRAM_STARVATION_ENTER_PCT
+    }
+}
+
+/// Resolves the actual process holding GPU VRAM for the foreground window.
+///
+/// - If `fg_pid` itself holds `> 0` bytes of VRAM, returns `Some(fg_pid)`.
+/// - Otherwise walks `fg_pid`'s children/descendants in `parent_pid_map` up to 3 hops
+///   (cycle-safe via `visited`) and picks the descendant holding the largest VRAM `> 0`
+///   (e.g. Chromium/Electron `--type=gpu-process` or WebView2 GPU child). Ties break by
+///   shallower depth, then lower PID for deterministic selection.
+/// - Returns `None` if `fg_pid <= 4` or neither `fg_pid` nor any bounded descendant holds VRAM.
+fn resolve_foreground_gpu_pid(
+    fg_pid: u32,
+    proc_vram_map: &HashMap<u32, u64>,
+    parent_pid_map: &HashMap<u32, u32>,
+) -> Option<u32> {
+    if fg_pid <= 4 {
+        return None;
+    }
+    if proc_vram_map.get(&fg_pid).copied().unwrap_or(0) > 0 {
+        return Some(fg_pid);
+    }
+
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&pid, &ppid) in parent_pid_map {
+        if pid > 4 && ppid != 0 && pid != ppid {
+            children_by_parent.entry(ppid).or_default().push(pid);
+        }
+    }
+
+    let mut visited: HashSet<u32> = HashSet::new();
+    visited.insert(fg_pid);
+    let mut frontier: Vec<u32> = vec![fg_pid];
+    let mut best: Option<(u64, usize, u32)> = None;
+
+    for depth in 1..=FG_GPU_DESCENDANT_MAX_DEPTH {
+        let mut next_frontier = Vec::new();
+        for parent in frontier {
+            if let Some(children) = children_by_parent.get(&parent) {
+                for &child in children {
+                    if !visited.insert(child) {
+                        continue;
+                    }
+                    let vram = proc_vram_map.get(&child).copied().unwrap_or(0);
+                    if vram > 0 {
+                        let is_better = match best {
+                            None => true,
+                            Some((best_vram, best_depth, best_pid)) => {
+                                vram > best_vram
+                                    || (vram == best_vram && depth < best_depth)
+                                    || (vram == best_vram && depth == best_depth && child < best_pid)
+                            }
+                        };
+                        if is_better {
+                            best = Some((vram, depth, child));
+                        }
+                    }
+                    next_frontier.push(child);
+                }
+            }
+        }
+        if next_frontier.is_empty() {
+            break;
+        }
+        frontier = next_frontier;
+    }
+
+    best.map(|(_, _, pid)| pid)
+}
+
+/// Emits the Anti-Stutter `"UI -> GPU HIGH"` OSD banner ONLY when a real target PID actually
+/// received `GpuSchedulingPriority::High` in `workstation` mode (never when no UI GPU PID was boosted).
+fn should_emit_starvation_ui_boost_osd(
+    vram_starvation: bool,
+    fg_ui_boosted_pid: Option<u32>,
+    mode: &str,
+    anticheat_active: bool,
+    active_scene: &str,
+) -> bool {
+    vram_starvation
+        && fg_ui_boosted_pid.is_some()
+        && mode.eq_ignore_ascii_case("workstation")
+        && !anticheat_active
+        && active_scene != "call"
 }
 
 /// Decides whether an active compute process (`python`, `llama-*`, `UnrealEditor`, `blender`)
@@ -1142,8 +1284,8 @@ fn is_vram_starvation(vram: &VramSnapshot) -> bool {
 ///
 /// - When a foreground 3D game (e.g. `dota2.exe`, `>= 256 MiB` local VRAM) is focused OR in
 ///   `gaming` mode, background compute drops from `GPU High` so the game's display queue stays smooth.
-/// - In `workstation` mode under VRAM starvation (`>= 90%` or WDDM spillover), background compute
-///   NEVER holds `GPU High` — it yields to `BelowNormal` so the user's interactive desktop stays fluid.
+/// - In `workstation` mode under adapter VRAM starvation (`>= 90%` enter, `<= 82%` exit), background
+///   compute NEVER holds `GPU High` — it yields to `BelowNormal` so the user's interactive desktop stays fluid.
 /// - When the compute app itself is focused, or in dedicated `compute` mode without a competing game,
 ///   compute receives `GPU High` for uninterrupted AI/3D throughput.
 fn should_boost_compute_gpu_high(
@@ -1259,6 +1401,9 @@ struct GovernorState {
     eco_throttled: HashSet<ProcKey>,
     gpu_demoted: HashSet<ProcKey>,
     gpu_boosted: HashSet<ProcKey>,
+    starvation_gpu_boosted: HashSet<ProcKey>,
+    starvation_gpu_demoted: HashSet<ProcKey>,
+    vram_starvation_active: bool,
     pcore_shielded: HashSet<ProcKey>,
     pcore_affinity_pinned: HashSet<ProcKey>,
     ecore_quarantined: HashSet<ProcKey>,
@@ -1303,6 +1448,8 @@ impl GovernorState {
         self.eco_throttled.remove(&stale);
         self.gpu_demoted.remove(&stale);
         self.gpu_boosted.remove(&stale);
+        self.starvation_gpu_boosted.remove(&stale);
+        self.starvation_gpu_demoted.remove(&stale);
         self.pcore_shielded.remove(&stale);
         self.pcore_affinity_pinned.remove(&stale);
         self.ecore_quarantined.remove(&stale);
@@ -1431,6 +1578,7 @@ impl GovernorState {
             let _ = set_process_eco_qos(pid, false);
         }
         if self.gpu_demoted.remove(&key) {
+            self.starvation_gpu_demoted.remove(&key);
             let _ = set_gpu_priority(pid, GpuSchedulingPriority::Normal);
         }
         if self.ecore_quarantined.remove(&key) && topo.is_hybrid {
@@ -1481,6 +1629,9 @@ impl GovernorState {
             }
         }
         PAGE_THROTTLED_LIVE.store(0, Ordering::Relaxed);
+        self.vram_starvation_active = false;
+        self.starvation_gpu_boosted.clear();
+        self.starvation_gpu_demoted.clear();
         self.pcore_shielded.clear();
         self.failed_govern.clear();
         self.pid_ctime.clear();
@@ -1488,6 +1639,83 @@ impl GovernorState {
         self.occluded_since.clear();
         self.last_ws_trim.clear();
         self.last_fg_pid = 0;
+    }
+
+    /// Restores to `NORMAL` and clears every entry in `self.gpu_boosted` that is no longer
+    /// desired in this governor pass (including hog-listed apps boosted during starvation when
+    /// starvation clears or focus changes).
+    fn reconcile_gpu_boosted_with<Q, S>(
+        &mut self,
+        desired_gpu_boosted: &HashSet<ProcKey>,
+        live_pids: &HashSet<u32>,
+        mut query_ctime: Q,
+        mut set_prio: S,
+    ) -> usize
+    where
+        Q: FnMut(u32) -> Option<u64>,
+        S: FnMut(u32, GpuSchedulingPriority) -> bool,
+    {
+        let stale: Vec<ProcKey> = self
+            .gpu_boosted
+            .iter()
+            .copied()
+            .filter(|k| !desired_gpu_boosted.contains(k))
+            .collect();
+        let mut restored = 0usize;
+        for key in stale {
+            self.gpu_boosted.remove(&key);
+            self.starvation_gpu_boosted.remove(&key);
+            if live_pids.contains(&key.0)
+                && !self.gpu_demoted.contains(&key)
+                && query_ctime(key.0) == Some(key.1)
+                && set_prio(key.0, GpuSchedulingPriority::Normal)
+            {
+                restored += 1;
+            }
+        }
+        restored
+    }
+
+    fn reconcile_gpu_boosted(
+        &mut self,
+        desired_gpu_boosted: &HashSet<ProcKey>,
+        live_pids: &HashSet<u32>,
+    ) {
+        let _ = self.reconcile_gpu_boosted_with(
+            desired_gpu_boosted,
+            live_pids,
+            process_creation_time,
+            set_gpu_priority,
+        );
+    }
+
+    /// Clears active VRAM starvation state (e.g. on battery transition when DXGI/PDH sampling is
+    /// paused) and restores any starvation-adjusted GPU priorities back to `NORMAL`.
+    fn reset_starvation_state_with<Q, S>(&mut self, mut query_ctime: Q, mut set_prio: S)
+    where
+        Q: FnMut(u32) -> Option<u64>,
+        S: FnMut(u32, GpuSchedulingPriority) -> bool,
+    {
+        self.vram_starvation_active = false;
+        let boosted: Vec<ProcKey> = self.starvation_gpu_boosted.drain().collect();
+        for key in boosted {
+            if self.gpu_boosted.remove(&key)
+                && !self.gpu_demoted.contains(&key)
+                && query_ctime(key.0) == Some(key.1)
+            {
+                let _ = set_prio(key.0, GpuSchedulingPriority::Normal);
+            }
+        }
+        let demoted: Vec<ProcKey> = self.starvation_gpu_demoted.drain().collect();
+        for key in demoted {
+            if self.gpu_demoted.remove(&key) && query_ctime(key.0) == Some(key.1) {
+                let _ = set_prio(key.0, GpuSchedulingPriority::Normal);
+            }
+        }
+    }
+
+    fn reset_starvation_state(&mut self) {
+        self.reset_starvation_state_with(process_creation_time, set_gpu_priority);
     }
 }
 
@@ -1505,6 +1733,7 @@ struct GovernorPassOutcome {
     stage_b_rustyfiles_active: bool,
     build_process_seen: bool,
     vram_starvation: bool,
+    fg_ui_boosted_pid: Option<u32>,
 }
 
 fn run_governor_pass(
@@ -1512,6 +1741,7 @@ fn run_governor_pass(
     cfg: &ManifestConfig,
     vram: &VramSnapshot,
     topo: &HybridTopology,
+    on_battery: bool,
 ) -> GovernorPassOutcome {
     let fg_pid = foreground_pid();
     let procs = list_processes_with_parent();
@@ -1548,6 +1778,7 @@ fn run_governor_pass(
             stage_b_rustyfiles_active,
             build_process_seen,
             vram_starvation: false,
+            fg_ui_boosted_pid: None,
         };
     }
     state.was_stock = false;
@@ -1564,39 +1795,103 @@ fn run_governor_pass(
         .iter()
         .map(|p| (p.pid, p.local_bytes))
         .collect();
+    let proc_base_by_pid: HashMap<u32, String> = procs
+        .iter()
+        .map(|(pid, _, name)| (*pid, exe_basename_lower(name)))
+        .collect();
+    let parent_pid_map: HashMap<u32, u32> = procs
+        .iter()
+        .map(|&(pid, ppid, _)| (pid, ppid))
+        .collect();
     let fg_vram_bytes = vram_by_pid.get(&fg_pid).copied().unwrap_or(0);
     let fg_is_gpu_game = is_foreground_gpu_game(fg_pid, fg_exe.as_deref(), fg_vram_bytes);
-    let vram_starvation = is_vram_starvation(vram);
+    if on_battery
+        && (state.vram_starvation_active
+            || !state.starvation_gpu_boosted.is_empty()
+            || !state.starvation_gpu_demoted.is_empty())
+    {
+        state.reset_starvation_state();
+    }
+    let vram_starvation =
+        next_vram_starvation_state(state.vram_starvation_active, vram, on_battery);
+    state.vram_starvation_active = vram_starvation;
 
     let mut live_keys: HashSet<ProcKey> = HashSet::with_capacity(procs.len());
+    let mut desired_gpu_boosted: HashSet<ProcKey> = HashSet::new();
+    let mut fg_ui_boosted_pid: Option<u32> = None;
     let now = Instant::now();
-    // Anti-Stutter Desktop UI Shield: when VRAM is >=90% or spilling over WDDM budget in
-    // `workstation` mode (with zero anti-cheats active), temporarily promote the active foreground
-    // UI window to WDDM `HIGH` so interactive desktop frames preempt background compute batches.
-    if should_boost_fg_ui_under_starvation(
-        &cfg.mode,
-        fg_pid,
-        fg_exe.as_deref(),
-        fg_vram_bytes,
-        vram_starvation,
-        anticheat_active,
-        fg_is_gpu_game,
-    ) && let Some(ref fg_name) = fg_exe
-        && let Some(ctime) = state.cached_creation_time(fg_pid, fg_name, now)
-    {
-        let mut fg_key: ProcKey = (fg_pid, ctime);
-        live_keys.insert(fg_key);
-        if !state.gpu_boosted.contains(&fg_key)
-            && !state.is_failed_backoff(&fg_key, now)
-            && let Some(fresh_key) = state.verify_fresh_key(fg_pid, fg_name, ctime, now)
+    // Anti-Stutter Desktop UI Shield: when adapter VRAM enters starvation (`>= 90%`, exit `<= 82%`)
+    // in `workstation` mode (not on battery, zero anti-cheats active), temporarily promote the
+    // active foreground UI's real GPU process (resolving Chromium/Electron/WebView2 GPU child PIDs
+    // when the window PID holds 0 MiB VRAM) to WDDM `HIGH` so UI frames preempt background compute.
+    let fg_ui_eligible = fg_exe.as_deref().is_some_and(|fg| {
+        !is_compute_app(fg)
+            && !cfg.extra_compute.iter().any(|e| e == fg)
+            && !is_anticheat_process_name(fg)
+            && !matches!(fg, "dwm.exe" | "csrss.exe" | "system" | "registry")
+    });
+    let fg_gpu_pid = if vram_starvation && fg_ui_eligible {
+        // Exclude compute/anti-cheat/core OS descendants so an IDE's integrated terminal running
+        // `python.exe` or `llama-server.exe` is never mistaken for the IDE's own GPU process.
+        let ui_vram_by_pid: HashMap<u32, u64> = vram_by_pid
+            .iter()
+            .filter(|&(pid, &bytes)| {
+                bytes > 0
+                    && proc_base_by_pid.get(pid).is_some_and(|base| {
+                        !is_compute_app(base)
+                            && !cfg.extra_compute.iter().any(|e| e == base)
+                            && !is_anticheat_process_name(base)
+                            && !matches!(base.as_str(), "dwm.exe" | "csrss.exe" | "system" | "registry")
+                    })
+            })
+            .map(|(&pid, &bytes)| (pid, bytes))
+            .collect();
+        resolve_foreground_gpu_pid(fg_pid, &ui_vram_by_pid, &parent_pid_map)
+    } else {
+        None
+    };
+    if let Some(target_pid) = fg_gpu_pid {
+        let target_exe = proc_base_by_pid.get(&target_pid).map(String::as_str);
+        let target_vram_bytes = vram_by_pid.get(&target_pid).copied().unwrap_or(0);
+        if should_boost_fg_ui_under_starvation(
+            &cfg.mode,
+            target_pid,
+            target_exe,
+            target_vram_bytes,
+            vram_starvation,
+            anticheat_active,
+            fg_is_gpu_game,
+        ) && let Some(target_name) = target_exe
+            && let Some(ctime) = state.cached_creation_time(target_pid, target_name, now)
         {
-            fg_key = fresh_key;
+            let mut fg_key: ProcKey = (target_pid, ctime);
             live_keys.insert(fg_key);
-            state.gpu_demoted.remove(&fg_key);
-            if set_gpu_priority(fg_pid, GpuSchedulingPriority::High) {
-                state.gpu_boosted.insert(fg_key);
-            } else {
-                state.failed_govern.insert(fg_key, now);
+            if state.gpu_boosted.contains(&fg_key) {
+                desired_gpu_boosted.insert(fg_key);
+                state.starvation_gpu_boosted.insert(fg_key);
+                fg_ui_boosted_pid = Some(target_pid);
+            } else if !state.is_failed_backoff(&fg_key, now)
+                && let Some(fresh_key) =
+                    state.verify_fresh_key(target_pid, target_name, ctime, now)
+            {
+                fg_key = fresh_key;
+                live_keys.insert(fg_key);
+                if state.gpu_boosted.contains(&fg_key) {
+                    desired_gpu_boosted.insert(fg_key);
+                    state.starvation_gpu_boosted.insert(fg_key);
+                    fg_ui_boosted_pid = Some(target_pid);
+                } else if !state.is_failed_backoff(&fg_key, now) {
+                    if set_gpu_priority(target_pid, GpuSchedulingPriority::High) {
+                        state.gpu_demoted.remove(&fg_key);
+                        state.starvation_gpu_demoted.remove(&fg_key);
+                        state.gpu_boosted.insert(fg_key);
+                        state.starvation_gpu_boosted.insert(fg_key);
+                        desired_gpu_boosted.insert(fg_key);
+                        fg_ui_boosted_pid = Some(target_pid);
+                    } else {
+                        state.failed_govern.insert(fg_key, now);
+                    }
+                }
             }
         }
     }
@@ -1634,6 +1929,7 @@ fn run_governor_pass(
             let _ = opt_out_eco_qos(fg_pid);
         }
         if state.gpu_demoted.remove(&key) {
+            state.starvation_gpu_demoted.remove(&key);
             let _ = set_gpu_priority(fg_pid, GpuSchedulingPriority::Normal);
         }
         if state.ecore_quarantined.remove(&key) && topo.is_hybrid {
@@ -1712,7 +2008,7 @@ fn run_governor_pass(
 
         // 1. Shield & govern active Compute / AI / 3D workloads:
         //    - Normally: HighQoS P-core priority + Normal I/O + WDDM HIGH GPU priority (>= 128 MiB).
-        //    - Under `workstation` VRAM starvation (>= 90% or over WDDM budget) while in background:
+        //    - Under `workstation` adapter VRAM starvation (>= 90% enter, <= 82% exit) while in background:
         //      yield to WDDM `BELOW_NORMAL` (never `IDLE`) so the user's display & foreground UI
         //      never turn into a slideshow; restore instantly when VRAM clears or window is focused.
         if is_compute {
@@ -1769,9 +2065,11 @@ fn run_governor_pass(
                     }
                 }
                 if want_bg_yield && !state.gpu_demoted.contains(&key) && !state.is_failed_backoff(&key, now) {
-                    state.gpu_boosted.remove(&key);
                     if set_gpu_priority(*pid, GpuSchedulingPriority::BelowNormal) {
+                        state.gpu_boosted.remove(&key);
+                        state.starvation_gpu_boosted.remove(&key);
                         state.gpu_demoted.insert(key);
+                        state.starvation_gpu_demoted.insert(key);
                     } else {
                         state.failed_govern.insert(key, now);
                     }
@@ -1781,6 +2079,7 @@ fn run_governor_pass(
                 {
                     if set_gpu_priority(*pid, GpuSchedulingPriority::High) {
                         state.gpu_boosted.insert(key);
+                        state.starvation_gpu_boosted.remove(&key);
                     } else {
                         state.failed_govern.insert(key, now);
                     }
@@ -1792,14 +2091,20 @@ fn run_governor_pass(
             {
                 live_keys.insert(fresh_key);
                 if state.gpu_boosted.remove(&fresh_key) {
+                    state.starvation_gpu_boosted.remove(&fresh_key);
                     let _ = set_gpu_priority(*pid, GpuSchedulingPriority::Normal);
                 }
+            }
+            if want_gpu_high && state.gpu_boosted.contains(&key) {
+                desired_gpu_boosted.insert(key);
             }
             continue;
         }
 
         // 2. Govern unfocused background desktop hogs (CPU EcoQoS + E-Core quarantine + Low NT I/O + WDDM IDLE)
-        let is_focused_family = *pid == fg_pid || fg_exe.as_deref().is_some_and(|fg| fg == base);
+        let is_focused_family = *pid == fg_pid
+            || fg_gpu_pid == Some(*pid)
+            || fg_exe.as_deref().is_some_and(|fg| fg == base);
 
         if is_focused_family {
             // Restore ONLY attributes that rustwind actually tracked as mutated (no `|| fg_changed` storm).
@@ -1875,6 +2180,8 @@ fn run_governor_pass(
                 }
                 if !any_failed && need_gpu {
                     if set_gpu_priority(*pid, GpuSchedulingPriority::Idle) {
+                        state.gpu_boosted.remove(&key);
+                        state.starvation_gpu_boosted.remove(&key);
                         state.gpu_demoted.insert(key);
                     } else {
                         any_failed = true;
@@ -1973,22 +2280,15 @@ fn run_governor_pass(
         }
     }
 
-    // Defensive restore for any still-live PID that dropped out of `live_keys` (e.g. removed from `extra_compute`)
-    let stale_boosted: Vec<ProcKey> = state
-        .gpu_boosted
-        .iter()
-        .copied()
-        .filter(|k| !live_keys.contains(k) && live_pids.contains(&k.0))
-        .collect();
-    for key in stale_boosted {
-        if process_creation_time(key.0) == Some(key.1) {
-            let _ = set_gpu_priority(key.0, GpuSchedulingPriority::Normal);
-        }
-    }
+    // Restore to `NORMAL` and clear any `gpu_boosted` entry no longer desired in this pass
+    // (covers starvation exit, focus change, hog-listed apps, removed `extra_compute`, and exited PIDs).
+    state.reconcile_gpu_boosted(&desired_gpu_boosted, &live_pids);
 
     state.eco_throttled.retain(|k| live_keys.contains(k));
     state.gpu_demoted.retain(|k| live_keys.contains(k));
+    state.starvation_gpu_demoted.retain(|k| state.gpu_demoted.contains(k));
     state.gpu_boosted.retain(|k| live_keys.contains(k));
+    state.starvation_gpu_boosted.retain(|k| state.gpu_boosted.contains(k));
     state.pcore_shielded.retain(|k| live_keys.contains(k));
     state.pcore_affinity_pinned.retain(|k| live_keys.contains(k));
     state.ecore_quarantined.retain(|k| live_keys.contains(k));
@@ -2008,6 +2308,7 @@ fn run_governor_pass(
         stage_b_rustyfiles_active,
         build_process_seen,
         vram_starvation,
+        fg_ui_boosted_pid,
     }
 }
 
@@ -3235,7 +3536,7 @@ fn main() {
                 if daemon_is_elevated && !caller.elevated {
                     "{\"ok\":false,\"error\":\"elevated_required\"}".into()
                 } else {
-                    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+                    request_shutdown();
                     "{\"ok\":true}".into()
                 }
             }
@@ -3306,6 +3607,7 @@ fn main() {
     let mut mei_arbiter = rustwin_vram::mei_bridge::MeiLifecycleArbiter::default();
 
     let mut last_anticheat = false;
+    let mut was_on_battery = startup_battery;
     let mut manifest_cache = ManifestCache::default();
     let call_scene_active = spawn_call_scene_watcher(Arc::clone(&bg_stop));
     let mut auto_scenes = AutoSceneState::default();
@@ -3358,12 +3660,21 @@ fn main() {
             }
         }
 
-        // Skip periodic DXGI/NVML polling on laptop battery so Optimus dGPUs stay asleep in D3cold
-        if !on_battery && tick > 0 && tick.is_multiple_of(3) {
+        // Skip periodic DXGI/NVML polling on laptop battery so Optimus dGPUs stay asleep in D3cold.
+        // When entering battery mode (or while sampling is paused), clear stale AC VRAM telemetry
+        // and reset active starvation state so the shield can never freeze stuck on battery.
+        if on_battery {
+            if !was_on_battery || state.vram_starvation_active {
+                cached_vram = empty_vram_snapshot();
+                cached_gpu_therm = nvml::GpuThermals::default();
+                state.reset_starvation_state();
+            }
+        } else if was_on_battery || (tick > 0 && tick.is_multiple_of(3)) {
             cached_vram = collect_vram_snapshot();
             cached_gpu_therm = nvml::query_gpu_thermals();
             last_vram_sampled_at = Instant::now();
         }
+        was_on_battery = on_battery;
         // Phase 4 Bidirectional Mei Ecosystem Arbiter (`M-10` + anti-flap recovery — opt-in feature only):
         #[cfg(feature = "ai-ecosystem")]
         {
@@ -3450,6 +3761,7 @@ fn main() {
             state.ecore_quarantined.remove(&key);
             state.io_throttled.remove(&key);
             state.gpu_demoted.remove(&key);
+            state.starvation_gpu_demoted.remove(&key);
             state.page_throttled.remove(&key);
         }
 
@@ -3461,17 +3773,20 @@ fn main() {
             stage_b_rustyfiles_active,
             build_process_seen,
             vram_starvation,
-        } = run_governor_pass(&mut state, &cfg, &cached_vram, &topo);
+            fg_ui_boosted_pid,
+        } = run_governor_pass(&mut state, &cfg, &cached_vram, &topo, on_battery);
         let active_scene = auto_scenes.step(
             &cfg.mode,
             build_process_seen,
             call_scene_active.load(Ordering::Acquire),
         );
-        if vram_starvation
-            && cfg.mode == "workstation"
-            && !anticheat_active
-            && active_scene != "call"
-            && last_starvation_osd.is_none_or(|t| t.elapsed() >= Duration::from_secs(180))
+        if should_emit_starvation_ui_boost_osd(
+            vram_starvation,
+            fg_ui_boosted_pid,
+            &cfg.mode,
+            anticheat_active,
+            active_scene,
+        ) && last_starvation_osd.is_none_or(|t| t.elapsed() >= Duration::from_secs(180))
         {
             last_starvation_osd = Some(Instant::now());
             osd_queue.push(rustwin_vram::ipc::OsdEvent {
@@ -3552,6 +3867,7 @@ fn main() {
             state.ecore_quarantined.remove(&key);
             state.io_throttled.remove(&key);
             state.gpu_demoted.remove(&key);
+            state.starvation_gpu_demoted.remove(&key);
             state.page_throttled.remove(&key);
         }
         // Sync quarantined `(pid, ctime) -> GOV_* flags` to `< 1 ms` WinEvent foreground hook + persist journal.
@@ -3681,13 +3997,14 @@ fn main() {
             let _ = nt_basis::enforce_maximized_workarea_bounds(&mut max_refit_attempts);
         }
 
-        // Sleep 5s in 1s slices so stop/shutdown & basis.timer IPC respond in <= 1s and clipboard polls every 1s
+        // Sleep 5s in 1s slices (waking in < 1ms on WM_CLOSE / daemon.stop / WM_ENDSESSION via Condvar)
+        // so graceful shutdown completes well inside rustwin-setup's 2.5s window while clipboard polls every 1s.
         let mut stop = false;
         for _ in 0..5 {
             // Security: when elevated, ignore untrusted user-writable `data\rustwind.stop` file;
-            // elevated callers stop cleanly via authorized IPC (`daemon.stop`) or `WM_ENDSESSION`.
+            // elevated callers stop cleanly via authorized IPC (`daemon.stop`), `WM_CLOSE`, or `WM_ENDSESSION`.
             let file_stop = !daemon_is_elevated && stop_file.exists();
-            if file_stop || SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            if file_stop || SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
                 stop = true;
                 break;
             }
@@ -3703,7 +4020,13 @@ fn main() {
                 let _ = timer_guard.sync(want_hi);
                 TIMER_ACTIVE.store(timer_guard.is_active(), Ordering::Release);
             }
-            std::thread::sleep(Duration::from_secs(1));
+            if wait_for_shutdown_or_timeout(Duration::from_secs(1)) {
+                stop = true;
+                break;
+            }
+            if MANIFEST_RELOAD_REQUESTED.load(Ordering::Acquire) {
+                break;
+            }
             if cfg.mode != "stock" && cfg.clipboard_history {
                 clip.poll(&dir);
             } else {
@@ -3720,6 +4043,9 @@ fn main() {
             state.restore_all(&topo);
             rustwin_vram::journal::save_governed_pids(&[]);
             let _ = vdesk::restore_all_desktop_windows();
+            if rustwin_vram::os_native::release_top_workarea_all_monitors() > 0 {
+                nt_basis::notify_top_level_workarea_refresh();
+            }
             break;
         }
         tick += 1;
@@ -3767,8 +4093,9 @@ mod tests {
         // Background compute yields GPU High -> Normal when a 3D game is focused or in gaming mode
         assert!(!should_boost_compute_gpu_high("compute", 13480, 4308, true, true, false));
         assert!(!should_boost_compute_gpu_high("gaming", 13480, 9664, true, false, false));
-        // Anti-Stutter GPU-Starvation Shield: in `workstation` mode under VRAM >=90% / WDDM spillover,
-        // background compute NEVER holds GPU High and yields to BelowNormal while foreground UI gets High!
+        // Anti-Stutter GPU-Starvation Shield: in `workstation` mode under adapter VRAM >= 90%
+        // (hysteresis exit <= 82%), background compute NEVER holds GPU High and yields to BelowNormal
+        // while foreground UI gets High!
         assert!(!should_boost_compute_gpu_high("workstation", 13480, 9664, true, false, true));
         assert!(should_demote_bg_compute_for_ui("workstation", 13480, 9664, true, true));
         assert!(!should_demote_bg_compute_for_ui("workstation", 13480, 13480, true, true));
@@ -4365,5 +4692,289 @@ endpoint = \"http://127.0.0.1:8780\"
         // Tick 5: stock mode resets to idle with no AwakeGuard
         assert_eq!(scenes.step("stock", true, true), "idle");
         assert!(scenes.build_awake_guard.is_none());
+    }
+
+    fn make_discrete_vram_snapshot(used_mib: u64, total_mib: u64, budget_mib: u64) -> VramSnapshot {
+        VramSnapshot {
+            adapter: Some(rustwin_vram::telemetry::AdapterSummary {
+                name: "Test Discrete GPU 16GB".into(),
+                luid_high: 0,
+                luid_low: 1,
+                dedicated_total_mib: total_mib,
+                wddm_budget_mib: budget_mib,
+                available_for_reservation_mib: budget_mib / 2,
+                has_warp_adapter: false,
+                hardware_adapter_count: 1,
+            }),
+            adapter_dedicated_bytes: used_mib * 1024 * 1024,
+            desktop_local_bytes: 0,
+            compositor_local_bytes: 0,
+            shell_local_bytes: 0,
+            compute_local_bytes: 0,
+            other_local_bytes: 0,
+            processes: Vec::new(),
+            active_leases: Vec::new(),
+            gpu_owners: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_foreground_gpu_pid_selects_chromium_gpu_child_over_zero_mib_window_pid() {
+        let fg_window_pid = 8772;
+        let gpu_child_pid = 9100;
+        let renderer_child_pid = 9104;
+        let unrelated_pid = 12000;
+
+        let mut proc_vram: HashMap<u32, u64> = HashMap::new();
+        proc_vram.insert(fg_window_pid, 0);
+        proc_vram.insert(gpu_child_pid, 759 * 1024 * 1024);
+        proc_vram.insert(renderer_child_pid, 64 * 1024 * 1024);
+        proc_vram.insert(unrelated_pid, 4096 * 1024 * 1024);
+
+        let mut parent_map: HashMap<u32, u32> = HashMap::new();
+        parent_map.insert(fg_window_pid, 5000); // explorer.exe
+        parent_map.insert(gpu_child_pid, fg_window_pid);
+        parent_map.insert(renderer_child_pid, fg_window_pid);
+        parent_map.insert(unrelated_pid, 5000); // sibling under explorer.exe — must NEVER be picked!
+
+        assert_eq!(
+            resolve_foreground_gpu_pid(fg_window_pid, &proc_vram, &parent_map),
+            Some(gpu_child_pid),
+            "0-MiB Electron/Chromium window PID must resolve to its 759 MiB GPU child PID"
+        );
+
+        // If fg_pid itself holds VRAM > 0, return fg_pid directly
+        proc_vram.insert(fg_window_pid, 128 * 1024 * 1024);
+        assert_eq!(
+            resolve_foreground_gpu_pid(fg_window_pid, &proc_vram, &parent_map),
+            Some(fg_window_pid)
+        );
+
+        // Bounded depth (<= 3 hops for WebView2) and > 3 hops cutoff + cycle safety
+        let mut deep_vram: HashMap<u32, u64> = HashMap::new();
+        deep_vram.insert(200, 0);
+        deep_vram.insert(201, 0);
+        deep_vram.insert(202, 0);
+        deep_vram.insert(203, 250 * 1024 * 1024); // depth 3 -> reachable
+        deep_vram.insert(204, 999 * 1024 * 1024); // depth 4 -> beyond 3-hop bound
+        let mut deep_parents: HashMap<u32, u32> = HashMap::new();
+        deep_parents.insert(201, 200);
+        deep_parents.insert(202, 201);
+        deep_parents.insert(203, 202);
+        deep_parents.insert(204, 203);
+        deep_parents.insert(200, 202); // deliberate PID-reuse cycle
+        assert_eq!(resolve_foreground_gpu_pid(200, &deep_vram, &deep_parents), Some(203));
+
+        // Zero VRAM on fg_pid and all descendants -> None (and OSD must NOT emit "UI -> GPU HIGH")
+        let empty_vram: HashMap<u32, u64> = HashMap::new();
+        assert_eq!(resolve_foreground_gpu_pid(fg_window_pid, &empty_vram, &parent_map), None);
+        assert!(!should_emit_starvation_ui_boost_osd(true, None, "workstation", false, "idle"));
+        assert!(should_emit_starvation_ui_boost_osd(
+            true,
+            Some(gpu_child_pid),
+            "workstation",
+            false,
+            "idle"
+        ));
+    }
+
+    #[test]
+    fn vram_starvation_hysteresis_ignores_per_process_wddm_budget_and_prevents_flapping() {
+        // 14,177 / 16,050 MiB = 88%, even though used > per-process wddm_budget (13,443 MiB):
+        // MUST NOT trigger starvation!
+        let snap_88 = make_discrete_vram_snapshot(14_177, 16_050, 13_443);
+        assert_eq!(snap_88.vram_pct(), 88);
+        assert!(
+            !next_vram_starvation_state(false, &snap_88, false),
+            "88% adapter VRAM must NOT trigger starvation despite exceeding per-process wddm_budget"
+        );
+
+        // 90%+ enters starvation (14,445 / 16,050 = 90%)
+        let snap_90 = make_discrete_vram_snapshot(14_445, 16_050, 13_443);
+        assert_eq!(snap_90.vram_pct(), 90);
+        let active = next_vram_starvation_state(false, &snap_90, false);
+        assert!(active, "90% adapter VRAM must enter starvation");
+
+        // 85% stays active due to hysteresis (13,643 / 16,050 = 85%)
+        let snap_85 = make_discrete_vram_snapshot(13_643, 16_050, 13_443);
+        assert_eq!(snap_85.vram_pct(), 85);
+        assert!(
+            next_vram_starvation_state(active, &snap_85, false),
+            "85% adapter VRAM must remain in starvation while hysteresis is active"
+        );
+        assert!(
+            !next_vram_starvation_state(false, &snap_85, false),
+            "85% adapter VRAM must NOT enter starvation from inactive state"
+        );
+
+        // 82% exits starvation (13,161 / 16,050 = 82%)
+        let snap_82 = make_discrete_vram_snapshot(13_161, 16_050, 13_443);
+        assert_eq!(snap_82.vram_pct(), 82);
+        assert!(
+            !next_vram_starvation_state(active, &snap_82, false),
+            "82% adapter VRAM must exit starvation"
+        );
+    }
+
+    #[test]
+    fn boosted_hog_listed_app_is_restored_to_normal_and_cleared_from_gpu_boosted_on_starvation_exit() {
+        let mut st = GovernorState::default();
+        let ayugram_key: ProcKey = (7070, 555_123);
+        assert!(should_govern_when_background_for_pressure("ayugram.exe", true));
+
+        // During starvation, foreground hog-listed app (e.g. AyuGram) received GPU HIGH boost
+        st.vram_starvation_active = true;
+        st.gpu_boosted.insert(ayugram_key);
+        st.starvation_gpu_boosted.insert(ayugram_key);
+
+        // Starvation clears: AyuGram is still live & tracked as a hog, so it is NOT in desired_gpu_boosted
+        let desired_gpu_boosted: HashSet<ProcKey> = HashSet::new();
+        let live_pids: HashSet<u32> = [ayugram_key.0].into_iter().collect();
+        let mut restored_calls: Vec<(u32, GpuSchedulingPriority)> = Vec::new();
+
+        let restored = st.reconcile_gpu_boosted_with(
+            &desired_gpu_boosted,
+            &live_pids,
+            |pid| (pid == ayugram_key.0).then_some(ayugram_key.1),
+            |pid, prio| {
+                restored_calls.push((pid, prio));
+                true
+            },
+        );
+
+        assert_eq!(restored, 1);
+        assert_eq!(
+            restored_calls,
+            vec![(ayugram_key.0, GpuSchedulingPriority::Normal)],
+            "boosted hog-listed app must be restored to GPU NORMAL when starvation clears"
+        );
+        assert!(
+            !st.gpu_boosted.contains(&ayugram_key),
+            "hog-listed app must NOT leak in gpu_boosted after restoration"
+        );
+        assert!(!st.starvation_gpu_boosted.contains(&ayugram_key));
+    }
+
+    #[test]
+    fn battery_transition_resets_active_starvation_state_and_restores_gpu_priorities() {
+        let snap_93 = make_discrete_vram_snapshot(14_927, 16_050, 13_443);
+        assert_eq!(snap_93.vram_pct(), 93);
+        assert!(next_vram_starvation_state(false, &snap_93, false));
+
+        // Transitioning to battery MUST reset starvation to false even with a stale 93% snapshot
+        assert!(
+            !next_vram_starvation_state(true, &snap_93, true),
+            "battery mode must reset active starvation state to false"
+        );
+
+        let mut st = GovernorState::default();
+        let ui_key: ProcKey = (9100, 1001);
+        let compute_key: ProcKey = (13480, 2002);
+        let unrelated_hog_key: ProcKey = (4444, 3003);
+
+        st.vram_starvation_active = true;
+        st.gpu_boosted.insert(ui_key);
+        st.starvation_gpu_boosted.insert(ui_key);
+        st.gpu_demoted.insert(compute_key);
+        st.starvation_gpu_demoted.insert(compute_key);
+        st.gpu_demoted.insert(unrelated_hog_key);
+
+        let mut restored_calls: Vec<(u32, GpuSchedulingPriority)> = Vec::new();
+        st.reset_starvation_state_with(
+            |pid| match pid {
+                9100 => Some(1001),
+                13480 => Some(2002),
+                4444 => Some(3003),
+                _ => None,
+            },
+            |pid, prio| {
+                restored_calls.push((pid, prio));
+                true
+            },
+        );
+
+        assert!(!st.vram_starvation_active);
+        assert!(st.gpu_boosted.is_empty());
+        assert!(st.starvation_gpu_boosted.is_empty());
+        assert!(st.starvation_gpu_demoted.is_empty());
+        assert!(!st.gpu_demoted.contains(&compute_key));
+        assert!(
+            st.gpu_demoted.contains(&unrelated_hog_key),
+            "non-starvation background hog tracking should remain intact"
+        );
+        assert!(restored_calls.contains(&(ui_key.0, GpuSchedulingPriority::Normal)));
+        assert!(restored_calls.contains(&(compute_key.0, GpuSchedulingPriority::Normal)));
+        assert_eq!(restored_calls.len(), 2);
+    }
+
+    #[test]
+    fn shutdown_wnd_proc_wm_close_sets_shutdown_requested_and_quits_watcher_loop() {
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+
+        let handle = std::thread::spawn(|| unsafe {
+            let cls: Vec<u16> = OsStr::new("RustWinShutdownWmCloseTest")
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            let title: Vec<u16> = OsStr::new("RustWin Shutdown Test")
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let wc = ShutdownWndClassW {
+                cb_size: std::mem::size_of::<ShutdownWndClassW>() as u32,
+                style: 0,
+                lpfn_wnd_proc: shutdown_wnd_proc,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: hinst,
+                h_icon: 0,
+                h_cursor: 0,
+                hbr_background: 0,
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: cls.as_ptr(),
+                h_icon_sm: 0,
+            };
+            let _ = RegisterClassExW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                hinst,
+                std::ptr::null(),
+            );
+            assert_ne!(hwnd, 0);
+            assert_ne!(PostMessageW(hwnd, WM_CLOSE, 0, 0), 0);
+
+            let mut msg: hotkey::Msg = std::mem::zeroed();
+            while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        });
+
+        // Wait on the condvar helper — WM_CLOSE must wake it almost immediately (well under 1s).
+        let started = Instant::now();
+        let woke = wait_for_shutdown_or_timeout(Duration::from_secs(2));
+        handle
+            .join()
+            .expect("shutdown watcher test thread should exit cleanly after WM_CLOSE");
+        assert!(woke, "WM_CLOSE must wake the daemon shutdown wait");
+        assert!(
+            SHUTDOWN_REQUESTED.load(Ordering::SeqCst),
+            "WM_CLOSE on shutdown_wnd_proc must set SHUTDOWN_REQUESTED"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "WM_CLOSE wakeup must be immediate, not blocked on full sleep"
+        );
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     }
 }

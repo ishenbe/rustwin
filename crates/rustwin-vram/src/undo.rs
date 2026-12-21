@@ -179,6 +179,7 @@ enum JsonVal {
 }
 
 struct JsonCursor<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -186,6 +187,7 @@ struct JsonCursor<'a> {
 impl<'a> JsonCursor<'a> {
     fn new(s: &'a str) -> Self {
         Self {
+            src: s,
             bytes: s.as_bytes(),
             pos: 0,
         }
@@ -209,13 +211,24 @@ impl<'a> JsonCursor<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
+        let mut chunk_start = self.pos;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
+                let seg = self
+                    .src
+                    .get(chunk_start..self.pos)
+                    .ok_or_else(|| "invalid UTF-8 boundary in JSON string".to_string())?;
+                out.push_str(seg);
                 self.pos += 1;
                 return Ok(out);
             }
             if b == b'\\' {
+                let seg = self
+                    .src
+                    .get(chunk_start..self.pos)
+                    .ok_or_else(|| "invalid UTF-8 boundary in JSON string".to_string())?;
+                out.push_str(seg);
                 self.pos += 1;
                 let esc = *self
                     .bytes
@@ -235,8 +248,10 @@ impl<'a> JsonCursor<'a> {
                         if self.pos + 4 > self.bytes.len() {
                             return Err("truncated \\u escape".into());
                         }
-                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                            .map_err(|_| "invalid \\u escape".to_string())?;
+                        let hex = self
+                            .src
+                            .get(self.pos..self.pos + 4)
+                            .ok_or_else(|| "invalid \\u escape".to_string())?;
                         let code = u32::from_str_radix(hex, 16)
                             .map_err(|_| "invalid hex in \\u escape".to_string())?;
                         let ch = char::from_u32(code)
@@ -246,13 +261,11 @@ impl<'a> JsonCursor<'a> {
                     }
                     _ => return Err("unsupported JSON escape sequence".into()),
                 }
+                chunk_start = self.pos;
             } else {
-                // Decode full UTF-8 scalar from remaining slice.
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                let ch = rest.chars().next().ok_or_else(|| "unexpected EOF".to_string())?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                // `self.src` is already valid UTF-8 and neither '"' nor '\\' can appear inside a
+                // multi-byte UTF-8 sequence, so advancing byte-by-byte and flushing spans is O(N).
+                self.pos += 1;
             }
         }
         Err("unterminated JSON string".into())
@@ -627,13 +640,61 @@ fn load_verified_snapshot_bytes(
     Ok(bak_bytes)
 }
 
-/// Reverses a previously recorded `ai-receipt/1` mutation by `receipt_id`:
-/// - First verifies the entire SHA-256 journal chain via [`verify_journal_chain`].
-/// - Validates strict local drive path + zero reparse points on `target_path`.
-/// - If `existed_before == true`: requires `before_sha256`, verifies `backup_path` is strictly
-///   inside `root_dir/snapshots`, verifies backup SHA-256, and restores atomically.
-/// - If `existed_before == false`: removes the newly created regular file if present.
-pub fn undo_receipt_by_id(root_dir: &Path, receipt_id: &str) -> Result<String, String> {
+/// Verifies that the current on-disk file still matches `receipt.after_sha256` before
+/// rolling back, refusing to silently overwrite or delete newer edits made after the AI write.
+fn check_undo_after_conflict(target: &Path, receipt: &UndoReceipt) -> Result<(), String> {
+    let Some(expected_after) = receipt.after_sha256.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    ensure_no_reparse(target, "undo conflict check")?;
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || !meta.is_file()
+            {
+                return Err(format!(
+                    "undo conflict for receipt '{}': '{}' is no longer a regular non-reparse file",
+                    receipt.receipt_id,
+                    target.display()
+                ));
+            }
+            let current_bytes =
+                fs::read(target).map_err(|e| format!("read current target for conflict check: {e}"))?;
+            let actual_after = sha256_hex(&current_bytes);
+            if actual_after != expected_after {
+                return Err(format!(
+                    "undo conflict for receipt '{}': '{}' was modified on disk after AI edit (expected after_sha256={}, found {}); refusing to overwrite newer edits",
+                    receipt.receipt_id,
+                    target.display(),
+                    expected_after,
+                    actual_after
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if receipt.existed_before {
+                Err(format!(
+                    "undo conflict for receipt '{}': '{}' was deleted or moved after AI edit (expected after_sha256={}); refusing silent rollback",
+                    receipt.receipt_id,
+                    target.display(),
+                    expected_after
+                ))
+            } else {
+                // Newly created file is already absent; removing it is a safe no-op.
+                Ok(())
+            }
+        }
+        Err(e) => Err(format!("stat undo target for conflict check: {e}")),
+    }
+}
+
+fn undo_receipt_by_id_impl(
+    root_dir: &Path,
+    receipt_id: &str,
+    force: bool,
+) -> Result<String, String> {
     verify_journal_chain(root_dir)?;
 
     let receipts = read_all_receipts(root_dir)?;
@@ -646,6 +707,9 @@ pub fn undo_receipt_by_id(root_dir: &Path, receipt_id: &str) -> Result<String, S
 
     match receipt.op.as_str() {
         "write_file" => {
+            if !force {
+                check_undo_after_conflict(&target, receipt)?;
+            }
             if receipt.existed_before {
                 let bak_bytes = load_verified_snapshot_bytes(root_dir, receipt)?;
                 atomic_write_bytes(&target, &bak_bytes)?;
@@ -687,6 +751,17 @@ pub fn undo_receipt_by_id(root_dir: &Path, receipt_id: &str) -> Result<String, S
                     target.display()
                 ));
             }
+            if !force {
+                if receipt.after_sha256.as_deref().is_some_and(|s| !s.is_empty()) {
+                    check_undo_after_conflict(&target, receipt)?;
+                } else if target.exists() {
+                    return Err(format!(
+                        "undo conflict for receipt '{}': '{}' was recreated on disk after delete; refusing to overwrite newer file",
+                        receipt.receipt_id,
+                        target.display()
+                    ));
+                }
+            }
             let bak_bytes = load_verified_snapshot_bytes(root_dir, receipt)?;
             atomic_write_bytes(&target, &bak_bytes)?;
             Ok(format!(
@@ -698,6 +773,25 @@ pub fn undo_receipt_by_id(root_dir: &Path, receipt_id: &str) -> Result<String, S
         }
         other => Err(format!("unsupported undo op '{other}'")),
     }
+}
+
+/// Reverses a previously recorded `ai-receipt/1` mutation by `receipt_id`:
+/// - First verifies the entire SHA-256 journal chain via [`verify_journal_chain`].
+/// - Validates strict local drive path + zero reparse points on `target_path`.
+/// - Checks current on-disk SHA-256 against `after_sha256` (when recorded) and refuses
+///   to overwrite newer external edits with a clear conflict error.
+/// - If `existed_before == true`: requires `before_sha256`, verifies `backup_path` is strictly
+///   inside `root_dir/snapshots`, verifies backup SHA-256, and restores atomically.
+/// - If `existed_before == false`: removes the newly created regular file if present.
+pub fn undo_receipt_by_id(root_dir: &Path, receipt_id: &str) -> Result<String, String> {
+    undo_receipt_by_id_impl(root_dir, receipt_id, false)
+}
+
+/// Force-reverses a previously recorded `ai-receipt/1` mutation by `receipt_id`, bypassing the
+/// `after_sha256` external-modification conflict check while still enforcing journal hash-chain,
+/// strict local drive path, zero reparse points, and backup SHA-256 verification.
+pub fn undo_receipt_by_id_force(root_dir: &Path, receipt_id: &str) -> Result<String, String> {
+    undo_receipt_by_id_impl(root_dir, receipt_id, true)
 }
 
 /// Verifies the full SHA-256 hash chain (`prev_chain_hash` + `entry_hash`) across every entry
@@ -965,5 +1059,63 @@ mod tests {
         let _ = r1;
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_refuses_to_overwrite_newer_external_edits_and_preserves_them() {
+        let root = temp_test_dir("conflict_guard");
+        let work = root.join("work");
+        fs::create_dir_all(&work).expect("create work dir");
+
+        // 1) Modify an existing file via AI receipt, then edit it externally -> undo must fail & keep user edit.
+        let target = work.join("notes.txt");
+        fs::write(&target, b"original-v0\n").expect("seed original");
+        let r_mod = commit_write_file_with_receipt(&root, 11, "local_user", &target, b"ai-edit-v1\n")
+            .expect("commit ai edit");
+        assert_eq!(fs::read(&target).expect("read ai edit"), b"ai-edit-v1\n");
+
+        fs::write(&target, b"newer-human-edit-v2\n").expect("external human edit");
+        let err = undo_receipt_by_id(&root, &r_mod.receipt_id)
+            .expect_err("undo must refuse to clobber newer external edits");
+        assert!(
+            err.contains("undo conflict") && err.contains("after_sha256"),
+            "expected clear conflict error, got: {err}"
+        );
+        assert_eq!(
+            fs::read(&target).expect("read preserved edit"),
+            b"newer-human-edit-v2\n",
+            "newer external edits must remain completely intact"
+        );
+
+        // Explicit force variant still restores pre-AI snapshot when requested.
+        let forced = undo_receipt_by_id_force(&root, &r_mod.receipt_id).expect("forced undo");
+        assert!(forced.contains("restored"));
+        assert_eq!(fs::read(&target).expect("read forced restore"), b"original-v0\n");
+
+        // 2) Newly created file edited externally -> undo must refuse to delete it!
+        let created = work.join("brand_new.txt");
+        let r_new = commit_write_file_with_receipt(&root, 12, "local_user", &created, b"ai-created\n")
+            .expect("commit new file");
+        fs::write(&created, b"human-expanded-new-file\n").expect("edit new file");
+        let err_new = undo_receipt_by_id(&root, &r_new.receipt_id)
+            .expect_err("undo of new file must refuse to delete externally modified content");
+        assert!(err_new.contains("undo conflict"), "unexpected: {err_new}");
+        assert_eq!(
+            fs::read(&created).expect("read preserved new file"),
+            b"human-expanded-new-file\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn json_cursor_parses_large_non_ascii_utf8_linearly() {
+        let non_ascii = "Привет🚀Ж".repeat(60_000); // ~600 KiB of multi-byte UTF-8
+        let json_line = format!(
+            "{{\"protocol\":\"{AI_RECEIPT_PROTOCOL}\",\"receipt_id\":\"rcpt-1\",\"timestamp_unix\":1,\"lease_id\":1,\"taint_source\":\"{non_ascii}\",\"op\":\"write_file\",\"target_path\":\"D:\\\\tmp\\\\a.txt\",\"existed_before\":false,\"before_sha256\":null,\"after_sha256\":null,\"backup_path\":null,\"prev_chain_hash\":\"{GENESIS_CHAIN_HASH}\",\"entry_hash\":\"abc\"}}"
+        );
+        let parsed = parse_receipt_line(&json_line).expect("parse large non-ascii receipt");
+        assert_eq!(parsed.taint_source.len(), non_ascii.len());
+        assert_eq!(parsed.taint_source, non_ascii);
     }
 }

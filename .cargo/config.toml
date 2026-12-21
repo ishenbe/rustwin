@@ -1,15 +1,19 @@
 [target.x86_64-pc-windows-msvc]
-# Reproducible PE builds (Gate G2) + static VC++ CRT (zero VCRUNTIME140.dll runtime dependency).
+# Reproducible PE builds (Gate G2) + static VC++ CRT (zero VCRUNTIME140.dll runtime dependency)
+# + LOAD_LIBRARY_SEARCH_SYSTEM32 (/DEPENDENTLOADFLAG:0x800) DLL-planting defense.
 rustflags = [
     "-C", "target-feature=+crt-static",
     "-C", "link-arg=/Brepro",
     "-C", "link-arg=/PDBALTPATH:%_PDB%",
+    "-C", "link-arg=/DEPENDENTLOADFLAG:0x800",
 ]
 
 [target.aarch64-pc-windows-msvc]
-# Reproducible PE builds (Gate G2) + static VC++ CRT (zero VCRUNTIME140.dll runtime dependency).
+# Reproducible PE builds (Gate G2) + static VC++ CRT (zero VCRUNTIME140.dll runtime dependency)
+# + LOAD_LIBRARY_SEARCH_SYSTEM32 (/DEPENDENTLOADFLAG:0x800) DLL-planting defense.
 rustflags = [
     "-C", "target-feature=+crt-static",
     "-C", "link-arg=/Brepro",
     "-C", "link-arg=/PDBALTPATH:%_PDB%",
+    "-C", "link-arg=/DEPENDENTLOADFLAG:0x800",
 ]

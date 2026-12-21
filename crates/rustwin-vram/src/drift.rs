@@ -741,14 +741,32 @@ pub fn save_persistence_baseline() -> Result<usize, String> {
     write_persistence_baseline_at(&persistence_baseline_path(), &entries)
 }
 
+/// Returns `true` when an absent `PrintScreenKeyForSnippingEnabled` registry value means
+/// Snipping Tool PrintScreen override is OFF (`0`).
+///
+/// Since KB5027303 on Windows 11 (`build >= 22000`), an absent value defaults to ON (`1`),
+/// whereas on Windows 10 (`build < 22000`) an absent value defaults to OFF (`0`).
+fn print_screen_absent_is_off(build: u32) -> bool {
+    build < 22_000
+}
+
+fn is_printscreen_snipping_off_for_build(val: Option<u32>, build: u32) -> bool {
+    match val {
+        Some(0) => true,
+        None => print_screen_absent_is_off(build),
+        Some(_) => false,
+    }
+}
+
 fn is_printscreen_snipping_off(val: Option<u32>) -> bool {
-    matches!(val, None | Some(0))
+    is_printscreen_snipping_off_for_build(val, crate::nt_basis::windows_build_number())
 }
 
 fn scan_os_policies() -> Vec<PolicyDriftItem> {
     let mut items = Vec::with_capacity(5);
+    let os_build = crate::nt_basis::windows_build_number();
 
-    // 1. PrintScreenKeyForSnippingEnabled == 0 or absent (default on clean Win10/11 is off)
+    // 1. PrintScreenKeyForSnippingEnabled == 0 (on Win10 absent defaults to 0; on Win11 KB5027303+ absent defaults to 1/ON)
     let prtscr = query_dword(
         HKEY_CURRENT_USER,
         r"Control Panel\Keyboard",
@@ -759,9 +777,13 @@ fn scan_os_policies() -> Vec<PolicyDriftItem> {
         scope: "hkcu",
         path: r"HKCU\Control Panel\Keyboard",
         value_name: "PrintScreenKeyForSnippingEnabled",
-        expected: "0 (or absent)",
+        expected: if print_screen_absent_is_off(os_build) {
+            "0 (or absent)"
+        } else {
+            "0"
+        },
         current: prtscr.map_or_else(|| VALUE_ABSENT.into(), |v| v.to_string()),
-        ok: is_printscreen_snipping_off(prtscr),
+        ok: is_printscreen_snipping_off_for_build(prtscr, os_build),
         auto_fixable: true,
     });
 
@@ -1115,8 +1137,28 @@ mod tests {
     }
 
     #[test]
-    fn absent_printscreen_snipping_value_matches_zero_default() {
-        assert!(is_printscreen_snipping_off(None));
+    fn printscreen_snipping_absent_policy_depends_on_windows_build() {
+        // Windows 10 (build < 22000): absent means OFF (0).
+        for win10_build in [19_041u32, 19_045] {
+            assert!(print_screen_absent_is_off(win10_build));
+            assert!(is_printscreen_snipping_off_for_build(None, win10_build));
+            assert!(is_printscreen_snipping_off_for_build(Some(0), win10_build));
+            assert!(!is_printscreen_snipping_off_for_build(Some(1), win10_build));
+        }
+
+        // Windows 11 (build >= 22000, KB5027303+): absent means ON (1), so only explicit 0 is OFF.
+        for win11_build in [22_000u32, 22_631, 26_100] {
+            assert!(!print_screen_absent_is_off(win11_build));
+            assert!(!is_printscreen_snipping_off_for_build(None, win11_build));
+            assert!(is_printscreen_snipping_off_for_build(Some(0), win11_build));
+            assert!(!is_printscreen_snipping_off_for_build(Some(1), win11_build));
+        }
+
+        // Live wrapper matches `!is_windows_11()` for absent values.
+        assert_eq!(
+            is_printscreen_snipping_off(None),
+            !crate::nt_basis::is_windows_11()
+        );
         assert!(is_printscreen_snipping_off(Some(0)));
         assert!(!is_printscreen_snipping_off(Some(1)));
     }

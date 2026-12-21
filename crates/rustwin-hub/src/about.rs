@@ -1,5 +1,8 @@
 //! Help, Fast Opt-In Updates, Active Hotkeys (<kbd> 2-Column Reference) & About View for `rustwin-hub` (F1 / Ctrl+8).
 
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use crate::data::{SettingsState, read_hotkey_bindings};
 use crate::gdi::{
     Rect, draw_round_box, draw_scrollbar, draw_text, draw_top_specular, measure_text_width,
@@ -201,6 +204,93 @@ pub(crate) fn validate_release_page_url(url: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Builds and strictly validates the canonical GitHub release tag URL
+/// (`https://github.com/ishenbe/rustwin/releases/tag/<tag>`) for portable installs.
+pub(crate) fn portable_release_tag_url(tag: &str) -> Result<String, String> {
+    let clean = tag.trim();
+    if clean.is_empty()
+        || clean.contains(['/', '\\', '?', '#', ' ', '\t', '\r', '\n'])
+        || rustwin_vram::updater::parse_semver(clean).is_none()
+    {
+        return Err(format!("invalid release tag '{clean}'"));
+    }
+    validate_release_page_url(&format!(
+        "https://github.com/ishenbe/rustwin/releases/tag/{clean}"
+    ))
+}
+
+/// Resolves the primary CTA label and [`HitAction`] when a new release is available.
+/// Portable installs never invoke [`HitAction::ApplyUpdateNow`] (which would install a duplicate copy);
+/// instead they open the validated GitHub release page via [`HitAction::OpenUpdateUrl`] (`ShellExecuteW`).
+pub(crate) fn available_primary_cta(scope: UpdateScope, lang: Lang) -> (&'static str, HitAction) {
+    match scope {
+        UpdateScope::Portable => (
+            tr(lang, "Портативная — открыть релиз", "Portable — Open Release Page"),
+            HitAction::OpenUpdateUrl,
+        ),
+        UpdateScope::User | UpdateScope::Machine => (
+            tr(lang, "Обновить в 1 клик", "Update in 1 Click"),
+            HitAction::ApplyUpdateNow,
+        ),
+    }
+}
+
+struct CachedAboutPaths {
+    install_dir: String,
+    crash_dir: String,
+}
+
+fn cached_about_paths() -> &'static CachedAboutPaths {
+    static CACHE: OnceLock<CachedAboutPaths> = OnceLock::new();
+    CACHE.get_or_init(|| CachedAboutPaths {
+        install_dir: rustwin_vram::paths::install_dir().display().to_string(),
+        crash_dir: rustwin_vram::crash_guard::crash_dir().display().to_string(),
+    })
+}
+
+struct CachedHotkeyProbe {
+    profile_key: String,
+    loaded_at: Instant,
+    bindings: Vec<(String, String, bool)>,
+}
+
+const HOTKEY_PROBE_CACHE_TTL: Duration = Duration::from_secs(15);
+
+fn load_hotkey_probe_once(hotkeys_profile: &str) -> Vec<(String, String, bool)> {
+    let mut bindings = read_hotkey_bindings();
+    let profile_off = hotkeys_profile.eq_ignore_ascii_case("off")
+        || (bindings.is_empty()
+            && std::fs::read_to_string(rustwin_vram::data_dir().join("hotkey-status.tsv"))
+                .ok()
+                .is_some_and(|raw| raw.lines().any(|l| l.contains("profile=off"))));
+    augment_shortcut_docs(&mut bindings, profile_off);
+    bindings
+}
+
+/// Returns cached hotkey documentation rows so `WM_PAINT` never reads `hotkey-status.tsv`
+/// repeatedly on hover, scroll, or window redraws. Refreshes only on first paint, profile change,
+/// or after `HOTKEY_PROBE_CACHE_TTL`.
+fn cached_hotkey_bindings(hotkeys_profile: &str) -> Vec<(String, String, bool)> {
+    static CACHE: OnceLock<Mutex<Option<CachedHotkeyProbe>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        if let Some(entry) = guard.as_ref()
+            && entry.profile_key.eq_ignore_ascii_case(hotkeys_profile)
+            && entry.loaded_at.elapsed() < HOTKEY_PROBE_CACHE_TTL
+        {
+            return entry.bindings.clone();
+        }
+        let fresh = load_hotkey_probe_once(hotkeys_profile);
+        *guard = Some(CachedHotkeyProbe {
+            profile_key: hotkeys_profile.to_string(),
+            loaded_at: Instant::now(),
+            bindings: fresh.clone(),
+        });
+        return fresh;
+    }
+    load_hotkey_probe_once(hotkeys_profile)
+}
+
 fn privacy_guarantee_text(lang: Lang) -> &'static str {
     tr(
         lang,
@@ -213,6 +303,7 @@ fn scope_label(scope: UpdateScope, lang: Lang) -> &'static str {
     match scope {
         UpdateScope::User => tr(lang, "Пользователь (без UAC)", "User (no UAC)"),
         UpdateScope::Machine => tr(lang, "Система (Program Files / UAC)", "Machine (Program Files / UAC)"),
+        UpdateScope::Portable => tr(lang, "Портативная (открыть релиз)", "Portable (manual release)"),
     }
 }
 
@@ -466,43 +557,65 @@ fn paint_updater_card(ctx: &mut AboutCtx<'_>, top: i32, version: &str) -> Rect {
             right_edge = brc.left - dip(dpi, 10);
         }
         UpdateUiState::Available(_) => {
-            let gh_lbl = tr(lang, "Открыть GitHub", "Open GitHub");
-            let gh_w = (measure_text_width(hdc, ctx.f_small, gh_lbl) + dip(dpi, 22))
-                .max(dip(dpi, 118));
-            let gh_rc = Rect::new(right_edge - gh_w, hdr_y, gh_w, btn_h);
-            draw_about_btn(
-                ctx,
-                gh_rc,
-                gh_lbl,
-                AboutBtnStyle {
-                    bg: p.pill_bg,
-                    hover_bg: p.hover,
-                    border: p.border,
-                    hover_border: p.accent,
-                    fg: p.cyan,
-                },
-                HitAction::OpenUpdateUrl,
-            );
-            right_edge = gh_rc.left - dip(dpi, 8);
+            let (cta_lbl, cta_action) = available_primary_cta(ctx.install_scope, lang);
+            if ctx.install_scope == UpdateScope::Portable {
+                // Portable mode: single primary action opens the validated GitHub release page
+                // (`ShellExecuteW` via `HitAction::OpenUpdateUrl`) instead of installing a duplicate copy.
+                let bw = (measure_text_width(hdc, ctx.f_small, cta_lbl) + dip(dpi, 26))
+                    .max(dip(dpi, 196));
+                let brc = Rect::new(right_edge - bw, hdr_y, bw, btn_h);
+                draw_about_btn(
+                    ctx,
+                    brc,
+                    cta_lbl,
+                    AboutBtnStyle {
+                        bg: p.warm,
+                        hover_bg: p.accent,
+                        border: p.warm,
+                        hover_border: p.text,
+                        fg: contrasting_ink(p.warm),
+                    },
+                    cta_action,
+                );
+                right_edge = brc.left - dip(dpi, 10);
+            } else {
+                let gh_lbl = tr(lang, "Открыть GitHub", "Open GitHub");
+                let gh_w = (measure_text_width(hdc, ctx.f_small, gh_lbl) + dip(dpi, 22))
+                    .max(dip(dpi, 118));
+                let gh_rc = Rect::new(right_edge - gh_w, hdr_y, gh_w, btn_h);
+                draw_about_btn(
+                    ctx,
+                    gh_rc,
+                    gh_lbl,
+                    AboutBtnStyle {
+                        bg: p.pill_bg,
+                        hover_bg: p.hover,
+                        border: p.border,
+                        hover_border: p.accent,
+                        fg: p.cyan,
+                    },
+                    HitAction::OpenUpdateUrl,
+                );
+                right_edge = gh_rc.left - dip(dpi, 8);
 
-            let upd_lbl = tr(lang, "Обновить в 1 клик", "Update in 1 Click");
-            let upd_w = (measure_text_width(hdc, ctx.f_small, upd_lbl) + dip(dpi, 24))
-                .max(dip(dpi, 146));
-            let u_rc = Rect::new(right_edge - upd_w, hdr_y, upd_w, btn_h);
-            draw_about_btn(
-                ctx,
-                u_rc,
-                upd_lbl,
-                AboutBtnStyle {
-                    bg: p.warm,
-                    hover_bg: p.accent,
-                    border: p.warm,
-                    hover_border: p.text,
-                    fg: contrasting_ink(p.warm),
-                },
-                HitAction::ApplyUpdateNow,
-            );
-            right_edge = u_rc.left - dip(dpi, 10);
+                let upd_w = (measure_text_width(hdc, ctx.f_small, cta_lbl) + dip(dpi, 24))
+                    .max(dip(dpi, 146));
+                let u_rc = Rect::new(right_edge - upd_w, hdr_y, upd_w, btn_h);
+                draw_about_btn(
+                    ctx,
+                    u_rc,
+                    cta_lbl,
+                    AboutBtnStyle {
+                        bg: p.warm,
+                        hover_bg: p.accent,
+                        border: p.warm,
+                        hover_border: p.text,
+                        fg: contrasting_ink(p.warm),
+                    },
+                    cta_action,
+                );
+                right_edge = u_rc.left - dip(dpi, 10);
+            }
         }
         UpdateUiState::Downloading { done, total, .. } => {
             let badge = format_update_progress_badge(*done, *total, lang);
@@ -572,8 +685,13 @@ fn paint_updater_card(ctx: &mut AboutCtx<'_>, top: i32, version: &str) -> Rect {
                 Rect::new(upd_rc.left + ip, upd_rc.top + dip(dpi, 46), full_w, dip(dpi, 20)),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
+            let cli_hint = if ctx.install_scope == UpdateScope::Portable {
+                "rustwin update --check-online"
+            } else {
+                "rustwin update --check-online / --apply"
+            };
             let sub_cli = format!(
-                "{}: v{version} · {}: {} · CLI: rustwin update --check-online / --apply",
+                "{}: v{version} · {}: {} · CLI: {cli_hint}",
                 tr(lang, "Текущая", "Current"),
                 tr(lang, "Установка", "Scope"),
                 scope_label(ctx.install_scope, lang),
@@ -633,7 +751,15 @@ fn paint_updater_card(ctx: &mut AboutCtx<'_>, top: i32, version: &str) -> Rect {
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
             let notes = sanitize_release_notes_line(&info.notes_summary, 150);
-            let notes_line = if notes.is_empty() {
+            let notes_line = if ctx.install_scope == UpdateScope::Portable && notes.is_empty() {
+                let rel_url = portable_release_tag_url(&info.latest_tag)
+                    .unwrap_or_else(|_| info.html_url.clone());
+                format!(
+                    "{}: {} · {rel_url}",
+                    tr(lang, "Установка", "Scope"),
+                    scope_label(ctx.install_scope, lang),
+                )
+            } else if notes.is_empty() {
                 format!(
                     "{}: {} · {}: {}",
                     tr(lang, "Пакет", "Installer"),
@@ -975,6 +1101,7 @@ pub(crate) fn paint_about(ctx: &mut AboutCtx<'_>) {
     );
     y += dip(dpi, 34);
 
+    let cached_paths = cached_about_paths();
     let info_rows = [
         (
             tr(lang, "Лицензия и стек:", "License & Stack:"),
@@ -992,11 +1119,11 @@ pub(crate) fn paint_about(ctx: &mut AboutCtx<'_>) {
         ),
         (
             tr(lang, "Папка установки:", "Install Directory:"),
-            rustwin_vram::paths::install_dir().display().to_string(),
+            cached_paths.install_dir.clone(),
         ),
         (
             tr(lang, "Локальные логи / дамп:", "Crash & Journal Dir:"),
-            rustwin_vram::crash_guard::crash_dir().display().to_string(),
+            cached_paths.crash_dir.clone(),
         ),
         (
             tr(lang, "Нативные модули ОС:", "Native OS Modules:"),
@@ -1042,11 +1169,7 @@ pub(crate) fn paint_about(ctx: &mut AboutCtx<'_>) {
     draw_round_box(hdc, hk_rc, p.surface, p.border, dip(dpi, 12));
     draw_top_specular(hdc, hk_rc, p.specular, dip(dpi, 12));
 
-    let mut bindings = read_hotkey_bindings();
-    let profile_off = std::fs::read_to_string(rustwin_vram::data_dir().join("hotkey-status.tsv"))
-        .ok()
-        .is_some_and(|raw| raw.lines().any(|l| l.contains("profile=off")));
-    augment_shortcut_docs(&mut bindings, profile_off);
+    let bindings = cached_hotkey_bindings(&ctx.settings.hotkeys_profile);
 
     let list_top = hk_rc.top + dip(dpi, 44);
     let list_h = (hk_rc.bottom - list_top - dip(dpi, 12)).max(60);
@@ -1199,8 +1322,8 @@ mod tests {
             latest_version: "2.2.0".into(),
             update_available: true,
             html_url: "https://github.com/ishenbe/rustwin/releases/tag/v2.2.0".into(),
-            setup_asset_name: "RustWin-Setup-v2.2.0.exe".into(),
-            setup_asset_url: "https://github.com/ishenbe/rustwin/releases/download/v2.2.0/RustWin-Setup-v2.2.0.exe".into(),
+            setup_asset_name: "RustWin-Setup-v2.2.0-win64.exe".into(),
+            setup_asset_url: "https://github.com/ishenbe/rustwin/releases/download/v2.2.0/RustWin-Setup-v2.2.0-win64.exe".into(),
             setup_asset_size: 5_976_883,
             checksums_asset_url: "https://github.com/ishenbe/rustwin/releases/download/v2.2.0/SHA256SUMS.txt".into(),
             notes_summary: "## Release Highlights\n- Faster Win32 startup\n- Verified SHA-256 updater".into(),
@@ -1362,5 +1485,40 @@ mod tests {
         );
         let short = sanitize_single_line("abcdefghij", 6);
         assert_eq!(short, "abcde…");
+    }
+
+    #[test]
+    fn portable_scope_uses_release_page_cta_and_validates_tag_url() {
+        let (lbl_en, act_en) = available_primary_cta(UpdateScope::Portable, Lang::En);
+        assert_eq!(lbl_en, "Portable — Open Release Page");
+        assert!(matches!(act_en, HitAction::OpenUpdateUrl));
+
+        let (lbl_ru, act_ru) = available_primary_cta(UpdateScope::Portable, Lang::Ru);
+        assert_eq!(lbl_ru, "Портативная — открыть релиз");
+        assert!(matches!(act_ru, HitAction::OpenUpdateUrl));
+
+        let (_, act_user) = available_primary_cta(UpdateScope::User, Lang::En);
+        assert!(matches!(act_user, HitAction::ApplyUpdateNow));
+        let (_, act_mach) = available_primary_cta(UpdateScope::Machine, Lang::En);
+        assert!(matches!(act_mach, HitAction::ApplyUpdateNow));
+
+        assert_eq!(
+            portable_release_tag_url("v2.2.0").unwrap(),
+            "https://github.com/ishenbe/rustwin/releases/tag/v2.2.0"
+        );
+        assert!(portable_release_tag_url("../evil").is_err());
+        assert!(portable_release_tag_url("v2.2.0?q=1").is_err());
+        assert!(portable_release_tag_url("not-a-tag").is_err());
+        assert!(scope_label(UpdateScope::Portable, Lang::En).contains("Portable"));
+        assert!(scope_label(UpdateScope::Portable, Lang::Ru).contains("Портативная"));
+
+        // Cached probes must be stable across repeat calls without panicking.
+        let p1 = cached_about_paths();
+        let p2 = cached_about_paths();
+        assert_eq!(p1.install_dir, p2.install_dir);
+        assert_eq!(p1.crash_dir, p2.crash_dir);
+        let h1 = cached_hotkey_bindings("auto");
+        let h2 = cached_hotkey_bindings("auto");
+        assert_eq!(h1, h2);
     }
 }

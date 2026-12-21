@@ -14,26 +14,31 @@
 //! - **Strict Fail-Closed HTTPS Allowlist:** every initial URL and every manually followed
 //!   HTTP redirect (max 5 hops, WinHTTP auto-redirects explicitly disabled) is validated by
 //!   [`validate_allowed_update_url`] against exact GitHub hosts & repository paths.
-//! - **Mandatory FIPS 180-4 SHA-256 Verification:** downloads `SHA256SUMS.txt` (64 KiB cap),
-//!   streams the installer (48 MiB cap) into a unique non-reparse `%TEMP%` staging directory
-//!   validated by `crate::paths::has_no_reparse_in_chain`, compares expected vs. actual digest
-//!   in constant time, and immediately deletes the staged file on any mismatch or error.
-//! - **Safe Scope-Aware Launch:** [`launch_verified_installer`] re-validates the staged binary
-//!   against NTFS reparse points before launching Medium-IL (`Command::new`) for User scope or
-//!   elevated (`ShellExecuteW("runas")`) for Machine scope.
+//! - **Mandatory FIPS 180-4 SHA-256 Verification with Handle-Held Lock:** downloads
+//!   `SHA256SUMS.txt` (64 KiB cap), streams the installer (48 MiB cap, 180 s total deadline) into
+//!   a unique non-reparse per-user staging directory `%LOCALAPPDATA%\RustWin\Staging\update-<pid>-<ms>`
+//!   protected by an explicit `D:P` DACL (`SY`, `BA`, `OW` only; zero inherited ACEs), reopens the
+//!   staged EXE with `FILE_SHARE_READ` ONLY (`FILE_FLAG_OPEN_REPARSE_POINT`), verifies the PE `"MZ"`
+//!   header and FIPS 180-4 SHA-256 directly from that locked handle in constant time, and keeps the
+//!   handle open inside [`VerifiedUpdateArtifact`] across launch.
+//! - **Safe Scope-Aware Launch:** [`launch_verified_installer`] accepts `&VerifiedUpdateArtifact`
+//!   (never a bare `&Path`), refuses elevated `User`-scope and `Portable` installs, passes
+//!   `--expect-sha256 <hex>`, uses `CreateProcessW` (`User`) or `ShellExecuteExW("runas")` with
+//!   `SEE_MASK_NOCLOSEPROCESS` (`Machine`), and watches the child for 1500 ms to catch early exits.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, c_void};
+use std::ffi::{OsStr, OsString, c_void};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Canonical GitHub Releases API endpoint for the latest stable RustWin OS release.
 pub const GITHUB_LATEST_RELEASE_URL: &str =
@@ -57,6 +62,14 @@ const RESOLVE_TIMEOUT_MS: i32 = 8_000;
 const CONNECT_TIMEOUT_MS: i32 = 8_000;
 const SEND_TIMEOUT_MS: i32 = 15_000;
 const RECEIVE_TIMEOUT_MS: i32 = 30_000;
+const TOTAL_DOWNLOAD_DEADLINE_SECS: u64 = 180;
+const EARLY_EXIT_WATCH_MS: u32 = 1_500;
+const STALE_STAGING_AGE_SECS: u64 = 3_600;
+const INSTALL_MANIFEST_NAME: &str = "installed-manifest.txt";
+
+/// Protected DACL for staging directories: SYSTEM, Built-in Administrators, and Owner Rights only;
+/// `D:P` disables all inherited ACEs so sandbox/other local accounts cannot tamper with staged EXEs.
+const STAGING_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)";
 
 const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
 const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
@@ -75,10 +88,111 @@ const WINHTTP_QUERY_LOCATION: u32 = 33;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_CANCELLED: u32 = 1223;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+const FILE_SHARE_DELETE: u32 = 0x0000_0004;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const OPEN_EXISTING: u32 = 3;
+const READ_CONTROL: u32 = 0x0002_0000;
+const WRITE_DAC: u32 = 0x0004_0000;
+const INVALID_HANDLE_VALUE: isize = -1;
+const SDDL_REVISION_1: u32 = 1;
+const SE_FILE_OBJECT: u32 = 1;
+const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_ELEVATION_CLASS: u32 = 20;
 const SW_SHOWNORMAL: i32 = 1;
+const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+const WAIT_OBJECT_0: u32 = 0x0000_0000;
+const WAIT_TIMEOUT: u32 = 0x0000_0102;
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KnownFolderGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+// Verified against Windows 11 SDK `10.0.26100.0\um\KnownFolders.h`:
+// `{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}` — `FOLDERID_LocalAppData`.
+const FOLDERID_LOCAL_APP_DATA: KnownFolderGuid = KnownFolderGuid {
+    data1: 0xF1B3_2785,
+    data2: 0x6FBA,
+    data3: 0x4FCF,
+    data4: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91],
+};
+
+#[repr(C)]
+struct TokenElevation {
+    token_is_elevated: u32,
+}
+
+#[repr(C)]
+struct SecurityAttributes {
+    n_length: u32,
+    lp_security_descriptor: *mut c_void,
+    b_inherit_handle: i32,
+}
+
+#[repr(C)]
+struct StartupInfoW {
+    cb: u32,
+    lp_reserved: *mut u16,
+    lp_desktop: *mut u16,
+    lp_title: *mut u16,
+    dw_x: u32,
+    dw_y: u32,
+    dw_x_size: u32,
+    dw_y_size: u32,
+    dw_x_count_chars: u32,
+    dw_y_count_chars: u32,
+    dw_fill_attribute: u32,
+    dw_flags: u32,
+    w_show_window: u16,
+    cb_reserved2: u16,
+    lp_reserved2: *mut u8,
+    h_std_input: isize,
+    h_std_output: isize,
+    h_std_error: isize,
+}
+
+#[repr(C)]
+struct ProcessInformation {
+    h_process: isize,
+    h_thread: isize,
+    dw_process_id: u32,
+    dw_thread_id: u32,
+}
+
+// Verified against Windows 11 SDK `10.0.26100.0\um\shellapi.h` (`#if !defined(_WIN64)` packs 1; natural on x64 = 112 bytes).
+#[cfg_attr(target_pointer_width = "32", repr(C, packed(1)))]
+#[cfg_attr(not(target_pointer_width = "32"), repr(C))]
+struct ShellExecuteInfoW {
+    cb_size: u32,
+    f_mask: u32,
+    hwnd: isize,
+    lp_verb: *const u16,
+    lp_file: *const u16,
+    lp_parameters: *const u16,
+    lp_directory: *const u16,
+    n_show: i32,
+    h_inst_app: isize,
+    lp_id_list: *mut c_void,
+    lp_class: *const u16,
+    hkey_class: isize,
+    dw_hot_key: u32,
+    h_icon_or_monitor: isize,
+    h_process: isize,
+}
 
 #[link(name = "winhttp")]
 unsafe extern "system" {
@@ -152,36 +266,237 @@ unsafe extern "system" {
 
 #[link(name = "shell32")]
 unsafe extern "system" {
-    fn ShellExecuteW(
-        hwnd: isize,
-        lp_operation: *const u16,
-        lp_file: *const u16,
-        lp_parameters: *const u16,
-        lp_directory: *const u16,
-        n_show_cmd: i32,
-    ) -> isize;
+    fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
+    fn SHGetKnownFolderPath(
+        rfid: *const KnownFolderGuid,
+        flags: u32,
+        token: isize,
+        out: *mut *mut u16,
+    ) -> i32;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoTaskMemFree(pv: *mut c_void);
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn OpenProcessToken(
+        process_handle: isize,
+        desired_access: u32,
+        token_handle: *mut isize,
+    ) -> i32;
+    fn GetTokenInformation(
+        token_handle: isize,
+        token_information_class: u32,
+        token_information: *mut c_void,
+        token_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: *const u16,
+        string_sd_revision: u32,
+        security_descriptor: *mut *mut c_void,
+        security_descriptor_size: *mut u32,
+    ) -> i32;
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        security_descriptor: *mut c_void,
+        requested_string_sd_revision: u32,
+        security_information: u32,
+        string_security_descriptor: *mut *mut u16,
+        string_security_descriptor_len: *mut u32,
+    ) -> i32;
+    fn GetSecurityDescriptorDacl(
+        p_security_descriptor: *mut c_void,
+        lpb_dacl_present: *mut i32,
+        p_dacl: *mut *mut c_void,
+        lpb_dacl_defaulted: *mut i32,
+    ) -> i32;
+    fn GetSecurityInfo(
+        handle: isize,
+        object_type: u32,
+        security_info: u32,
+        ppsid_owner: *mut *mut c_void,
+        ppsid_group: *mut *mut c_void,
+        pp_dacl: *mut *mut c_void,
+        pp_sacl: *mut *mut c_void,
+        pp_security_descriptor: *mut *mut c_void,
+    ) -> u32;
+    fn SetSecurityInfo(
+        handle: isize,
+        object_type: u32,
+        security_info: u32,
+        psid_owner: *mut c_void,
+        psid_group: *mut c_void,
+        p_dacl: *mut c_void,
+        p_sacl: *mut c_void,
+    ) -> u32;
 }
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLastError() -> u32;
+    fn GetCurrentProcess() -> isize;
+    fn CloseHandle(h_object: isize) -> i32;
+    fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    fn CreateDirectoryW(
+        lp_path_name: *const u16,
+        lp_security_attributes: *const SecurityAttributes,
+    ) -> i32;
+    fn CreateFileW(
+        lp_file_name: *const u16,
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        lp_security_attributes: *const c_void,
+        dw_creation_disposition: u32,
+        dw_flags_and_attributes: u32,
+        h_template_file: isize,
+    ) -> isize;
+    fn CreateProcessW(
+        lp_application_name: *const u16,
+        lp_command_line: *mut u16,
+        lp_process_attributes: *const c_void,
+        lp_thread_attributes: *const c_void,
+        b_inherit_handles: i32,
+        dw_creation_flags: u32,
+        lp_environment: *const c_void,
+        lp_current_directory: *const u16,
+        lp_startup_info: *const StartupInfoW,
+        lp_process_information: *mut ProcessInformation,
+    ) -> i32;
+    fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+    fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
+}
+
+struct OwnedHandle(isize);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: handle owned exclusively by this wrapper.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+struct OwnedSecurityDescriptor(*mut c_void);
+
+impl Drop for OwnedSecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW` via `LocalAlloc`.
+            unsafe {
+                let _ = LocalFree(self.0);
+            }
+            self.0 = null_mut();
+        }
+    }
+}
+
+/// Returns `true` when the current process token has `TokenElevation.TokenIsElevated != 0`.
+/// Uses `GetCurrentProcess()` + `OpenProcessToken` + `GetTokenInformation(TokenElevation)`.
+pub fn is_process_elevated() -> bool {
+    unsafe {
+        let mut tok: isize = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 || tok == 0 {
+            return false;
+        }
+        let _tok_guard = OwnedHandle(tok);
+        let mut elev = TokenElevation {
+            token_is_elevated: 0,
+        };
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            tok,
+            TOKEN_ELEVATION_CLASS,
+            (&raw mut elev).cast::<c_void>(),
+            size_of::<TokenElevation>() as u32,
+            &mut ret_len,
+        );
+        ok != 0 && elev.token_is_elevated != 0
+    }
 }
 
 // =========================================================================
 // Public Data Types
 // =========================================================================
 
-/// Semantic version (`major.minor.patch`) with lexicographical ordering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Semantic version (`major.minor.patch[-pre]`) implementing SemVer 2.0.0 §11 precedence:
+/// - Build metadata (`+build`) is ignored for equality and ordering.
+/// - Pre-release versions (`2.2.0-rc1`) have LOWER precedence than the normal version (`2.2.0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
     pub major: u32,
     pub minor: u32,
     pub patch: u32,
+    pub pre: Vec<String>,
+}
+
+fn compare_pre_ident(a: &str, b: &str) -> CmpOrdering {
+    let a_num = !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit());
+    let b_num = !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit());
+    match (a_num, b_num) {
+        // SemVer 2.0.0 §11.4.1: numeric identifiers are compared numerically (no u64 overflow).
+        (true, true) => {
+            let a_trim = a.trim_start_matches('0');
+            let b_trim = b.trim_start_matches('0');
+            a_trim.len().cmp(&b_trim.len()).then_with(|| a_trim.cmp(b_trim))
+        }
+        // SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence than non-numeric.
+        (true, false) => CmpOrdering::Less,
+        (false, true) => CmpOrdering::Greater,
+        // SemVer 2.0.0 §11.4.2: non-numeric identifiers are compared lexically in ASCII order.
+        (false, false) => a.cmp(b),
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => CmpOrdering::Equal,
+                // SemVer 2.0.0 §11.3: normal version > pre-release version.
+                (true, false) => CmpOrdering::Greater,
+                (false, true) => CmpOrdering::Less,
+                (false, false) => {
+                    for (a, b) in self.pre.iter().zip(other.pre.iter()) {
+                        let ord = compare_pre_ident(a, b);
+                        if ord != CmpOrdering::Equal {
+                            return ord;
+                        }
+                    }
+                    // SemVer 2.0.0 §11.4.4: larger set of pre-release fields has higher precedence.
+                    self.pre.len().cmp(&other.pre.len())
+                }
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl fmt::Display for SemVer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+        if self.pre.is_empty() {
+            write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+        } else {
+            write!(
+                f,
+                "{}.{}.{}-{}",
+                self.major,
+                self.minor,
+                self.patch,
+                self.pre.join(".")
+            )
+        }
     }
 }
 
@@ -190,13 +505,18 @@ impl fmt::Display for SemVer {
 pub enum UpdateScope {
     User,
     Machine,
+    Portable,
 }
+
+/// Alias matching installer scope terminology.
+pub type InstallScope = UpdateScope;
 
 impl UpdateScope {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
             Self::Machine => "machine",
+            Self::Portable => "portable",
         }
     }
 }
@@ -216,21 +536,64 @@ pub struct ReleaseInfo {
     pub notes_summary: String,
 }
 
-/// Downloaded and FIPS 180-4 SHA-256 verified installer binary staged in a non-reparse `%TEMP%` dir.
-#[derive(Debug, Clone)]
+/// Downloaded and FIPS 180-4 SHA-256 verified installer binary staged in a protected
+/// `%LOCALAPPDATA%\RustWin\Staging\update-<pid>-<ms>` directory with a `FILE_SHARE_READ`-only
+/// handle held open to prevent TOCTOU swap/delete before launch.
+#[derive(Debug)]
 pub struct VerifiedUpdateArtifact {
     pub tag: String,
     pub setup_exe: PathBuf,
     pub expected_sha256: String,
     pub actual_sha256: String,
     pub bytes: u64,
+    _lock_handle: File,
+}
+
+impl VerifiedUpdateArtifact {
+    /// Path to the staged, SHA-256 verified installer executable.
+    pub fn path(&self) -> &Path {
+        &self.setup_exe
+    }
+
+    /// Lowercase 64-hex FIPS 180-4 SHA-256 digest computed from the locked handle.
+    pub fn sha256(&self) -> &str {
+        &self.actual_sha256
+    }
+
+    /// GitHub release tag associated with this verified installer (e.g. `v2.2.0`).
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    /// Verified file length in bytes.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
 }
 
 // =========================================================================
 // SemVer & Scope Detection
 // =========================================================================
 
-/// Parses `MAJOR.MINOR.PATCH` with optional single leading `v`/`V` and optional `-pre`/`+build` suffix.
+fn is_valid_semver_ident(ident: &str, allow_leading_zero_numeric: bool) -> bool {
+    if ident.is_empty()
+        || !ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return false;
+    }
+    if !allow_leading_zero_numeric
+        && ident.len() > 1
+        && ident.starts_with('0')
+        && ident.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    true
+}
+
+/// Parses SemVer 2.0.0 `MAJOR.MINOR.PATCH[-prerelease][+build]` with optional single leading `v`/`V`.
 pub fn parse_semver(raw: &str) -> Option<SemVer> {
     let trimmed = raw.trim();
     let stripped = trimmed
@@ -240,20 +603,40 @@ pub fn parse_semver(raw: &str) -> Option<SemVer> {
     if stripped.is_empty() {
         return None;
     }
-    let core = match stripped.find(['-', '+']) {
-        Some(idx) => {
-            let suffix = &stripped[idx + 1..];
-            if suffix.is_empty()
-                || !suffix
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+
+    // Split optional `+build` metadata first (validated, ignored for precedence).
+    let without_build = match stripped.split_once('+') {
+        Some((before, build)) => {
+            if build.is_empty()
+                || !build
+                    .split('.')
+                    .all(|id| is_valid_semver_ident(id, true))
             {
                 return None;
             }
-            &stripped[..idx]
+            before
         }
         None => stripped,
     };
+
+    // Split optional `-prerelease` identifiers.
+    let (core, pre) = match without_build.split_once('-') {
+        Some((before, pre_str)) => {
+            if pre_str.is_empty() {
+                return None;
+            }
+            let mut idents = Vec::new();
+            for id in pre_str.split('.') {
+                if !is_valid_semver_ident(id, false) {
+                    return None;
+                }
+                idents.push(id.to_string());
+            }
+            (before, idents)
+        }
+        None => (without_build, Vec::new()),
+    };
+
     let mut parts = core.split('.');
     let major_s = parts.next()?;
     let minor_s = parts.next()?;
@@ -265,13 +648,59 @@ pub fn parse_semver(raw: &str) -> Option<SemVer> {
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
+        if s.len() > 1 && s.starts_with('0') {
+            return None;
+        }
         s.parse::<u32>().ok()
     };
     Some(SemVer {
         major: parse_part(major_s)?,
         minor: parse_part(minor_s)?,
         patch: parse_part(patch_s)?,
+        pre,
     })
+}
+
+fn known_local_app_data() -> Option<PathBuf> {
+    let mut ptr: *mut u16 = null_mut();
+    // SAFETY: `SHGetKnownFolderPath` allocates a UTF-16 string freed via `CoTaskMemFree`.
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_LOCAL_APP_DATA, 0, 0, &mut ptr) };
+    if ptr.is_null() {
+        return None;
+    }
+    let path = if hr >= 0 {
+        unsafe {
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let p = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(ptr, len)));
+            CoTaskMemFree(ptr.cast());
+            Some(p)
+        }
+    } else {
+        unsafe { CoTaskMemFree(ptr.cast()) };
+        None
+    };
+    path.filter(|p| p.is_absolute())
+}
+
+fn resolve_local_app_data_dir() -> Result<PathBuf, String> {
+    if let Some(p) = known_local_app_data() {
+        return Ok(p);
+    }
+    if let Some(v) = std::env::var_os("LOCALAPPDATA") {
+        let p = PathBuf::from(v);
+        if p.is_absolute() {
+            return Ok(p);
+        }
+    }
+    let fallback = crate::paths::user_profile_dir().join("AppData").join("Local");
+    if fallback.is_absolute() {
+        Ok(fallback)
+    } else {
+        Err("could not resolve %LOCALAPPDATA% directory".into())
+    }
 }
 
 fn strip_verbatim_prefix(p: &Path) -> PathBuf {
@@ -289,28 +718,41 @@ fn normalize_path_for_scope(p: &Path) -> PathBuf {
         .unwrap_or_else(|_| strip_verbatim_prefix(p))
 }
 
-fn detect_scope_for_paths(
+fn detect_scope_for_paths<F>(
     exe_dir: Option<&Path>,
-    install_dir: &Path,
-    program_files_roots: &[PathBuf],
-) -> UpdateScope {
-    for root in program_files_roots {
-        if let Some(dir) = exe_dir
-            && crate::crash_guard::is_under_trusted_root(dir, root)
+    machine_install_roots: &[PathBuf],
+    user_install_root: &Path,
+    has_install_manifest: F,
+) -> UpdateScope
+where
+    F: Fn(&Path) -> bool,
+{
+    let Some(dir) = exe_dir else {
+        return UpdateScope::Portable;
+    };
+    for root in machine_install_roots {
+        if crate::crash_guard::is_under_trusted_root(dir, root)
+            && (has_install_manifest(root) || has_install_manifest(dir))
         {
             return UpdateScope::Machine;
         }
-        if crate::crash_guard::is_under_trusted_root(install_dir, root) {
-            return UpdateScope::Machine;
-        }
     }
-    UpdateScope::User
+    if crate::crash_guard::is_under_trusted_root(dir, user_install_root)
+        && (has_install_manifest(user_install_root) || has_install_manifest(dir))
+    {
+        return UpdateScope::User;
+    }
+    UpdateScope::Portable
 }
 
-/// Detects whether the current RustWin OS installation is per-user (`%LOCALAPPDATA%\RustWin`)
-/// or machine-wide (`%ProgramFiles%\RustWin`).
+/// Detects whether the current RustWin OS executable is running from a managed machine-wide
+/// installation (`%ProgramFiles%\RustWin`), a managed per-user installation
+/// (`%LOCALAPPDATA%\RustWin`), or a portable/uninstalled directory (`UpdateScope::Portable`).
+///
+/// Requires both the executable directory to reside under the standard install root AND a valid
+/// non-reparse `installed-manifest.txt` in that install root.
 pub fn detect_current_install_scope() -> UpdateScope {
-    let mut roots = Vec::with_capacity(2);
+    let mut machine_roots = Vec::with_capacity(2);
     let primary_pf = crate::crash_guard::known_program_files()
         .or_else(|| std::env::var_os("ProgramFiles").map(PathBuf::from))
         .unwrap_or_else(|| {
@@ -319,16 +761,31 @@ pub fn detect_current_install_scope() -> UpdateScope {
                 crate::paths::system_drive_letter()
             ))
         });
-    roots.push(normalize_path_for_scope(&primary_pf));
+    machine_roots.push(normalize_path_for_scope(&primary_pf.join("RustWin")));
     if let Some(pf_x86) = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from) {
-        roots.push(normalize_path_for_scope(&pf_x86));
+        machine_roots.push(normalize_path_for_scope(&pf_x86.join("RustWin")));
     }
+
+    let user_root = resolve_local_app_data_dir()
+        .map(|d| d.join("RustWin"))
+        .unwrap_or_else(|_| crate::paths::local_appdata_root());
+    let user_root_norm = normalize_path_for_scope(&user_root);
 
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(normalize_path_for_scope));
-    let inst_dir = normalize_path_for_scope(&crate::paths::install_dir());
-    detect_scope_for_paths(exe_dir.as_deref(), &inst_dir, &roots)
+
+    detect_scope_for_paths(
+        exe_dir.as_deref(),
+        &machine_roots,
+        &user_root_norm,
+        |root| crate::paths::is_safe_local_path(&root.join(INSTALL_MANIFEST_NAME), false),
+    )
+}
+
+/// Alias for [`detect_current_install_scope`].
+pub fn detect_install_scope() -> UpdateScope {
+    detect_current_install_scope()
 }
 
 // =========================================================================
@@ -782,6 +1239,7 @@ impl JsonVal {
 }
 
 struct JsonParser<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
@@ -790,6 +1248,7 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     fn new(src: &'a str) -> Self {
         Self {
+            src,
             bytes: src.as_bytes(),
             pos: 0,
             depth: 0,
@@ -977,15 +1436,23 @@ impl<'a> JsonParser<'a> {
                 }
                 0x00..=0x1F => return Err("unescaped control character in JSON string".into()),
                 _ => {
-                    // Valid UTF-8 because source is &str; decode one UTF-8 char starting at self.pos.
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "invalid UTF-8 slice in JSON string".to_string())?;
-                    let ch = rest
-                        .chars()
-                        .next()
-                        .ok_or_else(|| "unexpected EOF in JSON string".to_string())?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
+                    // O(N) linear scan: `self.src` is already valid UTF-8, and multi-byte UTF-8
+                    // lead/continuation bytes are all >= 0x80 so they never collide with `"`, `\`,
+                    // or control bytes `< 0x20`; both `start` and `self.pos` stay on UTF-8 boundaries.
+                    let start = self.pos;
+                    self.pos += 1;
+                    while self.pos < self.bytes.len() {
+                        let nb = self.bytes[self.pos];
+                        if nb == b'"' || nb == b'\\' || nb < 0x20 {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    let chunk = self
+                        .src
+                        .get(start..self.pos)
+                        .ok_or_else(|| "invalid UTF-8 boundary in JSON string".to_string())?;
+                    out.push_str(chunk);
                 }
             }
         }
@@ -1030,8 +1497,10 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
         }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "non-UTF-8 JSON number".to_string())?;
+        let slice = self
+            .src
+            .get(start..self.pos)
+            .ok_or_else(|| "non-UTF-8 JSON number".to_string())?;
         if !is_float
             && !slice.starts_with('-')
             && let Ok(u) = slice.parse::<u64>()
@@ -1049,17 +1518,29 @@ impl<'a> JsonParser<'a> {
 // GitHub Release JSON Parsing
 // =========================================================================
 
-fn is_valid_setup_asset_name(name: &str) -> bool {
+fn is_valid_setup_asset_name_for_tag(name: &str, tag: &str) -> bool {
+    let tag_trim = tag.trim();
     if name.is_empty()
         || name.len() > 128
-        || name.contains(['/', '\\', '\0', ':'])
+        || name.contains(['/', '\\', '\0', ':', '"'])
         || name.contains("..")
         || name.bytes().any(|b| b < 0x20 || b == 0x7F)
     {
         return false;
     }
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("rustwin-setup-") && lower.ends_with(".exe")
+    if tag_trim.is_empty()
+        || tag_trim.len() > 64
+        || tag_trim.contains(['/', '\\', '\0', ':', '"'])
+        || tag_trim.contains("..")
+        || tag_trim.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        || parse_semver(tag_trim).is_none()
+    {
+        return false;
+    }
+    // Strictly tie setup asset filename to the release tag (`RustWin-Setup-{tag}-win64.exe`,
+    // case-insensitive match with leading `v` preserved from `tag`).
+    let expected = format!("RustWin-Setup-{tag_trim}-win64.exe");
+    name.eq_ignore_ascii_case(&expected)
 }
 
 fn sanitize_notes_summary(raw: &str) -> String {
@@ -1143,7 +1624,7 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> Result<Re
         .and_then(JsonVal::as_arr)
         .ok_or_else(|| "GitHub release JSON missing assets array".to_string())?;
 
-    let mut setup_candidate: Option<(String, String, u64, bool)> = None;
+    let mut setup_candidate: Option<(String, String, u64)> = None;
     let mut checksums_url: Option<String> = None;
 
     for item in assets {
@@ -1164,8 +1645,13 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> Result<Re
         if name.eq_ignore_ascii_case("SHA256SUMS.txt") {
             validate_allowed_update_url(dl_url)
                 .map_err(|e| format!("SHA256SUMS.txt URL rejected by allowlist: {e}"))?;
+            if let Some(prev) = &checksums_url
+                && prev != dl_url
+            {
+                return Err("GitHub release contains conflicting duplicate SHA256SUMS.txt assets".into());
+            }
             checksums_url = Some(dl_url.to_string());
-        } else if is_valid_setup_asset_name(name) {
+        } else if is_valid_setup_asset_name_for_tag(name, &latest_tag) {
             let size = a
                 .get("size")
                 .and_then(JsonVal::as_u64)
@@ -1177,19 +1663,23 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> Result<Re
             }
             validate_allowed_update_url(dl_url)
                 .map_err(|e| format!("setup asset URL rejected by allowlist: {e}"))?;
-            let is_win64 = name.to_ascii_lowercase().contains("win64");
-            let replace = match &setup_candidate {
-                None => true,
-                Some((_, _, _, prev_win64)) => !*prev_win64 && is_win64,
-            };
-            if replace {
-                setup_candidate = Some((name.to_string(), dl_url.to_string(), size, is_win64));
+            if let Some((_, prev_url, _)) = &setup_candidate {
+                if prev_url != dl_url {
+                    return Err(format!(
+                        "GitHub release contains conflicting duplicate setup assets for tag '{latest_tag}'"
+                    ));
+                }
+            } else {
+                setup_candidate = Some((name.to_string(), dl_url.to_string(), size));
             }
         }
     }
 
-    let (setup_asset_name, setup_asset_url, setup_asset_size, _) = setup_candidate
-        .ok_or_else(|| "GitHub release does not contain a RustWin-Setup-*.exe asset".to_string())?;
+    let (setup_asset_name, setup_asset_url, setup_asset_size) = setup_candidate.ok_or_else(|| {
+        format!(
+            "GitHub release does not contain the exact tag-matched setup asset 'RustWin-Setup-{latest_tag}-win64.exe'"
+        )
+    })?;
     let checksums_asset_url = checksums_url
         .ok_or_else(|| "GitHub release does not contain a SHA256SUMS.txt asset".to_string())?;
 
@@ -1395,6 +1885,16 @@ fn query_header_string(h_req: &WinHttpHandle, query_level: u32) -> Result<Option
         .map_err(|_| "HTTP header contained invalid UTF-16".to_string())
 }
 
+fn check_download_deadline(elapsed: Duration, deadline: Duration) -> Result<Duration, String> {
+    match deadline.checked_sub(elapsed) {
+        Some(rem) if !rem.is_zero() => Ok(rem),
+        _ => Err(format!(
+            "update download exceeded total deadline of {} seconds",
+            deadline.as_secs()
+        )),
+    }
+}
+
 fn winhttp_get_stream<F>(
     initial_url: &str,
     max_bytes: u64,
@@ -1404,9 +1904,12 @@ where
     F: FnMut(&[u8], u64, Option<u64>) -> Result<(), String>,
 {
     let session = open_winhttp_session()?;
+    let started_at = Instant::now();
+    let total_deadline = Duration::from_secs(TOTAL_DOWNLOAD_DEADLINE_SECS);
     let mut current_url = initial_url.to_string();
 
     for hop in 0..=MAX_REDIRECT_HOPS {
+        let _ = check_download_deadline(started_at.elapsed(), total_deadline)?;
         let (host, path_and_query) = validate_allowed_update_url(&current_url)?;
         let host_w = str_to_wide_nul(&host);
         let conn_raw = unsafe {
@@ -1517,6 +2020,18 @@ where
         let mut buf = vec![0u8; 32 * 1024];
         let mut total_read = 0u64;
         loop {
+            let remaining = check_download_deadline(started_at.elapsed(), total_deadline)?;
+            // Tighten per-read receive timeout so a slow/trickle server cannot overshoot the total deadline.
+            let recv_cap_ms = (remaining.as_millis().min(RECEIVE_TIMEOUT_MS as u128).max(1)) as i32;
+            unsafe {
+                let _ = WinHttpSetTimeouts(
+                    req.as_ptr(),
+                    RESOLVE_TIMEOUT_MS,
+                    CONNECT_TIMEOUT_MS,
+                    SEND_TIMEOUT_MS,
+                    recv_cap_ms,
+                );
+            }
             let mut bytes_read: u32 = 0;
             let ok_read = unsafe {
                 WinHttpReadData(
@@ -1527,13 +2042,15 @@ where
                 )
             };
             if ok_read == 0 {
-                return Err(format!("WinHttpReadData failed (err {})", unsafe {
-                    GetLastError()
-                }));
+                let err = unsafe { GetLastError() };
+                // Prefer the clear deadline error if we ran out of total budget.
+                let _ = check_download_deadline(started_at.elapsed(), total_deadline)?;
+                return Err(format!("WinHttpReadData failed (err {err})"));
             }
             if bytes_read == 0 {
                 break;
             }
+            let _ = check_download_deadline(started_at.elapsed(), total_deadline)?;
             let n = bytes_read as usize;
             let next_total = total_read
                 .checked_add(n as u64)
@@ -1593,40 +2110,354 @@ pub fn check_latest_release(current_version: &str) -> Result<ReleaseInfo, String
     parse_github_release_json(&text, current_version)
 }
 
-fn create_safe_staging_dir() -> Result<PathBuf, String> {
-    let temp_root = std::env::temp_dir();
-    if !crate::paths::has_no_reparse_in_chain(&temp_root)
-        || !crate::paths::is_safe_local_path(&temp_root, true)
-    {
-        return Err("system %TEMP% directory failed non-reparse safety validation".into());
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn build_staging_security_descriptor() -> Result<OwnedSecurityDescriptor, String> {
+    let sddl_w = str_to_wide_nul(STAGING_DIR_SDDL);
+    let mut sd: *mut c_void = null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(format!(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW failed (err {})",
+            unsafe { GetLastError() }
+        ));
     }
+    Ok(OwnedSecurityDescriptor(sd))
+}
+
+fn query_handle_dacl_sddl(handle: isize) -> Result<String, String> {
+    let mut sd: *mut c_void = null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 || sd.is_null() {
+        return Err(format!("GetSecurityInfo failed (Win32 error {rc})"));
+    }
+    let _sd_guard = OwnedSecurityDescriptor(sd);
+    let mut sddl_ptr: *mut u16 = null_mut();
+    let mut sddl_len: u32 = 0;
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut sddl_ptr,
+            &mut sddl_len,
+        )
+    };
+    if ok == 0 || sddl_ptr.is_null() {
+        return Err(format!(
+            "ConvertSecurityDescriptorToStringSecurityDescriptorW failed (err {})",
+            unsafe { GetLastError() }
+        ));
+    }
+    let sddl = unsafe {
+        let mut n = 0usize;
+        while *sddl_ptr.add(n) != 0 {
+            n += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(sddl_ptr, n));
+        let _ = LocalFree(sddl_ptr.cast());
+        s
+    };
+    Ok(sddl)
+}
+
+fn is_strictly_protected_staging_sddl(sddl: &str) -> bool {
+    // Expect `D:P(...)` with ZERO inherited ACEs and ONLY SY, BA, OW trustees.
+    let Some(rest) = sddl.strip_prefix("D:") else {
+        return false;
+    };
+    let Some(paren_idx) = rest.find('(') else {
+        return false;
+    };
+    let flags = &rest[..paren_idx];
+    if !flags.contains('P') {
+        return false;
+    }
+    let aces_str = &rest[paren_idx..];
+    let mut has_sy = false;
+    let mut has_ba = false;
+    let mut has_ow = false;
+    let mut cur = aces_str;
+    while !cur.is_empty() {
+        let Some(after_open) = cur.strip_prefix('(') else {
+            return false;
+        };
+        let Some(close_idx) = after_open.find(')') else {
+            return false;
+        };
+        let ace = &after_open[..close_idx];
+        let parts: Vec<&str> = ace.split(';').collect();
+        if parts.len() != 6 {
+            return false;
+        }
+        let ace_type = parts[0];
+        let ace_flags = parts[1];
+        let trustee = parts[5];
+        // Reject inherited ACEs (`ID`) or non-Allow ACEs.
+        if ace_type != "A" || ace_flags.contains("ID") {
+            return false;
+        }
+        match trustee {
+            "SY" => has_sy = true,
+            "BA" => has_ba = true,
+            "OW" => has_ow = true,
+            _ => return false,
+        }
+        cur = &after_open[close_idx + 1..];
+    }
+    has_sy && has_ba && has_ow
+}
+
+/// Applies the explicit protected staging DACL (`STAGING_DIR_SDDL`) to an existing directory
+/// via an `OPEN_REPARSE_POINT | BACKUP_SEMANTICS` handle (zero symlink-follow TOCTOU).
+fn harden_existing_dir_dacl(dir: &Path, sd: &OwnedSecurityDescriptor) -> Result<(), String> {
+    if !crate::paths::has_no_reparse_in_chain(dir)
+        || !crate::paths::is_safe_local_path(dir, true)
+    {
+        return Err(format!(
+            "staging directory '{}' failed non-reparse validation before DACL hardening",
+            dir.display()
+        ));
+    }
+    let mut dacl_present: i32 = 0;
+    let mut p_dacl: *mut c_void = null_mut();
+    let mut dacl_defaulted: i32 = 0;
+    let ok_dacl = unsafe {
+        GetSecurityDescriptorDacl(sd.0, &mut dacl_present, &mut p_dacl, &mut dacl_defaulted)
+    };
+    if ok_dacl == 0 || dacl_present == 0 || p_dacl.is_null() {
+        return Err("failed to extract explicit DACL from staging security descriptor".into());
+    }
+
+    let path_w = to_wide_nul(dir.as_os_str());
+    // Note: Win32 `SetSecurityInfo` with `PROTECTED_DACL_SECURITY_INFORMATION` requires BOTH
+    // `READ_CONTROL` and `WRITE_DAC` on the object handle.
+    let raw_handle = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
+    };
+    if raw_handle == INVALID_HANDLE_VALUE || raw_handle == 0 {
+        return Err(format!(
+            "failed to open staging directory '{}' for READ_CONTROL|WRITE_DAC (err {})",
+            dir.display(),
+            unsafe { GetLastError() }
+        ));
+    }
+    let _guard = OwnedHandle(raw_handle);
+
+    // If the directory ALREADY carries our exact protected `D:P` DACL (SY/BA/OW only, 0 inherited),
+    // skip redundant `SetSecurityInfo` tree-walks so concurrent staging subdirectories never collide.
+    if let Ok(existing_sddl) = query_handle_dacl_sddl(raw_handle)
+        && is_strictly_protected_staging_sddl(&existing_sddl)
+    {
+        return Ok(());
+    }
+
+    let rc = unsafe {
+        SetSecurityInfo(
+            raw_handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            p_dacl,
+            null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "SetSecurityInfo(PROTECTED_DACL) failed on '{}' (Win32 error {rc})",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Atomically creates `dir` with the explicit protected staging DACL (`D:P` — SYSTEM, Built-in
+/// Administrators, Owner Rights only; zero inherited ACEs). Returns `Ok(true)` if freshly created,
+/// `Ok(false)` if `ERROR_ALREADY_EXISTS`.
+fn create_dir_with_protected_dacl(
+    dir: &Path,
+    sd: &OwnedSecurityDescriptor,
+) -> Result<bool, String> {
+    if !crate::paths::has_no_reparse_in_chain(dir) {
+        return Err(format!(
+            "staging path '{}' contains an NTFS reparse point",
+            dir.display()
+        ));
+    }
+    let path_w = to_wide_nul(dir.as_os_str());
+    let sa = SecurityAttributes {
+        n_length: size_of::<SecurityAttributes>() as u32,
+        lp_security_descriptor: sd.0,
+        b_inherit_handle: 0,
+    };
+    let ok = unsafe { CreateDirectoryW(path_w.as_ptr(), &sa) };
+    if ok != 0 {
+        if !crate::paths::has_no_reparse_in_chain(dir)
+            || !crate::paths::is_safe_local_path(dir, true)
+        {
+            let _ = fs::remove_dir(dir);
+            return Err("created update staging directory failed reparse validation".into());
+        }
+        return Ok(true);
+    }
+    let err = unsafe { GetLastError() };
+    if err == ERROR_ALREADY_EXISTS {
+        return Ok(false);
+    }
+    Err(format!(
+        "CreateDirectoryW('{}') failed (Win32 error {err})",
+        dir.display()
+    ))
+}
+
+fn ensure_safe_parent_dir(dir: &Path) -> Result<(), String> {
+    if !crate::paths::has_no_reparse_in_chain(dir) {
+        return Err(format!(
+            "staging parent directory '{}' contains a reparse point",
+            dir.display()
+        ));
+    }
+    match fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to create staging parent directory '{}': {e}",
+                dir.display()
+            ));
+        }
+    }
+    if !crate::paths::has_no_reparse_in_chain(dir)
+        || !crate::paths::is_safe_local_path(dir, true)
+    {
+        return Err(format!(
+            "staging parent directory '{}' failed non-reparse safety validation",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Best-effort pruner for stale `update-*` staging directories older than `max_age`.
+/// Never follows reparse points and silently skips locked/in-use directories.
+fn prune_stale_staging_dirs(staging_root: &Path, max_age: Duration) {
+    if !crate::paths::has_no_reparse_in_chain(staging_root)
+        || !crate::paths::is_safe_local_path(staging_root, true)
+    {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(staging_root) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_s) = name.to_str() else {
+            continue;
+        };
+        if !name_s.starts_with("update-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            continue;
+        }
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .unwrap_or(Duration::ZERO);
+        if age <= max_age {
+            continue;
+        }
+        // Only remove direct non-reparse regular files inside this stale `update-*` directory.
+        if let Ok(inner) = fs::read_dir(&path) {
+            for child in inner.flatten() {
+                let cp = child.path();
+                if let Ok(cm) = fs::symlink_metadata(&cp)
+                    && !cm.file_type().is_symlink()
+                    && cm.is_file()
+                    && (cm.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                {
+                    let _ = fs::remove_file(&cp);
+                }
+            }
+        }
+        let _ = fs::remove_dir(&path);
+    }
+}
+
+/// Creates a unique per-user protected staging directory
+/// `%LOCALAPPDATA%\RustWin\Staging\update-<pid>-<ms>` with explicit `D:P` DACL
+/// (`SY`, `BA`, `OW` only; zero inherited ACEs) and prunes stale `update-*` dirs > 1 hour old.
+fn create_safe_staging_dir() -> Result<PathBuf, String> {
+    let local_app_data = resolve_local_app_data_dir()?;
+    if !crate::paths::has_no_reparse_in_chain(&local_app_data)
+        || !crate::paths::is_safe_local_path(&local_app_data, true)
+    {
+        return Err("%LOCALAPPDATA% directory failed non-reparse safety validation".into());
+    }
+
+    let rustwin_root = local_app_data.join("RustWin");
+    ensure_safe_parent_dir(&rustwin_root)?;
+
+    let sd = build_staging_security_descriptor()?;
+    let staging_root = rustwin_root.join("Staging");
+    let created_root = create_dir_with_protected_dacl(&staging_root, &sd)?;
+    if !created_root {
+        harden_existing_dir_dacl(&staging_root, &sd)?;
+    }
+
+    prune_stale_staging_dirs(&staging_root, Duration::from_secs(STALE_STAGING_AGE_SECS));
+
     let pid = std::process::id();
+    let base_ms = unix_millis();
     for _ in 0..64 {
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = temp_root.join(format!("rustwin-update-{pid}-{seq}"));
-        if !crate::paths::has_no_reparse_in_chain(&candidate) {
-            return Err("update staging path contains a reparse point".into());
-        }
-        match fs::create_dir(&candidate) {
-            Ok(()) => {
-                if !crate::paths::has_no_reparse_in_chain(&candidate)
-                    || !crate::paths::is_safe_local_path(&candidate, true)
-                {
-                    let _ = fs::remove_dir(&candidate);
-                    return Err("created update staging directory failed reparse validation".into());
-                }
-                return Ok(candidate);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(format!(
-                    "failed to create update staging directory '{}': {e}",
-                    candidate.display()
-                ));
-            }
+        let ts_ms = base_ms.saturating_add(seq);
+        let candidate = staging_root.join(format!("update-{pid}-{ts_ms}"));
+        if create_dir_with_protected_dacl(&candidate, &sd)? {
+            return Ok(candidate);
         }
     }
-    Err("could not allocate a unique update staging directory".into())
+    Err("could not allocate a unique protected update staging directory".into())
 }
 
 fn cleanup_staging(setup_path: &Path, stage_dir: &Path) {
@@ -1634,8 +2465,144 @@ fn cleanup_staging(setup_path: &Path, stage_dir: &Path) {
     let _ = fs::remove_dir(stage_dir);
 }
 
-/// Downloads `SHA256SUMS.txt` and the verified `RustWin-Setup-*.exe` installer from GitHub,
-/// validates the FIPS 180-4 SHA-256 digest in constant time, and returns the staged artifact.
+/// Opens an already-written staged installer EXE with `FILE_SHARE_READ` ONLY
+/// (`FILE_FLAG_OPEN_REPARSE_POINT`), verifies the PE `"MZ"` header and FIPS 180-4 SHA-256 digest
+/// directly from that locked `File` handle in constant time, and returns a
+/// [`VerifiedUpdateArtifact`] holding the open lock handle to prevent TOCTOU swap/delete.
+pub fn verify_staged_installer(
+    setup_exe: PathBuf,
+    expected_sha256: &str,
+    tag: &str,
+) -> Result<VerifiedUpdateArtifact, String> {
+    verify_staged_installer_inner(setup_exe, expected_sha256, tag, None)
+}
+
+fn verify_staged_installer_inner(
+    setup_exe: PathBuf,
+    expected_sha256: &str,
+    tag: &str,
+    expected_size: Option<u64>,
+) -> Result<VerifiedUpdateArtifact, String> {
+    let expected_lower = expected_sha256.trim().to_ascii_lowercase();
+    let expected_digest = decode_hex_32(&expected_lower)
+        .ok_or_else(|| "expected SHA-256 hex digest is invalid".to_string())?;
+
+    if !crate::paths::has_no_reparse_in_chain(&setup_exe)
+        || !crate::paths::is_safe_local_path(&setup_exe, false)
+    {
+        return Err(format!(
+            "staged installer '{}' failed non-reparse local path validation",
+            setup_exe.display()
+        ));
+    }
+
+    let Some(name) = setup_exe.file_name().and_then(|n| n.to_str()) else {
+        return Err("staged installer path has no valid UTF-8 filename".into());
+    };
+    if !name.to_ascii_lowercase().ends_with(".exe")
+        || name.contains('"')
+        || name.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return Err(format!(
+            "staged installer filename '{name}' is not a valid .exe"
+        ));
+    }
+
+    // Reopen strictly with `FILE_SHARE_READ` ONLY (NO FILE_SHARE_WRITE, NO FILE_SHARE_DELETE)
+    // and `FILE_FLAG_OPEN_REPARSE_POINT` so nobody can modify, rename, or delete the file while
+    // we hash it or while it is handed to `CreateProcessW` / `ShellExecuteExW`.
+    let mut lock_handle = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&setup_exe)
+        .map_err(|e| {
+            format!(
+                "failed to open staged installer '{}' with FILE_SHARE_READ lock: {e}",
+                setup_exe.display()
+            )
+        })?;
+
+    // Verify attributes on the EXACT opened handle (closes symlink race before open).
+    let meta = lock_handle
+        .metadata()
+        .map_err(|e| format!("failed to query locked installer metadata: {e}"))?;
+    if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(format!(
+            "locked installer '{}' is not a regular non-reparse file",
+            setup_exe.display()
+        ));
+    }
+
+    // Verify PE "MZ" header AND compute FIPS 180-4 SHA-256 directly from `lock_handle`.
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total_bytes = 0u64;
+    let mut magic = [0u8; 2];
+    let mut magic_len = 0usize;
+
+    loop {
+        let n = lock_handle
+            .read(&mut buf)
+            .map_err(|e| format!("failed reading locked installer for SHA-256 verification: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if magic_len < 2 {
+            let take = (2 - magic_len).min(n);
+            magic[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
+            magic_len += take;
+        }
+        total_bytes = total_bytes
+            .checked_add(n as u64)
+            .ok_or_else(|| "staged installer byte count overflow".to_string())?;
+        if total_bytes > MAX_INSTALLER_BYTES {
+            return Err(format!(
+                "staged installer exceeded hard limit of {MAX_INSTALLER_BYTES} bytes"
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    if total_bytes == 0 || magic_len < 2 || &magic != b"MZ" {
+        return Err(format!(
+            "staged installer '{}' is empty or not a valid Windows PE executable",
+            setup_exe.display()
+        ));
+    }
+
+    if let Some(exp_sz) = expected_size
+        && total_bytes != exp_sz
+    {
+        return Err(format!(
+            "staged installer size changed after download: expected {exp_sz} bytes, read {total_bytes} bytes"
+        ));
+    }
+
+    let actual_digest = hasher.finalize();
+    let actual_sha256 = encode_hex_lower(&actual_digest);
+    if !ct_eq_32(&expected_digest, &actual_digest) {
+        return Err(format!(
+            "SHA-256 verification failed for '{name}': expected {expected_lower}, got {actual_sha256}"
+        ));
+    }
+
+    let _ = lock_handle.seek(SeekFrom::Start(0));
+
+    Ok(VerifiedUpdateArtifact {
+        tag: tag.trim().to_string(),
+        setup_exe,
+        expected_sha256: expected_lower,
+        actual_sha256,
+        bytes: total_bytes,
+        _lock_handle: lock_handle,
+    })
+}
+
+/// Downloads `SHA256SUMS.txt` and the verified `RustWin-Setup-{tag}-win64.exe` installer from
+/// GitHub into a protected per-user staging directory, reopens the staged binary with a
+/// `FILE_SHARE_READ`-only handle, verifies the PE `"MZ"` header and FIPS 180-4 SHA-256 digest
+/// directly from that locked handle in constant time, and returns [`VerifiedUpdateArtifact`].
 ///
 /// Fails closed and immediately deletes any partially downloaded or mismatched file on error.
 pub fn download_and_verify_update<F>(
@@ -1645,15 +2612,15 @@ pub fn download_and_verify_update<F>(
 where
     F: FnMut(u64, u64, &str),
 {
-    if !is_valid_setup_asset_name(&info.setup_asset_name) {
+    if !is_valid_setup_asset_name_for_tag(&info.setup_asset_name, &info.latest_tag) {
         return Err(format!(
-            "invalid setup asset filename '{}'",
-            info.setup_asset_name
+            "setup asset filename '{}' does not strictly match release tag '{}' (expected 'RustWin-Setup-{}-win64.exe')",
+            info.setup_asset_name, info.latest_tag, info.latest_tag
         ));
     }
-    if info.setup_asset_size > MAX_INSTALLER_BYTES {
+    if info.setup_asset_size == 0 || info.setup_asset_size > MAX_INSTALLER_BYTES {
         return Err(format!(
-            "installer size ({} bytes) exceeds 48 MiB limit",
+            "installer size ({} bytes) is outside allowed bounds (1..={MAX_INSTALLER_BYTES})",
             info.setup_asset_size
         ));
     }
@@ -1671,7 +2638,7 @@ where
                 info.setup_asset_name
             )
         })?;
-    let expected_digest = decode_hex_32(&expected_sha256)
+    let _ = decode_hex_32(&expected_sha256)
         .ok_or_else(|| "expected SHA-256 hex digest is invalid".to_string())?;
 
     let stage_dir = create_safe_staging_dir()?;
@@ -1696,14 +2663,12 @@ where
         })?;
 
     on_progress(0, info.setup_asset_size, "Downloading installer...");
-    let mut hasher = Sha256::new();
     let dl_res = winhttp_get_stream(
         &info.setup_asset_url,
         MAX_INSTALLER_BYTES,
         |chunk, done, content_len| {
             file.write_all(chunk)
                 .map_err(|e| format!("failed writing staged installer: {e}"))?;
-            hasher.update(chunk);
             let total = content_len.unwrap_or(info.setup_asset_size).max(done);
             on_progress(done, total, "Downloading installer...");
             Ok(())
@@ -1732,36 +2697,66 @@ where
     }
 
     on_progress(downloaded_bytes, downloaded_bytes, "Verifying SHA-256...");
-    let actual_digest = hasher.finalize();
-    let actual_sha256 = encode_hex_lower(&actual_digest);
-
-    if !ct_eq_32(&expected_digest, &actual_digest) {
-        cleanup_staging(&setup_path, &stage_dir);
-        return Err(format!(
-            "SHA-256 verification failed for '{}': expected {expected_sha256}, got {actual_sha256}",
-            info.setup_asset_name
-        ));
-    }
-
-    if !crate::paths::has_no_reparse_in_chain(&setup_path)
-        || !crate::paths::is_safe_local_path(&setup_path, false)
-    {
-        cleanup_staging(&setup_path, &stage_dir);
-        return Err("staged installer failed post-download non-reparse validation".into());
-    }
+    let artifact = match verify_staged_installer_inner(
+        setup_path.clone(),
+        &expected_sha256,
+        &info.latest_tag,
+        Some(downloaded_bytes),
+    ) {
+        Ok(art) => art,
+        Err(e) => {
+            cleanup_staging(&setup_path, &stage_dir);
+            return Err(e);
+        }
+    };
 
     on_progress(downloaded_bytes, downloaded_bytes, "Verified");
-
-    Ok(VerifiedUpdateArtifact {
-        tag: info.latest_tag.clone(),
-        setup_exe: setup_path,
-        expected_sha256,
-        actual_sha256,
-        bytes: downloaded_bytes,
-    })
+    Ok(artifact)
 }
 
-fn validate_installer_for_launch(setup_exe: &Path) -> Result<(), String> {
+fn validate_launch_scope(scope: UpdateScope, elevated: bool) -> Result<(), String> {
+    match (scope, elevated) {
+        (UpdateScope::Portable, _) => Err(
+            "Portable RustWin build detected: automatic in-place upgrade is disabled to prevent installing a duplicate copy. Download the latest release from GitHub instead."
+                .into(),
+        ),
+        (UpdateScope::User, true) => Err(
+            "Cannot launch User-scope upgrade from an elevated (Administrator) process: RustWin Setup refuses elevated per-user installs. Relaunch RustWin without Administrator privileges (or pass --scope machine)."
+                .into(),
+        ),
+        (UpdateScope::User, false) | (UpdateScope::Machine, _) => Ok(()),
+    }
+}
+
+fn build_setup_launch_args(
+    scope: UpdateScope,
+    one_click: bool,
+    quiet: bool,
+    sha256: &str,
+) -> Result<Vec<String>, String> {
+    if matches!(scope, UpdateScope::Portable) {
+        return Err("cannot build installer arguments for Portable scope".into());
+    }
+    let sha_lower = sha256.trim().to_ascii_lowercase();
+    if decode_hex_32(&sha_lower).is_none() {
+        return Err("verified artifact SHA-256 digest is invalid".into());
+    }
+    let mut args = Vec::with_capacity(6);
+    if one_click {
+        args.push("--install".into());
+    }
+    args.push("--scope".into());
+    args.push(scope.as_str().into());
+    args.push("--expect-sha256".into());
+    args.push(sha_lower);
+    if quiet {
+        args.push("--quiet".into());
+    }
+    Ok(args)
+}
+
+fn validate_artifact_for_launch(artifact: &VerifiedUpdateArtifact) -> Result<(), String> {
+    let setup_exe = artifact.path();
     if !crate::paths::has_no_reparse_in_chain(setup_exe)
         || !crate::paths::is_safe_local_path(setup_exe, false)
     {
@@ -1769,6 +2764,9 @@ fn validate_installer_for_launch(setup_exe: &Path) -> Result<(), String> {
             "refusing to launch installer '{}': failed local non-reparse path validation",
             setup_exe.display()
         ));
+    }
+    if setup_exe.to_string_lossy().contains('"') {
+        return Err("refusing to launch installer path containing double quotes".into());
     }
     let Some(name) = setup_exe.file_name().and_then(|n| n.to_str()) else {
         return Err("installer path has no valid UTF-8 filename".into());
@@ -1778,89 +2776,172 @@ fn validate_installer_for_launch(setup_exe: &Path) -> Result<(), String> {
     {
         return Err(format!("installer filename '{name}' is not a valid .exe"));
     }
-    // Verify PE "MZ" header before invoking the OS loader (never follow reparse points).
-    let mut magic = [0u8; 2];
-    let mut f = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(setup_exe)
-        .map_err(|e| format!("cannot read verified installer '{}': {e}", setup_exe.display()))?;
-    std::io::Read::read_exact(&mut f, &mut magic)
-        .map_err(|e| format!("installer '{}' is truncated: {e}", setup_exe.display()))?;
-    if &magic != b"MZ" {
-        return Err(format!(
-            "installer '{}' is not a valid Windows PE executable",
-            setup_exe.display()
-        ));
+    let meta = artifact
+        ._lock_handle
+        .metadata()
+        .map_err(|e| format!("verified artifact lock handle metadata check failed: {e}"))?;
+    if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err("verified artifact lock handle does not reference a regular non-reparse file".into());
     }
     Ok(())
 }
 
-/// Launches a SHA-256 verified RustWin Setup executable for in-place upgrade.
+fn watch_launched_child(h_process: isize, timeout_ms: u32, label: &str) -> Result<(), String> {
+    let wait_rc = unsafe { WaitForSingleObject(h_process, timeout_ms) };
+    match wait_rc {
+        WAIT_TIMEOUT => Ok(()),
+        WAIT_OBJECT_0 => {
+            let mut exit_code: u32 = 0;
+            let ok = unsafe { GetExitCodeProcess(h_process, &mut exit_code) };
+            if ok == 0 {
+                return Err(format!(
+                    "{label} exited within {timeout_ms} ms and GetExitCodeProcess failed (err {})",
+                    unsafe { GetLastError() }
+                ));
+            }
+            if exit_code == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{label} exited immediately with non-zero exit code {exit_code} (0x{exit_code:08X})"
+                ))
+            }
+        }
+        other => Err(format!(
+            "WaitForSingleObject failed while watching {label} (rc=0x{other:08X}, err={})",
+            unsafe { GetLastError() }
+        )),
+    }
+}
+
+fn spawn_with_create_process_and_watch(
+    exe: &Path,
+    args: &[String],
+    timeout_ms: u32,
+    label: &str,
+) -> Result<(), String> {
+    let exe_w = to_wide_nul(exe.as_os_str());
+    let mut cmdline = format!("\"{}\"", exe.display());
+    for a in args {
+        cmdline.push(' ');
+        cmdline.push_str(a);
+    }
+    let mut cmdline_w = str_to_wide_nul(&cmdline);
+    let dir_w = exe.parent().map(|p| to_wide_nul(p.as_os_str()));
+    let dir_ptr = dir_w.as_ref().map_or(null(), |v| v.as_ptr());
+
+    let mut si: StartupInfoW = unsafe { zeroed() };
+    si.cb = size_of::<StartupInfoW>() as u32;
+    let mut pi: ProcessInformation = unsafe { zeroed() };
+
+    let ok = unsafe {
+        CreateProcessW(
+            exe_w.as_ptr(),
+            cmdline_w.as_mut_ptr(),
+            null(),
+            null(),
+            0, // bInheritHandles = FALSE: never leak `_lock_handle` into child
+            0,
+            null(),
+            dir_ptr,
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "CreateProcessW failed for '{label}' ('{}', Win32 error {})",
+            exe.display(),
+            unsafe { GetLastError() }
+        ));
+    }
+    let _thread_guard = OwnedHandle(pi.h_thread);
+    let proc_guard = OwnedHandle(pi.h_process);
+    watch_launched_child(proc_guard.0, timeout_ms, label)
+}
+
+/// Launches a SHA-256 verified RustWin Setup executable for interactive in-place upgrade
+/// (without `--quiet`, so any setup errors remain visible to the user).
 ///
-/// - `UpdateScope::User`: spawns directly at Medium-IL via `Command::new` (zero UAC prompt).
-/// - `UpdateScope::Machine`: requests elevation via `ShellExecuteW("runas")` for `%ProgramFiles%`.
-/// - `one_click == true`: passes `--install --scope <user|machine>` (updates binaries and relaunches
-///   `rustwind` & `rustwin-hub` cleanly in Medium-IL).
-/// - `one_click == false`: passes `--scope <user|machine>` to open the visual Setup Wizard.
+/// Takes `&VerifiedUpdateArtifact` (NEVER a bare `&Path`) so the `FILE_SHARE_READ`-only lock
+/// handle stays open across the entire launch and 1500 ms early-exit watch, preventing TOCTOU
+/// file replacement or deletion.
+///
+/// - `UpdateScope::Portable`: refuses to launch (caller should open the GitHub Releases page).
+/// - `UpdateScope::User`: fails fast if `is_process_elevated()`; otherwise spawns directly via
+///   `CreateProcessW` at Medium-IL and watches for early non-zero exit up to 1500 ms.
+/// - `UpdateScope::Machine`: launches via `ShellExecuteExW("runas")` with `SEE_MASK_NOCLOSEPROCESS`
+///   and watches for early non-zero exit up to 1500 ms.
 pub fn launch_verified_installer(
-    setup_exe: &Path,
+    artifact: &VerifiedUpdateArtifact,
     scope: UpdateScope,
     one_click: bool,
 ) -> Result<(), String> {
-    validate_installer_for_launch(setup_exe)?;
+    launch_verified_installer_with_quiet(artifact, scope, one_click, false)
+}
 
-    let scope_str = scope.as_str();
-    match scope {
-        UpdateScope::User => {
-            let mut cmd = Command::new(setup_exe);
-            if one_click {
-                cmd.args(["--install", "--scope", scope_str]);
-            } else {
-                cmd.args(["--scope", scope_str]);
-            }
-            if let Some(parent) = setup_exe.parent() {
-                cmd.current_dir(parent);
-            }
-            cmd.spawn().map_err(|e| {
-                format!(
-                    "failed to launch user-scope installer '{}': {e}",
-                    setup_exe.display()
-                )
-            })?;
-            Ok(())
-        }
+/// Variant of [`launch_verified_installer`] allowing callers to opt into `--quiet`.
+pub fn launch_verified_installer_with_quiet(
+    artifact: &VerifiedUpdateArtifact,
+    scope: UpdateScope,
+    one_click: bool,
+    quiet: bool,
+) -> Result<(), String> {
+    validate_launch_scope(scope, is_process_elevated())?;
+    validate_artifact_for_launch(artifact)?;
+
+    let args = build_setup_launch_args(scope, one_click, quiet, artifact.sha256())?;
+    let setup_exe = artifact.path();
+
+    let result = match scope {
+        UpdateScope::Portable => unreachable!("validated by validate_launch_scope"),
+        UpdateScope::User => spawn_with_create_process_and_watch(
+            setup_exe,
+            &args,
+            EARLY_EXIT_WATCH_MS,
+            "user-scope installer",
+        ),
         UpdateScope::Machine => {
             let verb_w = str_to_wide_nul("runas");
             let file_w = to_wide_nul(setup_exe.as_os_str());
-            let params = if one_click {
-                format!("--install --scope {scope_str}")
-            } else {
-                format!("--scope {scope_str}")
-            };
+            let params = args.join(" ");
             let params_w = str_to_wide_nul(&params);
             let dir_w = setup_exe.parent().map(|p| to_wide_nul(p.as_os_str()));
             let dir_ptr = dir_w.as_ref().map_or(null(), |v| v.as_ptr());
 
-            let rc = unsafe {
-                ShellExecuteW(
-                    0,
-                    verb_w.as_ptr(),
-                    file_w.as_ptr(),
-                    params_w.as_ptr(),
-                    dir_ptr,
-                    SW_SHOWNORMAL,
-                )
-            };
-            if rc <= 32 {
-                return Err(format!(
-                    "ShellExecuteW(runas) failed for '{}' (code {rc})",
-                    setup_exe.display()
-                ));
+            let mut sei: ShellExecuteInfoW = unsafe { zeroed() };
+            sei.cb_size = size_of::<ShellExecuteInfoW>() as u32;
+            sei.f_mask = SEE_MASK_NOCLOSEPROCESS;
+            sei.lp_verb = verb_w.as_ptr();
+            sei.lp_file = file_w.as_ptr();
+            sei.lp_parameters = params_w.as_ptr();
+            sei.lp_directory = dir_ptr;
+            sei.n_show = SW_SHOWNORMAL;
+
+            let ok = unsafe { ShellExecuteExW(&mut sei) };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_CANCELLED {
+                    Err("UAC elevation prompt was cancelled by the user (ERROR_CANCELLED)".into())
+                } else {
+                    Err(format!(
+                        "ShellExecuteExW(runas) failed for '{}' (Win32 error {err}, hInstApp={})",
+                        setup_exe.display(),
+                        sei.h_inst_app
+                    ))
+                }
+            } else if sei.h_process != 0 {
+                let proc_guard = OwnedHandle(sei.h_process);
+                watch_launched_child(proc_guard.0, EARLY_EXIT_WATCH_MS, "machine-scope installer")
+            } else {
+                Ok(())
             }
-            Ok(())
         }
-    }
+    };
+
+    // Keep `_lock_handle` demonstrably live until after launch + early-exit watch complete.
+    std::hint::black_box(&artifact._lock_handle);
+    result
 }
 
 // =========================================================================
@@ -1877,14 +2958,36 @@ mod tests {
         let v210_v = parse_semver("v2.1.0").expect("v2.1.0");
         let v210_upper = parse_semver("V2.1.0").expect("V2.1.0");
         let v211 = parse_semver("2.1.1").expect("2.1.1");
-        let v220 = parse_semver("v2.2.0-rc1").expect("v2.2.0-rc1");
-        let v300 = parse_semver("3.0.0+build.42").expect("3.0.0+build.42");
+        let v220_alpha = parse_semver("v2.2.0-alpha").expect("v2.2.0-alpha");
+        let v220_alpha1 = parse_semver("v2.2.0-alpha.1").expect("v2.2.0-alpha.1");
+        let v220_alpha2 = parse_semver("v2.2.0-alpha.2").expect("v2.2.0-alpha.2");
+        let v220_alpha10 = parse_semver("v2.2.0-alpha.10").expect("v2.2.0-alpha.10");
+        let v220_alpha_beta = parse_semver("v2.2.0-alpha.beta").expect("v2.2.0-alpha.beta");
+        let v220_beta = parse_semver("v2.2.0-beta").expect("v2.2.0-beta");
+        let v220_rc1 = parse_semver("v2.2.0-rc1").expect("v2.2.0-rc1");
+        let v220 = parse_semver("2.2.0").expect("2.2.0");
+        let v300_b1 = parse_semver("3.0.0+build.42").expect("3.0.0+build.42");
+        let v300_b2 = parse_semver("3.0.0+other.99").expect("3.0.0+other.99");
+        let v300 = parse_semver("3.0.0").expect("3.0.0");
 
         assert_eq!(v210, v210_v);
         assert_eq!(v210, v210_upper);
         assert_eq!(v210.to_string(), "2.1.0");
+        assert_eq!(v220_rc1.to_string(), "2.2.0-rc1");
+        // Build metadata is ignored for equality & ordering per SemVer 2.0.0 §10.
+        assert_eq!(v300_b1, v300_b2);
+        assert_eq!(v300_b1, v300);
+
+        // Full SemVer 2.0.0 §11 precedence chain including pre-release < release!
         assert!(v210 < v211);
-        assert!(v211 < v220);
+        assert!(v211 < v220_alpha);
+        assert!(v220_alpha < v220_alpha1);
+        assert!(v220_alpha1 < v220_alpha2);
+        assert!(v220_alpha2 < v220_alpha10);
+        assert!(v220_alpha10 < v220_alpha_beta);
+        assert!(v220_alpha_beta < v220_beta);
+        assert!(v220_beta < v220_rc1);
+        assert!(v220_rc1 < v220);
         assert!(v220 < v300);
 
         for bogus in [
@@ -1894,9 +2997,14 @@ mod tests {
             "2.1",
             "2.1.0.4",
             "2.1.x",
+            "02.1.0",
+            "2.01.0",
             "-1.0.0",
             "+1.0.0",
             "2.1.0-",
+            "2.1.0+",
+            "2.1.0-alpha..1",
+            "2.1.0-01",
             "2.1.0 beta",
             "latest",
         ] {
@@ -2043,24 +3151,61 @@ mod tests {
 
     #[test]
     fn parse_github_release_json_fails_closed_on_unsafe_payloads() {
-        let make = |draft: bool, pre: bool, url: &str, size: u64, with_sums: bool| {
+        let make = |draft: bool, pre: bool, asset_name: &str, url: &str, size: u64, with_sums: bool| {
             let sums_asset = if with_sums {
                 r#",{"name":"SHA256SUMS.txt","size":128,"browser_download_url":"https://github.com/ishenbe/rustwin/releases/download/v2.1.1/SHA256SUMS.txt"}"#
             } else {
                 ""
             };
             format!(
-                r#"{{"tag_name":"v2.1.1","html_url":"https://github.com/ishenbe/rustwin/releases/tag/v2.1.1","draft":{draft},"prerelease":{pre},"assets":[{{"name":"RustWin-Setup-v2.1.1-win64.exe","size":{size},"browser_download_url":"{url}"}}{sums_asset}]}}"#
+                r#"{{"tag_name":"v2.1.1","html_url":"https://github.com/ishenbe/rustwin/releases/tag/v2.1.1","draft":{draft},"prerelease":{pre},"assets":[{{"name":"{asset_name}","size":{size},"browser_download_url":"{url}"}}{sums_asset}]}}"#
             )
         };
 
+        let ok_name = "RustWin-Setup-v2.1.1-win64.exe";
         let ok_url =
             "https://github.com/ishenbe/rustwin/releases/download/v2.1.1/RustWin-Setup-v2.1.1-win64.exe";
-        assert!(parse_github_release_json(&make(true, false, ok_url, 1024, true), "2.1.0").is_err());
-        assert!(parse_github_release_json(&make(false, true, ok_url, 1024, true), "2.1.0").is_err());
-        assert!(parse_github_release_json(&make(false, false, ok_url, 1024, false), "2.1.0").is_err());
-        assert!(parse_github_release_json(&make(false, false, ok_url, MAX_INSTALLER_BYTES + 1, true), "2.1.0").is_err());
-        assert!(parse_github_release_json(&make(false, false, "https://evil.com/RustWin-Setup-v2.1.1-win64.exe", 1024, true), "2.1.0").is_err());
+        assert!(parse_github_release_json(&make(true, false, ok_name, ok_url, 1024, true), "2.1.0").is_err());
+        assert!(parse_github_release_json(&make(false, true, ok_name, ok_url, 1024, true), "2.1.0").is_err());
+        assert!(parse_github_release_json(&make(false, false, ok_name, ok_url, 1024, false), "2.1.0").is_err());
+        assert!(parse_github_release_json(&make(false, false, ok_name, ok_url, MAX_INSTALLER_BYTES + 1, true), "2.1.0").is_err());
+        assert!(parse_github_release_json(&make(false, false, ok_name, "https://evil.com/RustWin-Setup-v2.1.1-win64.exe", 1024, true), "2.1.0").is_err());
+        // Strict tag-to-asset binding (P2): reject mismatched version, missing leading `v`, or missing `-win64`.
+        assert!(parse_github_release_json(&make(false, false, "RustWin-Setup-v2.1.0-win64.exe", ok_url, 1024, true), "2.1.0").is_err());
+        assert!(parse_github_release_json(&make(false, false, "RustWin-Setup-2.1.1-win64.exe", ok_url, 1024, true), "2.1.0").is_err());
+        assert!(parse_github_release_json(&make(false, false, "RustWin-Setup-v2.1.1.exe", ok_url, 1024, true), "2.1.0").is_err());
+        // Case-insensitive match with leading `v` preserved MUST succeed.
+        assert!(parse_github_release_json(&make(false, false, "rustwin-setup-V2.1.1-win64.exe", ok_url, 1024, true), "2.1.0").is_ok());
+    }
+
+    #[test]
+    fn json_parser_utf8_linear_on_large_string_and_deadline_guard() {
+        // 200 KiB JSON string with mixed ASCII, Cyrillic, emoji, and escapes; must parse in O(N) linear time.
+        let chunk = "RustWin Обновление 🚀 \\\"fast\\\" ";
+        let repeated = chunk.repeat(4_000);
+        let payload = format!(r#"{{"body":"{repeated}"}}"#);
+        let t0 = Instant::now();
+        let val = JsonParser::new(&payload).parse_root().expect("large UTF-8 JSON");
+        let elapsed = t0.elapsed();
+        let parsed_body = val
+            .as_obj()
+            .and_then(|m| m.get("body"))
+            .and_then(JsonVal::as_str)
+            .expect("body str");
+        assert!(parsed_body.contains("Обновление 🚀 \"fast\""));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "JSON string parsing took {:?}; expected linear O(N) speed",
+            elapsed
+        );
+
+        let deadline = Duration::from_secs(TOTAL_DOWNLOAD_DEADLINE_SECS);
+        assert_eq!(
+            check_download_deadline(Duration::from_secs(30), deadline).unwrap(),
+            Duration::from_secs(150)
+        );
+        assert!(check_download_deadline(deadline, deadline).is_err());
+        assert!(check_download_deadline(deadline + Duration::from_secs(1), deadline).is_err());
     }
 
     #[test]
@@ -2080,18 +3225,210 @@ mod tests {
     }
 
     #[test]
-    fn validate_installer_rejects_non_pe_and_relative_paths() {
-        assert!(validate_installer_for_launch(Path::new("RustWin-Setup.exe")).is_err());
+    fn protected_staging_dacl_and_handle_lock_block_write_rename_delete() {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+
+        let dir = create_safe_staging_dir().expect("protected staging dir");
+        let dir_s = dir.to_string_lossy().to_ascii_lowercase();
+        assert!(
+            dir_s.contains(r"\rustwin\staging\update-"),
+            "expected staging dir under %LOCALAPPDATA%\\RustWin\\Staging\\update-*, got {dir_s}"
+        );
+
+        // Mechanically inspect the real NTFS DACL applied to the staging directory.
+        let path_w = to_wide_nul(dir.as_os_str());
+        let h_dir = unsafe {
+            CreateFileW(
+                path_w.as_ptr(),
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                0,
+            )
+        };
+        assert!(h_dir != 0 && h_dir != INVALID_HANDLE_VALUE, "open staging dir for READ_CONTROL");
+        let _dir_guard = OwnedHandle(h_dir);
+        let sddl = query_handle_dacl_sddl(h_dir).expect("query staging DACL SDDL");
+        assert!(
+            is_strictly_protected_staging_sddl(&sddl),
+            "staging DACL must be strictly protected D:P(SY,BA,OW only), got: {sddl}"
+        );
+        assert!(sddl.starts_with("D:P"), "DACL must be protected (D:P), got: {sddl}");
+        assert!(!sddl.contains(";;;WD)"), "DACL must NOT allow Everyone: {sddl}");
+        assert!(!sddl.contains(";;;AU)"), "DACL must NOT allow Authenticated Users: {sddl}");
+        assert!(!sddl.contains(";;;BU)"), "DACL must NOT allow Built-in Users: {sddl}");
+        assert!(!sddl.contains(";ID;"), "DACL must NOT contain inherited ACEs: {sddl}");
+
+        // Also prove `harden_existing_dir_dacl` upgrades a pre-existing inherited-ACL dir cleanly.
+        let plain_dir = std::env::temp_dir().join(format!(
+            "rustwin-dacl-upgrade-test-{}-{}",
+            std::process::id(),
+            unix_millis()
+        ));
+        fs::create_dir(&plain_dir).expect("create plain dir");
+        let sd = build_staging_security_descriptor().expect("staging SD");
+        harden_existing_dir_dacl(&plain_dir, &sd).expect("harden pre-existing dir DACL");
+        let plain_w = to_wide_nul(plain_dir.as_os_str());
+        let h_plain = unsafe {
+            CreateFileW(
+                plain_w.as_ptr(),
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                0,
+            )
+        };
+        assert!(h_plain != 0 && h_plain != INVALID_HANDLE_VALUE);
+        let plain_sddl = query_handle_dacl_sddl(h_plain).expect("query hardened plain dir SDDL");
+        drop(OwnedHandle(h_plain));
+        assert!(
+            is_strictly_protected_staging_sddl(&plain_sddl),
+            "hardened dir must have strict D:P(SY,BA,OW), got: {plain_sddl}"
+        );
+        let _ = fs::remove_dir(&plain_dir);
+
+        // Stage a synthetic PE payload, verify via handle-held FILE_SHARE_READ lock,
+        // and prove write / rename / delete ALL fail with ERROR_SHARING_VIOLATION while alive!
+        let exe_path = dir.join("RustWin-Setup-v2.2.0-win64.exe");
+        let payload = b"MZ\x90\x00RustWin-Staging-Lock-Test-Payload";
+        let expected = sha256_hex(payload);
+        fs::write(&exe_path, payload).expect("write staged exe");
+
+        let artifact = verify_staged_installer(exe_path.clone(), &expected, "v2.2.0")
+            .expect("verify_staged_installer should succeed");
+        assert_eq!(artifact.path(), exe_path.as_path());
+        assert_eq!(artifact.sha256(), expected);
+        assert_eq!(artifact.tag(), "v2.2.0");
+        assert_eq!(artifact.bytes(), payload.len() as u64);
+
+        // Concurrent read MUST succeed (so OS loader + child --expect-sha256 can read the image).
+        let read_back = fs::read(artifact.path()).expect("concurrent read should succeed");
+        assert_eq!(read_back, payload);
+
+        // Concurrent write MUST fail with ERROR_SHARING_VIOLATION (32).
+        let write_err = OpenOptions::new()
+            .write(true)
+            .open(artifact.path())
+            .expect_err("write must fail while VerifiedUpdateArtifact is alive");
+        assert_eq!(
+            write_err.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION),
+            "expected ERROR_SHARING_VIOLATION on write, got: {write_err}"
+        );
+
+        // Concurrent rename MUST fail with ERROR_SHARING_VIOLATION (32).
+        let renamed_path = dir.join("swapped.exe");
+        let rename_err = fs::rename(artifact.path(), &renamed_path)
+            .expect_err("rename must fail while VerifiedUpdateArtifact is alive");
+        assert_eq!(
+            rename_err.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION),
+            "expected ERROR_SHARING_VIOLATION on rename, got: {rename_err}"
+        );
+
+        // Concurrent delete MUST fail with ERROR_SHARING_VIOLATION (32).
+        let delete_err = fs::remove_file(artifact.path())
+            .expect_err("delete must fail while VerifiedUpdateArtifact is alive");
+        assert_eq!(
+            delete_err.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION),
+            "expected ERROR_SHARING_VIOLATION on delete, got: {delete_err}"
+        );
+
+        // Dropping the artifact releases `_lock_handle`, allowing clean removal.
+        drop(artifact);
+        fs::remove_file(&exe_path).expect("remove after drop");
+        fs::remove_dir(&dir).expect("remove staging dir after drop");
+    }
+
+    #[test]
+    fn verify_staged_installer_rejects_non_pe_bad_hash_and_relative_paths() {
+        let valid_hash = sha256_hex(b"MZfake");
+        assert!(verify_staged_installer(PathBuf::from("RustWin-Setup.exe"), &valid_hash, "v2.2.0").is_err());
+
         let dir = create_safe_staging_dir().expect("staging dir");
         let bad_txt = dir.join("not_an_exe.txt");
         let bad_pe = dir.join("fake-setup.exe");
+        let good_pe = dir.join("good-setup.exe");
         fs::write(&bad_txt, b"MZfake").expect("write txt");
         fs::write(&bad_pe, b"NOT_A_PE").expect("write fake exe");
-        assert!(validate_installer_for_launch(&bad_txt).is_err());
-        assert!(validate_installer_for_launch(&bad_pe).is_err());
+        fs::write(&good_pe, b"MZpayload").expect("write pe");
+
+        assert!(verify_staged_installer(bad_txt.clone(), &sha256_hex(b"MZfake"), "v2.2.0").is_err());
+        assert!(verify_staged_installer(bad_pe.clone(), &sha256_hex(b"NOT_A_PE"), "v2.2.0").is_err());
+        assert!(verify_staged_installer(good_pe.clone(), &sha256_hex(b"MZwrong"), "v2.2.0").is_err());
+
         let _ = fs::remove_file(&bad_txt);
         let _ = fs::remove_file(&bad_pe);
+        let _ = fs::remove_file(&good_pe);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn launch_elevation_guard_args_abi_and_early_child_exit_watch() {
+        // Elevation check must agree with nt_basis.
+        assert_eq!(is_process_elevated(), crate::nt_basis::is_process_elevated());
+
+        // Validate scope + elevation matrix (P1-8 + P1-9).
+        assert!(validate_launch_scope(UpdateScope::User, false).is_ok());
+        assert!(validate_launch_scope(UpdateScope::User, true).is_err());
+        assert!(validate_launch_scope(UpdateScope::Machine, false).is_ok());
+        assert!(validate_launch_scope(UpdateScope::Machine, true).is_ok());
+        assert!(validate_launch_scope(UpdateScope::Portable, false).is_err());
+        assert!(validate_launch_scope(UpdateScope::Portable, true).is_err());
+
+        // Validate setup command line args include `--expect-sha256` and only add `--quiet` if requested.
+        let sha = "a".repeat(64);
+        assert_eq!(
+            build_setup_launch_args(UpdateScope::User, true, false, &sha).unwrap(),
+            vec!["--install", "--scope", "user", "--expect-sha256", &sha]
+        );
+        assert_eq!(
+            build_setup_launch_args(UpdateScope::Machine, true, true, &sha).unwrap(),
+            vec!["--install", "--scope", "machine", "--expect-sha256", &sha, "--quiet"]
+        );
+        assert_eq!(
+            build_setup_launch_args(UpdateScope::User, false, false, &sha).unwrap(),
+            vec!["--scope", "user", "--expect-sha256", &sha]
+        );
+        assert!(build_setup_launch_args(UpdateScope::Portable, true, false, &sha).is_err());
+        assert!(build_setup_launch_args(UpdateScope::User, true, false, "not-a-sha").is_err());
+
+        // Verify Win32 struct ABI sizes on x64.
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<StartupInfoW>(), 104);
+            assert_eq!(size_of::<ProcessInformation>(), 24);
+            assert_eq!(size_of::<ShellExecuteInfoW>(), 112);
+        }
+
+        // Live child early-exit watch proof using the test harness executable itself:
+        // - unknown CLI flag exits non-zero immediately -> MUST return Err reporting exit code!
+        // - `--help` exits 0 immediately -> MUST return Ok!
+        let self_exe = std::env::current_exe().expect("current_exe");
+        let err = spawn_with_create_process_and_watch(
+            &self_exe,
+            &["--rustwin-updater-nonexistent-flag-for-exit-watch".into()],
+            EARLY_EXIT_WATCH_MS,
+            "test child",
+        )
+        .expect_err("non-zero early child exit must be caught and returned as Err");
+        assert!(
+            err.contains("non-zero exit code"),
+            "unexpected early-exit error message: {err}"
+        );
+
+        spawn_with_create_process_and_watch(
+            &self_exe,
+            &["--help".into()],
+            EARLY_EXIT_WATCH_MS,
+            "test child",
+        )
+        .expect("exit code 0 child should succeed");
     }
 
     #[test]
@@ -2157,23 +3494,74 @@ mod tests {
     }
 
     #[test]
-    fn detect_scope_distinguishes_user_and_machine() {
-        let pf = vec![PathBuf::from(r"C:\Program Files")];
+    fn detect_scope_distinguishes_machine_user_and_portable() {
+        let machine_roots = vec![PathBuf::from(r"C:\Program Files\RustWin")];
+        let user_root = PathBuf::from(r"C:\Users\Alice\AppData\Local\RustWin");
+
+        // Machine install WITH manifest -> Machine
         assert_eq!(
             detect_scope_for_paths(
                 Some(Path::new(r"C:\Program Files\RustWin")),
-                Path::new(r"C:\Users\Alice\AppData\Local\RustWin"),
-                &pf
+                &machine_roots,
+                &user_root,
+                |p| p == Path::new(r"C:\Program Files\RustWin"),
             ),
             UpdateScope::Machine
         );
+        // Machine root WITHOUT manifest -> Portable (fail-safe!)
+        assert_eq!(
+            detect_scope_for_paths(
+                Some(Path::new(r"C:\Program Files\RustWin")),
+                &machine_roots,
+                &user_root,
+                |_| false,
+            ),
+            UpdateScope::Portable
+        );
+        // User install WITH manifest -> User
         assert_eq!(
             detect_scope_for_paths(
                 Some(Path::new(r"C:\Users\Alice\AppData\Local\RustWin")),
-                Path::new(r"C:\Users\Alice\AppData\Local\RustWin"),
-                &pf
+                &machine_roots,
+                &user_root,
+                |p| p == Path::new(r"C:\Users\Alice\AppData\Local\RustWin"),
             ),
             UpdateScope::User
+        );
+        // User root WITHOUT manifest -> Portable
+        assert_eq!(
+            detect_scope_for_paths(
+                Some(Path::new(r"C:\Users\Alice\AppData\Local\RustWin")),
+                &machine_roots,
+                &user_root,
+                |_| false,
+            ),
+            UpdateScope::Portable
+        );
+        // Arbitrary portable directory outside standard roots (even if a manifest exists) -> Portable
+        assert_eq!(
+            detect_scope_for_paths(
+                Some(Path::new(r"D:\Downloads\RustWin-Portable")),
+                &machine_roots,
+                &user_root,
+                |_| true,
+            ),
+            UpdateScope::Portable
+        );
+        // Unrelated folder under Program Files -> Portable
+        assert_eq!(
+            detect_scope_for_paths(
+                Some(Path::new(r"C:\Program Files\OtherApp")),
+                &machine_roots,
+                &user_root,
+                |_| true,
+            ),
+            UpdateScope::Portable
+        );
+        // Missing exe_dir -> Portable
+        assert_eq!(
+            detect_scope_for_paths(None, &machine_roots, &user_root, |_| true),
+            UpdateScope::Portable
         );
     }
 
@@ -2191,7 +3579,8 @@ mod tests {
             parse_semver(&info.latest_tag).is_some_and(|v| v >= SemVer {
                 major: 2,
                 minor: 1,
-                patch: 0
+                patch: 0,
+                pre: Vec::new(),
             }),
             "expected latest_tag >= v2.1.0, got {}",
             info.latest_tag

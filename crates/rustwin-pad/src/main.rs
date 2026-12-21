@@ -146,6 +146,7 @@ const WM_SIZE: u32 = 0x0005;
 const WM_SETFOCUS: u32 = 0x0007;
 const WM_SETFONT: u32 = 0x0030;
 const WM_CLOSE: u32 = 0x0010;
+const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_NOTIFY: u32 = 0x004E;
@@ -395,6 +396,8 @@ unsafe extern "system" {
     fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
     fn CreateIconIndirect(piconinfo: *const IconInfo) -> isize;
     fn DestroyIcon(hIcon: isize) -> i32;
+    fn ShutdownBlockReasonCreate(hwnd: isize, pwsz_reason: *const u16) -> i32;
+    fn ShutdownBlockReasonDestroy(hwnd: isize) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -697,8 +700,30 @@ fn set_editor_sel(h: Handles, start: usize, end: usize) {
     }
 }
 
+fn sync_shutdown_block_reason(hwnd: isize, dirty: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    if dirty {
+        let reason = wide("Unsaved changes in RustWin Pad");
+        // SAFETY: `hwnd` is the live main window and `reason` is NUL-terminated UTF-16.
+        unsafe {
+            let _ = ShutdownBlockReasonCreate(hwnd, reason.as_ptr());
+        }
+    } else {
+        // SAFETY: `ShutdownBlockReasonDestroy` cleanly no-ops when no block reason is active.
+        unsafe {
+            let _ = ShutdownBlockReasonDestroy(hwnd);
+        }
+    }
+}
+
+fn query_end_session_result(dirty: bool) -> isize {
+    if dirty { 0 } else { 1 }
+}
+
 fn update_title() {
-    let Some((hwnd, title_str)) = STATE.with(|c| {
+    let Some((hwnd, dirty, title_str)) = STATE.with(|c| {
         c.borrow().as_ref().map(|s| {
             let name = s
                 .file_path
@@ -707,7 +732,7 @@ fn update_title() {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Untitled".into());
             let star = if s.dirty { "*" } else { "" };
-            (s.h.main, format!("{name}{star} — RustWin Pad"))
+            (s.h.main, s.dirty, format!("{name}{star} — RustWin Pad"))
         })
     }) else {
         return;
@@ -716,6 +741,7 @@ fn update_title() {
     unsafe {
         let _ = SetWindowTextW(hwnd, title.as_ptr());
     }
+    sync_shutdown_block_reason(hwnd, dirty);
 }
 
 fn refresh_metrics() {
@@ -1629,6 +1655,11 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
             }
             0
         }
+        WM_QUERYENDSESSION => {
+            let dirty = STATE.with(|c| c.borrow().as_ref().is_some_and(|st| st.dirty));
+            sync_shutdown_block_reason(hwnd, dirty);
+            query_end_session_result(dirty)
+        }
         WM_CLOSE => {
             if confirm_discard_if_dirty() {
                 unsafe {
@@ -1638,6 +1669,9 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
             0
         }
         WM_DESTROY => {
+            unsafe {
+                let _ = ShutdownBlockReasonDestroy(hwnd);
+            }
             let taken = STATE.with(|c| c.borrow_mut().take());
             if let Some(st) = taken {
                 unsafe {
@@ -1894,5 +1928,12 @@ mod tests {
         assert_eq!(size_of::<WndClassExW>(), 80);
         assert_eq!(size_of::<Msg>(), 48);
         assert_eq!(size_of::<CharRange>(), 8);
+    }
+
+    #[test]
+    fn query_end_session_blocks_when_dirty_and_allows_when_clean() {
+        assert_eq!(WM_QUERYENDSESSION, 0x0011);
+        assert_eq!(query_end_session_result(true), 0);
+        assert_eq!(query_end_session_result(false), 1);
     }
 }

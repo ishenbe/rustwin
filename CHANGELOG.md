@@ -9,12 +9,24 @@ All notable changes to **RustWin** are documented in this file.
 ### Added
 - **Opt-In 1-Click Fast Updater (`updater.rs`, `rustwin update --check-online / --apply`, `Hub → About → Fast Updates`):**
   - **0 external crates, 0 background telemetry:** native `winhttp.dll` HTTPS client (TLS 1.2/1.3 with Win10 Schannel fallback, automatic/default system proxy, strict host allowlist `api.github.com` / `github.com` / `*.githubusercontent.com`, manual redirect validation max 5 hops).
-  - **Mandatory Fail-Closed SHA-256 Verification:** downloads `SHA256SUMS.txt` + `RustWin-Setup-v*-win64.exe` into an exclusive non-reparse temp directory (`share_mode(0)`, `FILE_FLAG_OPEN_REPARSE_POINT`), verifies constant-time FIPS 180-4 SHA-256 and PE `"MZ"` header before launching in-place (`User` Medium-IL or `Machine` UAC `runas`), updating all 8 binaries in ~3 seconds.
+  - **Mandatory Fail-Closed SHA-256 + Anti-TOCTOU Launch Chain:** downloads `SHA256SUMS.txt` + tag-bound `RustWin-Setup-{tag}-win64.exe` into a protected-DACL staging directory (`%LOCALAPPDATA%\RustWin\Staging`, `D:P` SYSTEM/Administrators/Owner only), verifies constant-time FIPS 180-4 SHA-256 and PE `"MZ"` header through a live `FILE_SHARE_READ` handle held across launch (`VerifiedUpdateArtifact`), passes `--expect-sha256` to `rustwin-setup.exe` (single in-memory self-read & verify), detects `Portable` installs and elevated-Hub/User-scope mismatches, and watches for early installer exit codes.
   - Preserves 100% offline behavior for `rustwin update --check` and `rustwin update --verify`.
 - **Real Windows 10-Kernel CI Job (`win10-compat-smoke` on `windows-2022`, NT Build `20348 < 22000`):**
   - Verifies full workspace unit tests, `+crt-static` Gate G7, live CLI smoke, and offscreen Hub/Setup GDI rendering on a non-Win11 kernel/DWM codebase in parallel with `windows-latest`.
 - **Kernel BSOD `PAGEDU64` Parser (`minidump_ram.rs`):**
   - Parses real `%SystemRoot%\Minidump\*.dmp` x64 kernel BSOD headers (`BugCheckCode` decoding + parameters + OS build) alongside user-mode `MDMP` minidumps.
+
+### Hardened (Cross-Vendor Adversarial Audit — Claude Opus 5.6)
+- **DLL-Planting Protection & CI Supply-Chain Pinning:** Added `-C link-arg=/DEPENDENTLOADFLAG:0x800` across `.cargo/config.toml` and CI `RUSTFLAGS` with a PE LoadConfig gate asserting `DependentLoadFlags == 0x0800` on all 8 EXEs; pinned all GitHub Actions in `ci.yml` and `formal-verify.yml` by exact 40-char commit SHA.
+- **Upgrade Preservation & Clean Shutdown (`rustwin-setup`, `rustwind`, `rustwin-pad`):**
+  - Upgrades now preserve existing `look` mode, theme, and autostart state, skip `--onboarding`, restart all previously running RustWin processes (even under `--quiet` / `winget upgrade`), and reuse an existing `RustWin OS Core Supervisor` scheduled task without creating a duplicate `HKLM Run` daemon.
+  - `rustwind` now handles `WM_CLOSE` cleanly (setting `SHUTDOWN_REQUESTED` immediately); `rustwin-setup` asks unsaved `rustwin-pad.exe` FIRST (without a 2.5 s timeout), stops `rustwind` gracefully via IPC (up to 8 s) before closing remaining processes + runs a second stop pass, surfaces visible `MessageBoxW` errors + relaunch recovery on failure, and runs `rustwin restore` while `rustwind` is alive during uninstall (+ deletes the `Supervisor` task).
+  - `rustwin-pad` handles `WM_QUERYENDSESSION` with `ShutdownBlockReasonCreate` to prevent losing unsaved edits on reboot/logoff.
+- **Anti-Stutter GPU-Starvation Shield (`rustwind`):**
+  - Removed bogus whole-GPU vs per-process DXGI budget trigger; added true adapter VRAM hysteresis (`>= 90%` enter, `<= 82%` exit), multi-process Chromium/Electron GPU-child PID resolution (only showing `"UI -> GPU HIGH"` when a real PID is boosted), proper `gpu_boosted` cleanup for hog-listed apps, and clean starvation reset on battery.
+- **Security, Accuracy & Integrity (`rustwin-mcp`, `undo.rs`, `minidump_ram.rs`, `drift.rs`, `scratchpad.rs`):**
+  - `rustwin-mcp` defaults omitted `taint` to fail-closed Untrusted on mutating calls, blocks Startup folders & `.claude` configs in `ImmutableControlPlaneGuard` (13th Amazon Kani proof!), enforces `ReversibleFs` lease on `delete_posix`, and blocks in-band self-minting leases unless `--allow-self-lease` is passed.
+  - AI Undo (`undo.rs`) checks current on-disk file against `after_sha256` before rollback so newer user edits are never overwritten; `minidump_ram.rs` + Hub honestly show `"Needs Administrator"` on `Access Denied` instead of green `"0 dumps"`; `drift.rs` restores Win11 KB5027303 `PrintScreenKeyForSnippingEnabled` absent-as-ON semantics (`>= 22000`); linear O(N) UTF-8 JSON parsing; `scratchpad.rs` refuses to close on save failure or overwrite non-UTF-8 files.
 
 ### Fixed (Full Windows 10 22H2 Compatibility Audit)
 - **Win10 Top / Left / Right Taskbar Protection (`os_native.rs`, `rustwin-bar/src/main.rs`, `dock_slots.rs`):**

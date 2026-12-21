@@ -160,7 +160,7 @@ USAGE:
   rustwin prove --process <exe> [--presentmon-a a.csv --presentmon-b b.csv ...] [--out card.md] [--json card.json]
                                          Self-falsifying Gate G3 receipt (0-VRAM, IPC, Handle Ledger, >=4 PresentMon pairs)
   rustwin bench [--card [path]]          Run paired ABAB scan card & export Markdown receipt
-  rustwin update [--check|--check-online|--apply [--dry-run] [--wizard]|--verify <file> <sha256>] [--json]
+  rustwin update [--check|--check-online|--apply [--dry-run] [--wizard] [--quiet] [--scope <user|machine>]|--verify <file> <sha256>] [--json]
                                          Offline SHA-256 check/verify or opt-in 1-click SHA-256 verified update (0 telemetry)
   rustwin ui                             Open native 0-VRAM RustWin Hub (legacy :8777 HTTP server removed)
   rustwin net [--ports]                  Probe public anycast TCP:443 latency or live iphlpapi TCP/UDP sockets

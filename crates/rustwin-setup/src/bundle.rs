@@ -8,8 +8,6 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::fs;
-use std::path::Path;
 use std::ptr::{null, null_mut};
 
 const COMPRESS_ALGORITHM_LZMS: u32 = 5;
@@ -159,6 +157,68 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+/// Parses an exact 64-character ASCII hexadecimal SHA-256 digest into 32 raw bytes.
+/// Fails closed on any wrong length, whitespace, prefix (`0x`), or non-hex character.
+pub fn parse_sha256_hex(hex: &str) -> Result<[u8; 32], String> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return Err(format!(
+            "invalid SHA-256 hex length {} (expected exactly 64 hex chars)",
+            bytes.len()
+        ));
+    }
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_val(bytes[i * 2])
+            .ok_or_else(|| format!("invalid hex character in SHA-256 at byte {}", i * 2))?;
+        let lo = hex_val(bytes[i * 2 + 1])
+            .ok_or_else(|| format!("invalid hex character in SHA-256 at byte {}", i * 2 + 1))?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+/// Formats a 32-byte SHA-256 digest as lowercase 64-char hex.
+pub fn format_sha256_hex(digest: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Constant-time equality comparison for two 32-byte SHA-256 digests.
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// Computes FIPS 180-4 SHA-256 over `data` and compares in constant time against `expected`.
+pub fn verify_sha256_bytes(data: &[u8], expected: &[u8; 32]) -> Result<(), String> {
+    let actual = sha256_bytes(data);
+    if ct_eq_32(&actual, expected) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Installer SHA-256 mismatch (expected {}, actual {}) — aborting fail-closed",
+            format_sha256_hex(expected),
+            format_sha256_hex(&actual)
+        ))
+    }
 }
 
 pub fn lzms_compress(raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -551,14 +611,14 @@ pub fn parse_embedded_bundle_bytes(exe_bytes: &[u8]) -> Result<Option<EmbeddedBu
         .map_err(|_| "Corrupt embedded bundle: raw_len overflow")?;
     let expected_count = usize::try_from(u64::from_le_bytes(footer[32..40].try_into().unwrap()))
         .map_err(|_| "Corrupt embedded bundle: file count overflow")?;
-    let expected_sha = &footer[48..80];
+    let expected_sha: [u8; 32] = footer[48..80].try_into().unwrap();
 
     if stub_len == 0 || stub_len.checked_add(comp_len) != Some(fpos) {
         return Err("Corrupt embedded bundle: payload offset mismatch".into());
     }
     let comp = &exe_bytes[stub_len..fpos];
     let actual_sha = sha256_bytes(comp);
-    if actual_sha.as_slice() != expected_sha {
+    if !ct_eq_32(&actual_sha, &expected_sha) {
         return Err("Embedded installer payload failed SHA-256 integrity verification".into());
     }
     let raw = lzms_decompress(comp, raw_len)?;
@@ -574,11 +634,6 @@ pub fn parse_embedded_bundle_bytes(exe_bytes: &[u8]) -> Result<Option<EmbeddedBu
         stub_len,
         is_signed,
     }))
-}
-
-pub fn read_embedded_bundle(exe_path: &Path) -> Result<Option<EmbeddedBundle>, String> {
-    let bytes = fs::read(exe_path).map_err(|e| format!("read installer exe: {e}"))?;
-    parse_embedded_bundle_bytes(&bytes)
 }
 
 #[cfg(test)]
@@ -710,5 +765,25 @@ mod tests {
         bad_pe[0x80 + 20..0x80 + 22].copy_from_slice(&240u16.to_le_bytes());
         bad_pe[0x98..0x9A].copy_from_slice(&0x0107u16.to_le_bytes());
         assert_eq!(pe_payload_limit(&bad_pe), bad_pe.len());
+    }
+
+    #[test]
+    fn parse_and_verify_sha256_hex_enforces_exact_64_hex_and_constant_time_match() {
+        let abc_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let abc_upper = abc_hex.to_ascii_uppercase();
+        let expected = parse_sha256_hex(abc_hex).expect("valid lowercase 64-hex");
+        let expected_up = parse_sha256_hex(&abc_upper).expect("valid uppercase 64-hex");
+        assert!(ct_eq_32(&expected, &expected_up));
+        assert_eq!(format_sha256_hex(&expected), abc_hex);
+        assert!(verify_sha256_bytes(b"abc", &expected).is_ok());
+        assert!(verify_sha256_bytes(b"abd", &expected).is_err());
+
+        // Malformed lengths, prefixes, whitespace, and non-hex chars MUST fail closed
+        assert!(parse_sha256_hex("").is_err());
+        assert!(parse_sha256_hex(&abc_hex[..63]).is_err());
+        assert!(parse_sha256_hex(&format!("{abc_hex}0")).is_err());
+        assert!(parse_sha256_hex(&format!("0x{}", &abc_hex[..62])).is_err());
+        assert!(parse_sha256_hex(&format!(" {}", &abc_hex[..63])).is_err());
+        assert!(parse_sha256_hex(&format!("g{}", &abc_hex[..63])).is_err());
     }
 }

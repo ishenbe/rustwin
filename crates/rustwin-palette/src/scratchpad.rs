@@ -89,6 +89,7 @@ const WM_KEYDOWN: u32 = 0x0100;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_DPICHANGED: u32 = 0x02E0;
 
@@ -100,6 +101,7 @@ const VK_ESCAPE: usize = 0x1B;
 const VK_S: usize = 0x53;
 
 const EM_SETLIMITTEXT: u32 = 0x00C5;
+const EM_SETREADONLY: u32 = 0x00CF;
 const EM_SETMARGINS: u32 = 0x00D3;
 const EM_EXLIMITTEXT: u32 = 0x0435;
 const EM_SETBKGNDCOLOR: u32 = 0x0443;
@@ -395,6 +397,52 @@ pub fn write_scratch_atomic(target: &Path, content: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// Outcome of loading an existing scratchpad file on startup.
+///
+/// Only `NotFound` or valid UTF-8 `Loaded` permits saving back to disk. Any non-UTF-8 file,
+/// reparse point, permission error, or other read error produces `BlockedReadOnly` so the
+/// scratchpad never silently loads an empty buffer and overwrites the user's file on close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScratchLoadOutcome {
+    NotFound,
+    Loaded(String),
+    BlockedReadOnly(String),
+}
+
+/// Fail-closed scratchpad loader: refuses to treat non-UTF-8 or unreadable files as empty.
+pub fn load_scratch_checked(target: &Path) -> ScratchLoadOutcome {
+    if !rustwin_vram::paths::has_no_reparse_in_chain(target) {
+        return ScratchLoadOutcome::BlockedReadOnly("refused load through reparse point".into());
+    }
+    match fs::read(target) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => ScratchLoadOutcome::Loaded(text),
+            Err(_) => ScratchLoadOutcome::BlockedReadOnly(
+                "file is not valid UTF-8 (read-only to prevent overwrite)".into(),
+            ),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ScratchLoadOutcome::NotFound,
+        Err(e) => ScratchLoadOutcome::BlockedReadOnly(format!("unreadable file ({:?}): {e}", e.kind())),
+    }
+}
+
+/// Guarded scratchpad save: refuses to overwrite `target` when `read_only_blocked` is active.
+pub fn save_scratch_guarded(
+    target: &Path,
+    content: &str,
+    read_only_blocked: bool,
+) -> Result<(), String> {
+    if read_only_blocked {
+        return Err("refused overwrite: scratchpad is read-only after load error".into());
+    }
+    write_scratch_atomic(target, content)
+}
+
+/// Window close/hide gate: returns `true` only when flushing succeeded (never discard edits on error).
+pub fn can_close_after_flush(flush_succeeded: bool) -> bool {
+    flush_succeeded
+}
+
 fn scratch_border_inset(is_win11: bool) -> i32 {
     if is_win11 { 0 } else { 1 }
 }
@@ -407,6 +455,7 @@ struct ScratchState {
     topmost: bool,
     dirty: bool,
     loading: bool,
+    read_only_blocked: bool,
     save_error: Option<String>,
     font_title: isize,
     font_btn: isize,
@@ -627,19 +676,38 @@ fn focus_scratchpad_window(hwnd: isize, editor: isize) {
 }
 
 /// Flushes dirty text to disk WITHOUT holding any `RefCell` borrow across `SendMessageW` or disk I/O!
+/// Refuses to overwrite the file when `read_only_blocked` is set after a non-UTF-8/unreadable load error.
 fn flush_if_dirty(hwnd: isize, cell: &RefCell<ScratchState>, force: bool) -> bool {
-    let snap = cell.try_borrow().ok().and_then(|st| {
-        if st.dirty || force {
-            Some((st.editor, st.path.clone()))
-        } else {
-            None
-        }
-    });
-    let Some((editor, path)) = snap else {
-        return true;
+    let snap = cell
+        .try_borrow()
+        .ok()
+        .map(|st| (st.dirty, st.read_only_blocked, st.editor, st.path.clone()));
+    let Some((dirty, read_only_blocked, editor, path)) = snap else {
+        return false;
     };
+    if read_only_blocked {
+        if dirty || force {
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.dirty = false;
+                if st.save_error.is_none() {
+                    st.save_error = Some(
+                        "refused overwrite: scratchpad is read-only after load error".into(),
+                    );
+                }
+            }
+            unsafe {
+                let _ = InvalidateRect(hwnd, null(), 0);
+            }
+            return false;
+        }
+        // No pending edits in read-only mode: allow clean close/hide without touching disk.
+        return true;
+    }
+    if !dirty && !force {
+        return true;
+    }
     let text = read_editor_text(editor);
-    match write_scratch_atomic(&path, &text) {
+    match save_scratch_guarded(&path, &text, false) {
         Ok(()) => {
             if let Ok(mut st) = cell.try_borrow_mut() {
                 st.dirty = false;
@@ -699,8 +767,12 @@ fn paint_header(hwnd: isize, st: &ScratchState) {
 
         // Title
         let old_f = SelectObject(hdc, st.font_title);
-        SetTextColor(hdc, COL_TEXT);
-        let title_w = to_wide_nul("Scratchpad · scratch.md");
+        SetTextColor(hdc, if st.save_error.is_some() { COL_CORAL } else { COL_TEXT });
+        let title_owned = match &st.save_error {
+            Some(err) => format!("Scratchpad · {err}"),
+            None => "Scratchpad · scratch.md".to_string(),
+        };
+        let title_w = to_wide_nul(&title_owned);
         let mut t_rc = Rect {
             left: pad,
             top: 0,
@@ -717,7 +789,9 @@ fn paint_header(hwnd: isize, st: &ScratchState) {
 
         // Save status badge
         let _ = SelectObject(hdc, st.font_btn);
-        let (status_txt, status_col) = if st.save_error.is_some() {
+        let (status_txt, status_col) = if st.read_only_blocked {
+            ("Read-Only!", COL_CORAL)
+        } else if st.save_error.is_some() {
             ("Save Error!", COL_CORAL)
         } else if st.dirty {
             ("Editing…", COL_AMBER)
@@ -838,7 +912,7 @@ unsafe extern "system" fn scratch_wnd_proc(
                 let _ = InvalidateRect(hwnd, null(), 0);
                 0
             }
-            WM_CTLCOLOREDIT => {
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 if let Ok(st) = cell.try_borrow() {
                     let hdc = wparam as isize;
                     SetBkColor(hdc, COL_BG);
@@ -913,8 +987,9 @@ unsafe extern "system" fn scratch_wnd_proc(
                     }
                     Some((false, _)) => {
                         let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
-                        let _ = flush_if_dirty(hwnd, cell, false);
-                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        if can_close_after_flush(flush_if_dirty(hwnd, cell, false)) {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        }
                     }
                     None => {}
                 }
@@ -925,7 +1000,7 @@ unsafe extern "system" fn scratch_wnd_proc(
                 let notif = ((wparam >> 16) & 0xFFFF) as u16;
                 if ctl_id == ID_EDITOR && notif == EN_CHANGE {
                     let should_arm = if let Ok(mut st) = cell.try_borrow_mut() {
-                        if st.loading {
+                        if st.loading || st.read_only_blocked {
                             false
                         } else {
                             st.dirty = true;
@@ -957,16 +1032,18 @@ unsafe extern "system" fn scratch_wnd_proc(
                     }
                     ToggleAction::FlushAndHide => {
                         let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
-                        let _ = flush_if_dirty(hwnd, cell, false);
-                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        if can_close_after_flush(flush_if_dirty(hwnd, cell, false)) {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        }
                     }
                 }
                 0
             }
             WM_APP_FLUSH_AND_HIDE => {
                 let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
-                let _ = flush_if_dirty(hwnd, cell, false);
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                if can_close_after_flush(flush_if_dirty(hwnd, cell, false)) {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
                 0
             }
             WM_APP_SAVE_NOW => {
@@ -1021,8 +1098,13 @@ unsafe extern "system" fn scratch_wnd_proc(
             }
             WM_CLOSE => {
                 let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
-                let _ = flush_if_dirty(hwnd, cell, false);
-                let _ = DestroyWindow(hwnd);
+                if can_close_after_flush(flush_if_dirty(hwnd, cell, false)) {
+                    let _ = DestroyWindow(hwnd);
+                } else {
+                    // Save failed: keep the window open with user's text intact and surface the error.
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
                 0
             }
             WM_DESTROY => {
@@ -1148,6 +1230,7 @@ pub fn run_floating_scratchpad() {
             topmost: true,
             dirty: false,
             loading: true,
+            read_only_blocked: false,
             save_error: None,
             font_title: 0,
             font_btn: 0,
@@ -1211,18 +1294,35 @@ pub fn run_floating_scratchpad() {
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state as isize);
 
         // Configure dark plain-text RichEdit50W (or standard Win32 EDIT fallback) and load `<data_dir>\scratch.md`
+        // fail-closed: never treat a non-UTF-8 or unreadable existing file as empty.
         configure_editor_style(editor, is_richedit, font_editor);
-        if let Ok(initial) = fs::read_to_string(&scratch_path)
-            && !initial.is_empty()
-            && editor != 0
-        {
-            let load_txt = if is_richedit {
-                initial
-            } else {
-                normalize_richedit_text(&initial).replace('\n', "\r\n")
-            };
-            let w_init = to_wide_nul(&load_txt);
-            let _ = SendMessageW(editor, WM_SETTEXT, 0, w_init.as_ptr() as isize);
+        match load_scratch_checked(&scratch_path) {
+            ScratchLoadOutcome::Loaded(initial) => {
+                if !initial.is_empty() && editor != 0 {
+                    let load_txt = if is_richedit {
+                        initial
+                    } else {
+                        normalize_richedit_text(&initial).replace('\n', "\r\n")
+                    };
+                    let w_init = to_wide_nul(&load_txt);
+                    let _ = SendMessageW(editor, WM_SETTEXT, 0, w_init.as_ptr() as isize);
+                }
+            }
+            ScratchLoadOutcome::NotFound => {}
+            ScratchLoadOutcome::BlockedReadOnly(err_msg) => {
+                if editor != 0 {
+                    let notice = format!(
+                        "[Read-Only Protection] Failed to load scratch.md safely: {err_msg}\r\n\r\nSaving is disabled so the existing file on disk will not be overwritten."
+                    );
+                    let w_notice = to_wide_nul(&notice);
+                    let _ = SendMessageW(editor, WM_SETTEXT, 0, w_notice.as_ptr() as isize);
+                    let _ = SendMessageW(editor, EM_SETREADONLY, 1, 0);
+                }
+                if let Ok(mut s) = (*raw_state).try_borrow_mut() {
+                    s.read_only_blocked = true;
+                    s.save_error = Some(err_msg);
+                }
+            }
         }
         if let Ok(mut s) = (*raw_state).try_borrow_mut() {
             s.loading = false;
@@ -1299,5 +1399,48 @@ mod tests {
         assert_eq!(size_of::<CharFormatW>(), 92);
         assert_eq!(size_of::<WndClassExW>(), 80);
         assert_eq!(size_of::<MonitorInfo>(), 40);
+        assert!(can_close_after_flush(true));
+        assert!(!can_close_after_flush(false));
+    }
+
+    #[test]
+    fn non_utf8_scratch_file_blocks_writes_and_is_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("rw-scratch-nonutf8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir temp");
+        let file = dir.join("scratch.md");
+
+        // Missing file -> NotFound (safe to create)
+        assert_eq!(load_scratch_checked(&file), ScratchLoadOutcome::NotFound);
+
+        // Non-UTF-8 (e.g. UTF-16LE / binary) file -> BlockedReadOnly and guarded save refuses overwrite!
+        let original_bytes: &[u8] = &[0xFF, 0xFE, 0x48, 0x00, 0x69, 0x00];
+        fs::write(&file, original_bytes).expect("write non-utf8 bytes");
+
+        match load_scratch_checked(&file) {
+            ScratchLoadOutcome::BlockedReadOnly(msg) => {
+                assert!(msg.contains("UTF-8"), "unexpected message: {msg}");
+            }
+            other => panic!("expected BlockedReadOnly for non-UTF-8 file, got {other:?}"),
+        }
+
+        let err = save_scratch_guarded(&file, "", true)
+            .expect_err("read_only_blocked must refuse overwrite");
+        assert!(err.contains("read-only"), "unexpected error: {err}");
+        assert_eq!(
+            fs::read(&file).expect("read preserved bytes"),
+            original_bytes,
+            "original non-UTF-8 file bytes must remain intact"
+        );
+
+        // Valid UTF-8 file loads cleanly
+        let valid_file = dir.join("valid.md");
+        fs::write(&valid_file, "Hello Привет\n").expect("write valid utf8");
+        assert_eq!(
+            load_scratch_checked(&valid_file),
+            ScratchLoadOutcome::Loaded("Hello Привет\n".into())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

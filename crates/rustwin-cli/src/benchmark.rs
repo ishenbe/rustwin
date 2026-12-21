@@ -1111,7 +1111,7 @@ pub fn run_prove_cmd(args: &[String]) -> i32 {
     exit_code
 }
 
-const UPDATE_USAGE: &str = "Usage: rustwin update [--check|--check-online|--apply [--dry-run] [--wizard]|--verify <file> <sha256>] [--json]";
+const UPDATE_USAGE: &str = "Usage: rustwin update [--check|--check-online|--apply [--dry-run] [--wizard] [--quiet] [--scope <user|machine>]|--verify <file> <sha256>] [--json]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateAction {
@@ -1129,6 +1129,8 @@ pub enum UpdateAction {
     Apply {
         dry_run: bool,
         wizard: bool,
+        quiet: bool,
+        scope_override: Option<rustwin_vram::updater::UpdateScope>,
         json: bool,
     },
     Help,
@@ -1142,6 +1144,8 @@ fn is_update_flag(s: &str) -> bool {
             | "--apply"
             | "--dry-run"
             | "--wizard"
+            | "--quiet"
+            | "--scope"
             | "--verify"
             | "--json"
             | "-h"
@@ -1163,6 +1167,8 @@ pub fn parse_update_args(args: &[String]) -> Result<UpdateAction, String> {
     let mut json = false;
     let mut dry_run = false;
     let mut wizard = false;
+    let mut quiet = false;
+    let mut scope_override: Option<rustwin_vram::updater::UpdateScope> = None;
     let mut verify_pair: Option<(String, String)> = None;
 
     let mut set_mode = |next: Mode| -> Result<(), String> {
@@ -1203,6 +1209,32 @@ pub fn parse_update_args(args: &[String]) -> Result<UpdateAction, String> {
                 wizard = true;
                 i += 1;
             }
+            "--quiet" => {
+                quiet = true;
+                i += 1;
+            }
+            "--scope" => {
+                if scope_override.is_some() {
+                    return Err(format!("duplicate --scope flag; {UPDATE_USAGE}"));
+                }
+                let Some(val) = args.get(i + 1) else {
+                    return Err(format!("--scope requires 'user' or 'machine'; {UPDATE_USAGE}"));
+                };
+                if is_update_flag(val) {
+                    return Err(format!("--scope requires 'user' or 'machine'; {UPDATE_USAGE}"));
+                }
+                let parsed = match val.trim().to_ascii_lowercase().as_str() {
+                    "user" => rustwin_vram::updater::UpdateScope::User,
+                    "machine" => rustwin_vram::updater::UpdateScope::Machine,
+                    other => {
+                        return Err(format!(
+                            "invalid --scope '{other}' (expected 'user' or 'machine'); {UPDATE_USAGE}"
+                        ));
+                    }
+                };
+                scope_override = Some(parsed);
+                i += 2;
+            }
             "--verify" => {
                 set_mode(Mode::Verify)?;
                 if verify_pair.is_some() {
@@ -1227,8 +1259,10 @@ pub fn parse_update_args(args: &[String]) -> Result<UpdateAction, String> {
     }
 
     let resolved_mode = mode.unwrap_or(Mode::OfflineCheck);
-    if (dry_run || wizard) && resolved_mode != Mode::Apply {
-        return Err(format!("--dry-run and --wizard require --apply; {UPDATE_USAGE}"));
+    if (dry_run || wizard || quiet || scope_override.is_some()) && resolved_mode != Mode::Apply {
+        return Err(format!(
+            "--dry-run, --wizard, --quiet, and --scope require --apply; {UPDATE_USAGE}"
+        ));
     }
 
     Ok(match resolved_mode {
@@ -1247,6 +1281,8 @@ pub fn parse_update_args(args: &[String]) -> Result<UpdateAction, String> {
         Mode::Apply => UpdateAction::Apply {
             dry_run,
             wizard,
+            quiet,
+            scope_override,
             json,
         },
     })
@@ -1269,16 +1305,53 @@ fn launch_mode_label(wizard: bool) -> &'static str {
     if wizard { "wizard" } else { "one-click" }
 }
 
-fn launch_args_preview(scope: rustwin_vram::updater::UpdateScope, wizard: bool) -> String {
-    if wizard {
-        format!("--scope {}", scope.as_str())
-    } else {
-        format!("--install --scope {}", scope.as_str())
+fn launch_args_preview(
+    scope: rustwin_vram::updater::UpdateScope,
+    wizard: bool,
+    quiet: bool,
+) -> String {
+    if scope == rustwin_vram::updater::UpdateScope::Portable {
+        return "manual download (portable)".into();
     }
+    let mut s = if wizard {
+        format!("--scope {} --expect-sha256 <sha256>", scope.as_str())
+    } else {
+        format!("--install --scope {} --expect-sha256 <sha256>", scope.as_str())
+    };
+    if quiet {
+        s.push_str(" --quiet");
+    }
+    s
 }
 
 pub fn format_update_error_json(msg: &str) -> String {
     format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg))
+}
+
+fn format_apply_portable_refused_json(info: &rustwin_vram::updater::ReleaseInfo) -> String {
+    let msg = format!(
+        "Portable build detected: refusing to silently install a second copy with autostart. Download {} manually (or pass --scope user|machine explicitly).",
+        info.html_url
+    );
+    format!(
+        "{{\"ok\":false,\"status\":\"portable_manual_download\",\"scope\":\"portable\",\"current_version\":\"{}\",\"latest_tag\":\"{}\",\"latest_version\":\"{}\",\"html_url\":\"{}\",\"error\":\"{}\"}}",
+        json_escape(&info.current_version),
+        json_escape(&info.latest_tag),
+        json_escape(&info.latest_version),
+        json_escape(&info.html_url),
+        json_escape(&msg),
+    )
+}
+
+fn format_apply_portable_refused_text(info: &rustwin_vram::updater::ReleaseInfo) -> String {
+    format!(
+        "Portable RustWin build detected (scope=portable).\n\
+         Refusing to silently install a second copy with autostart.\n\
+         Download the verified GitHub release manually:\n\
+         \x20 {}\n\
+         Or, to install a managed copy explicitly, pass: rustwin update --apply --scope user (or --scope machine)\n",
+        info.html_url
+    )
 }
 
 pub fn format_check_online_json(
@@ -1336,7 +1409,14 @@ fn format_check_online_text(
         }
     }
     if info.update_available {
-        out.push_str("\nRun: rustwin update --apply\n");
+        if scope == rustwin_vram::updater::UpdateScope::Portable {
+            out.push_str(&format!(
+                "\nPortable build detected: download the latest release manually from:\n  {}\nOr install explicitly with: rustwin update --apply --scope user\n",
+                info.html_url
+            ));
+        } else {
+            out.push_str("\nRun: rustwin update --apply\n");
+        }
     }
     out
 }
@@ -1363,9 +1443,10 @@ pub fn format_apply_dry_run_json(
     info: &rustwin_vram::updater::ReleaseInfo,
     scope: rustwin_vram::updater::UpdateScope,
     wizard: bool,
+    quiet: bool,
 ) -> String {
     format!(
-        "{{\"ok\":true,\"status\":\"dry_run\",\"dry_run\":true,\"current_version\":\"{}\",\"latest_tag\":\"{}\",\"latest_version\":\"{}\",\"update_available\":{},\"setup_asset_name\":\"{}\",\"setup_asset_url\":\"{}\",\"setup_asset_size\":{},\"checksums_asset_url\":\"{}\",\"scope\":\"{}\",\"launch_mode\":\"{}\",\"one_click\":{},\"installer_args\":\"{}\"}}",
+        "{{\"ok\":true,\"status\":\"dry_run\",\"dry_run\":true,\"current_version\":\"{}\",\"latest_tag\":\"{}\",\"latest_version\":\"{}\",\"update_available\":{},\"setup_asset_name\":\"{}\",\"setup_asset_url\":\"{}\",\"setup_asset_size\":{},\"checksums_asset_url\":\"{}\",\"scope\":\"{}\",\"launch_mode\":\"{}\",\"one_click\":{},\"quiet\":{},\"installer_args\":\"{}\"}}",
         json_escape(&info.current_version),
         json_escape(&info.latest_tag),
         json_escape(&info.latest_version),
@@ -1377,7 +1458,8 @@ pub fn format_apply_dry_run_json(
         scope.as_str(),
         launch_mode_label(wizard),
         !wizard,
-        json_escape(&launch_args_preview(scope, wizard)),
+        quiet,
+        json_escape(&launch_args_preview(scope, wizard, quiet)),
     )
 }
 
@@ -1385,12 +1467,14 @@ fn format_apply_dry_run_text(
     info: &rustwin_vram::updater::ReleaseInfo,
     scope: rustwin_vram::updater::UpdateScope,
     wizard: bool,
+    quiet: bool,
 ) -> String {
     let cur = format_version_v(&info.current_version);
     let latest = format_version_v(&info.latest_version);
     let elev = match scope {
         rustwin_vram::updater::UpdateScope::User => "Medium-IL (no UAC)",
-        rustwin_vram::updater::UpdateScope::Machine => "Elevated via ShellExecuteW(runas) UAC",
+        rustwin_vram::updater::UpdateScope::Machine => "Elevated via ShellExecuteExW(runas) UAC",
+        rustwin_vram::updater::UpdateScope::Portable => "Manual download only (portable)",
     };
     format!(
         "=== RustWin OS Update Dry-Run (0 bytes downloaded, nothing launched) ===\n\
@@ -1409,7 +1493,7 @@ fn format_apply_dry_run_text(
         info.setup_asset_size,
         scope.as_str(),
         launch_mode_label(wizard),
-        launch_args_preview(scope, wizard),
+        launch_args_preview(scope, wizard, quiet),
     )
 }
 
@@ -1422,14 +1506,14 @@ fn format_apply_launched_json(
     format!(
         "{{\"ok\":true,\"status\":\"launched\",\"current_version\":\"{}\",\"latest_tag\":\"{}\",\"latest_version\":\"{}\",\"scope\":\"{}\",\"launch_mode\":\"{}\",\"one_click\":{},\"setup_exe\":\"{}\",\"sha256\":\"{}\",\"bytes\":{},\"verified\":true}}",
         json_escape(&info.current_version),
-        json_escape(&art.tag),
+        json_escape(art.tag()),
         json_escape(&info.latest_version),
         scope.as_str(),
         launch_mode_label(wizard),
         !wizard,
-        json_escape(&art.setup_exe.display().to_string()),
-        json_escape(&art.actual_sha256),
-        art.bytes,
+        json_escape(&art.path().display().to_string()),
+        json_escape(art.sha256()),
+        art.bytes(),
     )
 }
 
@@ -1577,6 +1661,8 @@ pub fn run_update_cmd(args: &[String]) -> i32 {
         UpdateAction::Apply {
             dry_run,
             wizard,
+            quiet,
+            scope_override,
             json,
         } => {
             let info = match rustwin_vram::updater::check_latest_release(env!("CARGO_PKG_VERSION"))
@@ -1591,7 +1677,8 @@ pub fn run_update_cmd(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            let scope = rustwin_vram::updater::detect_current_install_scope();
+            let detected_scope = rustwin_vram::updater::detect_current_install_scope();
+            let scope = scope_override.unwrap_or(detected_scope);
 
             if !info.update_available {
                 if json {
@@ -1608,13 +1695,36 @@ pub fn run_update_cmd(args: &[String]) -> i32 {
                 return 0;
             }
 
+            // P1-9: Portable installs must NOT silently install a second copy with autostart.
+            if scope == rustwin_vram::updater::UpdateScope::Portable {
+                if json {
+                    println!("{}", format_apply_portable_refused_json(&info));
+                } else {
+                    eprint!("{}", format_apply_portable_refused_text(&info));
+                }
+                return 1;
+            }
+
             if dry_run {
                 if json {
-                    println!("{}", format_apply_dry_run_json(&info, scope, wizard));
+                    println!("{}", format_apply_dry_run_json(&info, scope, wizard, quiet));
                 } else {
-                    print!("{}", format_apply_dry_run_text(&info, scope, wizard));
+                    print!("{}", format_apply_dry_run_text(&info, scope, wizard, quiet));
                 }
                 return 0;
+            }
+
+            // P1-8: Fail fast BEFORE downloading if elevated process targets User scope.
+            if scope == rustwin_vram::updater::UpdateScope::User
+                && rustwin_vram::updater::is_process_elevated()
+            {
+                let msg = "Cannot launch User-scope upgrade from an elevated (Administrator) process: RustWin Setup refuses elevated per-user installs. Relaunch without Administrator privileges or pass --scope machine.";
+                if json {
+                    println!("{}", format_update_error_json(msg));
+                } else {
+                    eprintln!("ERROR: {msg}");
+                }
+                return 1;
             }
 
             if !json {
@@ -1680,20 +1790,28 @@ pub fn run_update_cmd(args: &[String]) -> i32 {
             if !json {
                 println!(
                     "OK: SHA-256 verified ({} | {})",
-                    art.actual_sha256,
-                    format_mib(art.bytes)
+                    art.sha256(),
+                    format_mib(art.bytes())
                 );
                 println!(
                     "Launching verified installer ({}, scope={}, mode={})...",
-                    art.setup_exe.display(),
+                    art.path().display(),
                     scope.as_str(),
                     launch_mode_label(wizard)
                 );
             }
 
-            if let Err(e) =
-                rustwin_vram::updater::launch_verified_installer(&art.setup_exe, scope, !wizard)
-            {
+            let launch_res = if quiet {
+                rustwin_vram::updater::launch_verified_installer_with_quiet(
+                    &art,
+                    scope,
+                    !wizard,
+                    true,
+                )
+            } else {
+                rustwin_vram::updater::launch_verified_installer(&art, scope, !wizard)
+            };
+            if let Err(e) = launch_res {
                 if json {
                     println!("{}", format_update_error_json(&e));
                 } else {
@@ -1708,7 +1826,7 @@ pub fn run_update_cmd(args: &[String]) -> i32 {
                 println!(
                     "Installer launched ({} -> {}). RustWin will update in place.",
                     format_version_v(&info.current_version),
-                    art.tag
+                    art.tag()
                 );
             }
             0
@@ -1798,22 +1916,37 @@ mod tests {
             UpdateAction::Apply {
                 dry_run: false,
                 wizard: false,
+                quiet: false,
+                scope_override: None,
                 json: false,
             }
         );
         assert_eq!(
-            parse_update_args(&s_args(&["--apply", "--dry-run", "--wizard", "--json"])).unwrap(),
+            parse_update_args(&s_args(&[
+                "--apply",
+                "--dry-run",
+                "--wizard",
+                "--quiet",
+                "--scope",
+                "machine",
+                "--json"
+            ]))
+            .unwrap(),
             UpdateAction::Apply {
                 dry_run: true,
                 wizard: true,
+                quiet: true,
+                scope_override: Some(rustwin_vram::updater::UpdateScope::Machine),
                 json: true,
             }
         );
         assert_eq!(
-            parse_update_args(&s_args(&["--dry-run", "--apply"])).unwrap(),
+            parse_update_args(&s_args(&["--dry-run", "--apply", "--scope", "USER"])).unwrap(),
             UpdateAction::Apply {
                 dry_run: true,
                 wizard: false,
+                quiet: false,
+                scope_override: Some(rustwin_vram::updater::UpdateScope::User),
                 json: false,
             }
         );
@@ -1830,6 +1963,12 @@ mod tests {
         assert!(parse_update_args(&s_args(&["--check-online", "--apply"])).is_err());
         assert!(parse_update_args(&s_args(&["--dry-run"])).is_err());
         assert!(parse_update_args(&s_args(&["--wizard"])).is_err());
+        assert!(parse_update_args(&s_args(&["--quiet"])).is_err());
+        assert!(parse_update_args(&s_args(&["--scope", "user"])).is_err());
+        assert!(parse_update_args(&s_args(&["--apply", "--scope"])).is_err());
+        assert!(parse_update_args(&s_args(&["--apply", "--scope", "portable"])).is_err());
+        assert!(parse_update_args(&s_args(&["--apply", "--scope", "bogus"])).is_err());
+        assert!(parse_update_args(&s_args(&["--apply", "--scope", "user", "--scope", "machine"])).is_err());
         assert!(parse_update_args(&s_args(&["--check-online", "--dry-run"])).is_err());
         assert!(parse_update_args(&s_args(&["--unknown-flag"])).is_err());
     }
@@ -1852,6 +1991,22 @@ mod tests {
         assert!(j.contains("\"scope\":\"user\""));
         assert!(j.contains("\"notes_summary\":\"Fast updater \\\"1-click\\\"\\nLine 2 \\\\ verified\""));
 
+        let portable_j = format_check_online_json(&rel, UpdateScope::Portable);
+        assert!(portable_j.contains("\"scope\":\"portable\""));
+        let portable_txt = format_check_online_text(&rel, UpdateScope::Portable);
+        assert!(portable_txt.contains("Install scope:   portable"));
+        assert!(portable_txt.contains("https://github.com/ishenbe/rustwin/releases/tag/v2.2.0"));
+        assert!(!portable_txt.contains("\nRun: rustwin update --apply\n"));
+
+        let ref_txt = format_apply_portable_refused_text(&rel);
+        assert!(ref_txt.contains("scope=portable"));
+        assert!(ref_txt.contains("https://github.com/ishenbe/rustwin/releases/tag/v2.2.0"));
+        let ref_json = format_apply_portable_refused_json(&rel);
+        assert!(ref_json.contains("\"ok\":false"));
+        assert!(ref_json.contains("\"status\":\"portable_manual_download\""));
+        assert!(ref_json.contains("\"scope\":\"portable\""));
+        assert!(ref_json.contains("https://github.com/ishenbe/rustwin/releases/tag/v2.2.0"));
+
         let txt = format_check_online_text(&rel, UpdateScope::Machine);
         assert!(txt.contains("Current version: v2.1.0"));
         assert!(txt.contains("Latest release:  v2.2.0"));
@@ -1863,22 +2018,23 @@ mod tests {
         assert!(up_to_date_txt.contains("Up to date (v2.1.0)"));
         assert!(!up_to_date_txt.contains("Run: rustwin update --apply"));
 
-        let dry_json = format_apply_dry_run_json(&rel, UpdateScope::Machine, true);
+        let dry_json = format_apply_dry_run_json(&rel, UpdateScope::Machine, true, false);
         assert!(dry_json.contains("\"ok\":true"));
         assert!(dry_json.contains("\"status\":\"dry_run\""));
         assert!(dry_json.contains("\"dry_run\":true"));
         assert!(dry_json.contains("\"scope\":\"machine\""));
         assert!(dry_json.contains("\"launch_mode\":\"wizard\""));
         assert!(dry_json.contains("\"one_click\":false"));
-        assert!(dry_json.contains("\"installer_args\":\"--scope machine\""));
+        assert!(dry_json.contains("\"quiet\":false"));
+        assert!(dry_json.contains("\"installer_args\":\"--scope machine --expect-sha256 <sha256>\""));
         assert!(dry_json.contains("\"checksums_asset_url\":\"https://github.com/ishenbe/rustwin/releases/download/v2.2.0/SHA256SUMS.txt\""));
 
-        let dry_txt = format_apply_dry_run_text(&rel, UpdateScope::User, false);
+        let dry_txt = format_apply_dry_run_text(&rel, UpdateScope::User, false, false);
         assert!(dry_txt.contains("RustWin-Setup-v2.2.0-win64.exe"));
         assert!(dry_txt.contains("SHA256SUMS.txt"));
         assert!(dry_txt.contains("2.50 MiB"));
         assert!(dry_txt.contains("user"));
-        assert!(dry_txt.contains("one-click (--install --scope user)"));
+        assert!(dry_txt.contains("one-click (--install --scope user --expect-sha256 <sha256>)"));
 
         let up_to_date_json =
             format_apply_up_to_date_json(&sample_release(false), UpdateScope::User, true, false);
@@ -1890,19 +2046,25 @@ mod tests {
         assert!(up_to_date_json.contains("\"launch_mode\":\"one-click\""));
         assert!(up_to_date_json.contains("\"one_click\":true"));
 
-        let art = rustwin_vram::updater::VerifiedUpdateArtifact {
-            tag: "v2.2.0".into(),
-            setup_exe: PathBuf::from(r"C:\Temp\rustwin-update\RustWin-Setup-v2.2.0-win64.exe"),
-            expected_sha256: "a".repeat(64),
-            actual_sha256: "a".repeat(64),
-            bytes: 2_621_440,
-        };
+        // Verify `format_apply_launched_json` using a real handle-locked `VerifiedUpdateArtifact`.
+        let tmp_dir = std::env::temp_dir().join(format!("rustwin-cli-upd-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let tmp_exe = tmp_dir.join("RustWin-Setup-v2.2.0-win64.exe");
+        let payload = b"MZ\x90\x00test-cli-verified-artifact";
+        fs::write(&tmp_exe, payload).expect("write test pe");
+        let exp_hash = rustwin_vram::updater::sha256_hex(payload);
+        let art = rustwin_vram::updater::verify_staged_installer(tmp_exe.clone(), &exp_hash, "v2.2.0")
+            .expect("verify staged test artifact");
         let launched_json = format_apply_launched_json(&rel, &art, UpdateScope::User, false);
         assert!(launched_json.contains("\"ok\":true"));
         assert!(launched_json.contains("\"status\":\"launched\""));
         assert!(launched_json.contains("\"verified\":true"));
-        assert!(launched_json.contains("\"bytes\":2621440"));
+        assert!(launched_json.contains(&format!("\"bytes\":{}", payload.len())));
+        assert!(launched_json.contains(&format!("\"sha256\":\"{exp_hash}\"")));
         assert!(launched_json.contains("RustWin-Setup-v2.2.0-win64.exe"));
+        drop(art);
+        let _ = fs::remove_file(&tmp_exe);
+        let _ = fs::remove_dir(&tmp_dir);
 
         let err_json = format_update_error_json("network \"timeout\"");
         assert_eq!(err_json, "{\"ok\":false,\"error\":\"network \\\"timeout\\\"\"}");

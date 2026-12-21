@@ -2,13 +2,15 @@
 //!
 //! 1. **Fail-Closed Taint-Barrier & Read-Only Default (`TaintPolicy`)**:
 //!    - Every tool is tagged `ReadOnly` or `Mutating`.
-//!    - Strict allowlist: any taint value other than `null`, `false`, or `"trusted"` (case-insensitive)
-//!      is HARD DENIED on any mutating call (`TAINT_BARRIER_BLOCKED`).
+//!    - Strict fail-closed allowlist: omitted taint (`&[]`), `null`, or any taint value other than
+//!      `false` or `"trusted"` (case-insensitive) is treated as `TaintLevel::Untrusted` and HARD
+//!      DENIED on any mutating call (`TAINT_BARRIER_BLOCKED`). Read-only tools remain allowed.
 //!    - Default server mode is safe read-only + `dry_run: true`; live mutations require `--allow-mutations`.
 //! 2. **Immutable Control Plane Guard (`ImmutableControlPlaneGuard`)**:
 //!    - Rejects UNC paths, device paths, relative paths, NTFS ADS (`:` after drive letter),
-//!      trailing dots/spaces per segment, and protects MCP configs, RustWin install/data/exe dirs,
-//!      `Windows\System32`, registry `\Run` startup keys, and `.git/hooks`.
+//!      trailing dots/spaces per segment, and protects MCP configs, `.claude` configs, RustWin
+//!      install/data/exe dirs, `Windows\System32`, Windows Startup folders
+//!      (`\Start Menu\Programs\Startup`), registry `\Run` startup keys, and `.git/hooks`.
 //! 3. **Deterministic Tool Manifest Fingerprint (`sha256_hex`)**:
 //!    - Pure-Rust, zero-dependency SHA-256 over the canonical tool catalog so clients can pin
 //!      schemas against MCP rug-pulls (`--print-manifest`).
@@ -92,19 +94,38 @@ impl RawPathReject {
     }
 }
 
+/// Effective caller taint classification after fail-closed evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaintLevel {
+    Trusted,
+    Untrusted,
+}
+
 /// Constitutional Fail-Closed Taint-Barrier & Read-Only Mode Policy evaluator.
 pub struct TaintPolicy;
 
 impl TaintPolicy {
-    /// Strict fail-closed taint allowlist: only `null`, `false`, or `"trusted"` (case-insensitive)
-    /// is permitted to pass through to a mutating tool. Everything else (`"untrusted"`, `"web"`,
-    /// `"document"`, `"external"`, `""`, `true`, numbers, objects, arrays) is denied.
+    /// Strict fail-closed taint allowlist: only `false` or `"trusted"` (case-insensitive)
+    /// is permitted to pass through to a mutating tool. Everything else (omitted, `null`,
+    /// `"untrusted"`, `"web"`, `"document"`, `"external"`, `""`, `true`, numbers, objects,
+    /// arrays) is classified as `TaintLevel::Untrusted` and denied.
     pub fn is_taint_value_trusted(val: &JsonVal) -> bool {
         match val {
-            JsonVal::Null => true,
             JsonVal::Bool(false) => true,
             JsonVal::Str(s) => s.trim().eq_ignore_ascii_case("trusted"),
             _ => false,
+        }
+    }
+
+    /// Classifies caller-supplied taint values fail-closed:
+    /// omitted taint (`taint_values.is_empty()`) defaults to `TaintLevel::Untrusted`!
+    pub fn classify_taint_values(taint_values: &[&JsonVal]) -> TaintLevel {
+        if !taint_values.is_empty()
+            && taint_values.iter().all(|v| Self::is_taint_value_trusted(v))
+        {
+            TaintLevel::Trusted
+        } else {
+            TaintLevel::Untrusted
         }
     }
 
@@ -132,7 +153,8 @@ impl TaintPolicy {
     }
 
     /// Evaluates a tool call against ALL collected taint values (including duplicate JSON keys
-    /// across `params._meta` and `arguments`).
+    /// across `params._meta` and `arguments`). Omitted taint defaults fail-closed to `Untrusted`
+    /// on mutating tools while keeping read-only tools accessible.
     pub fn evaluate_call_values(
         tool_name: &str,
         is_mutating: bool,
@@ -140,7 +162,7 @@ impl TaintPolicy {
         dry_run: bool,
         taint_values: &[&JsonVal],
     ) -> Result<ExecutionMode, PolicyDenial> {
-        let all_taint_trusted = taint_values.iter().all(|v| Self::is_taint_value_trusted(v));
+        let all_taint_trusted = Self::classify_taint_values(taint_values) == TaintLevel::Trusted;
         match Self::evaluate_policy_pure(
             is_mutating,
             allow_mutations_flag,
@@ -151,7 +173,7 @@ impl TaintPolicy {
             Err(PolicyDenialKind::TaintBarrierBlocked) => Err(PolicyDenial {
                 code: PolicyDenialKind::TaintBarrierBlocked.code(),
                 message: format!(
-                    "TAINT_BARRIER_BLOCKED: untrusted or unrecognized taint context cannot invoke mutating OS tool '{tool_name}' without out-of-band human approval"
+                    "TAINT_BARRIER_BLOCKED: missing, untrusted, or unrecognized taint context cannot invoke mutating OS tool '{tool_name}' without explicit trusted context or out-of-band human approval"
                 ),
             }),
             Err(PolicyDenialKind::ReadOnlyMode) => Err(PolicyDenial {
@@ -243,6 +265,48 @@ impl ImmutableControlPlaneGuard {
         Self::check_raw_namespace_and_ads_bytes(trimmed.as_bytes()).map(RawPathReject::reason)
     }
 
+    /// Pure zero-allocation check over normalized lowercase Windows path segments, shared with
+    /// Amazon Kani proofs (`kani_verify.rs`).
+    pub(crate) fn protected_segments_reason(segs: &[&str]) -> Option<&'static str> {
+        // Protected install, user-data, program-data, and OS system directories
+        // (including 8.3 short-name aliases when NTFS 8.3 lookup is disabled on server/CI volumes).
+        if segs_contains_seq(segs, &["program files", "rustwin"])
+            || segs_contains_seq(segs, &["program files (x86)", "rustwin"])
+            || segs_contains_seq(segs, &["progra~1", "rustwin"])
+            || segs_contains_seq(segs, &["progra~2", "rustwin"])
+            || segs_contains_seq(segs, &["appdata", "local", "rustwin"])
+            || segs_contains_seq(segs, &["programdata", "rustwin"])
+        {
+            return Some("RustWin installation or data directory is immutable");
+        }
+        if segs_contains_seq(segs, &["windows", "system32"])
+            || segs_contains_seq(segs, &["windows", "syswow64"])
+        {
+            return Some("Windows system directory (Windows\\System32) is immutable");
+        }
+
+        // Protected persistence key segments, Windows Startup folders, Claude configs, & Git hooks.
+        if segs_contains_seq(segs, &["currentversion", "run"])
+            || segs_contains_seq(segs, &["currentversion", "runonce"])
+        {
+            return Some("Windows startup persistence key (\\Run / \\RunOnce) is immutable");
+        }
+        if segs_contains_seq(segs, &["start menu", "programs", "startup"])
+            || segs_contains_seq(segs, &["startm~1", "programs", "startup"])
+        {
+            return Some(
+                "Windows Startup persistence folder (Start Menu\\Programs\\Startup) is immutable",
+            );
+        }
+        if segs_contains_seq(segs, &[".git", "hooks"]) {
+            return Some("Git hooks directory (.git/hooks) is immutable");
+        }
+        if segs_contains_seq(segs, &[".claude"]) {
+            return Some("Claude configuration directory (.claude) is immutable");
+        }
+        None
+    }
+
     /// Returns a human-readable protection reason if `path` is protected, or `None` if allowed.
     pub fn protection_reason(path: &str) -> Option<&'static str> {
         let trimmed = path.trim_matches('"');
@@ -292,31 +356,10 @@ impl ImmutableControlPlaneGuard {
             return Some("MCP or RustWin control-plane configuration file is immutable");
         }
 
-        // 7. Protected install, user-data, program-data, and OS system directories
-        // (including 8.3 short-name aliases when NTFS 8.3 lookup is disabled on server/CI volumes).
-        if contains_path_segment_seq(&norm, &["program files", "rustwin"])
-            || contains_path_segment_seq(&norm, &["program files (x86)", "rustwin"])
-            || contains_path_segment_seq(&norm, &["progra~1", "rustwin"])
-            || contains_path_segment_seq(&norm, &["progra~2", "rustwin"])
-            || contains_path_segment_seq(&norm, &["appdata", "local", "rustwin"])
-            || contains_path_segment_seq(&norm, &["programdata", "rustwin"])
-        {
-            return Some("RustWin installation or data directory is immutable");
-        }
-        if contains_path_segment_seq(&norm, &["windows", "system32"])
-            || contains_path_segment_seq(&norm, &["windows", "syswow64"])
-        {
-            return Some("Windows system directory (Windows\\System32) is immutable");
-        }
-
-        // 8. Protected persistence key segments & Git hooks directory.
-        if contains_path_segment_seq(&norm, &["currentversion", "run"])
-            || contains_path_segment_seq(&norm, &["currentversion", "runonce"])
-        {
-            return Some("Windows startup persistence key (\\Run / \\RunOnce) is immutable");
-        }
-        if contains_path_segment_seq(&norm, &[".git", "hooks"]) {
-            return Some("Git hooks directory (.git/hooks) is immutable");
+        // 7-8. Protected install/data/system dirs, Startup folders, persistence keys, .git/hooks, .claude.
+        let segs: Vec<&str> = norm.split('\\').filter(|s| !s.is_empty()).collect();
+        if let Some(reason) = Self::protected_segments_reason(&segs) {
+            return Some(reason);
         }
 
         // 9. Dynamic runtime roots (AppData\Local\RustWin, ProgramData\RustWin, install_dir, current_exe dir).
@@ -334,25 +377,7 @@ impl ImmutableControlPlaneGuard {
 
 #[cfg(all(windows, not(kani)))]
 fn dynamic_protected_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::with_capacity(7);
-    roots.push(rustwin_vram::paths::local_appdata_root());
-    roots.push(rustwin_vram::paths::data_dir());
-    roots.push(rustwin_vram::paths::install_dir());
-    let recovery = rustwin_vram::paths::program_data_recovery_dir();
-    if let Some(parent) = recovery.parent() {
-        roots.push(parent.to_path_buf());
-    }
-    roots.push(recovery);
-    roots.push(rustwin_vram::paths::program_data_elevated_dir());
-    if let Some(pd) = std::env::var_os("ProgramData") {
-        roots.push(PathBuf::from(pd).join("RustWin"));
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        roots.push(parent.to_path_buf());
-    }
-    roots
+    crate::runtime_protected_roots()
 }
 
 #[cfg(not(all(windows, not(kani))))]
@@ -415,12 +440,33 @@ fn normalize_windows_path_lower(raw: &str) -> String {
     stack.join("\\")
 }
 
-fn contains_path_segment_seq(norm_path: &str, needle: &[&str]) -> bool {
-    let segs: Vec<&str> = norm_path.split('\\').filter(|s| !s.is_empty()).collect();
+fn segs_contains_seq(segs: &[&str], needle: &[&str]) -> bool {
     if needle.is_empty() || segs.len() < needle.len() {
         return false;
     }
-    segs.windows(needle.len()).any(|w| w == needle)
+    let mut i = 0;
+    let limit = segs.len() - needle.len();
+    while i <= limit {
+        let mut matched = true;
+        let mut j = 0;
+        while j < needle.len() {
+            if !segs[i + j].as_bytes().eq(needle[j].as_bytes()) {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if matched {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_path_segment_seq(norm_path: &str, needle: &[&str]) -> bool {
+    let segs: Vec<&str> = norm_path.split('\\').filter(|s| !s.is_empty()).collect();
+    segs_contains_seq(&segs, needle)
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 hex digest (zero external crates) for deterministic
@@ -520,6 +566,7 @@ mod tests {
     #[test]
     fn taint_barrier_enforces_strict_fail_closed_allowlist() {
         for bad in [
+            JsonVal::Null,
             JsonVal::str("untrusted"),
             JsonVal::str("UNTRUSTED"),
             JsonVal::str("web"),
@@ -540,6 +587,15 @@ mod tests {
             assert_eq!(err.code, "TAINT_BARRIER_BLOCKED");
         }
 
+        // Omitted taint on a mutating call MUST fail closed as Untrusted!
+        assert_eq!(TaintPolicy::classify_taint_values(&[]), TaintLevel::Untrusted);
+        let err_omitted = TaintPolicy::evaluate_call("rustwin_profile", true, true, false, None)
+            .expect_err("omitted taint on mutating tool must be hard denied");
+        assert_eq!(err_omitted.code, "TAINT_BARRIER_BLOCKED");
+        let err_omitted_dry = TaintPolicy::evaluate_call("rustwin_profile", true, false, true, None)
+            .expect_err("omitted taint on mutating dry_run must also be hard denied");
+        assert_eq!(err_omitted_dry.code, "TAINT_BARRIER_BLOCKED");
+
         // Duplicate / mixed values: trusted + untrusted MUST still deny!
         let trusted = JsonVal::str("trusted");
         let untrusted = JsonVal::str("web");
@@ -554,7 +610,6 @@ mod tests {
         assert_eq!(err_mix.code, "TAINT_BARRIER_BLOCKED");
 
         // Explicit allowlisted values pass when mutations are allowed.
-        let null_val = JsonVal::Null;
         let false_val = JsonVal::Bool(false);
         assert_eq!(
             TaintPolicy::evaluate_call_values(
@@ -562,12 +617,16 @@ mod tests {
                 true,
                 true,
                 false,
-                &[&trusted, &null_val, &false_val],
+                &[&trusted, &false_val],
             ),
             Ok(ExecutionMode::Mutate)
         );
 
-        // Read-only tools remain allowed even with untrusted taint.
+        // Read-only tools remain allowed even with omitted or untrusted taint.
+        assert_eq!(
+            TaintPolicy::evaluate_call("rustwin_gpu_status", false, false, false, None),
+            Ok(ExecutionMode::ReadOnly)
+        );
         assert_eq!(
             TaintPolicy::evaluate_call("rustwin_gpu_status", false, false, false, Some("web")),
             Ok(ExecutionMode::ReadOnly)
@@ -576,17 +635,18 @@ mod tests {
 
     #[test]
     fn read_only_mode_denies_live_mutation_but_allows_dry_run() {
-        let denied = TaintPolicy::evaluate_call("rustwin_autopilot", true, false, false, None)
-            .expect_err("mutating call without --allow-mutations must fail");
+        let denied =
+            TaintPolicy::evaluate_call("rustwin_autopilot", true, false, false, Some("trusted"))
+                .expect_err("mutating call without --allow-mutations must fail");
         assert_eq!(denied.code, "READ_ONLY_MODE");
 
         assert_eq!(
-            TaintPolicy::evaluate_call("rustwin_autopilot", true, false, true, None),
+            TaintPolicy::evaluate_call("rustwin_autopilot", true, false, true, Some("trusted")),
             Ok(ExecutionMode::DryRun)
         );
 
         assert_eq!(
-            TaintPolicy::evaluate_call("rustwin_autopilot", true, true, false, None),
+            TaintPolicy::evaluate_call("rustwin_autopilot", true, true, false, Some("trusted")),
             Ok(ExecutionMode::Mutate)
         );
     }
@@ -629,9 +689,17 @@ mod tests {
             r"\??\C:\Windows\System32\cmd.exe",
             r"\\?\GLOBALROOT\Device\HarddiskVolume1",
             r"\\?\C:\Windows\System32\cmd.exe",
-            // Persistence & Git hooks
+            // Persistence, Windows Startup folders, Claude configs, & Git hooks
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
             r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run\Evil",
+            r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\payload.lnk",
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\boot.bat",
+            r"C:\ProgramData\Microsoft\Windows\STARTM~1\Programs\Startup\boot.bat",
+            r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu.\Programs\Startup.\evil.exe",
+            r"C:\Users\Alice\.claude\settings.json",
+            r"D:\Repo\.claude\settings.local.json",
+            r"D:\Repo\.claude.\settings.json",
+            r"D:\Repo\src\..\.claude\hooks\guard.ps1",
             r"D:\Repo\.git\hooks\pre-commit",
             r"D:/Repo/src/../.git/hooks/post-checkout",
             "bad\0path.txt",
@@ -646,6 +714,7 @@ mod tests {
             r"D:\Models\qwen3-8b-q4_k_m.gguf",
             r"D:\Repo\docs\report.md",
             r"C:\Users\Alice\Documents\notes.txt",
+            r"D:\Notes\claude_notes.md",
         ] {
             assert!(
                 !ImmutableControlPlaneGuard::is_protected_path(allowed),

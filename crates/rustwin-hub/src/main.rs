@@ -1076,7 +1076,8 @@ struct HubApp {
     handle_anomalies: Vec<net_disk::HandleAnomaly>,
     handle_anomalies_bg: Arc<Mutex<Option<Vec<net_disk::HandleAnomaly>>>>,
     minidumps: Vec<rustwin_vram::minidump_ram::MinidumpReport>,
-    minidumps_bg: Arc<Mutex<Option<Vec<rustwin_vram::minidump_ram::MinidumpReport>>>>,
+    minidumps_access_denied: usize,
+    minidumps_bg: Arc<Mutex<Option<rustwin_vram::minidump_ram::MinidumpScanReport>>>,
     net_disk: net_disk::NetDiskSnapshot,
     net_disk_loading: bool,
     net_disk_loaded: bool,
@@ -1467,6 +1468,28 @@ impl HubApp {
             );
             return;
         }
+        let scope = rustwin_vram::updater::detect_current_install_scope();
+        if scope == rustwin_vram::updater::UpdateScope::Portable {
+            self.update_busy.store(false, Ordering::Release);
+            self.open_verified_update_url();
+            return;
+        }
+        if scope == rustwin_vram::updater::UpdateScope::User
+            && rustwin_vram::updater::is_process_elevated()
+        {
+            self.update_busy.store(false, Ordering::Release);
+            let msg = tr(
+                self.lang,
+                "RustWin Hub запущен от администратора, а установка пользовательская — перезапустите Hub без прав администратора для обновления.",
+                "Elevated Hub cannot apply a User-scope update directly; restart Hub as standard user.",
+            )
+            .to_string();
+            if let Ok(mut st) = self.update_state.lock() {
+                *st = about::UpdateUiState::Error(msg.clone());
+            }
+            self.set_toast(msg, true);
+            return;
+        }
         if let Ok(mut st) = self.update_state.lock() {
             *st = about::UpdateUiState::Downloading {
                 done: 0,
@@ -1530,7 +1553,7 @@ impl HubApp {
                         }
                         let scope = rustwin_vram::updater::detect_current_install_scope();
                         match rustwin_vram::updater::launch_verified_installer(
-                            &art.setup_exe,
+                            &art,
                             scope,
                             true,
                         ) {
@@ -1648,7 +1671,7 @@ impl HubApp {
             .spawn(move || {
                 let list = subsystems::collect_crash_events();
                 let anomalies = net_disk::scan_handle_anomalies(3000);
-                let dumps = rustwin_vram::minidump_ram::scan_system_minidumps(5);
+                let dumps = rustwin_vram::minidump_ram::scan_system_minidumps_report(5);
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(list);
                 }
@@ -12740,6 +12763,20 @@ impl HubApp {
                 p.muted,
                 p.border,
             )
+        } else if self.minidumps_access_denied > 0 {
+            let denied = self.minidumps_access_denied;
+            (
+                match lang {
+                    Lang::Ru => format!(
+                        "⚠ BSOD Minidump (%SystemRoot%\\Minidump): Нужны права администратора ({denied} защищённых дампов)"
+                    ),
+                    Lang::En => format!(
+                        "⚠ BSOD Minidump (%SystemRoot%\\Minidump): Needs Administrator ({denied} protected dumps)"
+                    ),
+                },
+                p.warm,
+                p.warm,
+            )
         } else {
             (
                 tr(
@@ -14322,8 +14359,9 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         if let Some(anoms) = app.handle_anomalies_bg.lock().ok().and_then(|mut g| g.take()) {
                             app.handle_anomalies = anoms;
                         }
-                        if let Some(dumps) = app.minidumps_bg.lock().ok().and_then(|mut g| g.take()) {
-                            app.minidumps = dumps;
+                        if let Some(report) = app.minidumps_bg.lock().ok().and_then(|mut g| g.take()) {
+                            app.minidumps = report.dumps;
+                            app.minidumps_access_denied = report.access_denied_count;
                         }
                         app.events_loading = false;
                     }
@@ -16229,10 +16267,10 @@ fn maybe_run_diagnostic_cli() -> bool {
             } else {
                 Vec::new()
             };
-            let live_minidumps = if tab == HubTab::System && system_subtab == SystemSubTab::Crashes {
-                rustwin_vram::minidump_ram::scan_system_minidumps(5)
+            let live_minidump_report = if tab == HubTab::System && system_subtab == SystemSubTab::Crashes {
+                rustwin_vram::minidump_ram::scan_system_minidumps_report(5)
             } else {
-                Vec::new()
+                rustwin_vram::minidump_ram::MinidumpScanReport::default()
             };
             let live_net_disk = if tab == HubTab::System && system_subtab == SystemSubTab::NetDisk {
                 net_disk::collect_net_disk_snapshot(None)
@@ -16470,7 +16508,8 @@ fn maybe_run_diagnostic_cli() -> bool {
                 events_bg: Arc::new(Mutex::new(None)),
                 handle_anomalies: live_handle_anomalies,
                 handle_anomalies_bg: Arc::new(Mutex::new(None)),
-                minidumps: live_minidumps,
+                minidumps: live_minidump_report.dumps,
+                minidumps_access_denied: live_minidump_report.access_denied_count,
                 minidumps_bg: Arc::new(Mutex::new(None)),
                 selected_net_pid: live_net_disk.net_procs.first().map(|n| n.pid),
                 selected_port_idx: (!live_net_disk.listening_ports.is_empty()).then_some(0),
@@ -16835,6 +16874,7 @@ fn main() {
         handle_anomalies: Vec::new(),
         handle_anomalies_bg: Arc::new(Mutex::new(None)),
         minidumps: Vec::new(),
+        minidumps_access_denied: 0,
         minidumps_bg: Arc::new(Mutex::new(None)),
         net_disk: net_disk::NetDiskSnapshot::default(),
         net_disk_loading: false,

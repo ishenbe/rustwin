@@ -193,6 +193,7 @@ pub fn parse_json(input: &str) -> Result<JsonVal, String> {
         return Err(format!("JSON input exceeds {MAX_JSON_BYTES} byte limit"));
     }
     let mut parser = Parser {
+        src: input,
         bytes: input.as_bytes(),
         pos: 0,
     };
@@ -209,6 +210,7 @@ pub fn parse_json(input: &str) -> Result<JsonVal, String> {
 }
 
 struct Parser<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -346,9 +348,15 @@ impl<'a> Parser<'a> {
     fn parse_string(&mut self) -> Result<String, String> {
         self.pos += 1; // '"'
         let mut out = String::new();
+        let mut chunk_start = self.pos;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
+                let seg = self
+                    .src
+                    .get(chunk_start..self.pos)
+                    .ok_or_else(|| "invalid UTF-8 boundary in string".to_string())?;
+                out.push_str(seg);
                 self.pos += 1;
                 return Ok(out);
             }
@@ -359,6 +367,11 @@ impl<'a> Parser<'a> {
                 ));
             }
             if b == b'\\' {
+                let seg = self
+                    .src
+                    .get(chunk_start..self.pos)
+                    .ok_or_else(|| "invalid UTF-8 boundary in string".to_string())?;
+                out.push_str(seg);
                 self.pos += 1;
                 let esc = *self
                     .bytes
@@ -404,19 +417,11 @@ impl<'a> Parser<'a> {
                         return Err(format!("invalid escape '\\{}'", other as char));
                     }
                 }
-            } else if b < 0x80 {
-                out.push(b as char);
-                self.pos += 1;
+                chunk_start = self.pos;
             } else {
-                // Multi-byte UTF-8 slice: `input` was valid `&str`.
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| "invalid UTF-8 in string".to_string())?;
-                let ch = rest
-                    .chars()
-                    .next()
-                    .ok_or_else(|| "unexpected EOF in UTF-8 string".to_string())?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                // `self.src` is already valid UTF-8 and neither '"', '\\', nor < 0x20 can appear
+                // inside a multi-byte UTF-8 sequence, so advancing and flushing spans is O(N).
+                self.pos += 1;
             }
         }
         Err("unterminated JSON string".into())
@@ -554,5 +559,19 @@ mod tests {
         assert_eq!(vals.len(), 2);
         assert_eq!(vals[0].as_str(), Some("untrusted"));
         assert_eq!(vals[1].as_str(), Some("trusted"));
+    }
+
+    #[test]
+    fn parses_near_one_mib_non_ascii_utf8_in_linear_time() {
+        // ~990 KiB of multi-byte UTF-8 characters (fits within MAX_JSON_BYTES = 1 MiB)
+        let payload = "Привет🚀Ж".repeat(55_000);
+        let raw = format!("{{\"text\":\"{payload}\\nend\"}}");
+        assert!(raw.len() > 950_000 && raw.len() <= MAX_JSON_BYTES);
+        let parsed = parse_json(&raw).expect("1 MiB non-ASCII JSON must parse cleanly in O(N)");
+        let expected = format!("{payload}\nend");
+        assert_eq!(
+            parsed.get("text").and_then(JsonVal::as_str),
+            Some(expected.as_str())
+        );
     }
 }

@@ -15,10 +15,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
@@ -88,7 +88,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $sysroot = (rustc --print sysroot).Trim()
-          $env:RUSTFLAGS = "-C link-arg=/Brepro -C link-arg=/PDBALTPATH:%_PDB% --remap-path-prefix=$PWD=/rustwin --remap-path-prefix=$sysroot=/rustc --remap-path-prefix=$($env:USERPROFILE)=/user -C target-feature=+crt-static"
+          $env:RUSTFLAGS = "-C link-arg=/Brepro -C link-arg=/PDBALTPATH:%_PDB% -C link-arg=/DEPENDENTLOADFLAG:0x800 --remap-path-prefix=$PWD=/rustwin --remap-path-prefix=$sysroot=/rustc --remap-path-prefix=$($env:USERPROFILE)=/user -C target-feature=+crt-static"
           cargo build --release --workspace --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -114,7 +114,7 @@ jobs:
           }
           Write-Host "Gate G6 PASSED: 0 ecosystem strings & 0 local paths across all 8 clean Core release EXEs."
 
-      - name: Gate G7 — Static CRT Verification (0 VCRUNTIME140 Imports Across All 8 EXEs)
+      - name: Gate G7 — Static CRT & PE LoadConfig DependentLoadFlags (0x800) Across All 8 EXEs
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -127,8 +127,40 @@ jobs:
             if ($ascii.IndexOf('VCRUNTIME140', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
               throw "GATE G7 FAILED: $bin dynamically references VCRUNTIME140 (+crt-static broken)"
             }
+            # PE32+ IMAGE_LOAD_CONFIG_DIRECTORY64.DependentLoadFlags (+0x4E) MUST equal 0x0800 (LOAD_LIBRARY_SEARCH_SYSTEM32)
+            $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+            if ([BitConverter]::ToUInt32($bytes, $peOff) -ne 0x00004550) { throw "GATE G7 FAILED: $bin invalid PE signature" }
+            $numSec = [BitConverter]::ToUInt16($bytes, $peOff + 6)
+            $optSize = [BitConverter]::ToUInt16($bytes, $peOff + 20)
+            $optOff = $peOff + 24
+            if ([BitConverter]::ToUInt16($bytes, $optOff) -ne 0x020B) { throw "GATE G7 FAILED: $bin expected PE32+ optional header" }
+            $numRvas = [BitConverter]::ToUInt32($bytes, $optOff + 108)
+            if ($numRvas -le 10) { throw "GATE G7 FAILED: $bin missing LoadConfig DataDirectory[10]" }
+            $lcRva = [BitConverter]::ToUInt32($bytes, $optOff + 192)
+            $lcDirSize = [BitConverter]::ToUInt32($bytes, $optOff + 196)
+            if ($lcRva -eq 0 -or $lcDirSize -lt 0x50) { throw "GATE G7 FAILED: $bin missing/truncated LoadConfig directory (rva=0x$($lcRva.ToString('X')), size=$lcDirSize)" }
+            $secBase = $optOff + $optSize
+            $lcFileOff = -1
+            for ($sIdx = 0; $sIdx -lt $numSec; $sIdx++) {
+              $s = $secBase + $sIdx * 40
+              $va = [BitConverter]::ToUInt32($bytes, $s + 12)
+              $rawSz = [BitConverter]::ToUInt32($bytes, $s + 16)
+              $rawPtr = [BitConverter]::ToUInt32($bytes, $s + 20)
+              if ($lcRva -ge $va -and $lcRva -lt ($va + $rawSz)) {
+                $lcFileOff = $rawPtr + ($lcRva - $va)
+                break
+              }
+            }
+            if ($lcFileOff -lt 0 -or ($lcFileOff + 0x50) -gt $bytes.Length) {
+              throw "GATE G7 FAILED: $bin could not map LoadConfig RVA 0x$($lcRva.ToString('X')) to file offset"
+            }
+            $lcStructSize = [BitConverter]::ToUInt32($bytes, $lcFileOff)
+            $depFlags = [BitConverter]::ToUInt16($bytes, $lcFileOff + 0x4E)
+            if ($lcStructSize -lt 0x50 -or $depFlags -ne 0x0800) {
+              throw ("GATE G7 FAILED: {0} DependentLoadFlags=0x{1:X4} (expected 0x0800, LoadConfig.Size={2})" -f $bin, $depFlags, $lcStructSize)
+            }
           }
-          Write-Host "Gate G7 PASSED: 0 VCRUNTIME140 dynamic VC++ CRT imports across all 8 release EXEs."
+          Write-Host "Gate G7 PASSED: 0 VCRUNTIME140 imports & DependentLoadFlags=0x0800 verified across all 8 release EXEs."
 
       - name: Stage 1-File Offline Installer, Lean Stage-A ZIP & SHA256SUMS
         shell: pwsh
@@ -190,12 +222,14 @@ jobs:
             $scope = 'machine'
             $targetDir = Join-Path $env:ProgramFiles 'RustWin'
             $arp = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustWinOS'
+            $runReg = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run'
             $lnk = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\RustWin OS Hub.lnk'
             $pathReg = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
           } else {
             $scope = 'user'
             $targetDir = Join-Path $env:LOCALAPPDATA 'RustWin'
             $arp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustWinOS'
+            $runReg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
             $lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\RustWin OS Hub.lnk'
             $pathReg = 'HKCU:\Environment'
           }
@@ -206,11 +240,19 @@ jobs:
           New-Item -ItemType Directory -Force -Path $soloDir | Out-Null
           $soloExe = Join-Path $soloDir "RustWin-Setup.exe"
           Copy-Item $setupBundle $soloExe -Force
+          $realSha = (Get-FileHash $soloExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $wrongSha = '0' * 64
 
           try {
-            # 1. Clean silent 1-file install (no ZIP extraction, no --source)
-            Write-Host "[E2E 1/5] Silent 1-file install..."
-            $pInst = Start-Process -FilePath $soloExe -ArgumentList '--install','--scope',$scope,'--quiet' -Wait -PassThru
+            # 1. Negative test: --expect-sha256 MUST fail closed on wrong 64-hex hash (zero files written!)
+            Write-Host "[E2E 1/7] Verify --expect-sha256 rejects wrong hash (fail-closed)..."
+            $pBadHash = Start-Process -FilePath $soloExe -ArgumentList '--install','--scope',$scope,'--expect-sha256',$wrongSha,'--quiet' -Wait -PassThru
+            if ($pBadHash.ExitCode -eq 0) { throw "SECURITY REGRESSION: --expect-sha256 accepted wrong SHA-256 hash!" }
+            if (Test-Path $targetDir) { throw "SECURITY REGRESSION: wrong --expect-sha256 wrote files to $targetDir!" }
+
+            # 2. Clean silent 1-file install with --look full --no-autostart (no ZIP extraction, no --source)
+            Write-Host "[E2E 2/7] Silent 1-file install (--look full --no-autostart)..."
+            $pInst = Start-Process -FilePath $soloExe -ArgumentList '--install','--scope',$scope,'--look','full','--no-autostart','--quiet' -Wait -PassThru
             if ($pInst.ExitCode -ne 0) { throw "1-file install failed with exit $($pInst.ExitCode)" }
             if (-not (Test-Path (Join-Path $targetDir 'rustwin-hub.exe'))) { throw "Missing installed rustwin-hub.exe" }
             if (-not (Test-Path (Join-Path $targetDir 'LICENSE'))) { throw "Missing installed LICENSE" }
@@ -220,24 +262,41 @@ jobs:
             if (-not (Test-Path $arp)) { throw "Missing ARP Uninstall registry entry" }
             $regPath = (Get-ItemProperty $pathReg -Name Path -ErrorAction SilentlyContinue).Path
             if (-not ($regPath -and $regPath.Contains($targetDir))) { throw "Install dir missing from $pathReg PATH" }
+            $runBefore = (Get-ItemProperty $runReg -Name RustWinOS -ErrorAction SilentlyContinue).RustWinOS
+            if ($runBefore) { throw "Expected --no-autostart to leave $runReg\RustWinOS absent, got '$runBefore'" }
+            $lookBefore = (& (Join-Path $targetDir 'rustwin.exe') look status --json | Out-String | ConvertFrom-Json)
+            if ($lookBefore.look_mode -ne 'full') { throw "Expected look_mode='full' after --look full install, got '$($lookBefore.look_mode)'" }
 
-            # Verify elevated user-scope refusal (LPE guard negative test!)
+            # 3. Verify elevated user-scope refusal (LPE guard negative test!)
             if ($isAdmin) {
-              Write-Host "[E2E 2/5] Verify elevated --scope user refusal..."
+              Write-Host "[E2E 3/7] Verify elevated --scope user refusal..."
               $pDeny = Start-Process -FilePath $soloExe -ArgumentList '--install','--scope','user','--quiet' -Wait -PassThru
               if ($pDeny.ExitCode -eq 0) { throw "SECURITY REGRESSION: elevated --scope user MUST fail closed!" }
             }
 
-            # 2. Verify CLI integrity & benchmark card from installed location
-            Write-Host "[E2E 3/5] rustwin update --check..."
+            # 4. In-place upgrade with --expect-sha256 <realSha> (no --look, no --autostart) MUST preserve look & autostart!
+            Write-Host "[E2E 4/7] Silent in-place upgrade (--expect-sha256, preserving look & autostart)..."
+            $pUpg = Start-Process -FilePath $soloExe -ArgumentList '--install','--scope',$scope,'--expect-sha256',$realSha,'--quiet' -Wait -PassThru
+            if ($pUpg.ExitCode -ne 0) { throw "In-place upgrade failed with exit $($pUpg.ExitCode)" }
+            $runAfterUpg = (Get-ItemProperty $runReg -Name RustWinOS -ErrorAction SilentlyContinue).RustWinOS
+            if ($runAfterUpg) { throw "UPGRADE REGRESSION: autostart was re-enabled on upgrade ($runReg\RustWinOS='$runAfterUpg')!" }
+            $lookAfterUpg = (& (Join-Path $targetDir 'rustwin.exe') look status --json | Out-String | ConvertFrom-Json)
+            if ($lookAfterUpg.look_mode -ne 'full') { throw "UPGRADE REGRESSION: look_mode reset to '$($lookAfterUpg.look_mode)' instead of preserving 'full'!" }
+            $manifestPath = Join-Path $targetDir 'data\rustwin-os.toml'
+            if (-not (Test-Path $manifestPath)) { throw "UPGRADE REGRESSION: missing $manifestPath after upgrade!" }
+            $manifestRaw = Get-Content -Raw $manifestPath
+            if ($manifestRaw -notmatch 'look_mode\s*=\s*"full"') { throw "UPGRADE REGRESSION: $manifestPath did not preserve look_mode = `"full`"" }
+
+            # 5. Verify CLI integrity & benchmark card from installed location
+            Write-Host "[E2E 5/7] rustwin update --check..."
             & (Join-Path $targetDir 'rustwin.exe') update --check
             if ($LASTEXITCODE -ne 0) { throw "rustwin update --check failed" }
-            Write-Host "[E2E 4/5] rustwin bench --card..."
+            Write-Host "[E2E 6/7] rustwin bench --card..."
             & (Join-Path $targetDir 'rustwin.exe') bench --card (Join-Path $env:TEMP 'ci-bench.md')
             if ($LASTEXITCODE -ne 0) { throw "rustwin bench --card failed" }
 
-            # 3. Clean silent 0-diff uninstall
-            Write-Host "[E2E 5/5] Silent 0-diff uninstall..."
+            # 6. Clean silent 0-diff uninstall
+            Write-Host "[E2E 7/7] Silent 0-diff uninstall..."
             $pUninst = Start-Process -FilePath $soloExe -ArgumentList '--uninstall','--scope',$scope,'--quiet' -Wait -PassThru
             if ($pUninst.ExitCode -ne 0) { throw "Uninstall failed with exit $($pUninst.ExitCode)" }
             if (Test-Path $arp) { throw "ARP key leaked after uninstall!" }
@@ -245,13 +304,15 @@ jobs:
             if (Test-Path $targetDir) { throw "Install dir leaked after uninstall!" }
             $regPathAfter = (Get-ItemProperty $pathReg -Name Path -ErrorAction SilentlyContinue).Path
             if ($regPathAfter -and $regPathAfter.Contains($targetDir)) { throw "$pathReg PATH entry leaked after uninstall!" }
-            Write-Host "1-FILE STANDALONE 0-DIFF INSTALL/UNINSTALL GATE PASSED!"
+            $runAfterUninst = (Get-ItemProperty $runReg -Name RustWinOS -ErrorAction SilentlyContinue).RustWinOS
+            if ($runAfterUninst) { throw "$runReg\RustWinOS leaked after uninstall!" }
+            Write-Host "1-FILE STANDALONE 0-DIFF INSTALL -> UPGRADE -> UNINSTALL GATE PASSED!"
           } finally {
             Remove-Item -Recurse -Force $soloDir -ErrorAction SilentlyContinue
           }
 
       - name: Upload Release Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: RustWin-Core-win64
           path: |
@@ -263,10 +324,10 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Verify Non-Win11 OS Build (< 22000)
         shell: pwsh
@@ -287,16 +348,16 @@ jobs:
           cargo test --workspace --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Release Build (+crt-static) on Non-Win11 Runner
+      - name: Release Build (+crt-static + /DEPENDENTLOADFLAG:0x800) on Non-Win11 Runner
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          $env:RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=/DEPENDENTLOADFLAG:0x800"
           cargo build --release --workspace --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Gate G7 — Static CRT Verification (0 VCRUNTIME140 Imports Across All 8 EXEs)
+      - name: Gate G7 — Static CRT & PE LoadConfig DependentLoadFlags (0x800) Across All 8 EXEs
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -309,8 +370,40 @@ jobs:
             if ($ascii.IndexOf('VCRUNTIME140', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
               throw "GATE G7 FAILED: $bin dynamically references VCRUNTIME140 (+crt-static broken)"
             }
+            # PE32+ IMAGE_LOAD_CONFIG_DIRECTORY64.DependentLoadFlags (+0x4E) MUST equal 0x0800 (LOAD_LIBRARY_SEARCH_SYSTEM32)
+            $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+            if ([BitConverter]::ToUInt32($bytes, $peOff) -ne 0x00004550) { throw "GATE G7 FAILED: $bin invalid PE signature" }
+            $numSec = [BitConverter]::ToUInt16($bytes, $peOff + 6)
+            $optSize = [BitConverter]::ToUInt16($bytes, $peOff + 20)
+            $optOff = $peOff + 24
+            if ([BitConverter]::ToUInt16($bytes, $optOff) -ne 0x020B) { throw "GATE G7 FAILED: $bin expected PE32+ optional header" }
+            $numRvas = [BitConverter]::ToUInt32($bytes, $optOff + 108)
+            if ($numRvas -le 10) { throw "GATE G7 FAILED: $bin missing LoadConfig DataDirectory[10]" }
+            $lcRva = [BitConverter]::ToUInt32($bytes, $optOff + 192)
+            $lcDirSize = [BitConverter]::ToUInt32($bytes, $optOff + 196)
+            if ($lcRva -eq 0 -or $lcDirSize -lt 0x50) { throw "GATE G7 FAILED: $bin missing/truncated LoadConfig directory (rva=0x$($lcRva.ToString('X')), size=$lcDirSize)" }
+            $secBase = $optOff + $optSize
+            $lcFileOff = -1
+            for ($sIdx = 0; $sIdx -lt $numSec; $sIdx++) {
+              $s = $secBase + $sIdx * 40
+              $va = [BitConverter]::ToUInt32($bytes, $s + 12)
+              $rawSz = [BitConverter]::ToUInt32($bytes, $s + 16)
+              $rawPtr = [BitConverter]::ToUInt32($bytes, $s + 20)
+              if ($lcRva -ge $va -and $lcRva -lt ($va + $rawSz)) {
+                $lcFileOff = $rawPtr + ($lcRva - $va)
+                break
+              }
+            }
+            if ($lcFileOff -lt 0 -or ($lcFileOff + 0x50) -gt $bytes.Length) {
+              throw "GATE G7 FAILED: $bin could not map LoadConfig RVA 0x$($lcRva.ToString('X')) to file offset"
+            }
+            $lcStructSize = [BitConverter]::ToUInt32($bytes, $lcFileOff)
+            $depFlags = [BitConverter]::ToUInt16($bytes, $lcFileOff + 0x4E)
+            if ($lcStructSize -lt 0x50 -or $depFlags -ne 0x0800) {
+              throw ("GATE G7 FAILED: {0} DependentLoadFlags=0x{1:X4} (expected 0x0800, LoadConfig.Size={2})" -f $bin, $depFlags, $lcStructSize)
+            }
           }
-          Write-Host "Gate G7 PASSED on Build $([Environment]::OSVersion.Version.Build): 0 VCRUNTIME140 dynamic VC++ CRT imports across all 8 EXEs."
+          Write-Host "Gate G7 PASSED on Build $([Environment]::OSVersion.Version.Build): 0 VCRUNTIME140 imports & DependentLoadFlags=0x0800 verified across all 8 EXEs."
 
       - name: Live Non-Win11 CLI, MCP & Offscreen GDI Render Smoke Tests
         timeout-minutes: 5
@@ -388,13 +481,13 @@ jobs:
       contents: write
     steps:
       - name: Download Release Artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: RustWin-Core-win64
           path: dist
 
       - name: Attach 1-File Installer, ZIP & SHA256SUMS to GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           fail_on_unmatched_files: true
           files: |

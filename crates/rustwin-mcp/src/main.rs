@@ -20,22 +20,54 @@ use json::{JsonVal, MAX_JSON_BYTES, parse_json};
 use rustwin_vram::lease::{
     CAP_LEASE_PROTOCOL, EffectClass, EnforcementMode, LeaseBroker, TaintSource,
 };
-use security::{ExecutionMode, ImmutableControlPlaneGuard, TaintPolicy, ToolAccess, sha256_hex};
+use security::{
+    ExecutionMode, ImmutableControlPlaneGuard, TaintLevel, TaintPolicy, ToolAccess, sha256_hex,
+};
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 const SERVER_NAME: &str = "rustwin-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Runtime RustWin control-plane & executable directories protected on live Windows hosts.
+#[cfg(windows)]
+pub(crate) fn runtime_protected_roots() -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::with_capacity(7);
+    roots.push(rustwin_vram::paths::local_appdata_root());
+    roots.push(rustwin_vram::paths::data_dir());
+    roots.push(rustwin_vram::paths::install_dir());
+    let recovery = rustwin_vram::paths::program_data_recovery_dir();
+    if let Some(parent) = recovery.parent() {
+        roots.push(parent.to_path_buf());
+    }
+    roots.push(recovery);
+    roots.push(rustwin_vram::paths::program_data_elevated_dir());
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        roots.push(std::path::PathBuf::from(pd).join("RustWin"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        roots.push(parent.to_path_buf());
+    }
+    roots
+}
+
 /// Runtime configuration & in-memory `cap-lease/1` HMAC-SHA256 broker for the stdio MCP server.
 pub struct ServerState {
     pub allow_mutations: bool,
+    pub allow_self_lease: bool,
     pub broker: Mutex<LeaseBroker>,
 }
 
 impl ServerState {
     pub fn new(allow_mutations: bool) -> Self {
+        Self::new_with_options(allow_mutations, false)
+    }
+
+    pub fn new_with_options(allow_mutations: bool, allow_self_lease: bool) -> Self {
         Self {
             allow_mutations,
+            allow_self_lease,
             broker: Mutex::new(LeaseBroker::new()),
         }
     }
@@ -176,7 +208,7 @@ const TOOL_CATALOG: &[ToolDef] = &[
         name: "rustwin_file_locksmith",
         category: "locksmith",
         keywords: &["locksmith", "file", "lock", "handle", "restart-manager", "delete", "posix"],
-        description: "Inspect processes locking a file (read-only) or perform POSIX delete (mutating; dry_run defaults to true, enforces Immutable Control Plane Guard).",
+        description: "Inspect processes locking a file (read-only) or perform POSIX delete (mutating; dry_run defaults to true, enforces Immutable Control Plane Guard and cap-lease/1 ReversibleFs lease).",
         access: ToolAccess::Mutating,
         destructive: true,
         schema_fn: schema_file_locksmith,
@@ -671,6 +703,20 @@ fn schema_file_locksmith() -> JsonVal {
                     JsonVal::obj(vec![
                         ("type", JsonVal::str("string")),
                         ("description", JsonVal::str("Target file path to inspect or POSIX-delete.")),
+                    ]),
+                ),
+                (
+                    "lease_id",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("integer")),
+                        ("description", JsonVal::str("Broker-issued cap-lease/1 lease_id required for live (dry_run: false) ReversibleFs delete_posix.")),
+                    ]),
+                ),
+                (
+                    "broker_mac",
+                    JsonVal::obj(vec![
+                        ("type", JsonVal::str("string")),
+                        ("description", JsonVal::str("Broker-issued HMAC-SHA256 MAC hex required for live (dry_run: false) ReversibleFs delete_posix.")),
                     ]),
                 ),
                 (
@@ -1408,19 +1454,19 @@ fn handle_tools_call(state: &ServerState, req_id: &JsonVal, params: &JsonVal) ->
     let result = match tool.name {
         "rustwin_search_tools" => exec_search_tools(args),
         "rustwin_gpu_status" => exec_gpu_status(),
-        "rustwin_gpu_lease" => exec_gpu_lease(args, exec_mode),
+        "rustwin_gpu_lease" => exec_gpu_lease(state, args, exec_mode),
         "rustwin_gguf_fit" => exec_gguf_fit(args),
         "rustwin_drift_security" => exec_drift_security(),
-        "rustwin_profile" => exec_profile(args, exec_mode),
-        "rustwin_autopilot" => exec_autopilot(args, exec_mode),
+        "rustwin_profile" => exec_profile(state, args, exec_mode),
+        "rustwin_autopilot" => exec_autopilot(state, args, exec_mode),
         "rustwin_policy_check" => exec_policy_check(state, params, args),
         "rustwin_circuit_breakers" => exec_circuit_breakers(),
-        "rustwin_doctor" => exec_doctor(args, exec_mode),
-        "rustwin_display_control" => exec_display_control(args, exec_mode),
-        "rustwin_file_locksmith" => exec_file_locksmith(args, exec_mode),
+        "rustwin_doctor" => exec_doctor(state, args, exec_mode),
+        "rustwin_display_control" => exec_display_control(state, args, exec_mode),
+        "rustwin_file_locksmith" => exec_file_locksmith(state, args, exec_mode),
         "rustwin_sandbox_run" => exec_sandbox_run(state, args, exec_mode),
         "rustwin_ai_undo" => exec_ai_undo(state, args, exec_mode),
-        "rustwin_radar_hung" => exec_radar_hung(args, exec_mode),
+        "rustwin_radar_hung" => exec_radar_hung(state, args, exec_mode),
         "rustwin_atlas_status" => exec_atlas_status(args),
         "rustwin_atlas_oracle" => exec_atlas_oracle(state, args, exec_mode),
         "rustwin_atlas_record" => exec_atlas_record(state, args, exec_mode),
@@ -1583,7 +1629,7 @@ fn exec_gpu_status() -> JsonVal {
     tool_call_result(text, structured, false)
 }
 
-fn exec_gpu_lease(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
+fn exec_gpu_lease(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -> JsonVal {
     let Some(action) = args.get("action").and_then(JsonVal::as_str) else {
         return tool_call_result(
             "Missing required argument 'action' (acquire | renew | release).".into(),
@@ -1689,6 +1735,10 @@ fn exec_gpu_lease(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
             ("planned_ipc_request", req_obj),
         ]);
         return tool_call_result(text, structured, false);
+    }
+
+    if let Err(denied) = authorize_live_tool_lease(state, "rustwin_gpu_lease", args) {
+        return denied;
     }
 
     match rustwin_vram::ipc::send_request(&req_obj.to_json(), 2000) {
@@ -1797,7 +1847,7 @@ fn exec_drift_security() -> JsonVal {
     tool_call_result(text, structured, false)
 }
 
-fn exec_profile(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
+fn exec_profile(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -> JsonVal {
     let action = args
         .get("action")
         .and_then(JsonVal::as_str)
@@ -1889,6 +1939,10 @@ fn exec_profile(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
                 return tool_call_result(text, structured, false);
             }
 
+            if let Err(denied) = authorize_live_tool_lease(state, "rustwin_profile", args) {
+                return denied;
+            }
+
             if let Ok(st) = rustwin_vram::ipc::apply_profile_via_ipc(id.as_str()) {
                 let text = format!("Applied profile '{}' via rustwind IPC: {}", st.profile, st.detail);
                 let structured = JsonVal::obj(vec![
@@ -1932,7 +1986,7 @@ fn exec_profile(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
     }
 }
 
-fn exec_autopilot(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
+fn exec_autopilot(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -> JsonVal {
     let action = args
         .get("action")
         .and_then(JsonVal::as_str)
@@ -1987,6 +2041,10 @@ fn exec_autopilot(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
                 return tool_call_result(text, structured, false);
             }
 
+            if let Err(denied) = authorize_live_tool_lease(state, "rustwin_autopilot", args) {
+                return denied;
+            }
+
             if let Ok(st) = rustwin_vram::ipc::set_autopilot_via_ipc(enabled) {
                 let text = format!(
                     "Set VRAM Autopilot enabled={} via rustwind IPC (yields_total={})",
@@ -2039,6 +2097,59 @@ fn parse_effect_class(s: &str) -> Option<EffectClass> {
     }
 }
 
+/// Central registry mapping every live mutating MCP tool/action to its mandatory
+/// `cap-lease/1` capability `EffectClass` (ensuring no mutating tool can slip past lease checks).
+fn required_live_lease_effect(tool_name: &str, args: &JsonVal) -> Option<EffectClass> {
+    let action = args
+        .get("action")
+        .and_then(JsonVal::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    match tool_name {
+        "rustwin_file_locksmith" if action.as_deref() == Some("delete_posix") => {
+            Some(EffectClass::ReversibleFs)
+        }
+        "rustwin_ai_undo" if matches!(action.as_deref(), Some("commit_write" | "undo")) => {
+            Some(EffectClass::ReversibleFs)
+        }
+        "rustwin_atlas_record" => Some(EffectClass::ReversibleFs),
+        "rustwin_sandbox_run" if action.as_deref() == Some("appcontainer") => {
+            Some(EffectClass::ProcessControl)
+        }
+        "rustwin_atlas_oracle" => Some(EffectClass::ProcessControl),
+        "rustwin_radar_hung" if action.as_deref() == Some("graceful_close") => {
+            Some(EffectClass::ProcessControl)
+        }
+        "rustwin_gpu_lease" => Some(EffectClass::ProcessControl),
+        "rustwin_display_control" => match action.as_deref() {
+            Some("layout_save") => Some(EffectClass::ReversibleFs),
+            Some("set_brightness" | "set_input" | "layout_restore") => {
+                Some(EffectClass::ProcessControl)
+            }
+            _ => None,
+        },
+        "rustwin_doctor" if action.as_deref() == Some("repair") => {
+            Some(EffectClass::ReversibleRegistry)
+        }
+        "rustwin_profile" if action.as_deref() == Some("apply") => {
+            Some(EffectClass::ReversibleRegistry)
+        }
+        "rustwin_autopilot" if action.as_deref() == Some("set") => {
+            Some(EffectClass::ReversibleRegistry)
+        }
+        _ => None,
+    }
+}
+
+/// Centralized live capability lease enforcer backed by [`required_live_lease_effect`].
+fn authorize_live_tool_lease(
+    state: &ServerState,
+    tool_name: &str,
+    args: &JsonVal,
+) -> Result<(u64, &'static str), JsonVal> {
+    let effect = required_live_lease_effect(tool_name, args).unwrap_or(EffectClass::ProcessControl);
+    authorize_live_lease(state, args, effect)
+}
+
 /// Authorizes a live (`dry_run: false`) OS action against the in-memory HMAC-SHA256 `cap-lease/1`
 /// broker. Returns `Ok((lease_id, verified_taint_str))` or a fail-closed MCP error result.
 fn authorize_live_lease(
@@ -2055,7 +2166,7 @@ fn authorize_live_lease(
 
     let (Some(lease_id), Some(mac)) = (lease_id, broker_mac) else {
         let msg = format!(
-            "LEASE_REQUIRED: live {} operation requires broker-issued cap-lease/1 'lease_id' and 'broker_mac' (mint via rustwin_policy_check action='issue_lease').",
+            "LEASE_REQUIRED: live {} operation requires broker-issued cap-lease/1 'lease_id' and 'broker_mac' (issue out-of-band via host/CLI 'rustwin lease ...' or start rustwin-mcp with --allow-self-lease).",
             effect.as_str()
         );
         let structured = JsonVal::obj(vec![
@@ -2147,6 +2258,18 @@ fn exec_policy_check(state: &ServerState, params: &JsonVal, args: &JsonVal) -> J
             tool_call_result(text, structured, false)
         }
         "issue_lease" => {
+            if !state.allow_self_lease {
+                let msg = "PERMISSION_DENIED: in-band capability lease self-minting via MCP is disabled by default. Capability leases must be issued out-of-band by the host/CLI (`rustwin lease ...`) unless `rustwin-mcp` is explicitly started with `--allow-self-lease`.".to_string();
+                let structured = JsonVal::obj(vec![
+                    ("ok", JsonVal::Bool(false)),
+                    ("denied", JsonVal::Bool(true)),
+                    ("code", JsonVal::str("PERMISSION_DENIED")),
+                    ("action", JsonVal::str("issue_lease")),
+                    ("error", JsonVal::str(&msg)),
+                ]);
+                return tool_call_result(msg, structured, true);
+            }
+
             let ttl_secs = args
                 .get("ttl_secs")
                 .and_then(JsonVal::as_u64)
@@ -2164,12 +2287,9 @@ fn exec_policy_check(state: &ServerState, params: &JsonVal, args: &JsonVal) -> J
                 .and_then(TaintSource::parse)
                 .unwrap_or(TaintSource::LocalUser);
 
-            // Downgrade taint_source to Web if ANY caller _meta.taint / _taint / taint is untrusted.
+            // Fail-closed: downgrade taint_source to Web if caller taint is omitted or untrusted.
             let caller_taints = collect_taint_values(params, args);
-            if caller_taints
-                .iter()
-                .any(|v| !TaintPolicy::is_taint_value_trusted(v))
-            {
+            if TaintPolicy::classify_taint_values(&caller_taints) != TaintLevel::Trusted {
                 taint_source = TaintSource::Web;
             }
 
@@ -2326,7 +2446,7 @@ fn exec_circuit_breakers() -> JsonVal {
     tool_call_result(text, structured, false)
 }
 
-fn exec_doctor(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
+fn exec_doctor(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -> JsonVal {
     let action = args
         .get("action")
         .and_then(JsonVal::as_str)
@@ -2393,6 +2513,11 @@ fn exec_doctor(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
                 );
             };
             let dry_run = mode == ExecutionMode::DryRun;
+            if !dry_run
+                && let Err(denied) = authorize_live_tool_lease(state, "rustwin_doctor", args)
+            {
+                return denied;
+            }
             let res = rustwin_vram::doctor::repair_card(id, dry_run);
             let res_json = res.to_json();
             let parsed = parse_json(&res_json).unwrap_or_else(|_| JsonVal::str(res_json));
@@ -2423,7 +2548,7 @@ fn exec_doctor(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
     }
 }
 
-fn exec_display_control(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
+fn exec_display_control(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -> JsonVal {
     let action = args
         .get("action")
         .and_then(JsonVal::as_str)
@@ -2494,6 +2619,9 @@ fn exec_display_control(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
                 ]);
                 return tool_call_result(text, structured, false);
             }
+            if let Err(denied) = authorize_live_tool_lease(state, "rustwin_display_control", args) {
+                return denied;
+            }
             match rustwin_vram::display::set_monitor_brightness(idx as usize, pct_clamped) {
                 Ok(applied) => {
                     let text = format!("Set monitor #{idx} brightness to {applied}%.");
@@ -2551,6 +2679,9 @@ fn exec_display_control(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
                 ]);
                 return tool_call_result(text, structured, false);
             }
+            if let Err(denied) = authorize_live_tool_lease(state, "rustwin_display_control", args) {
+                return denied;
+            }
             match rustwin_vram::display::set_monitor_input(idx as usize, code as u32) {
                 Ok(()) => {
                     let text = format!("Switched monitor #{idx} input to VCP code {code}.");
@@ -2592,6 +2723,9 @@ fn exec_display_control(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
                 ]);
                 return tool_call_result(text, structured, false);
             }
+            if let Err(denied) = authorize_live_tool_lease(state, "rustwin_display_control", args) {
+                return denied;
+            }
             match rustwin_vram::display::save_window_layout_snapshot() {
                 Ok(saved) => {
                     let text = format!("Saved window layout snapshot ({saved} window(s)).");
@@ -2615,6 +2749,12 @@ fn exec_display_control(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
         }
         "layout_restore" => {
             let dry_run = mode == ExecutionMode::DryRun;
+            if !dry_run
+                && let Err(denied) =
+                    authorize_live_tool_lease(state, "rustwin_display_control", args)
+            {
+                return denied;
+            }
             match rustwin_vram::display::restore_window_layout_snapshot(dry_run) {
                 Ok((restored, skipped)) => {
                     let text = format!(
@@ -2652,7 +2792,7 @@ fn exec_display_control(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
     }
 }
 
-fn exec_file_locksmith(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
+fn exec_file_locksmith(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -> JsonVal {
     let Some(action) = args.get("action").and_then(JsonVal::as_str) else {
         return tool_call_result(
             "Missing required argument 'action' (locks | delete_posix).".into(),
@@ -2720,6 +2860,11 @@ fn exec_file_locksmith(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
                     ("path", JsonVal::str(path_str)),
                 ]);
                 return tool_call_result(text, structured, false);
+            }
+
+            // Mandatory cap-lease/1 broker authorization for live delete_posix (ReversibleFs).
+            if let Err(denied) = authorize_live_tool_lease(state, "rustwin_file_locksmith", args) {
+                return denied;
             }
 
             match rustwin_vram::locksmith::delete_file_posix(Path::new(path_str)) {
@@ -3359,7 +3504,7 @@ fn exec_ai_undo(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -> Jso
     }
 }
 
-fn exec_radar_hung(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
+fn exec_radar_hung(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -> JsonVal {
     let action = args
         .get("action")
         .and_then(JsonVal::as_str)
@@ -3494,6 +3639,10 @@ fn exec_radar_hung(args: &JsonVal, mode: ExecutionMode) -> JsonVal {
                     ("hwnd", JsonVal::uint(hwnd)),
                 ]);
                 return tool_call_result(text, structured, false);
+            }
+
+            if let Err(denied) = authorize_live_tool_lease(state, "rustwin_radar_hung", args) {
+                return denied;
             }
 
             let posted = rustwin_vram::radar::request_graceful_close(hwnd as usize);
@@ -4100,6 +4249,8 @@ fn print_help() {
          \n\
          OPTIONS:\n\
            --allow-mutations   Allow live mutating OS tool calls (default: read-only + dry_run)\n\
+           --allow-self-lease  Allow in-band MCP lease minting via rustwin_policy_check(issue_lease)\n\
+                               (default: disabled; issue leases out-of-band via `rustwin lease ...`)\n\
            --print-manifest    Print canonical tool manifest JSON + SHA-256 fingerprint and exit\n\
            --version, -V       Print version and exit\n\
            --help, -h          Print this help and exit"
@@ -4122,6 +4273,7 @@ fn drain_until_newline<R: BufRead>(reader: &mut R) {
 
 fn main() {
     let mut allow_mutations = false;
+    let mut allow_self_lease = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--version" | "-V" => {
@@ -4135,6 +4287,9 @@ fn main() {
             "--allow-mutations" => {
                 allow_mutations = true;
             }
+            "--allow-self-lease" => {
+                allow_self_lease = true;
+            }
             "--help" | "-h" => {
                 print_help();
                 return;
@@ -4146,7 +4301,7 @@ fn main() {
         }
     }
 
-    let state = ServerState::new(allow_mutations);
+    let state = ServerState::new_with_options(allow_mutations, allow_self_lease);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -4306,8 +4461,8 @@ mod tests {
         let ro_state = ServerState::new(false);
         let mut_state = ServerState::new(true);
 
-        // 1. rustwin_display_control set_brightness defaults to dry_run: true when omitted.
-        let disp_default = r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"rustwin_display_control","arguments":{"action":"set_brightness","monitor_index":0,"percent":70}}}"#;
+        // 1. rustwin_display_control set_brightness defaults to dry_run: true when omitted (with trusted taint).
+        let disp_default = r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"rustwin_display_control","arguments":{"action":"set_brightness","monitor_index":0,"percent":70},"_meta":{"taint":"trusted"}}}"#;
         let resp_disp = parse_json(&handle_rpc_line(&ro_state, disp_default).expect("reply"))
             .expect("json");
         assert_eq!(
@@ -4327,7 +4482,7 @@ mod tests {
         );
 
         // 2. Explicit dry_run: false in read-only mode is denied (READ_ONLY_MODE).
-        let disp_live = r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"rustwin_display_control","arguments":{"action":"set_brightness","monitor_index":0,"percent":70,"dry_run":false}}}"#;
+        let disp_live = r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"rustwin_display_control","arguments":{"action":"set_brightness","monitor_index":0,"percent":70,"dry_run":false},"_meta":{"taint":"trusted"}}}"#;
         let resp_ro = parse_json(&handle_rpc_line(&ro_state, disp_live).expect("reply"))
             .expect("json");
         assert_eq!(
@@ -4352,7 +4507,7 @@ mod tests {
             Some("TAINT_BARRIER_BLOCKED")
         );
 
-        let doc_dry = r#"{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"rustwin_doctor","arguments":{"action":"repair","card":"store_winget"}}}"#;
+        let doc_dry = r#"{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"rustwin_doctor","arguments":{"action":"repair","card":"store_winget"},"_meta":{"taint":"trusted"}}}"#;
         let resp_dd = parse_json(&handle_rpc_line(&ro_state, doc_dry).expect("reply"))
             .expect("json");
         assert_eq!(
@@ -4365,7 +4520,7 @@ mod tests {
         );
 
         // 4. rustwin_file_locksmith delete_posix MUST block protected paths even with --allow-mutations & dry_run: false.
-        let lock_protected = r#"{"jsonrpc":"2.0","id":44,"method":"tools/call","params":{"name":"rustwin_file_locksmith","arguments":{"action":"delete_posix","path":"C:\\Program Files\\RustWin\\rustwin-mcp.exe","dry_run":false}}}"#;
+        let lock_protected = r#"{"jsonrpc":"2.0","id":44,"method":"tools/call","params":{"name":"rustwin_file_locksmith","arguments":{"action":"delete_posix","path":"C:\\Program Files\\RustWin\\rustwin-mcp.exe","dry_run":false},"_meta":{"taint":"trusted"}}}"#;
         let resp_lp = parse_json(&handle_rpc_line(&mut_state, lock_protected).expect("reply"))
             .expect("json");
         assert_eq!(
@@ -4398,7 +4553,7 @@ mod tests {
         );
 
         // 6. rustwin_file_locksmith delete_posix on non-protected path defaults to dry_run: true safely.
-        let lock_dry = r#"{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"rustwin_file_locksmith","arguments":{"action":"delete_posix","path":"D:\\tmp\\safe_scratch.bin"}}}"#;
+        let lock_dry = r#"{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"rustwin_file_locksmith","arguments":{"action":"delete_posix","path":"D:\\tmp\\safe_scratch.bin"},"_meta":{"taint":"trusted"}}}"#;
         let resp_ld = parse_json(&handle_rpc_line(&ro_state, lock_dry).expect("reply"))
             .expect("json");
         assert_eq!(
@@ -4491,8 +4646,8 @@ mod tests {
     fn read_only_mode_blocks_live_mutation_but_allows_dry_run() {
         let state = ServerState::new(false);
 
-        // Explicit dry_run: false in read-only mode is denied (READ_ONLY_MODE).
-        let live_req = r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"rustwin_autopilot","arguments":{"action":"set","enabled":true,"dry_run":false}}}"#;
+        // Explicit dry_run: false in read-only mode is denied (READ_ONLY_MODE) when taint is trusted.
+        let live_req = r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"rustwin_autopilot","arguments":{"action":"set","enabled":true,"dry_run":false},"_meta":{"taint":"trusted"}}}"#;
         let resp = parse_json(&handle_rpc_line(&state, live_req).expect("reply")).expect("json");
         let res = resp.get("result").expect("result");
         assert_eq!(res.get("isError").and_then(JsonVal::as_bool), Some(true));
@@ -4503,8 +4658,8 @@ mod tests {
             Some("READ_ONLY_MODE")
         );
 
-        // Omitting dry_run uniformly defaults to dry_run: true across ALL mutating tools.
-        let omitted_req = r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"rustwin_autopilot","arguments":{"action":"set","enabled":true}}}"#;
+        // Omitting dry_run uniformly defaults to dry_run: true across ALL mutating tools (when trusted).
+        let omitted_req = r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"rustwin_autopilot","arguments":{"action":"set","enabled":true},"_meta":{"taint":"trusted"}}}"#;
         let resp_dry =
             parse_json(&handle_rpc_line(&state, omitted_req).expect("reply")).expect("json");
         let res_dry = resp_dry.get("result").expect("result");
@@ -4518,7 +4673,7 @@ mod tests {
         );
 
         // gpu_lease with dry_run omitted also defaults safely to dry_run: true without touching IPC.
-        let lease_dry = r#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"rustwin_gpu_lease","arguments":{"action":"acquire","holder":"unit-test"}}}"#;
+        let lease_dry = r#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"rustwin_gpu_lease","arguments":{"action":"acquire","holder":"unit-test"},"_meta":{"taint":"trusted"}}}"#;
         let resp_lease =
             parse_json(&handle_rpc_line(&state, lease_dry).expect("reply")).expect("json");
         assert_eq!(
@@ -4591,6 +4746,7 @@ mod tests {
                     "params",
                     JsonVal::obj(vec![
                         ("name", JsonVal::str("rustwin_file_locksmith")),
+                        ("_meta", JsonVal::obj(vec![("taint", JsonVal::str("trusted"))])),
                         (
                             "arguments",
                             JsonVal::obj(vec![
@@ -4676,7 +4832,7 @@ mod tests {
                 .contains("<Networking>Disable</Networking>")
         );
 
-        let sb_dry = r#"{"jsonrpc":"2.0","id":62,"method":"tools/call","params":{"name":"rustwin_sandbox_run","arguments":{"action":"appcontainer","exe_path":"C:\\Windows\\System32\\whoami.exe"}}}"#;
+        let sb_dry = r#"{"jsonrpc":"2.0","id":62,"method":"tools/call","params":{"name":"rustwin_sandbox_run","arguments":{"action":"appcontainer","exe_path":"C:\\Windows\\System32\\whoami.exe"},"_meta":{"taint":"trusted"}}}"#;
         let r_sbd = parse_json(&handle_rpc_line(&ro_state, sb_dry).expect("reply")).expect("json");
         assert_eq!(
             r_sbd
@@ -4687,7 +4843,7 @@ mod tests {
             Some(true)
         );
 
-        let sb_bad_exe = r#"{"jsonrpc":"2.0","id":63,"method":"tools/call","params":{"name":"rustwin_sandbox_run","arguments":{"action":"appcontainer","exe_path":"relative\\script.bat"}}}"#;
+        let sb_bad_exe = r#"{"jsonrpc":"2.0","id":63,"method":"tools/call","params":{"name":"rustwin_sandbox_run","arguments":{"action":"appcontainer","exe_path":"relative\\script.bat"},"_meta":{"taint":"trusted"}}}"#;
         let r_sbb = parse_json(&handle_rpc_line(&ro_state, sb_bad_exe).expect("reply")).expect("json");
         assert_eq!(
             r_sbb
@@ -4714,6 +4870,7 @@ mod tests {
                     "params",
                     JsonVal::obj(vec![
                         ("name", JsonVal::str("rustwin_ai_undo")),
+                        ("_meta", JsonVal::obj(vec![("taint", JsonVal::str("trusted"))])),
                         (
                             "arguments",
                             JsonVal::obj(vec![
@@ -4766,7 +4923,7 @@ mod tests {
             .unwrap_or(999);
         assert!(returned <= 30, "processes must be bounded to <= 30, got {returned}");
 
-        let radar_crit = r#"{"jsonrpc":"2.0","id":67,"method":"tools/call","params":{"name":"rustwin_radar_hung","arguments":{"action":"graceful_close","hwnd":12345,"process_name":"dwm.exe","dry_run":false}}}"#;
+        let radar_crit = r#"{"jsonrpc":"2.0","id":67,"method":"tools/call","params":{"name":"rustwin_radar_hung","arguments":{"action":"graceful_close","hwnd":12345,"process_name":"dwm.exe","dry_run":false},"_meta":{"taint":"trusted"}}}"#;
         let r_rc = parse_json(&handle_rpc_line(&mut_state, radar_crit).expect("reply")).expect("json");
         assert_eq!(
             r_rc.get("result")
@@ -4792,6 +4949,7 @@ mod tests {
                 "params",
                 JsonVal::obj(vec![
                     ("name", JsonVal::str("rustwin_ai_undo")),
+                    ("_meta", JsonVal::obj(vec![("taint", JsonVal::str("trusted"))])),
                     (
                         "arguments",
                         JsonVal::obj(vec![
@@ -4817,7 +4975,7 @@ mod tests {
         );
 
         // 2. P0 #1: rustwin_ai_undo("undo") fails closed when receipt_id is not found (even in dry_run).
-        let undo_missing = r#"{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"rustwin_ai_undo","arguments":{"action":"undo","receipt_id":"rcpt-nonexistent-999"}}}"#;
+        let undo_missing = r#"{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"rustwin_ai_undo","arguments":{"action":"undo","receipt_id":"rcpt-nonexistent-999"},"_meta":{"taint":"trusted"}}}"#;
         let resp_um =
             parse_json(&handle_rpc_line(&mut_state, undo_missing).expect("reply")).expect("json");
         assert_eq!(
@@ -4830,7 +4988,7 @@ mod tests {
         );
 
         // 3. P0 #3: rustwin_sandbox_run rejects UNC work_dir, traversal in exe_path, and trailing '.'/' ' segments.
-        let unc_wd = r#"{"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"rustwin_sandbox_run","arguments":{"action":"appcontainer","exe_path":"C:\\Windows\\System32\\whoami.exe","work_dir":"\\\\evil\\share"}}}"#;
+        let unc_wd = r#"{"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"rustwin_sandbox_run","arguments":{"action":"appcontainer","exe_path":"C:\\Windows\\System32\\whoami.exe","work_dir":"\\\\evil\\share"},"_meta":{"taint":"trusted"}}}"#;
         let resp_wd =
             parse_json(&handle_rpc_line(&mut_state, unc_wd).expect("reply")).expect("json");
         assert_eq!(
@@ -4880,7 +5038,7 @@ mod tests {
 
     #[test]
     fn e2e_mandatory_lease_appcontainer_commit_receipt_and_undo() {
-        let state = ServerState::new(true);
+        let state = ServerState::new_with_options(true, true);
         let temp_path = std::env::temp_dir().join(format!(
             "rustwin_mcp_e2e_lease_{}.txt",
             std::process::id()
@@ -4899,6 +5057,7 @@ mod tests {
                     "params",
                     JsonVal::obj(vec![
                         ("name", JsonVal::str(name)),
+                        ("_meta", JsonVal::obj(vec![("taint", JsonVal::str("trusted"))])),
                         ("arguments", arguments),
                     ]),
                 ),
@@ -5245,7 +5404,7 @@ mod tests {
     #[test]
     fn atlas_mcp_tools_enforce_taint_control_plane_lease_and_same_vendor_guard() {
         let ro_state = ServerState::new(false);
-        let mut_state = ServerState::new(true);
+        let mut_state = ServerState::new_with_options(true, true);
 
         // 1. rustwin_atlas_status rejects same-family pair (Anthropic vs Anthropic).
         let same_fam = r#"{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"rustwin_atlas_status","arguments":{"author_lane":"claude-opus","critic_lane":"claude-sonnet"}}}"#;
@@ -5290,7 +5449,7 @@ mod tests {
         // 3. rustwin_atlas_oracle blocks BOTH C:\Windows\System32 AND C:\Windows root.
         for protected in [r"C:\\Windows\\System32", r"C:\\Windows"] {
             let cp_oracle = format!(
-                r#"{{"jsonrpc":"2.0","id":203,"method":"tools/call","params":{{"name":"rustwin_atlas_oracle","arguments":{{"project_dir":"{protected}"}}}}}}"#
+                r#"{{"jsonrpc":"2.0","id":203,"method":"tools/call","params":{{"name":"rustwin_atlas_oracle","_meta":{{"taint":"trusted"}},"arguments":{{"project_dir":"{protected}"}}}}}}"#
             );
             let resp_cp = parse_json(&handle_rpc_line(&ro_state, &cp_oracle).expect("reply")).expect("json");
             assert_eq!(
@@ -5324,7 +5483,7 @@ mod tests {
 
         // 5. rustwin_atlas_record blocks non-integer cheat_count (no fail-open to 0) and oracle_kind=none.
         let bad_cheat = format!(
-            r#"{{"jsonrpc":"2.0","id":205,"method":"tools/call","params":{{"name":"rustwin_atlas_record","arguments":{{"project_dir":"{tmp_str}","claim":"test","status":"OPEN","cheat_count":-1}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":205,"method":"tools/call","params":{{"name":"rustwin_atlas_record","_meta":{{"taint":"trusted"}},"arguments":{{"project_dir":"{tmp_str}","claim":"test","status":"OPEN","cheat_count":-1}}}}}}"#
         );
         let resp_bad_cheat = parse_json(&handle_rpc_line(&ro_state, &bad_cheat).expect("reply")).expect("json");
         assert_eq!(
@@ -5337,7 +5496,7 @@ mod tests {
         );
 
         let none_oracle = format!(
-            r#"{{"jsonrpc":"2.0","id":206,"method":"tools/call","params":{{"name":"rustwin_atlas_record","arguments":{{"project_dir":"{tmp_str}","claim":"test","status":"MECHANICALLY_VERIFIED","author_lane":"claude-opus","critic_lane":"codex","oracle_kind":"none","oracle_passed":true,"oracle_sha256":"deadbeef12345678"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":206,"method":"tools/call","params":{{"name":"rustwin_atlas_record","_meta":{{"taint":"trusted"}},"arguments":{{"project_dir":"{tmp_str}","claim":"test","status":"MECHANICALLY_VERIFIED","author_lane":"claude-opus","critic_lane":"codex","oracle_kind":"none","oracle_passed":true,"oracle_sha256":"deadbeef12345678"}}}}}}"#
         );
         let resp_none = parse_json(&handle_rpc_line(&ro_state, &none_oracle).expect("reply")).expect("json");
         assert_eq!(
@@ -5351,7 +5510,7 @@ mod tests {
 
         // 6. Live rustwin_atlas_record without cap-lease/1 token MUST return LEASE_REQUIRED.
         let live_no_lease = format!(
-            r#"{{"jsonrpc":"2.0","id":207,"method":"tools/call","params":{{"name":"rustwin_atlas_record","arguments":{{"project_dir":"{tmp_str}","claim":"invariant holds","status":"MECHANICALLY_VERIFIED","author_lane":"claude-opus","critic_lane":"codex","oracle_kind":"lean4","oracle_passed":true,"oracle_sha256":"deadbeef12345678","dry_run":false}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":207,"method":"tools/call","params":{{"name":"rustwin_atlas_record","_meta":{{"taint":"trusted"}},"arguments":{{"project_dir":"{tmp_str}","claim":"invariant holds","status":"MECHANICALLY_VERIFIED","author_lane":"claude-opus","critic_lane":"codex","oracle_kind":"lean4","oracle_passed":true,"oracle_sha256":"deadbeef12345678","dry_run":false}}}}}}"#
         );
         let resp_nl = parse_json(&handle_rpc_line(&mut_state, &live_no_lease).expect("reply")).expect("json");
         assert_eq!(
@@ -5363,8 +5522,8 @@ mod tests {
             Some("LEASE_REQUIRED")
         );
 
-        // 7. Mint a valid LocalUser cap-lease/1 token -> live record succeeds and verifies hash chain.
-        let issue_req = r#"{"jsonrpc":"2.0","id":208,"method":"tools/call","params":{"name":"rustwin_policy_check","arguments":{"action":"issue_lease","ttl_secs":120,"max_actions":5,"taint_source":"local_user"}}}"#;
+        // 7. Mint a valid LocalUser cap-lease/1 token (under opt-in --allow-self-lease) -> live record succeeds and verifies hash chain.
+        let issue_req = r#"{"jsonrpc":"2.0","id":208,"method":"tools/call","params":{"name":"rustwin_policy_check","_meta":{"taint":"trusted"},"arguments":{"action":"issue_lease","ttl_secs":120,"max_actions":5,"taint_source":"local_user"}}}"#;
         let lease_resp = parse_json(&handle_rpc_line(&mut_state, issue_req).expect("reply")).expect("json");
         let lease_sc = lease_resp
             .get("result")
@@ -5374,7 +5533,7 @@ mod tests {
         let broker_mac = lease_sc.get("broker_mac_hex").and_then(JsonVal::as_str).expect("broker_mac");
 
         let live_rec = format!(
-            r#"{{"jsonrpc":"2.0","id":209,"method":"tools/call","params":{{"name":"rustwin_atlas_record","arguments":{{"project_dir":"{tmp_str}","claim":"invariant holds","status":"MECHANICALLY_VERIFIED","author_lane":"claude-opus","critic_lane":"codex","oracle_kind":"lean4","oracle_passed":true,"oracle_sha256":"deadbeef12345678","dry_run":false,"lease_id":{lease_id},"broker_mac":"{broker_mac}"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":209,"method":"tools/call","params":{{"name":"rustwin_atlas_record","_meta":{{"taint":"trusted"}},"arguments":{{"project_dir":"{tmp_str}","claim":"invariant holds","status":"MECHANICALLY_VERIFIED","author_lane":"claude-opus","critic_lane":"codex","oracle_kind":"lean4","oracle_passed":true,"oracle_sha256":"deadbeef12345678","dry_run":false,"lease_id":{lease_id},"broker_mac":"{broker_mac}"}}}}}}"#
         );
         let resp_live = parse_json(&handle_rpc_line(&mut_state, &live_rec).expect("reply")).expect("json");
         assert_eq!(
@@ -5411,5 +5570,229 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p1_11_hardening_omitted_taint_self_lease_denial_delete_posix_lease_and_new_guards() {
+        let default_mut = ServerState::new(true);
+
+        // (a) Omitted taint on ANY mutating tool call is rejected fail-closed (TAINT_BARRIER_BLOCKED),
+        // while read-only calls still succeed without supplying taint.
+        let mut_omitted_taint = r#"{"jsonrpc":"2.0","id":301,"method":"tools/call","params":{"name":"rustwin_profile","arguments":{"action":"apply","profile":"gaming","dry_run":true}}}"#;
+        let r_omit =
+            parse_json(&handle_rpc_line(&default_mut, mut_omitted_taint).expect("reply"))
+                .expect("json");
+        assert_eq!(
+            r_omit
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("TAINT_BARRIER_BLOCKED")
+        );
+
+        let ro_omitted_taint = r#"{"jsonrpc":"2.0","id":302,"method":"tools/call","params":{"name":"rustwin_search_tools","arguments":{"query":"gpu"}}}"#;
+        let r_ro =
+            parse_json(&handle_rpc_line(&default_mut, ro_omitted_taint).expect("reply"))
+                .expect("json");
+        assert_eq!(
+            r_ro.get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonVal::as_bool),
+            Some(false)
+        );
+
+        // (b) Startup folder & .claude\settings.json are blocked by ImmutableControlPlaneGuard.
+        for path in [
+            r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\evil.lnk",
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\persist.bat",
+            r"C:\Users\Alice\.claude\settings.json",
+            r"D:\Repo\.claude\settings.local.json",
+        ] {
+            let check_req = JsonVal::obj(vec![
+                ("jsonrpc", JsonVal::str("2.0")),
+                ("id", JsonVal::int(303)),
+                ("method", JsonVal::str("tools/call")),
+                (
+                    "params",
+                    JsonVal::obj(vec![
+                        ("name", JsonVal::str("rustwin_policy_check")),
+                        ("arguments", JsonVal::obj(vec![("path", JsonVal::str(path))])),
+                    ]),
+                ),
+            ])
+            .to_json();
+            let resp =
+                parse_json(&handle_rpc_line(&default_mut, &check_req).expect("reply")).expect("json");
+            assert_eq!(
+                resp.get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|s| s.get("protected"))
+                    .and_then(JsonVal::as_bool),
+                Some(true),
+                "expected protected=true for {path}"
+            );
+        }
+
+        // (c) Self-minting capability leases via MCP is DENIED by default (PERMISSION_DENIED)!
+        let self_mint_req = r#"{"jsonrpc":"2.0","id":304,"method":"tools/call","params":{"name":"rustwin_policy_check","_meta":{"taint":"trusted"},"arguments":{"action":"issue_lease","ttl_secs":60,"max_actions":5}}}"#;
+        let r_deny_mint =
+            parse_json(&handle_rpc_line(&default_mut, self_mint_req).expect("reply"))
+                .expect("json");
+        assert_eq!(
+            r_deny_mint
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonVal::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            r_deny_mint
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("PERMISSION_DENIED")
+        );
+
+        // (d) delete_posix MUST enforce an active ReversibleFs capability lease!
+        let scratch = std::env::temp_dir().join(format!(
+            "rustwin_mcp_delete_posix_lease_{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&scratch, b"delete-me").expect("seed temp file");
+        let scratch_str = scratch.to_string_lossy().into_owned();
+
+        // Without lease -> LEASE_REQUIRED and file still exists!
+        let del_no_lease = JsonVal::obj(vec![
+            ("jsonrpc", JsonVal::str("2.0")),
+            ("id", JsonVal::int(305)),
+            ("method", JsonVal::str("tools/call")),
+            (
+                "params",
+                JsonVal::obj(vec![
+                    ("name", JsonVal::str("rustwin_file_locksmith")),
+                    ("_meta", JsonVal::obj(vec![("taint", JsonVal::str("trusted"))])),
+                    (
+                        "arguments",
+                        JsonVal::obj(vec![
+                            ("action", JsonVal::str("delete_posix")),
+                            ("path", JsonVal::str(&scratch_str)),
+                            ("dry_run", JsonVal::Bool(false)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json();
+        let r_del_nl =
+            parse_json(&handle_rpc_line(&default_mut, &del_no_lease).expect("reply"))
+                .expect("json");
+        assert_eq!(
+            r_del_nl
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("LEASE_REQUIRED")
+        );
+        assert!(scratch.exists(), "file must NOT be deleted without a lease");
+
+        // With ProcessControl-only lease (wrong effect class) -> denied and file still exists!
+        let proc_only = {
+            let mut b = default_mut.broker.lock().expect("broker lock");
+            b.issue_lease(
+                now_unix_secs(),
+                60,
+                EnforcementMode::OsEnforcedAppContainer,
+                TaintSource::LocalUser,
+                vec![EffectClass::ProcessControl],
+                Vec::new(),
+                5,
+            )
+        };
+        let del_wrong_effect = JsonVal::obj(vec![
+            ("jsonrpc", JsonVal::str("2.0")),
+            ("id", JsonVal::int(306)),
+            ("method", JsonVal::str("tools/call")),
+            (
+                "params",
+                JsonVal::obj(vec![
+                    ("name", JsonVal::str("rustwin_file_locksmith")),
+                    ("_meta", JsonVal::obj(vec![("taint", JsonVal::str("trusted"))])),
+                    (
+                        "arguments",
+                        JsonVal::obj(vec![
+                            ("action", JsonVal::str("delete_posix")),
+                            ("path", JsonVal::str(&scratch_str)),
+                            ("dry_run", JsonVal::Bool(false)),
+                            ("lease_id", JsonVal::uint(proc_only.lease_id)),
+                            ("broker_mac", JsonVal::str(&proc_only.broker_mac_hex)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json();
+        let r_del_we =
+            parse_json(&handle_rpc_line(&default_mut, &del_wrong_effect).expect("reply"))
+                .expect("json");
+        assert_eq!(
+            r_del_we
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonVal::as_bool),
+            Some(true)
+        );
+        assert!(scratch.exists(), "file must NOT be deleted with wrong lease effect");
+
+        // With host-issued ReversibleFs lease -> delete_posix succeeds!
+        let fs_lease = {
+            let mut b = default_mut.broker.lock().expect("broker lock");
+            b.issue_lease(
+                now_unix_secs(),
+                60,
+                EnforcementMode::OsEnforcedAppContainer,
+                TaintSource::LocalUser,
+                vec![EffectClass::ReversibleFs],
+                Vec::new(),
+                5,
+            )
+        };
+        let del_ok = JsonVal::obj(vec![
+            ("jsonrpc", JsonVal::str("2.0")),
+            ("id", JsonVal::int(307)),
+            ("method", JsonVal::str("tools/call")),
+            (
+                "params",
+                JsonVal::obj(vec![
+                    ("name", JsonVal::str("rustwin_file_locksmith")),
+                    ("_meta", JsonVal::obj(vec![("taint", JsonVal::str("trusted"))])),
+                    (
+                        "arguments",
+                        JsonVal::obj(vec![
+                            ("action", JsonVal::str("delete_posix")),
+                            ("path", JsonVal::str(&scratch_str)),
+                            ("dry_run", JsonVal::Bool(false)),
+                            ("lease_id", JsonVal::uint(fs_lease.lease_id)),
+                            ("broker_mac", JsonVal::str(&fs_lease.broker_mac_hex)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json();
+        let r_del_ok =
+            parse_json(&handle_rpc_line(&default_mut, &del_ok).expect("reply")).expect("json");
+        assert_eq!(
+            r_del_ok
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonVal::as_bool),
+            Some(false),
+            "delete_posix with valid ReversibleFs lease failed: {}",
+            r_del_ok.to_json()
+        );
+        assert!(!scratch.exists(), "file should be deleted once valid ReversibleFs lease is presented");
     }
 }

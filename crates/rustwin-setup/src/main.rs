@@ -317,7 +317,6 @@ unsafe extern "system" {
         res: *mut usize,
     ) -> isize;
     fn EnumWindows(cb: EnumWindowsProc, lparam: isize) -> i32;
-    fn GetShellWindow() -> isize;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn DestroyWindow(hwnd: isize) -> i32;
@@ -2092,10 +2091,12 @@ where
         SetupLook::Classic => &["look", "classic", "--no-theme"],
         SetupLook::Full => &["look", "full"],
     };
-    let has_desktop_shell = unsafe { GetShellWindow() != 0 };
-    let skip_headless_default_look =
-        req.scope == InstallScope::Machine && req.quiet && req.look == SetupLook::Classic && !has_desktop_shell;
-    if !skip_headless_default_look && cli.is_file() && is_safe_non_reparse_path(&cli) {
+    // Silent/unattended Machine-scope installs (WinGet / MSI / CI `--quiet`) with default Classic look
+    // must NOT spawn cross-token `seclogon` interactive-session child processes (Classic is already
+    // the built-in default when `rustwin-os.toml` is absent).
+    let skip_quiet_machine_default_look =
+        req.scope == InstallScope::Machine && req.quiet && req.look == SetupLook::Classic;
+    if !skip_quiet_machine_default_look && cli.is_file() && is_safe_non_reparse_path(&cli) {
         if req.scope == InstallScope::Machine {
             let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
                 &cli,
@@ -2148,7 +2149,12 @@ where
     })
 }
 
-fn run_uninstall<F>(scope: InstallScope, ru: bool, mut on_progress: F) -> Result<(String, bool), String>
+fn run_uninstall<F>(
+    scope: InstallScope,
+    ru: bool,
+    quiet: bool,
+    mut on_progress: F,
+) -> Result<(String, bool), String>
 where
     F: FnMut(u8, &str, &str),
 {
@@ -2178,11 +2184,12 @@ where
     match scope {
         InstallScope::Machine => {
             // Security: NEVER call Medium-IL user-profile mutations directly from elevated High-IL!
-            // On headless non-interactive CI/server sessions without a desktop shell or saved manifest,
-            // skip cross-token `seclogon` spawns so silent uninstall finishes immediately.
-            let has_desktop_shell = unsafe { GetShellWindow() != 0 };
+            // During silent unattended Machine-scope uninstall (`--quiet`) where no target manifest
+            // was written (e.g. WinGet/Enterprise/CI), skip cross-token `seclogon` spawns; on
+            // interactive GUI uninstall (`quiet == false`) or when a manifest exists, run all 3
+            // Medium-IL rollbacks cleanly.
             let has_manifest = target_data.join("rustwin-os.toml").is_file();
-            if (has_desktop_shell || has_manifest) && cli.is_file() && is_safe_non_reparse_path(&cli) {
+            if (!quiet || has_manifest) && cli.is_file() && is_safe_non_reparse_path(&cli) {
                 let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
                     &cli,
                     &["mode", "stock"],
@@ -2750,7 +2757,7 @@ fn handle_click_effect(hwnd: isize, cell: &RefCell<SetupApp>, eff: ClickEffect) 
         }
         ClickEffect::StartUninstall { scope, ru } => {
             let shared = cell.borrow().shared_progress.clone();
-            spawn_worker_thread(hwnd, shared, move |prog| match run_uninstall(scope, ru, prog) {
+            spawn_worker_thread(hwnd, shared, move |prog| match run_uninstall(scope, ru, false, prog) {
                 Ok((msg, self_inside)) => JobOutcome::Uninstalled { msg, self_inside },
                 Err(e) => JobOutcome::Failed(e),
             });
@@ -3317,7 +3324,7 @@ fn main() {
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
-        let code = match run_uninstall(scope, ui_ru, |_, _, _| {}) {
+        let code = match run_uninstall(scope, ui_ru, quiet, |_, _, _| {}) {
             Ok((msg, _)) => {
                 if !quiet {
                     println!("{msg}");

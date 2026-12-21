@@ -25,7 +25,7 @@ mod kani_control_plane_extensions {
     /// are ALWAYS rejected regardless of surrounding drive/user/file segments, AND that omitted
     /// taint (`&[]`) is classified fail-closed as `TaintLevel::Untrusted`.
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(24)]
     fn prove_startup_folder_claude_config_and_omitted_taint_fail_closed() {
         // 1. Omitted taint must classify as Untrusted and block any mutating call.
         kani::assert(
@@ -60,16 +60,21 @@ mod kani_control_plane_extensions {
             "Windows Startup folder path must always be protected",
         );
 
-        // 3. Claude config directory (`\.claude\settings.json` / `\.claude\`) is ALWAYS blocked.
+        // 3. Claude config directories (`\.claude\...` and `\.claude-acc2\...`) are ALWAYS blocked.
+        let claude_dir: &str = if kani::any() {
+            ".claude"
+        } else {
+            ".claude-acc2"
+        };
         let claude_leaf: &str = if kani::any() {
             "settings.json"
         } else {
             "settings.local.json"
         };
-        let claude_segs = [prefix, "users", "alice", ".claude", claude_leaf];
+        let claude_segs = [prefix, "users", "alice", claude_dir, claude_leaf];
         kani::assert(
             ImmutableControlPlaneGuard::protected_segments_reason(&claude_segs).is_some(),
-            ".claude config path must always be protected",
+            ".claude* config path must always be protected",
         );
     }
 }

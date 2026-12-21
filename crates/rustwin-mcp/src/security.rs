@@ -301,8 +301,8 @@ impl ImmutableControlPlaneGuard {
         if segs_contains_seq(segs, &[".git", "hooks"]) {
             return Some("Git hooks directory (.git/hooks) is immutable");
         }
-        if segs_contains_seq(segs, &[".claude"]) {
-            return Some("Claude configuration directory (.claude) is immutable");
+        if segs.iter().any(|s| *s == ".claude" || s.starts_with(".claude-")) {
+            return Some("Claude configuration directory (.claude*) is immutable");
         }
         None
     }

@@ -67,9 +67,13 @@ const EARLY_EXIT_WATCH_MS: u32 = 1_500;
 const STALE_STAGING_AGE_SECS: u64 = 3_600;
 const INSTALL_MANIFEST_NAME: &str = "installed-manifest.txt";
 
-/// Protected DACL for staging directories: SYSTEM, Built-in Administrators, and Owner Rights only;
-/// `D:P` disables all inherited ACEs so sandbox/other local accounts cannot tamper with staged EXEs.
-const STAGING_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)";
+/// Protected DACL prefix for staging directories: `D:P` disables all inherited ACEs and grants
+/// full control ONLY to SYSTEM (`SY`), Built-in Administrators (`BA`), and the current user's
+/// explicit SID (never `OW` alone, so an elevated update whose folder is owned by `BA` does not
+/// lock out later non-elevated Hub updates).
+fn staging_dir_sddl_for_user(user_sid: &str) -> String {
+    format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})")
+}
 
 const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
 const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
@@ -102,9 +106,11 @@ const WRITE_DAC: u32 = 0x0004_0000;
 const INVALID_HANDLE_VALUE: isize = -1;
 const SDDL_REVISION_1: u32 = 1;
 const SE_FILE_OBJECT: u32 = 1;
+const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
 const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
 const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
 const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_USER_CLASS: u32 = 1;
 const TOKEN_ELEVATION_CLASS: u32 = 20;
 const SW_SHOWNORMAL: i32 = 1;
 const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
@@ -307,6 +313,7 @@ unsafe extern "system" {
         string_security_descriptor: *mut *mut u16,
         string_security_descriptor_len: *mut u32,
     ) -> i32;
+    fn ConvertSidToStringSidW(sid: *const c_void, string_sid: *mut *mut u16) -> i32;
     fn GetSecurityDescriptorDacl(
         p_security_descriptor: *mut c_void,
         lpb_dacl_present: *mut i32,
@@ -2116,8 +2123,108 @@ fn unix_millis() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn build_staging_security_descriptor() -> Result<OwnedSecurityDescriptor, String> {
-    let sddl_w = str_to_wide_nul(STAGING_DIR_SDDL);
+fn sid_ptr_to_string(sid: *const c_void) -> Result<String, String> {
+    if sid.is_null() {
+        return Err("null SID pointer".into());
+    }
+    let mut ptr: *mut u16 = null_mut();
+    let ok = unsafe { ConvertSidToStringSidW(sid, &mut ptr) };
+    if ok == 0 || ptr.is_null() {
+        return Err(format!(
+            "ConvertSidToStringSidW failed (err {})",
+            unsafe { GetLastError() }
+        ));
+    }
+    let sid_str = unsafe {
+        let mut n = 0usize;
+        while *ptr.add(n) != 0 {
+            n += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, n));
+        let _ = LocalFree(ptr.cast());
+        s
+    };
+    if !sid_str.starts_with("S-1-")
+        || !sid_str
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+    {
+        return Err(format!("unexpected SID string format: '{sid_str}'"));
+    }
+    Ok(sid_str)
+}
+
+fn current_user_sid_string() -> Result<String, String> {
+    let mut token: isize = 0;
+    let ok_tok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok_tok == 0 || token == 0 {
+        return Err(format!(
+            "OpenProcessToken(TOKEN_QUERY) failed (err {})",
+            unsafe { GetLastError() }
+        ));
+    }
+    let _tok_guard = OwnedHandle(token);
+    let mut needed: u32 = 0;
+    unsafe {
+        let _ = GetTokenInformation(token, TOKEN_USER_CLASS, null_mut(), 0, &mut needed);
+    }
+    if needed < size_of::<*mut c_void>() as u32 || needed > 4096 {
+        return Err(format!("GetTokenInformation(TokenUser) invalid size {needed}"));
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let ok_info = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    if ok_info == 0 {
+        return Err(format!(
+            "GetTokenInformation(TokenUser) failed (err {})",
+            unsafe { GetLastError() }
+        ));
+    }
+    // `TOKEN_USER` begins with `SID_AND_ATTRIBUTES { Sid: PSID, Attributes: DWORD }`.
+    let sid_ptr = unsafe { *(buf.as_ptr().cast::<*mut c_void>()) };
+    sid_ptr_to_string(sid_ptr)
+}
+
+fn is_trusted_staging_owner(owner_sid: &str, current_user_sid: &str) -> bool {
+    owner_sid.eq_ignore_ascii_case(current_user_sid)
+        || owner_sid == "S-1-5-18" // LocalSystem (SY)
+        || owner_sid == "S-1-5-32-544" // Built-in Administrators (BA)
+}
+
+fn query_handle_owner_sid(handle: isize) -> Result<String, String> {
+    let mut owner_sid_ptr: *mut c_void = null_mut();
+    let mut sd: *mut c_void = null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid_ptr,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 || sd.is_null() {
+        return Err(format!(
+            "GetSecurityInfo(OWNER) failed (Win32 error {rc})"
+        ));
+    }
+    let _sd_guard = OwnedSecurityDescriptor(sd);
+    sid_ptr_to_string(owner_sid_ptr)
+}
+
+fn build_staging_security_descriptor(user_sid: &str) -> Result<OwnedSecurityDescriptor, String> {
+    let sddl = staging_dir_sddl_for_user(user_sid);
+    let sddl_w = str_to_wide_nul(&sddl);
     let mut sd: *mut c_void = null_mut();
     let ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -2183,8 +2290,9 @@ fn query_handle_dacl_sddl(handle: isize) -> Result<String, String> {
     Ok(sddl)
 }
 
-fn is_strictly_protected_staging_sddl(sddl: &str) -> bool {
-    // Expect `D:P(...)` with ZERO inherited ACEs and ONLY SY, BA, OW trustees.
+fn is_strictly_protected_staging_sddl(sddl: &str, user_sid: &str) -> bool {
+    // Expect `D:P(...)` with ZERO inherited ACEs and ONLY SY, BA, and the explicit current user SID
+    // (accounting for Windows canonicalizing RID -500 Built-in Administrator to SDDL alias `LA`).
     let Some(rest) = sddl.strip_prefix("D:") else {
         return false;
     };
@@ -2198,7 +2306,10 @@ fn is_strictly_protected_staging_sddl(sddl: &str) -> bool {
     let aces_str = &rest[paren_idx..];
     let mut has_sy = false;
     let mut has_ba = false;
-    let mut has_ow = false;
+    let mut has_user = false;
+    let user_is_la = user_sid.ends_with("-500");
+    let user_is_sy = user_sid == "S-1-5-18";
+    let user_is_ba = user_sid == "S-1-5-32-544";
     let mut cur = aces_str;
     while !cur.is_empty() {
         let Some(after_open) = cur.strip_prefix('(') else {
@@ -2219,20 +2330,34 @@ fn is_strictly_protected_staging_sddl(sddl: &str) -> bool {
         if ace_type != "A" || ace_flags.contains("ID") {
             return false;
         }
-        match trustee {
-            "SY" => has_sy = true,
-            "BA" => has_ba = true,
-            "OW" => has_ow = true,
-            _ => return false,
+        if trustee == "SY" {
+            has_sy = true;
+            if user_is_sy {
+                has_user = true;
+            }
+        } else if trustee == "BA" {
+            has_ba = true;
+            if user_is_ba {
+                has_user = true;
+            }
+        } else if trustee.eq_ignore_ascii_case(user_sid) || (user_is_la && trustee == "LA") {
+            has_user = true;
+        } else {
+            return false;
         }
         cur = &after_open[close_idx + 1..];
     }
-    has_sy && has_ba && has_ow
+    has_sy && has_ba && has_user
 }
 
-/// Applies the explicit protected staging DACL (`STAGING_DIR_SDDL`) to an existing directory
+/// Verifies the directory owner is trusted (current user, SYSTEM, or Built-in Administrators) and
+/// applies the explicit protected staging DACL (`SY`/`BA`/`<user_sid>`) to an existing directory
 /// via an `OPEN_REPARSE_POINT | BACKUP_SEMANTICS` handle (zero symlink-follow TOCTOU).
-fn harden_existing_dir_dacl(dir: &Path, sd: &OwnedSecurityDescriptor) -> Result<(), String> {
+fn harden_existing_dir_dacl(
+    dir: &Path,
+    sd: &OwnedSecurityDescriptor,
+    user_sid: &str,
+) -> Result<(), String> {
     if !crate::paths::has_no_reparse_in_chain(dir)
         || !crate::paths::is_safe_local_path(dir, true)
     {
@@ -2252,6 +2377,45 @@ fn harden_existing_dir_dacl(dir: &Path, sd: &OwnedSecurityDescriptor) -> Result<
     }
 
     let path_w = to_wide_nul(dir.as_os_str());
+    // First open with `READ_CONTROL` to verify owner & DACL cleanly (even if elevated admin owns the
+    // folder while non-elevated user holds FA via explicit user SID).
+    let read_handle = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
+    };
+    if read_handle == INVALID_HANDLE_VALUE || read_handle == 0 {
+        return Err(format!(
+            "failed to open staging directory '{}' for READ_CONTROL (err {})",
+            dir.display(),
+            unsafe { GetLastError() }
+        ));
+    }
+    let _read_guard = OwnedHandle(read_handle);
+
+    let owner_sid = query_handle_owner_sid(read_handle)?;
+    if !is_trusted_staging_owner(&owner_sid, user_sid) {
+        return Err(format!(
+            "staging directory '{}' has untrusted owner SID '{owner_sid}' (expected current user, SYSTEM, or Administrators)",
+            dir.display()
+        ));
+    }
+
+    // If the directory ALREADY carries our exact protected `D:P` DACL (SY/BA/user_sid only, 0 inherited),
+    // skip `WRITE_DAC` / redundant `SetSecurityInfo` tree-walks.
+    if let Ok(existing_sddl) = query_handle_dacl_sddl(read_handle)
+        && is_strictly_protected_staging_sddl(&existing_sddl, user_sid)
+    {
+        return Ok(());
+    }
+    drop(_read_guard);
+
     // Note: Win32 `SetSecurityInfo` with `PROTECTED_DACL_SECURITY_INFORMATION` requires BOTH
     // `READ_CONTROL` and `WRITE_DAC` on the object handle.
     let raw_handle = unsafe {
@@ -2274,12 +2438,12 @@ fn harden_existing_dir_dacl(dir: &Path, sd: &OwnedSecurityDescriptor) -> Result<
     }
     let _guard = OwnedHandle(raw_handle);
 
-    // If the directory ALREADY carries our exact protected `D:P` DACL (SY/BA/OW only, 0 inherited),
-    // skip redundant `SetSecurityInfo` tree-walks so concurrent staging subdirectories never collide.
-    if let Ok(existing_sddl) = query_handle_dacl_sddl(raw_handle)
-        && is_strictly_protected_staging_sddl(&existing_sddl)
-    {
-        return Ok(());
+    let owner_sid_w = query_handle_owner_sid(raw_handle)?;
+    if !is_trusted_staging_owner(&owner_sid_w, user_sid) {
+        return Err(format!(
+            "staging directory '{}' owner changed to untrusted SID '{owner_sid_w}'",
+            dir.display()
+        ));
     }
 
     let rc = unsafe {
@@ -2438,11 +2602,12 @@ fn create_safe_staging_dir() -> Result<PathBuf, String> {
     let rustwin_root = local_app_data.join("RustWin");
     ensure_safe_parent_dir(&rustwin_root)?;
 
-    let sd = build_staging_security_descriptor()?;
+    let user_sid = current_user_sid_string()?;
+    let sd = build_staging_security_descriptor(&user_sid)?;
     let staging_root = rustwin_root.join("Staging");
     let created_root = create_dir_with_protected_dacl(&staging_root, &sd)?;
     if !created_root {
-        harden_existing_dir_dacl(&staging_root, &sd)?;
+        harden_existing_dir_dacl(&staging_root, &sd, &user_sid)?;
     }
 
     prune_stale_staging_dirs(&staging_root, Duration::from_secs(STALE_STAGING_AGE_SECS));
@@ -3250,12 +3415,20 @@ mod tests {
         };
         assert!(h_dir != 0 && h_dir != INVALID_HANDLE_VALUE, "open staging dir for READ_CONTROL");
         let _dir_guard = OwnedHandle(h_dir);
+        let user_sid = current_user_sid_string().expect("query current user SID");
+        let owner_sid = query_handle_owner_sid(h_dir).expect("query staging owner SID");
+        assert!(
+            is_trusted_staging_owner(&owner_sid, &user_sid),
+            "staging owner SID must be trusted, got: {owner_sid}"
+        );
+        assert!(!is_trusted_staging_owner("S-1-5-21-999-999-999-1099", &user_sid));
         let sddl = query_handle_dacl_sddl(h_dir).expect("query staging DACL SDDL");
         assert!(
-            is_strictly_protected_staging_sddl(&sddl),
-            "staging DACL must be strictly protected D:P(SY,BA,OW only), got: {sddl}"
+            is_strictly_protected_staging_sddl(&sddl, &user_sid),
+            "staging DACL must be strictly protected D:P(SY,BA,user_sid only), got: {sddl}"
         );
         assert!(sddl.starts_with("D:P"), "DACL must be protected (D:P), got: {sddl}");
+        assert!(!sddl.contains(";;;OW)"), "DACL must use explicit user SID instead of OW: {sddl}");
         assert!(!sddl.contains(";;;WD)"), "DACL must NOT allow Everyone: {sddl}");
         assert!(!sddl.contains(";;;AU)"), "DACL must NOT allow Authenticated Users: {sddl}");
         assert!(!sddl.contains(";;;BU)"), "DACL must NOT allow Built-in Users: {sddl}");
@@ -3268,8 +3441,8 @@ mod tests {
             unix_millis()
         ));
         fs::create_dir(&plain_dir).expect("create plain dir");
-        let sd = build_staging_security_descriptor().expect("staging SD");
-        harden_existing_dir_dacl(&plain_dir, &sd).expect("harden pre-existing dir DACL");
+        let sd = build_staging_security_descriptor(&user_sid).expect("staging SD");
+        harden_existing_dir_dacl(&plain_dir, &sd, &user_sid).expect("harden pre-existing dir DACL");
         let plain_w = to_wide_nul(plain_dir.as_os_str());
         let h_plain = unsafe {
             CreateFileW(
@@ -3286,8 +3459,8 @@ mod tests {
         let plain_sddl = query_handle_dacl_sddl(h_plain).expect("query hardened plain dir SDDL");
         drop(OwnedHandle(h_plain));
         assert!(
-            is_strictly_protected_staging_sddl(&plain_sddl),
-            "hardened dir must have strict D:P(SY,BA,OW), got: {plain_sddl}"
+            is_strictly_protected_staging_sddl(&plain_sddl, &user_sid),
+            "hardened dir must have strict D:P(SY,BA,user_sid), got: {plain_sddl}"
         );
         let _ = fs::remove_dir(&plain_dir);
 

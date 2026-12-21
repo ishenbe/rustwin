@@ -254,8 +254,11 @@ const FOLDERID_STARTUP: Guid = Guid {
 
 type EnumWindowsProc = unsafe extern "system" fn(hwnd: isize, lparam: isize) -> i32;
 
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
     fn GetModuleHandleW(name: *const u16) -> isize;
     fn GetUserDefaultUILanguage() -> u16;
     fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
@@ -1170,22 +1173,22 @@ fn resolve_look_action(is_upgrade: bool, explicit_look: Option<SetupLook>) -> Op
 /// Resolves whether setup should mutate the Run autostart registry key during install/upgrade:
 /// - Fresh install: defaults to `true` unless `--no-autostart` was specified.
 /// - Upgrade: `None` preserves existing Run/task autostart state.
-/// - Machine scope with existing `RustWin OS Core Supervisor` task: never creates a duplicate `HKLM\...\Run` entry.
+/// - Machine scope with existing `RustWin OS Core Supervisor` task: returns `Some(false)` to
+///   actively remove any stale `HKLM\...\Run\RustWinOS` entry so two daemons never run together.
 fn resolve_autostart_action(
     is_upgrade: bool,
     explicit_autostart: Option<bool>,
     scope: InstallScope,
     has_supervisor_task: bool,
 ) -> Option<bool> {
-    let desired = if is_upgrade {
+    if scope == InstallScope::Machine && has_supervisor_task {
+        return Some(false);
+    }
+    if is_upgrade {
         explicit_autostart
     } else {
         Some(explicit_autostart.unwrap_or(true))
-    };
-    if scope == InstallScope::Machine && has_supervisor_task && desired == Some(true) {
-        return None;
     }
-    desired
 }
 
 /// Determines which components to launch after install/upgrade:
@@ -1631,8 +1634,43 @@ fn remove_owned_target_contents(target: &Path, self_exe: Option<&Path>) -> Resul
         }
     }
 
+    // Clean owned updater staging artifacts (`Staging\update-*\RustWin-Setup-*.exe`) before removing
+    // empty directories so User-scope uninstall after a 1-click update stays strictly 0-diff.
+    let staging_dir = target.join("Staging");
+    if staging_dir.is_dir() && is_safe_non_reparse_path(&staging_dir) {
+        if let Ok(rd) = fs::read_dir(&staging_dir) {
+            for entry in rd.flatten() {
+                let sub = entry.path();
+                let name = entry.file_name();
+                let name_s = name.to_string_lossy();
+                if sub.is_dir()
+                    && name_s.starts_with("update-")
+                    && is_safe_non_reparse_path(&sub)
+                {
+                    if let Ok(sub_rd) = fs::read_dir(&sub) {
+                        for fe in sub_rd.flatten() {
+                            let fp = fe.path();
+                            let fn_low = fe.file_name().to_string_lossy().to_ascii_lowercase();
+                            if fp.is_file()
+                                && fn_low.starts_with("rustwin-setup-")
+                                && fn_low.ends_with(".exe")
+                                && is_safe_non_reparse_path(&fp)
+                                && !self_exe.is_some_and(|s| same_file_path(s, &fp))
+                            {
+                                let _ = fs::remove_file(&fp);
+                            }
+                        }
+                    }
+                    let _ = remove_empty_dir_safe(&sub);
+                }
+            }
+        }
+        let _ = remove_empty_dir_safe(&staging_dir);
+    }
+
     // Remove empty RustWin directories bottom-up (NEVER blanket `remove_dir_all`!).
     for rel_dir in [
+        "Staging",
         r"data\themes\cosmic-carbon\fonts",
         r"data\themes\cosmic-carbon",
         r"data\themes",
@@ -2654,19 +2692,20 @@ where
                 SetupLook::Classic => &["look", "classic", "--no-theme"],
                 SetupLook::Full => &["look", "full"],
             };
-            // Silent/unattended fresh Machine-scope installs (WinGet / MSI / CI `--quiet`) with
-            // default Classic look skip cross-token `seclogon` spawns (Classic is the built-in default).
-            let skip_quiet_machine_default_look =
-                req.scope == InstallScope::Machine && req.quiet && req.look.is_none();
-            if !skip_quiet_machine_default_look && cli.is_file() && is_safe_non_reparse_path(&cli) {
+            // Silent/unattended Machine-scope installs (WinGet / MSI / CI `--quiet`) persist the
+            // requested look into `data\rustwin-os.toml` and skip cross-token `seclogon` spawns
+            // (interactive installs apply immediately in the user's desktop session).
+            if cli.is_file() && is_safe_non_reparse_path(&cli) {
                 if req.scope == InstallScope::Machine {
                     let _ = write_machine_look_manifest(&data_dir, target_look);
-                    let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
-                        &cli,
-                        look_args,
-                        true,
-                        8000,
-                    );
+                    if !req.quiet {
+                        let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
+                            &cli,
+                            look_args,
+                            true,
+                            8000,
+                        );
+                    }
                 } else {
                     run_cli_user_isolated(&cli, &target, &data_dir, look_args);
                 }
@@ -2787,10 +2826,11 @@ where
         match scope {
             InstallScope::Machine => {
                 // Security: NEVER call Medium-IL user-profile mutations directly from elevated High-IL!
-                // During silent unattended Machine-scope uninstall (`--quiet`) where neither a manifest
-                // nor a running daemon exists (e.g. headless CI default Classic), skip cross-token `seclogon`.
-                let has_manifest = target_data.join("rustwin-os.toml").is_file();
-                if (!quiet || has_manifest || running_before.daemon)
+                // During silent unattended Machine-scope uninstall (`--quiet`) when no daemon is running
+                // (e.g. headless CI / WinGet cleanup), skip cross-token `seclogon` spawns to avoid
+                // hanging on non-interactive runner sessions. Interactive uninstalls and any live
+                // daemon session always run `rustwin restore` while `rustwind` is still alive.
+                if (!quiet || running_before.daemon)
                     && cli.is_file()
                     && is_safe_non_reparse_path(&cli)
                 {
@@ -3794,6 +3834,11 @@ fn default_ui_is_ru() -> bool {
 }
 
 fn main() {
+    // Hardens ALL runtime/delay-loaded DLL lookups (including `shell32` delay-loads like
+    // `windows.storage`, `propsys`, `profapi`, `uxtheme`) to `%SystemRoot%\System32` only.
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
     rustwin_vram::crash_guard::install("rustwin-setup");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let elevated = rustwin_vram::nt_basis::is_process_elevated();
@@ -4563,13 +4608,13 @@ mod tests {
         assert_eq!(resolve_look_action(true, None), None);
         assert_eq!(resolve_look_action(true, Some(SetupLook::Classic)), Some(SetupLook::Classic));
 
-        // 3. Autostart preservation + P1-2 supervisor duplicate-Run suppression
+        // 3. Autostart preservation + P1-2/N4 supervisor stale-Run cleanup
         assert_eq!(resolve_autostart_action(false, None, InstallScope::User, false), Some(true));
         assert_eq!(resolve_autostart_action(false, Some(false), InstallScope::Machine, false), Some(false));
         assert_eq!(resolve_autostart_action(true, None, InstallScope::User, false), None);
-        assert_eq!(resolve_autostart_action(true, None, InstallScope::Machine, true), None);
-        assert_eq!(resolve_autostart_action(true, Some(true), InstallScope::Machine, true), None);
-        assert_eq!(resolve_autostart_action(false, None, InstallScope::Machine, true), None);
+        assert_eq!(resolve_autostart_action(true, None, InstallScope::Machine, true), Some(false));
+        assert_eq!(resolve_autostart_action(true, Some(true), InstallScope::Machine, true), Some(false));
+        assert_eq!(resolve_autostart_action(false, None, InstallScope::Machine, true), Some(false));
         assert_eq!(resolve_autostart_action(true, Some(false), InstallScope::Machine, true), Some(false));
 
         // 4. Post-install launch matrix: quiet fresh stays clean; quiet upgrade restarts running components;

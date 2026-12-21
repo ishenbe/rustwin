@@ -2166,7 +2166,7 @@ fn authorize_live_lease(
 
     let (Some(lease_id), Some(mac)) = (lease_id, broker_mac) else {
         let msg = format!(
-            "LEASE_REQUIRED: live {} operation requires broker-issued cap-lease/1 'lease_id' and 'broker_mac' (issue out-of-band via host/CLI 'rustwin lease ...' or start rustwin-mcp with --allow-self-lease).",
+            "LEASE_REQUIRED: live {} operation requires an active session cap-lease/1 'lease_id' and 'broker_mac' (start rustwin-mcp with --allow-mutations --allow-self-lease and obtain a lease via rustwin_policy_check action='issue_lease').",
             effect.as_str()
         );
         let structured = JsonVal::obj(vec![
@@ -2259,7 +2259,7 @@ fn exec_policy_check(state: &ServerState, params: &JsonVal, args: &JsonVal) -> J
         }
         "issue_lease" => {
             if !state.allow_self_lease {
-                let msg = "PERMISSION_DENIED: in-band capability lease self-minting via MCP is disabled by default. Capability leases must be issued out-of-band by the host/CLI (`rustwin lease ...`) unless `rustwin-mcp` is explicitly started with `--allow-self-lease`.".to_string();
+                let msg = "PERMISSION_DENIED: in-band cap-lease/1 lease issuance via MCP is disabled by default. Restart `rustwin-mcp` with `--allow-mutations --allow-self-lease` to authorize in-session capability leases.".to_string();
                 let structured = JsonVal::obj(vec![
                     ("ok", JsonVal::Bool(false)),
                     ("denied", JsonVal::Bool(true)),

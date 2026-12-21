@@ -2300,6 +2300,8 @@ fn main() {
                 "settings" | "prefs" | "control" => "settings",
                 "startup" | "autostart" => "startup",
                 "system" | "basis" | "health" => "system",
+                "netdisk" | "disks" | "disk" | "trim" | "defrag" | "optimize" => "netdisk",
+                "doctor" => "doctor",
                 "about" | "hotkeys" => "about",
                 _ => "processes",
             };
@@ -2308,6 +2310,57 @@ fn main() {
             } else {
                 eprintln!("ERROR: rustwin-hub.exe not found next to rustwin.exe.");
                 1
+            }
+        }
+        "optimize-disk" | "disk-trim" => {
+            let mut target = "ALL".to_string();
+            let mut trim_only = false;
+            for arg in rest {
+                if arg == "--trim-only" || arg == "--retrim" {
+                    trim_only = true;
+                } else if !arg.starts_with('-') {
+                    target = arg.clone();
+                }
+            }
+            let norm = if target.eq_ignore_ascii_case("all") {
+                Some("ALL".to_string())
+            } else {
+                let t = target.trim().trim_end_matches(['\\', '/']);
+                let b = t.as_bytes();
+                if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                    Some(format!("{}:", (b[0] as char).to_ascii_uppercase()))
+                } else {
+                    None
+                }
+            };
+            let Some(norm) = norm else {
+                eprintln!("ERROR: invalid drive target '{target}' (expected e.g. 'C:' or 'all')");
+                std::process::exit(2);
+            };
+            let op = if trim_only { "/L" } else { "/O" };
+            let defrag = std::path::PathBuf::from(
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()),
+            )
+            .join("System32")
+            .join("defrag.exe");
+            let args: Vec<&str> = if norm == "ALL" {
+                vec!["/C", op]
+            } else {
+                vec![norm.as_str(), op]
+            };
+            match std::process::Command::new(&defrag).args(&args).status() {
+                Ok(st) if st.success() => {
+                    println!("OK: disk optimization / TRIM completed ({} {op})", norm);
+                    0
+                }
+                Ok(st) => {
+                    eprintln!("ERROR: defrag.exe exited with {:?} (requires Administrator privileges)", st.code());
+                    1
+                }
+                Err(e) => {
+                    eprintln!("ERROR: failed to launch {}: {e}", defrag.display());
+                    1
+                }
             }
         }
         "power" => cmd_power_os(rest),

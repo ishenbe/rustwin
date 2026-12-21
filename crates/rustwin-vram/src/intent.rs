@@ -638,6 +638,17 @@ fn curated_settings_and_actions() -> Vec<IntentItem> {
         IntentTarget::RustwinCmd(vec!["vram".into(), "trim".into()]),
     );
     push(
+        "os.disk_optimize",
+        IntentKind::OsAction,
+        "TRIM и оптимизация дисков (SSD / HDD)",
+        "Выполнить ReTrim для SSD/NVMe или оптимизацию дисков в RustWin Hub",
+        "trim трим оптимизация дисков оптимизировать диск дефрагментация ssd nvme hdd defrag retrim dfrgui optimize drives",
+        ParamKind::None,
+        IntentRisk::Safe,
+        36,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "netdisk".into()]),
+    );
+    push(
         "os.mode_compute",
         IntentKind::OsAction,
         "Режим ОС: Вычисления (Compute / AI)",

@@ -564,6 +564,7 @@ pub(crate) enum HitAction {
     RequestSuiteAction(&'static str, bool),
     SelectNetProc(u32),
     SelectDrive(String),
+    OptimizeDrive { target: String, retrim_only: bool },
     RequestToggleFirewall,
     RefreshNetDisk,
     SaveDriftBaseline,
@@ -836,6 +837,7 @@ struct SharedWorkerData {
 
 struct LaunchOptions {
     tab: HubTab,
+    system_subtab: Option<SystemSubTab>,
     lang_override: Option<Lang>,
     theme_override: Option<UiTheme>,
     force_onboarding: bool,
@@ -958,6 +960,7 @@ struct HubApp {
     net_disk: net_disk::NetDiskSnapshot,
     net_disk_loading: bool,
     net_disk_loaded: bool,
+    disk_optimizing: bool,
     net_disk_search: String,
     selected_net_pid: Option<u32>,
     net_disk_scroll: usize,
@@ -3535,6 +3538,51 @@ impl HubApp {
                 };
                 self.start_net_disk_scan_bg(drv);
                 self.set_toast(tr(self.lang, "Обновление сети и дисков...", "Refreshing network & disks..."), false);
+            }
+            HitAction::OptimizeDrive { target, retrim_only } => {
+                if self.disk_optimizing {
+                    self.set_toast(
+                        tr(self.lang, "Оптимизация / TRIM уже выполняется...", "Disk optimization / TRIM already running..."),
+                        false,
+                    );
+                    return;
+                }
+                self.disk_optimizing = true;
+                let hwnd = self.hwnd;
+                let lang = self.lang;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let label = if target.eq_ignore_ascii_case("ALL") {
+                    tr(lang, "всех дисков", "all drives").to_string()
+                } else {
+                    target.clone()
+                };
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-disk-trim".into())
+                    .spawn(move || {
+                        let (msg, is_err) = match net_disk::optimize_drive(&target, retrim_only, lang) {
+                            Ok(m) => (m, false),
+                            Err(e) => (e, true),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 5));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+                self.set_toast(
+                    format!(
+                        "{} {label}...",
+                        if retrim_only {
+                            tr(lang, "Запуск SSD TRIM для", "Running SSD TRIM for")
+                        } else {
+                            tr(lang, "Оптимизация / TRIM для", "Optimizing / TRIM for")
+                        }
+                    ),
+                    false,
+                );
             }
             HitAction::SaveDriftBaseline => {
                 let lang = self.lang;
@@ -9168,8 +9216,8 @@ impl HubApp {
         let ip = self.dip(12);
         let gap = self.dip(8);
 
-        // ---- 1. Top Drives + WHQL DriverStore + Top Folders Card ----
-        let top_h = self.dip(98);
+        // ---- 1. Top Drives + WHQL DriverStore + SSD TRIM / Disk Optimization + Top Folders Card ----
+        let top_h = self.dip(132);
         let top_rc = Rect::new(area.left, area.top, area.width(), top_h);
         draw_round_box(hdc, top_rc, p.surface, p.border, self.dip(10));
         draw_top_specular(hdc, top_rc, p.specular, self.dip(10));
@@ -9261,9 +9309,19 @@ impl HubApp {
                     f_sub,
                     p.text,
                     &d.letter,
-                    Rect::new(d_rc.left + self.dip(8), d_rc.top + self.dip(4), self.dip(36), self.dip(20)),
+                    Rect::new(d_rc.left + self.dip(8), d_rc.top + self.dip(4), self.dip(28), self.dip(20)),
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
+                if let Some(is_ssd) = d.is_ssd {
+                    draw_text(
+                        hdc,
+                        f_mono_s,
+                        if is_ssd { p.cyan } else { p.warm },
+                        if is_ssd { "SSD" } else { "HDD" },
+                        Rect::new(d_rc.left + self.dip(34), d_rc.top + self.dip(5), self.dip(36), self.dip(18)),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
                 draw_text(
                     hdc,
                     f_mono_s,
@@ -9298,8 +9356,71 @@ impl HubApp {
             }
         }
 
+        // ---- 1b. Native SSD TRIM & Disk Optimization Action Row ----
+        let opt_y = top_rc.top + self.dip(68);
+        let opt_h = self.dip(26);
+        let sel_drv = if self.net_disk.selected_drive.is_empty() {
+            drives.first().map(|d| d.letter.clone()).unwrap_or_else(|| "C:".into())
+        } else {
+            self.net_disk.selected_drive.clone()
+        };
+        let sel_is_hdd = drives
+            .iter()
+            .find(|d| d.letter.eq_ignore_ascii_case(&sel_drv))
+            .is_some_and(|d| d.is_ssd == Some(false));
+        let trim_all_w = self.dip(150);
+        let trim_one_w = self.dip(182);
+        let trim_all_rc = Rect::new(top_rc.right - ip - trim_all_w, opt_y, trim_all_w, opt_h);
+        let trim_one_rc = Rect::new(trim_all_rc.left - self.dip(8) - trim_one_w, opt_y, trim_one_w, opt_h);
+        let one_lbl = if self.disk_optimizing {
+            tr(lang, "TRIM / Оптим...", "Optimizing...").to_string()
+        } else if sel_is_hdd {
+            format!("{} {sel_drv}", tr(lang, "Оптимизация", "Optimize"))
+        } else {
+            format!("{} {sel_drv}", tr(lang, "TRIM / Оптим.", "TRIM / Optimize"))
+        };
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            trim_one_rc,
+            &one_lbl,
+            if self.disk_optimizing { p.track } else { p.accent },
+            if self.disk_optimizing { p.muted } else { contrasting_ink(p.accent) },
+            HitAction::OptimizeDrive {
+                target: sel_drv.clone(),
+                retrim_only: false,
+            },
+        );
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            trim_all_rc,
+            tr(lang, "TRIM все диски", "TRIM All Drives"),
+            p.pill_bg,
+            if self.disk_optimizing { p.muted } else { p.cyan },
+            HitAction::OptimizeDrive {
+                target: "ALL".into(),
+                retrim_only: true,
+            },
+        );
+        let opt_lbl_w = (trim_one_rc.left - top_rc.left - ip - self.dip(10)).max(120);
+        draw_text(
+            hdc,
+            f_small,
+            p.text,
+            tr(
+                lang,
+                "Оптимизация дисков и SSD TRIM (defrag /O · /L)",
+                "Disk Optimization & SSD TRIM (defrag /O · /L)",
+            ),
+            Rect::new(top_rc.left + ip, opt_y, opt_lbl_w, opt_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
         // Top-level folder breakdown inline strip + optional Safe DriverStore Prune button
-        let fold_y = top_rc.top + self.dip(68);
+        let fold_y = top_rc.top + self.dip(102);
         let sup_count = self.net_disk.driverstore.superseded_infs.len();
         let prune_btn_w = if sup_count > 0 { self.dip(216) } else { 0 };
         if sup_count > 0 {
@@ -11137,15 +11258,31 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
         }
         WM_COPYDATA => {
             let cds = lp as *const CopyDataStruct;
-            let mut activate_tab: Option<u8> = None;
+            let mut activate_tab: Option<(u8, Option<u8>)> = None;
             if !cds.is_null() {
                 let c = unsafe { &*cds };
                 if c.dw_data == HUB_COPYDATA_MAGIC && c.cb_data >= 1 && !c.lp_data.is_null() {
-                    activate_tab = Some(unsafe { *c.lp_data });
+                    let t = unsafe { *c.lp_data };
+                    let sub = if c.cb_data >= 2 {
+                        Some(unsafe { *c.lp_data.add(1) })
+                    } else {
+                        None
+                    };
+                    activate_tab = Some((t, sub));
                 }
             }
-            if let Some(tab_id) = activate_tab {
+            if let Some((tab_id, sub_id)) = activate_tab {
                 if let Ok(mut app) = cell.try_borrow_mut() {
+                    if let Some(s) = sub_id {
+                        app.system_subtab = match s {
+                            1 => SystemSubTab::Services,
+                            2 => SystemSubTab::Tasks,
+                            3 => SystemSubTab::NetDisk,
+                            4 => SystemSubTab::Crashes,
+                            5 => SystemSubTab::Doctor,
+                            _ => SystemSubTab::Overview,
+                        };
+                    }
                     app.trigger_action(HitAction::Tab(HubTab::from_u8(tab_id)));
                     app.refresh_active_tab_quiet();
                 }
@@ -11333,6 +11470,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         2 => app.start_tasks_scan_bg(),
                         4 => app.start_hw_controls_scan_bg(),
                         5 => {
+                            app.disk_optimizing = false;
                             let drv = if app.net_disk.selected_drive.is_empty() {
                                 None
                             } else {
@@ -12353,10 +12491,24 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
 fn parse_launch_options() -> LaunchOptions {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut tab = HubTab::Processes;
+    let mut system_subtab: Option<SystemSubTab> = None;
     let mut lang_override = None;
     let mut theme_override = None;
     let mut force_onboarding = false;
     let mut i = 0;
+    let parse_target = |raw: &str, tab: &mut HubTab, sub: &mut Option<SystemSubTab>| {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "netdisk" | "disks" | "disk" | "trim" | "defrag" | "optimize" | "диски" | "трим" => {
+                *tab = HubTab::System;
+                *sub = Some(SystemSubTab::NetDisk);
+            }
+            "doctor" | "доктор" => {
+                *tab = HubTab::System;
+                *sub = Some(SystemSubTab::Doctor);
+            }
+            _ => *tab = HubTab::parse(raw),
+        }
+    };
     while i < args.len() {
         match args[i].as_str() {
             "--onboarding" | "--wizard" => {
@@ -12368,10 +12520,14 @@ fn parse_launch_options() -> LaunchOptions {
             "--settings" | "--control" => tab = HubTab::Settings,
             "--startup" => tab = HubTab::Startup,
             "--system" => tab = HubTab::System,
+            "--netdisk" | "--disks" | "--trim" | "--defrag" => {
+                tab = HubTab::System;
+                system_subtab = Some(SystemSubTab::NetDisk);
+            }
             "--about" | "--help" | "--hotkeys" => tab = HubTab::About,
             "--tab" => {
                 if let Some(t) = args.get(i + 1) {
-                    tab = HubTab::parse(t);
+                    parse_target(t, &mut tab, &mut system_subtab);
                     i += 2;
                     continue;
                 }
@@ -12395,7 +12551,7 @@ fn parse_launch_options() -> LaunchOptions {
                 }
             }
             other if !other.starts_with('-') && i == 0 => {
-                tab = HubTab::parse(other);
+                parse_target(other, &mut tab, &mut system_subtab);
             }
             _ => {}
         }
@@ -12403,23 +12559,35 @@ fn parse_launch_options() -> LaunchOptions {
     }
     LaunchOptions {
         tab,
+        system_subtab,
         lang_override,
         theme_override,
         force_onboarding,
     }
 }
 
-fn try_focus_existing_hub(tab: HubTab) -> bool {
+fn try_focus_existing_hub(tab: HubTab, system_subtab: Option<SystemSubTab>) -> bool {
     let cls = to_wide_nul(HUB_CLASS_NAME);
     let existing = unsafe { FindWindowW(cls.as_ptr(), null()) };
     if existing == 0 {
         return false;
     }
-    let byte = tab as u8;
+    let bytes = [
+        tab as u8,
+        match system_subtab.unwrap_or(SystemSubTab::Overview) {
+            SystemSubTab::Overview => 0,
+            SystemSubTab::Services => 1,
+            SystemSubTab::Tasks => 2,
+            SystemSubTab::NetDisk => 3,
+            SystemSubTab::Crashes => 4,
+            SystemSubTab::Doctor => 5,
+        },
+    ];
+    let cb = if system_subtab.is_some() { 2 } else { 1 };
     let cds = CopyDataStruct {
         dw_data: HUB_COPYDATA_MAGIC,
-        cb_data: 1,
-        lp_data: &raw const byte,
+        cb_data: cb,
+        lp_data: bytes.as_ptr(),
     };
     let mut result = 0usize;
     // Bounded SendMessageTimeoutW (800 ms, SMTO_ABORTIFHUNG) so forwarding never hangs!
@@ -12779,6 +12947,7 @@ fn maybe_run_diagnostic_cli() -> bool {
                 handle_anomalies_bg: Arc::new(Mutex::new(None)),
                 selected_net_pid: live_net_disk.net_procs.first().map(|n| n.pid),
                 net_disk_loaded: !live_net_disk.drives.is_empty() || !live_net_disk.net_procs.is_empty(),
+                disk_optimizing: false,
                 net_disk: live_net_disk,
                 net_disk_loading: false,
                 net_disk_search: String::new(),
@@ -12853,7 +13022,7 @@ fn main() {
     if opts.lang_override.is_none()
         && opts.theme_override.is_none()
         && !opts.force_onboarding
-        && try_focus_existing_hub(opts.tab)
+        && try_focus_existing_hub(opts.tab, opts.system_subtab)
     {
         return;
     }
@@ -13058,7 +13227,7 @@ fn main() {
         notif_queue: notifs::NotifWriteQueue::spawn(move |has_err| unsafe {
             let _ = PostMessageW(hwnd, WM_APP_NOTIFS_DONE, usize::from(has_err), 0);
         }),
-        system_subtab: SystemSubTab::Overview,
+        system_subtab: opts.system_subtab.unwrap_or(SystemSubTab::Overview),
         services: Vec::new(),
         services_loading: false,
         services_loaded: false,
@@ -13088,6 +13257,7 @@ fn main() {
         net_disk: net_disk::NetDiskSnapshot::default(),
         net_disk_loading: false,
         net_disk_loaded: false,
+        disk_optimizing: false,
         net_disk_search: String::new(),
         selected_net_pid: None,
         net_disk_scroll: 0,
@@ -13118,7 +13288,13 @@ fn main() {
     app.borrow_mut().apply_dwm_chrome();
     if opts.tab == HubTab::System {
         app.borrow().start_cache_scan_bg();
-        app.borrow_mut().start_drift_scan_bg();
+        if opts.system_subtab == Some(SystemSubTab::NetDisk) {
+            app.borrow_mut().start_net_disk_scan_bg(None);
+        } else if opts.system_subtab == Some(SystemSubTab::Doctor) {
+            app.borrow_mut().start_doctor_v2_scan_bg();
+        } else {
+            app.borrow_mut().start_drift_scan_bg();
+        }
     } else if opts.tab == HubTab::Apps {
         app.borrow_mut().start_apps_scan_bg();
     } else if opts.tab == HubTab::Notifications {

@@ -43,6 +43,27 @@ const INVALID_HANDLE_VALUE: isize = -1;
 const DRIVE_FIXED: u32 = 3;
 const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+const OPEN_EXISTING: u32 = 3;
+const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
+const PROPERTY_STANDARD_QUERY: u32 = 0;
+const SW_SHOWNORMAL: i32 = 1;
+
+#[repr(C)]
+struct StoragePropertyQuery {
+    property_id: u32,
+    query_type: u32,
+    additional_parameters: [u8; 1],
+}
+
+#[repr(C)]
+struct DeviceSeekPenaltyDescriptor {
+    version: u32,
+    size: u32,
+    incurs_seek_penalty: u8,
+}
 
 const HKEY_LOCAL_MACHINE: isize = -2147483646isize;
 const KEY_READ: u32 = 0x20019;
@@ -153,6 +174,37 @@ unsafe extern "system" {
         total_bytes: *mut u64,
         total_free_bytes: *mut u64,
     ) -> i32;
+    fn CreateFileW(
+        file_name: *const u16,
+        desired_access: u32,
+        share_mode: u32,
+        security_attrs: *const c_void,
+        creation_disposition: u32,
+        flags_and_attrs: u32,
+        template_file: isize,
+    ) -> isize;
+    fn DeviceIoControl(
+        h_device: isize,
+        io_control_code: u32,
+        in_buffer: *const c_void,
+        in_buffer_size: u32,
+        out_buffer: *mut c_void,
+        out_buffer_size: u32,
+        bytes_returned: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteW(
+        hwnd: isize,
+        operation: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show_cmd: i32,
+    ) -> isize;
 }
 
 #[link(name = "advapi32")]
@@ -820,6 +872,9 @@ pub struct DriveInfo {
     pub used_gb: f64,
     pub free_gb: f64,
     pub used_pct: f64,
+    /// `Some(true)` for SSD/NVMe (`IncursSeekPenalty == 0`), `Some(false)` for spinning HDD,
+    /// `None` if the storage controller does not report seek penalty.
+    pub is_ssd: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -844,6 +899,177 @@ pub struct NetDiskSnapshot {
     pub top_folders: Vec<FolderSizeItem>,
     pub driverstore: DriverStoreSummary,
     pub net_procs: Vec<NetProcessEntry>,
+}
+
+/// Queries `StorageDeviceSeekPenaltyProperty` on `\\.\<X>:` via pure Win32 `DeviceIoControl`
+/// (desired_access = 0 works without elevation on Windows 10/11).
+fn query_drive_is_ssd(drive_letter: char) -> Option<bool> {
+    let dev = format!(r"\\.\{}:", drive_letter.to_ascii_uppercase());
+    let wdev = to_wide_nul(&dev);
+    let h = unsafe {
+        CreateFileW(
+            wdev.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            0,
+        )
+    };
+    if h == 0 || h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let query = StoragePropertyQuery {
+        property_id: STORAGE_DEVICE_SEEK_PENALTY_PROPERTY,
+        query_type: PROPERTY_STANDARD_QUERY,
+        additional_parameters: [0],
+    };
+    let mut desc = DeviceSeekPenaltyDescriptor {
+        version: 0,
+        size: 0,
+        incurs_seek_penalty: 0,
+    };
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of::<StoragePropertyQuery>() as u32,
+            (&raw mut desc).cast(),
+            size_of::<DeviceSeekPenaltyDescriptor>() as u32,
+            &raw mut returned,
+            null_mut(),
+        )
+    } != 0;
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    if ok && returned as usize >= size_of::<DeviceSeekPenaltyDescriptor>() {
+        Some(desc.incurs_seek_penalty == 0)
+    } else {
+        None
+    }
+}
+
+/// Validates a disk optimization target: strictly `"ALL"` (case-insensitive) or a single ASCII
+/// drive letter (`"C:"` / `"C:\\"`). Rejects shell metacharacters, UNC paths, and arbitrary args.
+pub fn validate_drive_target(target: &str) -> Result<String, String> {
+    let t = target.trim();
+    if t.eq_ignore_ascii_case("ALL") {
+        return Ok("ALL".into());
+    }
+    let trimmed = t.trim_end_matches(['\\', '/']);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Ok(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        Err(format!("Invalid drive target: '{target}' (expected e.g. 'C:' or 'ALL')"))
+    }
+}
+
+/// Builds strict, injection-free arguments for `%SystemRoot%\System32\defrag.exe`.
+/// - `retrim_only = true`: passes `/L` (explicit SSD TRIM / Retrim pass).
+/// - `retrim_only = false`: passes `/O` (Windows media-aware optimize: ReTrim on SSD/NVMe, Defrag on HDD).
+pub fn build_defrag_args(target: &str, retrim_only: bool) -> Result<Vec<String>, String> {
+    let norm = validate_drive_target(target)?;
+    let op = if retrim_only { "/L" } else { "/O" };
+    if norm == "ALL" {
+        Ok(vec!["/C".into(), op.into()])
+    } else {
+        Ok(vec![norm, op.into()])
+    }
+}
+
+/// Runs native Windows SSD TRIM / Disk Optimization via `%SystemRoot%\System32\defrag.exe`.
+/// - When elevated: runs hidden (`CREATE_NO_WINDOW`), journals mutation, and returns concise status.
+/// - When non-elevated: requests 1-click UAC elevation (`ShellExecuteW("runas")`) directly on
+///   `%SystemRoot%\System32\defrag.exe` with strictly validated arguments.
+pub fn optimize_drive(target: &str, retrim_only: bool, lang: Lang) -> Result<String, String> {
+    let norm = validate_drive_target(target)?;
+    let args = build_defrag_args(&norm, retrim_only)?;
+    let defrag = system32_exe("defrag.exe");
+    let label = if norm == "ALL" {
+        tr(lang, "всех дисков", "all drives").to_string()
+    } else {
+        norm.clone()
+    };
+
+    if !rustwin_vram::nt_basis::is_process_elevated() {
+        let op = to_wide_nul("runas");
+        let exe_w = to_wide_nul(&defrag.to_string_lossy());
+        let params_w = to_wide_nul(&args.join(" "));
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                exe_w.as_ptr(),
+                params_w.as_ptr(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc > 32 {
+            return Ok(format!(
+                "{} ({label})",
+                tr(
+                    lang,
+                    "Запущена оптимизация / TRIM с правами администратора",
+                    "Launched elevated TRIM / disk optimization",
+                )
+            ));
+        }
+        return Err(tr(
+            lang,
+            "Отменено UAC или требуются права администратора для TRIM / оптимизации",
+            "UAC cancelled or Administrator privileges required for TRIM / optimization",
+        )
+        .into());
+    }
+
+    let _ = rustwin_vram::journal::record_before_mutation(
+        "disk",
+        if retrim_only { "ssd_retrim" } else { "optimize_volume" },
+        &norm,
+        if retrim_only { "DEFRAG_RETRIM" } else { "DEFRAG_OPTIMIZE" },
+        "READY",
+        "OPTIMIZED",
+    );
+
+    let out = Command::new(&defrag)
+        .args(&args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("defrag.exe: {e}"))?;
+
+    if out.status.success() {
+        Ok(format!(
+            "{} {label} ({})",
+            if retrim_only {
+                tr(lang, "TRIM выполнен:", "TRIM completed:")
+            } else {
+                tr(lang, "Оптимизация / TRIM выполнена:", "Optimization / TRIM completed:")
+            },
+            args.join(" ")
+        ))
+    } else {
+        let combined = if !out.stderr.is_empty() {
+            decode_oem_bytes(&out.stderr)
+        } else {
+            decode_oem_bytes(&out.stdout)
+        };
+        let brief = combined
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("defrag.exe failed");
+        Err(format!("defrag ({label}): {brief}"))
+    }
 }
 
 /// Enumerates all fixed local drives (`DRIVE_FIXED`) with total/used/free GB and usage %.
@@ -886,6 +1112,7 @@ pub fn collect_drives() -> Vec<DriveInfo> {
             used_gb,
             free_gb,
             used_pct,
+            is_ssd: query_drive_is_ssd(ch),
         });
     }
     out
@@ -1851,6 +2078,24 @@ Driver Version:     03/14/2025 32.0.15.7283
             sec.defender,
             DefenderStatus::On | DefenderStatus::Off | DefenderStatus::Absent
         ));
+    }
+
+    #[test]
+    fn validate_drive_target_rejects_injection_and_normalizes_valid() {
+        assert_eq!(validate_drive_target("c:").unwrap(), "C:");
+        assert_eq!(validate_drive_target("D:\\").unwrap(), "D:");
+        assert_eq!(validate_drive_target(" all ").unwrap(), "ALL");
+        for bad in ["", "C", "C: & calc", r"\\server\share", "1:", "C:\\Windows", "/C /X"] {
+            assert!(validate_drive_target(bad).is_err(), "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn build_defrag_args_covers_single_and_all_modes() {
+        assert_eq!(build_defrag_args("c:", true).unwrap(), vec!["C:", "/L"]);
+        assert_eq!(build_defrag_args("D:\\", false).unwrap(), vec!["D:", "/O"]);
+        assert_eq!(build_defrag_args("all", true).unwrap(), vec!["/C", "/L"]);
+        assert_eq!(build_defrag_args("ALL", false).unwrap(), vec!["/C", "/O"]);
     }
 
     #[test]

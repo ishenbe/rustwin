@@ -639,7 +639,7 @@ pub fn run_gguf_fit_cmd(args: &[String]) -> i32 {
         return 2;
     };
 
-    match rustwin_vram::gguf::check_gguf_fit_live(&path, ctx_tokens, kv_quant) {
+    match rustwin_vram::gguf::check_gguf_fit_live_cli(&path, ctx_tokens, kv_quant) {
         Ok(rep) => {
             if as_json {
                 println!("{}", rep.to_json());

@@ -4074,7 +4074,7 @@ fn exec_atlas_oracle(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -
     let explicit_kind = match args.get("kind").and_then(JsonVal::as_str) {
         Some(raw) if !raw.trim().is_empty() => match rustwin_vram::atlas::OracleKind::parse(raw) {
             Some(rustwin_vram::atlas::OracleKind::PythonScript) => {
-                let msg = "ORACLE_KIND_FORBIDDEN: unsandboxed 'python-script' oracle is blocked over MCP to prevent arbitrary host script execution; use rustwin_sandbox_run or a formal/build oracle (lean4, rust-check, rust-test).".to_string();
+                let msg = "ORACLE_KIND_FORBIDDEN: unsandboxed 'python-script' oracle is disabled over MCP; use rustwin_sandbox_run or a formal/build oracle (lean4, z3, rust-check, rust-test).".to_string();
                 return tool_call_result(
                     msg.clone(),
                     JsonVal::obj(vec![
@@ -4141,7 +4141,7 @@ fn exec_atlas_oracle(state: &ServerState, args: &JsonVal, mode: ExecutionMode) -
     };
 
     if plan.kind == rustwin_vram::atlas::OracleKind::PythonScript {
-        let msg = "ORACLE_KIND_FORBIDDEN: project '.verify-oracle.toml' resolved to unsandboxed 'python-script', which is blocked over MCP to prevent arbitrary host script execution.".to_string();
+        let msg = "ORACLE_KIND_FORBIDDEN: project '.verify-oracle.toml' resolved to unsandboxed 'python-script', which is disabled over MCP; use rustwin_sandbox_run or a formal/build oracle (lean4, z3, rust-check, rust-test).".to_string();
         return tool_call_result(
             msg.clone(),
             JsonVal::obj(vec![

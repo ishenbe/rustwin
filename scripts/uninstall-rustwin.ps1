@@ -25,8 +25,12 @@ $psi.Arguments = ($argsList -join ' ')
 $psi.UseShellExecute = $false
 $p = [System.Diagnostics.Process]::Start($psi)
 if (-not $p) { throw "Failed to start $setup" }
-if (-not $p.WaitForExit(120000)) {
-  try { $p.Kill() } catch {}
-  throw "rustwin-setup.exe --uninstall timed out after 120 seconds."
+if ($Quiet) {
+  if (-not $p.WaitForExit(120000)) {
+    try { $p.Kill() } catch {}
+    throw "rustwin-setup.exe --uninstall timed out after 120 seconds."
+  }
+} else {
+  $p.WaitForExit()
 }
 exit $p.ExitCode

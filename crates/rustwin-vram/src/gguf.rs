@@ -701,9 +701,67 @@ pub fn validate_local_gguf_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Parses a GGUF file on disk (header-only, < 1 ms).
+/// Rejects UNC (`\\server\share`), NT device (`\\?\`, `\\.\`, `\??\`), and NTFS ADS paths
+/// BEFORE any filesystem access, while permitting relative paths and local symlinks for interactive
+/// human CLI usage (e.g., `rustwin vram fit model.gguf` or Hugging Face cache symlinks).
+pub fn validate_cli_gguf_path(path: &Path) -> Result<std::path::PathBuf, String> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("GGUF path must not be empty".into());
+    }
+    let b = trimmed.as_bytes();
+    if b.len() >= 2 && (b[0] == b'\\' || b[0] == b'/') && (b[1] == b'\\' || b[1] == b'/') {
+        return Err(format!(
+            "refusing UNC or NT device path for GGUF inspection: {raw}"
+        ));
+    }
+    if b.len() >= 4
+        && (b[0] == b'\\' || b[0] == b'/')
+        && b[1] == b'?'
+        && b[2] == b'?'
+        && (b[3] == b'\\' || b[3] == b'/')
+    {
+        return Err(format!(
+            "refusing NT object namespace path for GGUF inspection: {raw}"
+        ));
+    }
+    let colon_check = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        &b[2..]
+    } else {
+        b
+    };
+    if colon_check.contains(&b':') {
+        return Err(format!(
+            "refusing NTFS Alternate Data Stream path for GGUF inspection: {raw}"
+        ));
+    }
+    let abs = std::path::absolute(Path::new(trimmed))
+        .map_err(|e| format!("failed to resolve GGUF path '{raw}': {e}"))?;
+    let abs_raw = abs.to_string_lossy();
+    let ab = abs_raw.as_bytes();
+    if ab.len() >= 2 && (ab[0] == b'\\' || ab[0] == b'/') && (ab[1] == b'\\' || ab[1] == b'/') {
+        return Err(format!(
+            "refusing UNC or NT device resolved path for GGUF inspection: {abs_raw}"
+        ));
+    }
+    Ok(abs)
+}
+
+/// Parses a GGUF file on disk (header-only, < 1 ms) using strict MCP-grade path validation.
 pub fn inspect_gguf_file(path: &Path) -> Result<GgufModelInfo, String> {
     validate_local_gguf_path(path)?;
+    inspect_gguf_file_unchecked(path)
+}
+
+/// Parses a GGUF file on disk for interactive CLI usage (resolves relative paths and permits
+/// local symlinked model caches while still blocking UNC, NT device, and NTFS ADS paths).
+pub fn inspect_gguf_file_cli(path: &Path) -> Result<GgufModelInfo, String> {
+    let abs = validate_cli_gguf_path(path)?;
+    inspect_gguf_file_unchecked(&abs)
+}
+
+fn inspect_gguf_file_unchecked(path: &Path) -> Result<GgufModelInfo, String> {
     let (shards, total_bytes) = sum_gguf_shard_bytes(path)?;
     let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut reader = BufReader::with_capacity(64 * 1024, f);
@@ -871,13 +929,25 @@ pub fn evaluate_gguf_fit(
     }
 }
 
-/// End-to-end live GGUF fit check against the current machine's live DXGI VRAM snapshot.
+/// End-to-end live GGUF fit check against the current machine's live DXGI VRAM snapshot (strict MCP validation).
 pub fn check_gguf_fit_live(
     path: &Path,
     context_tokens: u32,
     kv_quant: KvQuant,
 ) -> Result<GgufFitReport, String> {
     let model = inspect_gguf_file(path)?;
+    let vram = collect_vram_snapshot();
+    Ok(evaluate_gguf_fit(model, &vram, context_tokens, kv_quant))
+}
+
+/// Interactive CLI live GGUF fit check: resolves relative paths and allows local model-cache symlinks
+/// while still blocking UNC/NT-device/ADS paths before any filesystem access.
+pub fn check_gguf_fit_live_cli(
+    path: &Path,
+    context_tokens: u32,
+    kv_quant: KvQuant,
+) -> Result<GgufFitReport, String> {
+    let model = inspect_gguf_file_cli(path)?;
     let vram = collect_vram_snapshot();
     Ok(evaluate_gguf_fit(model, &vram, context_tokens, kv_quant))
 }
@@ -1116,5 +1186,20 @@ mod tests {
             "UNC rejection took {:?} — possible filesystem/SMB access!",
             start.elapsed()
         );
+        // CLI helper resolves relative paths cleanly while still rejecting UNC/device/ADS!
+        assert!(validate_cli_gguf_path(Path::new("model.gguf")).is_ok());
+        assert!(validate_cli_gguf_path(Path::new(r"models\llama.gguf")).is_ok());
+        for bad_cli in [
+            r"\\attacker\share\model.gguf",
+            r"\\?\C:\Models\model.gguf",
+            r"\\.\PhysicalDrive0",
+            r"\??\C:\Models\model.gguf",
+            r"model.gguf:ads",
+        ] {
+            assert!(
+                validate_cli_gguf_path(Path::new(bad_cli)).is_err(),
+                "CLI validator must still reject {bad_cli}"
+            );
+        }
     }
 }

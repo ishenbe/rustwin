@@ -337,24 +337,61 @@ impl DxgiAdapterInfo {
     }
 }
 
+/// Normalizes GPU adapter names for matching: lowercase, strips `(tm)`/`(r)` trademark markers,
+/// and collapses repeated ASCII whitespace (so `"Radeon (TM) RX 470"` matches `"radeon rx"`).
+fn normalize_gpu_name(name: &str) -> String {
+    let cleaned = name
+        .to_ascii_lowercase()
+        .replace("(tm)", " ")
+        .replace("(r)", " ");
+    let mut out = String::with_capacity(cleaned.len());
+    let mut prev_space = true;
+    for ch in cleaned.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
 /// Returns `true` when `name` explicitly identifies a known discrete GPU line (NVIDIA GeForce/RTX/
-/// GTX/Quadro, AMD Radeon RX/PRO, Intel Arc A/B/Pro) so 4 GB discrete GPUs are never misclassified
-/// as integrated UMA.
+/// GTX/Quadro, AMD Radeon RX/R9/discrete R7/R5/HD/Pro/FirePro, Intel Arc A/B/Pro) so 2–4 GB
+/// discrete GPUs are never misclassified as integrated UMA.
 pub fn is_explicit_discrete_gpu_name(name: &str) -> bool {
-    let low = name.to_ascii_lowercase();
-    low.contains("nvidia")
-        || low.contains("geforce")
-        || low.contains("quadro")
-        || low.contains("rtx ")
-        || low.contains("gtx ")
-        || low.contains("radeon rx")
-        || low.contains("radeon(tm) rx")
-        || low.contains("radeon pro")
-        || low.contains("arc a")
-        || low.contains("arc b")
-        || low.contains("arc(tm) a")
-        || low.contains("arc(tm) b")
-        || low.contains("arc pro")
+    let norm = normalize_gpu_name(name);
+    norm.contains("nvidia")
+        || norm.contains("geforce")
+        || norm.contains("quadro")
+        || norm.contains("rtx ")
+        || norm.contains("gtx ")
+        || norm.contains("titan ")
+        || norm.contains("radeon rx")
+        || norm.contains("radeon r9")
+        || norm.contains("radeon r7 2")
+        || norm.contains("radeon r7 3")
+        || norm.contains("radeon r7 4")
+        || norm.contains("radeon r5 2")
+        || norm.contains("radeon r5 3")
+        || norm.contains("radeon r5 4")
+        || norm.contains("radeon hd 5")
+        || norm.contains("radeon hd 6")
+        || norm.contains("radeon hd 7")
+        || norm.contains("radeon pro")
+        || norm.contains("radeon vii")
+        || norm.contains("firepro")
+        || norm.contains("instinct")
+        || norm.contains("arc a")
+        || norm.contains("arc b")
+        || norm.contains("arc pro")
 }
 
 /// Returns `true` when `name` matches a known integrated UMA GPU (AMD Radeon 780M / 890M /
@@ -363,53 +400,41 @@ pub fn is_integrated_uma_name(name: &str) -> bool {
     if is_explicit_discrete_gpu_name(name) {
         return false;
     }
-    let low = name.to_ascii_lowercase();
+    let norm = normalize_gpu_name(name);
     // AMD Ryzen / Strix Point / Strix Halo APUs
-    if low.contains("radeon(tm) graphics")
-        || low.contains("amd radeon graphics")
-        || low.contains("radeon 780m")
-        || low.contains("radeon(tm) 780m")
-        || low.contains("radeon 760m")
-        || low.contains("radeon(tm) 760m")
-        || low.contains("radeon 740m")
-        || low.contains("radeon(tm) 740m")
-        || low.contains("radeon 680m")
-        || low.contains("radeon(tm) 680m")
-        || low.contains("radeon 660m")
-        || low.contains("radeon 610m")
-        || low.contains("radeon 890m")
-        || low.contains("radeon(tm) 890m")
-        || low.contains("radeon 880m")
-        || low.contains("radeon(tm) 880m")
-        || low.contains("radeon 860m")
-        || low.contains("radeon 840m")
-        || low.contains("radeon 8060s")
-        || low.contains("radeon(tm) 8060s")
-        || low.contains("radeon 8050s")
-        || low.contains("radeon(tm) 8050s")
-        || low.contains("radeon 8040s")
-        || low.contains("vega 8")
-        || low.contains("vega 7")
-        || low.contains("vega 6")
-        || low.contains("vega 3")
-        || low.contains("vega 11")
+    if norm.contains("radeon graphics")
+        || norm.contains("radeon 780m")
+        || norm.contains("radeon 760m")
+        || norm.contains("radeon 740m")
+        || norm.contains("radeon 680m")
+        || norm.contains("radeon 660m")
+        || norm.contains("radeon 610m")
+        || norm.contains("radeon 890m")
+        || norm.contains("radeon 880m")
+        || norm.contains("radeon 860m")
+        || norm.contains("radeon 840m")
+        || norm.contains("radeon 8060s")
+        || norm.contains("radeon 8050s")
+        || norm.contains("radeon 8040s")
+        || norm.contains("vega 8")
+        || norm.contains("vega 7")
+        || norm.contains("vega 6")
+        || norm.contains("vega 3")
+        || norm.contains("vega 11")
     {
         return true;
     }
     // Intel UHD / HD / Iris Xe / Meteor-Lunar-Arrow Lake Arc iGPU (discrete A/B/Pro excluded above)
-    if low.contains("uhd graphics")
-        || low.contains("hd graphics")
-        || low.contains("iris(r) xe")
-        || low.contains("iris xe")
-        || low.contains("iris(r) plus")
-        || low.contains("iris plus")
-        || low.contains("intel(r) arc(tm) graphics")
-        || low.contains("intel arc graphics")
-        || low.contains("arc(tm) 140v")
-        || low.contains("arc(tm) 130v")
-        || low.contains("arc(tm) 140t")
-        || low.contains("arc(tm) 130t")
-        || low.contains("adreno")
+    if norm.contains("uhd graphics")
+        || norm.contains("hd graphics")
+        || norm.contains("iris xe")
+        || norm.contains("iris plus")
+        || norm.contains("intel arc graphics")
+        || norm.contains("arc 140v")
+        || norm.contains("arc 130v")
+        || norm.contains("arc 140t")
+        || norm.contains("arc 130t")
+        || norm.contains("adreno")
     {
         return true;
     }
@@ -1387,6 +1412,21 @@ mod tests {
             16384,
             false
         ));
+        // Older 2–4 GB discrete AMD cards (including space before `(TM)` and R9/R7/HD/FirePro)
+        // must NEVER be misclassified as UMA when paired with 16+ GB system RAM.
+        for discrete_amd in [
+            "Radeon (TM) RX 470 Graphics",
+            "AMD Radeon R9 200 Series",
+            "AMD Radeon (TM) R9 380 Series",
+            "AMD Radeon R7 370 Series",
+            "AMD Radeon HD 7970",
+            "AMD FirePro W5100",
+        ] {
+            assert!(
+                !is_uma_adapter_desc(discrete_amd, 0x1002, 4096, 16384, false),
+                "expected discrete AMD GPU '{discrete_amd}' NOT to be classified as UMA"
+            );
+        }
 
         // UMA VramSnapshot computes effective usage cleanly (dedicated + shared vs total budget)
         // instead of bogus ~0% mismatch when only the small carve-out is reported as dedicated.

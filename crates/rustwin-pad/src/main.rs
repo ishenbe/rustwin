@@ -1908,10 +1908,18 @@ enum SaveChord {
     SaveAs,
 }
 
-/// Maps `Ctrl+S` -> Save, and BOTH `Ctrl+Shift+S` and `Ctrl+Alt+S` -> Save As
-/// (so users who bind `Ctrl+Shift+S` globally to Snip & Annotate still have a 1-chord Save As).
-fn classify_save_shortcut(wparam: usize, ctrl: bool, shift: bool, alt: bool) -> Option<SaveChord> {
-    if wparam != ('S' as usize) || !ctrl {
+const VK_RMENU: i32 = 0xA5;
+
+/// Maps `Ctrl+S` -> Save, and `Ctrl+Shift+S` or Left `Ctrl+Alt+S` -> Save As
+/// (while NEVER intercepting `AltGr+S` / `VK_RMENU`, preserving `ś`, `ș`, `ß` on European layouts).
+fn classify_save_shortcut(
+    wparam: usize,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    rmenu: bool,
+) -> Option<SaveChord> {
+    if wparam != ('S' as usize) || !ctrl || rmenu {
         return None;
     }
     if alt != shift {
@@ -1944,6 +1952,7 @@ fn handle_shortcut(msg: &Msg) -> bool {
     let ctrl = key_down(VK_CONTROL);
     let shift = key_down(VK_SHIFT);
     let alt = key_down(VK_MENU);
+    let rmenu = key_down(VK_RMENU);
 
     let Some((h, bar_mode)) = STATE.with(|c| c.borrow().as_ref().map(|s| (s.h, s.bar_mode))) else {
         return false;
@@ -1996,7 +2005,7 @@ fn handle_shortcut(msg: &Msg) -> bool {
         refresh_metrics();
         return true;
     }
-    if let Some(chord) = classify_save_shortcut(msg.wparam, ctrl, shift, alt) {
+    if let Some(chord) = classify_save_shortcut(msg.wparam, ctrl, shift, alt, rmenu) {
         let _ = do_save(chord == SaveChord::SaveAs);
         return true;
     }
@@ -2804,13 +2813,15 @@ mod tests {
     }
 
     #[test]
-    fn save_as_supports_both_ctrl_alt_s_and_ctrl_shift_s() {
-        assert_eq!(classify_save_shortcut('S' as usize, true, false, false), Some(SaveChord::Save));
-        assert_eq!(classify_save_shortcut('S' as usize, true, true, false), Some(SaveChord::SaveAs));
-        assert_eq!(classify_save_shortcut('S' as usize, true, false, true), Some(SaveChord::SaveAs));
-        assert_eq!(classify_save_shortcut('S' as usize, false, false, true), None);
-        assert_eq!(classify_save_shortcut('S' as usize, false, true, false), None);
-        assert_eq!(classify_save_shortcut('S' as usize, true, true, true), None);
-        assert_eq!(classify_save_shortcut('F' as usize, true, false, true), None);
+    fn save_as_supports_left_ctrl_alt_s_and_ctrl_shift_s_without_stealing_altgr() {
+        assert_eq!(classify_save_shortcut('S' as usize, true, false, false, false), Some(SaveChord::Save));
+        assert_eq!(classify_save_shortcut('S' as usize, true, true, false, false), Some(SaveChord::SaveAs));
+        assert_eq!(classify_save_shortcut('S' as usize, true, false, true, false), Some(SaveChord::SaveAs));
+        // AltGr+S (Windows reports Ctrl + Alt + VK_RMENU) MUST pass through for Polish ś / Romanian ș / US-Intl ß!
+        assert_eq!(classify_save_shortcut('S' as usize, true, false, true, true), None);
+        assert_eq!(classify_save_shortcut('S' as usize, false, false, true, false), None);
+        assert_eq!(classify_save_shortcut('S' as usize, false, true, false, false), None);
+        assert_eq!(classify_save_shortcut('S' as usize, true, true, true, false), None);
+        assert_eq!(classify_save_shortcut('F' as usize, true, false, true, false), None);
     }
 }

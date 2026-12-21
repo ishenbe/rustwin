@@ -23,7 +23,6 @@ use crate::telemetry::{AudioInfo, WasapiSession};
 
 const NO_ERROR: u32 = 0;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 const IF_OPER_STATUS_CONNECTED: u32 = 4;
 const IF_OPER_STATUS_OPERATIONAL: u32 = 5;
 const MAX_IF_TABLE_BYTES: usize = 4 * 1024 * 1024;
@@ -169,11 +168,30 @@ impl NetSpeedSampler {
             let base = unsafe { self.buf_u32.as_ptr().cast::<u8>().add(4) };
             for i in 0..count {
                 let row = unsafe { std::ptr::read_unaligned(base.add(i * row_sz).cast::<MibIfRow>()) };
-                if row.dw_type == IF_TYPE_SOFTWARE_LOOPBACK {
+                // Restrict to physical LAN/Wi-Fi/WWAN interface types (6=Ethernet, 71=Wi-Fi,
+                // 243/244=WWAN) and skip NDIS filter/QoS/WFP/virtual/vSwitch rows that double-count
+                // traffic alongside the underlying NIC.
+                if !matches!(row.dw_type, 6 | 71 | 243 | 244) {
                     continue;
                 }
                 if row.dw_oper_status != IF_OPER_STATUS_OPERATIONAL
                     && row.dw_oper_status != IF_OPER_STATUS_CONNECTED
+                {
+                    continue;
+                }
+                let descr_len = (row.dw_descr_len as usize).min(row.b_descr.len());
+                let descr = String::from_utf8_lossy(&row.b_descr[..descr_len]).to_ascii_lowercase();
+                if descr.contains("filter")
+                    || descr.contains("qos ")
+                    || descr.contains("wfp ")
+                    || descr.contains("lightweight")
+                    || descr.contains("vethernet")
+                    || descr.contains("hyper-v")
+                    || descr.contains("virtual")
+                    || descr.contains("wan miniport")
+                    || descr.contains("loopback")
+                    || descr.contains("teredo")
+                    || descr.contains("isatap")
                 {
                     continue;
                 }

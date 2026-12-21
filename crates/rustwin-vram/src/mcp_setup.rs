@@ -287,32 +287,65 @@ fn register_rustwin_mcp_for_clients(
 ) -> Result<Vec<String>, String> {
     let exe_str = validate_mcp_exe_path(mcp_exe)?;
     let mut actions = Vec::new();
+    let mut errors = Vec::new();
+    let mut handled_any = false;
 
     for client in clients {
         if !client.detected {
             continue;
         }
         if !has_no_reparse_in_chain(&client.config_path) {
-            return Err(format!(
+            let msg = format!(
                 "Refusing config with reparse point in chain: {}",
                 client.config_path.display()
+            );
+            errors.push(format!("{}: {msg}", client.display_name));
+            actions.push(format!(
+                "[skipped] {} ({}): {msg}",
+                client.display_name,
+                client.config_path.display()
             ));
+            continue;
         }
 
         let existed = client.config_path.is_file();
         let existing = if existed {
-            read_config_checked(&client.config_path)?
+            match read_config_checked(&client.config_path) {
+                Ok(raw) => raw,
+                Err(e) => {
+                    errors.push(format!("{}: {e}", client.display_name));
+                    actions.push(format!(
+                        "[skipped] {} ({}): {e}",
+                        client.display_name,
+                        client.config_path.display()
+                    ));
+                    continue;
+                }
+            }
         } else {
             String::new()
         };
 
-        let (updated, changed) = match client.format {
-            FORMAT_JSON_MCP_SERVERS => merge_rustwin_json(&existing, &exe_str)?,
-            FORMAT_JSON_VSCODE_SERVERS => merge_rustwin_vscode_json(&existing, &exe_str)?,
-            FORMAT_TOML_CODEX => merge_rustwin_toml(&existing, &exe_str),
-            other => return Err(format!("Unsupported config format: {other}")),
+        let merged = match client.format {
+            FORMAT_JSON_MCP_SERVERS => merge_rustwin_json(&existing, &exe_str),
+            FORMAT_JSON_VSCODE_SERVERS => merge_rustwin_vscode_json(&existing, &exe_str),
+            FORMAT_TOML_CODEX => Ok(merge_rustwin_toml(&existing, &exe_str)),
+            other => Err(format!("Unsupported config format: {other}")),
+        };
+        let (updated, changed) = match merged {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(format!("{}: {e}", client.display_name));
+                actions.push(format!(
+                    "[skipped] {} ({}): {e}",
+                    client.display_name,
+                    client.config_path.display()
+                ));
+                continue;
+            }
         };
 
+        handled_any = true;
         if !changed {
             continue;
         }
@@ -336,10 +369,24 @@ fn register_rustwin_mcp_for_clients(
             continue;
         }
 
-        if existed {
-            backup_existing_file(&client.config_path)?;
+        if existed && let Err(e) = backup_existing_file(&client.config_path) {
+            errors.push(format!("{}: {e}", client.display_name));
+            actions.push(format!(
+                "[skipped] {} ({}): {e}",
+                client.display_name,
+                client.config_path.display()
+            ));
+            continue;
         }
-        write_atomic_checked(&client.config_path, updated.as_bytes())?;
+        if let Err(e) = write_atomic_checked(&client.config_path, updated.as_bytes()) {
+            errors.push(format!("{}: {e}", client.display_name));
+            actions.push(format!(
+                "[skipped] {} ({}): {e}",
+                client.display_name,
+                client.config_path.display()
+            ));
+            continue;
+        }
         actions.push(format!(
             "{verb} 'rustwin' in {} ({})",
             client.display_name,
@@ -347,6 +394,9 @@ fn register_rustwin_mcp_for_clients(
         ));
     }
 
+    if !handled_any && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
     Ok(actions)
 }
 
@@ -362,12 +412,15 @@ fn unregister_rustwin_mcp_for_clients(
     dry_run: bool,
 ) -> Result<Vec<String>, String> {
     let mut actions = Vec::new();
+    let mut errors = Vec::new();
+    let mut handled_any = false;
 
     for client in clients {
         if !client.detected || !client.already_registered {
             continue;
         }
         if dry_run {
+            handled_any = true;
             actions.push(format!(
                 "[dry-run] unregister 'rustwin' from {} ({})",
                 client.display_name,
@@ -376,25 +429,73 @@ fn unregister_rustwin_mcp_for_clients(
             continue;
         }
         if !has_no_reparse_in_chain(&client.config_path) {
-            return Err(format!(
+            let msg = format!(
                 "Refusing config with reparse point in chain: {}",
                 client.config_path.display()
+            );
+            errors.push(format!("{}: {msg}", client.display_name));
+            actions.push(format!(
+                "[skipped] {} ({}): {msg}",
+                client.display_name,
+                client.config_path.display()
             ));
+            continue;
         }
         if !client.config_path.is_file() {
             continue;
         }
-        let existing = read_config_checked(&client.config_path)?;
-        let (updated, changed) = match client.format {
-            FORMAT_JSON_MCP_SERVERS => remove_rustwin_json(&existing)?,
-            FORMAT_JSON_VSCODE_SERVERS => remove_rustwin_vscode_json(&existing)?,
-            FORMAT_TOML_CODEX => remove_rustwin_toml(&existing),
-            other => return Err(format!("Unsupported config format: {other}")),
+        let existing = match read_config_checked(&client.config_path) {
+            Ok(raw) => raw,
+            Err(e) => {
+                errors.push(format!("{}: {e}", client.display_name));
+                actions.push(format!(
+                    "[skipped] {} ({}): {e}",
+                    client.display_name,
+                    client.config_path.display()
+                ));
+                continue;
+            }
         };
+        let removed = match client.format {
+            FORMAT_JSON_MCP_SERVERS => remove_rustwin_json(&existing),
+            FORMAT_JSON_VSCODE_SERVERS => remove_rustwin_vscode_json(&existing),
+            FORMAT_TOML_CODEX => Ok(remove_rustwin_toml(&existing)),
+            other => Err(format!("Unsupported config format: {other}")),
+        };
+        let (updated, changed) = match removed {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(format!("{}: {e}", client.display_name));
+                actions.push(format!(
+                    "[skipped] {} ({}): {e}",
+                    client.display_name,
+                    client.config_path.display()
+                ));
+                continue;
+            }
+        };
+        handled_any = true;
         if !changed {
             continue;
         }
-        write_atomic_checked(&client.config_path, updated.as_bytes())?;
+        if let Err(e) = backup_existing_file(&client.config_path) {
+            errors.push(format!("{}: {e}", client.display_name));
+            actions.push(format!(
+                "[skipped] {} ({}): {e}",
+                client.display_name,
+                client.config_path.display()
+            ));
+            continue;
+        }
+        if let Err(e) = write_atomic_checked(&client.config_path, updated.as_bytes()) {
+            errors.push(format!("{}: {e}", client.display_name));
+            actions.push(format!(
+                "[skipped] {} ({}): {e}",
+                client.display_name,
+                client.config_path.display()
+            ));
+            continue;
+        }
         actions.push(format!(
             "unregistered 'rustwin' from {} ({})",
             client.display_name,
@@ -402,6 +503,9 @@ fn unregister_rustwin_mcp_for_clients(
         ));
     }
 
+    if !handled_any && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
     Ok(actions)
 }
 
@@ -1342,6 +1446,42 @@ pub fn merge_rustwin_toml(existing: &str, exe_path: &str) -> (String, bool) {
 
 /// Surgically removes ONLY the `[mcp_servers.rustwin]` block (and any `[mcp_servers.rustwin.*]`
 /// subtables or dotted/inline `mcp_servers.rustwin` entries) from a Codex `config.toml`,
+/// Counts unbalanced `[`/`]` and `{`/`}` delimiters on a TOML value/continuation line,
+/// ignoring `#` comments outside quotes and delimiters inside basic/literal string literals.
+fn toml_bracket_delta(s: &str) -> i32 {
+    let mut delta: i32 = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => break,
+            '[' | '{' => delta += 1,
+            ']' | '}' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
 /// preserving all other sections and comments 100% intact.
 pub fn remove_rustwin_toml(existing: &str) -> (String, bool) {
     if !toml_has_rustwin_server(existing) {
@@ -1351,9 +1491,17 @@ pub fn remove_rustwin_toml(existing: &str) -> (String, bool) {
     let mut cur_sec: Vec<String> = Vec::new();
     let mut kept: Vec<&str> = Vec::new();
     let mut skipping = false;
+    let mut skip_multiline_depth: i32 = 0;
     let mut removed_any = false;
 
     for line in existing.lines() {
+        if skip_multiline_depth > 0 {
+            skip_multiline_depth += toml_bracket_delta(line);
+            if skip_multiline_depth < 0 {
+                skip_multiline_depth = 0;
+            }
+            continue;
+        }
         if let Some(sec) = parse_toml_section_name(line) {
             cur_sec = split_toml_key_segments(sec);
             if is_rustwin_toml_section(sec) {
@@ -1372,11 +1520,16 @@ pub fn remove_rustwin_toml(existing: &str) -> (String, bool) {
         if skipping {
             continue;
         }
-        if let Some((_, key_segs, _)) = split_toml_kv_line(line) {
+        if let Some((_, key_segs, eq_pos)) = split_toml_kv_line(line) {
             let mut full = cur_sec.clone();
             full.extend(key_segs);
             if is_rustwin_path(&full) {
                 removed_any = true;
+                let rhs = line.get(eq_pos + 1..).unwrap_or("");
+                let d = toml_bracket_delta(rhs);
+                if d > 0 {
+                    skip_multiline_depth = d;
+                }
                 continue;
             }
         }
@@ -1696,6 +1849,51 @@ mod tests {
         let (removed_dot, ch_rm) = remove_rustwin_toml(&repaired_dot);
         assert!(ch_rm);
         assert_eq!(removed_dot, "");
+
+        // Multiline dotted TOML array removal must strip ALL continuation lines cleanly (P1-4)
+        let multiline_dotted = concat!(
+            "model = \"gpt-5\"\n",
+            "mcp_servers.rustwin.command = \"C:\\\\Bin\\\\rustwin-mcp.exe\"\n",
+            "mcp_servers.rustwin.args = [\n",
+            "  \"--allow-mutations\",\n",
+            "]\n",
+            "[mcp_servers.other]\n",
+            "command = \"other.exe\"\n",
+        );
+        let (removed_ml, ch_ml) = remove_rustwin_toml(multiline_dotted);
+        assert!(ch_ml);
+        assert!(!removed_ml.contains("--allow-mutations"));
+        assert!(!removed_ml.lines().any(|l| l.trim() == "]"));
+        assert!(removed_ml.contains("model = \"gpt-5\""));
+        assert!(removed_ml.contains("[mcp_servers.other]"));
+
+        // Commented VS Code mcp.json must NOT abort registration for subsequent clients (P1-5)
+        let root_iso = temp_test_dir("per-client-isolation");
+        let appdata_iso = root_iso.join("AppData");
+        let profile_iso = root_iso.join("User");
+        let vscode_iso = appdata_iso.join("Code").join("User");
+        let gemini_iso = profile_iso.join(".gemini");
+        fs::create_dir_all(&vscode_iso).unwrap();
+        fs::create_dir_all(&gemini_iso).unwrap();
+        fs::write(
+            vscode_iso.join("mcp.json"),
+            "// JSONC comment in VS Code config\n{\n  \"servers\": {},\n}\n",
+        )
+        .unwrap();
+        let iso_clients =
+            detect_ai_clients_in_with_claude_dir(&appdata_iso, &profile_iso, None);
+        let iso_acts =
+            register_rustwin_mcp_for_clients(&iso_clients, &exe_new, false).unwrap();
+        assert!(
+            iso_acts.iter().any(|a| a.starts_with("[skipped] VS Code")),
+            "expected VS Code JSONC skip warning: {iso_acts:?}"
+        );
+        assert!(
+            iso_acts.iter().any(|a| a.contains("Gemini CLI")),
+            "expected Gemini CLI to succeed despite VS Code JSONC error: {iso_acts:?}"
+        );
+        assert!(gemini_iso.join("settings.json").is_file());
+        let _ = fs::remove_dir_all(&root_iso);
 
         let _ = fs::remove_dir_all(&root);
     }

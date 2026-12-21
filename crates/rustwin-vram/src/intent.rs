@@ -492,7 +492,7 @@ fn is_stop_word(tok: &str) -> bool {
 // ---------------- Single-Source-of-Truth Catalog Builder ----------------
 
 fn curated_settings_and_actions() -> Vec<IntentItem> {
-    let mut items = Vec::with_capacity(80);
+    let mut items = Vec::with_capacity(112);
     let mut push = |id: &str,
                     kind: IntentKind,
                     title: &str,
@@ -868,6 +868,252 @@ fn curated_settings_and_actions() -> Vec<IntentItem> {
         IntentRisk::Safe,
         42,
         IntentTarget::RustwinCmd(vec!["hub".into(), "notifications".into()]),
+    );
+
+    // --- Wave-1 Native Rust Utilities & Hidden Gems ---
+    push(
+        "os.hub_tools",
+        IntentKind::OsAction,
+        "Инструменты RustWin (Утилиты ОС)",
+        "Набор системных утилит и быстрых инструментов RustWin Hub",
+        "инструменты раствин утилиты системные утилиты tools utilities rustwin tools",
+        ParamKind::None,
+        IntentRisk::Safe,
+        34,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "tools".into()]),
+    );
+    push(
+        "os.locksmith",
+        IntentKind::OsAction,
+        "Кто держит файл (File Locksmith)",
+        "Найти процесс, блокирующий файл, и разблокировать удаление",
+        "кто держит файл занят файл файл занят не удаляется разблокировать блокировка файла locksmith file locked",
+        ParamKind::None,
+        IntentRisk::Safe,
+        40,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "tools".into()]),
+    );
+    push(
+        "os.port_killer",
+        IntentKind::OsAction,
+        "Кто занял порт и Port Killer (TCP/UDP)",
+        "Список открытых портов и безопасное освобождение занятого порта",
+        "кто занял порт порты убить порт занятый порт освободить порт port killer listening ports localhost 3000 8080",
+        ParamKind::None,
+        IntentRisk::Safe,
+        40,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "netdisk".into()]),
+    );
+    push(
+        "os.nvme_smart",
+        IntentKind::OsAction,
+        "Здоровье SSD и NVMe SMART",
+        "Температура, износ, ресурс и ошибки NVMe/SSD накопителей",
+        "смарт диска здоровье ssd температура ssd износ диска ресурс диска nvme smart disk health",
+        ParamKind::None,
+        IntentRisk::Safe,
+        40,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "netdisk".into()]),
+    );
+    push(
+        "os.privacy_cam_mic",
+        IntentKind::Setting,
+        "Приватность: камера и микрофон (ConsentStore)",
+        "Показать кто использует микрофон или веб-камеру и запретить доступ",
+        "кто использует микрофон кто использует камеру приватность камера микрофон отключить камеру mic camera privacy",
+        ParamKind::None,
+        IntentRisk::Safe,
+        38,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "tools".into()]),
+    );
+    push(
+        "os.monitor_off",
+        IntentKind::OsAction,
+        "Погасить монитор · Выключить мониторы и экран",
+        "Мгновенно перевести все мониторы в энергосберегающий режим",
+        "погасить монитор выключить экран погасить экран выключи мониторы monitor off screen off display off",
+        ParamKind::None,
+        IntentRisk::Safe,
+        42,
+        IntentTarget::RustwinCmd(vec!["monitor-off".into()]),
+    );
+    push(
+        "os.awake",
+        IntentKind::OsAction,
+        "Не засыпать — Awake (Кофеин)",
+        "Удерживать систему от перехода в сон (PowerRequest)",
+        "не засыпать не спать кофеин без сна awake keep awake stay awake caffeine",
+        ParamKind::None,
+        IntentRisk::Safe,
+        40,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "tools".into()]),
+    );
+    push(
+        "os.reboot_bios",
+        IntentKind::OsAction,
+        "Перезагрузка в BIOS / UEFI и WinRE",
+        "Безопасная подтверждённая перезагрузка в UEFI Firmware или среду восстановления",
+        "перезагрузка в биос войти в bios uefi bios winre reboot to bios",
+        ParamKind::None,
+        IntentRisk::Confirm,
+        38,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "tools".into()]),
+    );
+    push(
+        "os.pending_reboot",
+        IntentKind::OsAction,
+        "Нужна ли перезагрузка и ошибки CBS.log",
+        "Проверка флагов перезагрузки Windows и расшифровка ошибок обновлений",
+        "нужна ли перезагрузка pending reboot cbs log ошибки обновлений",
+        ParamKind::None,
+        IntentRisk::Safe,
+        38,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "tools".into()]),
+    );
+    push(
+        "os.hung_windows",
+        IntentKind::OsAction,
+        "Зависшие окна (Не отвечает)",
+        "Найти и мягко закрыть зависшие окна приложений",
+        "зависшие окна не отвечает окно закрыть зависшее hung windows unresponsive window",
+        ParamKind::None,
+        IntentRisk::Safe,
+        40,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "tools".into()]),
+    );
+
+    // --- Wave-2 Native Privacy, Diagnostics & Visual Tools ---
+    push(
+        "os.fs_privacy",
+        IntentKind::OsAction,
+        "Приватность файлов и очистка метаданных (EXIF / GPS / ADS)",
+        "Удалить EXIF/GPS из фото, Zone.Identifier и следы Windows Explorer",
+        "очистить метаданные убрать exif удалить gps приватность файлов следы windows zone identifier strip metadata fs privacy",
+        ParamKind::None,
+        IntentRisk::Safe,
+        40,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "privacy-fs".into()]),
+    );
+    push(
+        "os.usb_guard",
+        IntentKind::OsAction,
+        "Защита USB и флешек (USB Guard · AutoRun · Read-Only)",
+        "Блокировка AutoRun, режим только-чтение для USB и безопасное извлечение",
+        "безопасность usb защита флешки заблокировать autorun флешка только чтение безопасное извлечение usb guard usb read only",
+        ParamKind::None,
+        IntentRisk::Safe,
+        40,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "privacy-fs".into()]),
+    );
+    push(
+        "os.shred_file",
+        IntentKind::OsAction,
+        "Шредер файлов — надёжное уничтожение (Shred File)",
+        "Перезапись CSPRNG и безвозвратное удаление файла с честной пометкой SSD/HDD",
+        "шредер файла надежно удалить файл уничтожить файл безвозвратно shred file secure delete",
+        ParamKind::None,
+        IntentRisk::Confirm,
+        40,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "privacy-fs".into()]),
+    );
+    push(
+        "os.shellbags_clean",
+        IntentKind::OsAction,
+        "Очистка ShellBags, MountPoints2 и истории USB (RecentDocs)",
+        "Аудит и очистка истории папок Explorer, подключённых флешек и RecentDocs",
+        "shellbags mountpoints2 история папок следы флешек очистить историю usb recentdocs folder history usb traces",
+        ParamKind::None,
+        IntentRisk::Safe,
+        40,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "privacy-fs".into()]),
+    );
+    push(
+        "os.volume_sanitize",
+        IntentKind::OsAction,
+        "Санитация диска — сброс USN, очистка MFT и TRIM",
+        "Удалить NTFS $UsnJrnl, перезаписать слоты MFT, выполнить TRIM или очистку свободного места",
+        "санитация диска сбросить usn очистить mft usn journal sanitize usb wipe free space",
+        ParamKind::None,
+        IntentRisk::Confirm,
+        40,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "privacy-fs".into()]),
+    );
+    push(
+        "os.volume_date_audit",
+        IntentKind::OsAction,
+        "Аудит и очистка диска по дате (файлы после даты)",
+        "Найти файлы и записи $Recycle.Bin после указанной даты с предпросмотром до очистки",
+        "файлы после даты аудит диска по дате очистить диск после даты volume audit date",
+        ParamKind::None,
+        IntentRisk::Safe,
+        40,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "privacy-fs".into()]),
+    );
+    push(
+        "os.rammap",
+        IntentKind::OsAction,
+        "RAMMap — состав памяти ОЗУ и сжатие RAM",
+        "Физическая память, Standby/Modified, пулы ядра и очистка рабочих наборов",
+        "rammap состав памяти сжать ram очистить рабочие наборы trim working set memory map",
+        ParamKind::None,
+        IntentRisk::Safe,
+        40,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "diag".into()]),
+    );
+    push(
+        "os.minidump",
+        IntentKind::OsAction,
+        "Анализ BSOD и дампов сбоев (Minidump)",
+        "Разбор синего экрана Windows, стоп-кодов и сбойного драйвера .sys",
+        "дампы bsod синий экран minidump анализ bsod краш дамп blue screen dump",
+        ParamKind::None,
+        IntentRisk::Safe,
+        40,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "crashes".into()]),
+    );
+    push(
+        "os.dns_flush",
+        IntentKind::OsAction,
+        "Сбросить кэш DNS (Flush DNS)",
+        "Мгновенная очистка системного DNS-кэша через dnsapi.dll (0 подпроцессов)",
+        "сбросить dns очистить кэш dns flush dns ipconfig flushdns",
+        ParamKind::None,
+        IntentRisk::Safe,
+        40,
+        IntentTarget::RustwinCmd(vec!["dns-flush".into()]),
+    );
+    push(
+        "os.hosts_file",
+        IntentKind::OsAction,
+        "Файл hosts, Ping и DNS-диагностика (Hosts / Ping)",
+        "Редактор системного hosts, нативный ICMP ping и DNS-запросы",
+        "файл hosts редактировать hosts пинг ping dns hosts file",
+        ParamKind::None,
+        IntentRisk::Safe,
+        38,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "diag".into()]),
+    );
+    push(
+        "os.deep_autoruns",
+        IntentKind::OsAction,
+        "Глубокий автозапуск (Autoruns) и переменные среды (Env)",
+        "Аудит 7 поверхностей автозапуска (Run, IFEO, Winlogon) и редактор переменных среды",
+        "глубокий автозапуск autoruns переменные среды env vars environment ifeo",
+        ParamKind::None,
+        IntentRisk::Safe,
+        40,
+        IntentTarget::RustwinCmd(vec!["hub".into(), "diag".into()]),
+    );
+    push(
+        "os.color_picker",
+        IntentKind::OsAction,
+        "Пипетка цвета с экрана (Color Picker / HEX)",
+        "Лупа 11×11 без VRAM: взять цвет с экрана в HEX, RGB, HSL и COLORREF",
+        "пипетка цвета взять цвет с экрана определить цвет color picker eyedropper hex цвет",
+        ParamKind::None,
+        IntentRisk::Safe,
+        40,
+        IntentTarget::RustwinCmd(vec!["color-pick".into()]),
     );
     push(
         "setting.services",
@@ -2700,5 +2946,187 @@ mod tests {
         let cat = test_catalog();
         let folder = cat.iter().find(|i| i.id == "folder.sample_game").unwrap();
         assert_eq!(sanitize_params_for_item(folder, Some(5), Some(RelAction::On)), (None, None));
+    }
+
+    #[test]
+    fn t0_resolves_wave1_native_utility_intents() {
+        let cat = test_catalog();
+        let check = |query: &str, expected_id: &str, expected_cmd: &[&str], expected_risk: IntentRisk| {
+            let hits = resolve_t0(query, &cat, 5);
+            assert!(
+                !hits.is_empty() && hits[0].item.id == expected_id,
+                "query '{query}' expected top intent '{expected_id}', got {:?}",
+                hits.iter().take(3).map(|h| (&h.item.id, h.score)).collect::<Vec<_>>()
+            );
+            let expected_vec: Vec<String> = expected_cmd.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(
+                hits[0].item.target,
+                IntentTarget::RustwinCmd(expected_vec),
+                "wrong target for '{query}' -> '{expected_id}'"
+            );
+            assert_eq!(
+                hits[0].item.risk, expected_risk,
+                "wrong risk for '{query}' -> '{expected_id}'"
+            );
+        };
+
+        // 1. Hub Tools
+        check("инструменты раствин", "os.hub_tools", &["hub", "tools"], IntentRisk::Safe);
+        check("tools utilities", "os.hub_tools", &["hub", "tools"], IntentRisk::Safe);
+
+        // 2. File Locksmith
+        check("кто держит файл", "os.locksmith", &["hub", "tools"], IntentRisk::Safe);
+        check("файл не удаляется разблокировать", "os.locksmith", &["hub", "tools"], IntentRisk::Safe);
+        check("locksmith file locked", "os.locksmith", &["hub", "tools"], IntentRisk::Safe);
+
+        // 3. Port Killer
+        check("кто занял порт", "os.port_killer", &["hub", "netdisk"], IntentRisk::Safe);
+        check("убить порт", "os.port_killer", &["hub", "netdisk"], IntentRisk::Safe);
+        check("port killer localhost 3000", "os.port_killer", &["hub", "netdisk"], IntentRisk::Safe);
+
+        // 4. NVMe SMART
+        check("смарт диска", "os.nvme_smart", &["hub", "netdisk"], IntentRisk::Safe);
+        check("температура ssd износ диска", "os.nvme_smart", &["hub", "netdisk"], IntentRisk::Safe);
+        check("nvme smart disk health", "os.nvme_smart", &["hub", "netdisk"], IntentRisk::Safe);
+
+        // 5. Privacy Camera & Mic
+        check("кто использует микрофон", "os.privacy_cam_mic", &["hub", "tools"], IntentRisk::Safe);
+        check("кто использует камеру", "os.privacy_cam_mic", &["hub", "tools"], IntentRisk::Safe);
+        check("отключить камеру", "os.privacy_cam_mic", &["hub", "tools"], IntentRisk::Safe);
+        check("mic camera privacy", "os.privacy_cam_mic", &["hub", "tools"], IntentRisk::Safe);
+
+        // 6. Monitor Off
+        check("погасить монитор", "os.monitor_off", &["monitor-off"], IntentRisk::Safe);
+        check("выключить экран", "os.monitor_off", &["monitor-off"], IntentRisk::Safe);
+        check("выключи мониторы", "os.monitor_off", &["monitor-off"], IntentRisk::Safe);
+        check("monitor off", "os.monitor_off", &["monitor-off"], IntentRisk::Safe);
+        check("screen off", "os.monitor_off", &["monitor-off"], IntentRisk::Safe);
+
+        // 7. Awake / Caffeine
+        check("не засыпать", "os.awake", &["hub", "tools"], IntentRisk::Safe);
+        check("не спать кофеин", "os.awake", &["hub", "tools"], IntentRisk::Safe);
+        check("keep awake caffeine", "os.awake", &["hub", "tools"], IntentRisk::Safe);
+
+        // 8. Reboot to BIOS / UEFI / WinRE (Confirm risk)
+        check("перезагрузка в биос", "os.reboot_bios", &["hub", "tools"], IntentRisk::Confirm);
+        check("войти в bios", "os.reboot_bios", &["hub", "tools"], IntentRisk::Confirm);
+        check("reboot to bios", "os.reboot_bios", &["hub", "tools"], IntentRisk::Confirm);
+
+        // 9. Pending Reboot & CBS.log
+        check("нужна ли перезагрузка", "os.pending_reboot", &["hub", "tools"], IntentRisk::Safe);
+        check("pending reboot cbs log", "os.pending_reboot", &["hub", "tools"], IntentRisk::Safe);
+        check("ошибки обновлений", "os.pending_reboot", &["hub", "tools"], IntentRisk::Safe);
+
+        // 10. Hung Windows
+        check("зависшие окна", "os.hung_windows", &["hub", "tools"], IntentRisk::Safe);
+        check("не отвечает окно", "os.hung_windows", &["hub", "tools"], IntentRisk::Safe);
+        check("hung windows", "os.hung_windows", &["hub", "tools"], IntentRisk::Safe);
+    }
+
+    #[test]
+    fn t0_resolves_wave2_privacy_and_diag_intents() {
+        let cat = test_catalog();
+        let check = |query: &str, expected_id: &str, expected_cmd: &[&str], expected_risk: IntentRisk| {
+            let hits = resolve_t0(query, &cat, 5);
+            assert!(
+                !hits.is_empty() && hits[0].item.id == expected_id,
+                "query '{query}' expected top intent '{expected_id}', got {:?}",
+                hits.iter().take(3).map(|h| (&h.item.id, h.score)).collect::<Vec<_>>()
+            );
+            let expected_vec: Vec<String> = expected_cmd.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(
+                hits[0].item.target,
+                IntentTarget::RustwinCmd(expected_vec),
+                "wrong target for '{query}' -> '{expected_id}'"
+            );
+            assert_eq!(
+                hits[0].item.risk, expected_risk,
+                "wrong risk for '{query}' -> '{expected_id}'"
+            );
+        };
+
+        // 1. FS Privacy & Metadata Stripper
+        check("очистить метаданные", "os.fs_privacy", &["hub", "privacy-fs"], IntentRisk::Safe);
+        check("убрать exif удалить gps", "os.fs_privacy", &["hub", "privacy-fs"], IntentRisk::Safe);
+        check("strip metadata fs privacy", "os.fs_privacy", &["hub", "privacy-fs"], IntentRisk::Safe);
+
+        // 2. USB Guard
+        check("безопасность usb защита флешки", "os.usb_guard", &["hub", "privacy-fs"], IntentRisk::Safe);
+        check("заблокировать autorun флешка только чтение", "os.usb_guard", &["hub", "privacy-fs"], IntentRisk::Safe);
+        check("usb guard usb read only", "os.usb_guard", &["hub", "privacy-fs"], IntentRisk::Safe);
+
+        // 3. Honest File Shredder (Confirm risk)
+        check("шредер файла", "os.shred_file", &["hub", "privacy-fs"], IntentRisk::Confirm);
+        check("надежно удалить файл безвозвратно", "os.shred_file", &["hub", "privacy-fs"], IntentRisk::Confirm);
+        check("shred file secure delete", "os.shred_file", &["hub", "privacy-fs"], IntentRisk::Confirm);
+
+        // 4. RAMMap & Working-Set Trim
+        check("состав памяти сжать ram", "os.rammap", &["hub", "diag"], IntentRisk::Safe);
+        check("rammap очистить рабочие наборы", "os.rammap", &["hub", "diag"], IntentRisk::Safe);
+        check("trim working set memory map", "os.rammap", &["hub", "diag"], IntentRisk::Safe);
+
+        // 5. BSOD Minidump Analyzer
+        check("дампы bsod синий экран", "os.minidump", &["hub", "crashes"], IntentRisk::Safe);
+        check("анализ bsod краш дамп", "os.minidump", &["hub", "crashes"], IntentRisk::Safe);
+        check("minidump blue screen dump", "os.minidump", &["hub", "crashes"], IntentRisk::Safe);
+
+        // 6. Native DNS Flush
+        check("сбросить dns", "os.dns_flush", &["dns-flush"], IntentRisk::Safe);
+        check("очистить кэш dns", "os.dns_flush", &["dns-flush"], IntentRisk::Safe);
+        check("flush dns ipconfig flushdns", "os.dns_flush", &["dns-flush"], IntentRisk::Safe);
+
+        // 7. Hosts & Ping / DNS Diagnostics
+        check("файл hosts", "os.hosts_file", &["hub", "diag"], IntentRisk::Safe);
+        check("редактировать hosts пинг", "os.hosts_file", &["hub", "diag"], IntentRisk::Safe);
+        check("hosts file ping", "os.hosts_file", &["hub", "diag"], IntentRisk::Safe);
+
+        // 8. Deep Autoruns & Environment Variables
+        check("глубокий автозапуск", "os.deep_autoruns", &["hub", "diag"], IntentRisk::Safe);
+        check("переменные среды autoruns", "os.deep_autoruns", &["hub", "diag"], IntentRisk::Safe);
+        check("autoruns env vars ifeo", "os.deep_autoruns", &["hub", "diag"], IntentRisk::Safe);
+
+        // 9. Zero-VRAM Color Picker
+        check("пипетка цвета", "os.color_picker", &["color-pick"], IntentRisk::Safe);
+        check("взять цвет с экрана", "os.color_picker", &["color-pick"], IntentRisk::Safe);
+        check("color picker eyedropper", "os.color_picker", &["color-pick"], IntentRisk::Safe);
+    }
+
+    #[test]
+    fn t0_resolves_wave25_confidentiality_intents() {
+        let cat = test_catalog();
+        let check = |query: &str, expected_id: &str, expected_cmd: &[&str], expected_risk: IntentRisk| {
+            let hits = resolve_t0(query, &cat, 5);
+            assert!(
+                !hits.is_empty() && hits[0].item.id == expected_id,
+                "query '{query}' expected top intent '{expected_id}', got {:?}",
+                hits.iter().take(3).map(|h| (&h.item.id, h.score)).collect::<Vec<_>>()
+            );
+            let expected_vec: Vec<String> = expected_cmd.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(
+                hits[0].item.target,
+                IntentTarget::RustwinCmd(expected_vec),
+                "wrong target for '{query}' -> '{expected_id}'"
+            );
+            assert_eq!(
+                hits[0].item.risk, expected_risk,
+                "wrong risk for '{query}' -> '{expected_id}'"
+            );
+        };
+
+        // 1. ShellBags, MountPoints2 & USB/RecentDocs trace cleanup
+        check("история папок следы флешек", "os.shellbags_clean", &["hub", "privacy-fs"], IntentRisk::Safe);
+        check("очистить историю usb", "os.shellbags_clean", &["hub", "privacy-fs"], IntentRisk::Safe);
+        check("shellbags mountpoints2 recentdocs", "os.shellbags_clean", &["hub", "privacy-fs"], IntentRisk::Safe);
+
+        // 2. Volume sanitization (USN / MFT / free space)
+        check("санитация диска сбросить usn", "os.volume_sanitize", &["hub", "privacy-fs"], IntentRisk::Confirm);
+        check("очистить mft usn journal", "os.volume_sanitize", &["hub", "privacy-fs"], IntentRisk::Confirm);
+        check("sanitize usb wipe free space", "os.volume_sanitize", &["hub", "privacy-fs"], IntentRisk::Confirm);
+
+        // 3. Date-cutoff volume audit & cleanup
+        check("файлы после даты", "os.volume_date_audit", &["hub", "privacy-fs"], IntentRisk::Safe);
+        check("аудит диска по дате", "os.volume_date_audit", &["hub", "privacy-fs"], IntentRisk::Safe);
+        check("очистить диск после даты", "os.volume_date_audit", &["hub", "privacy-fs"], IntentRisk::Safe);
+        check("volume audit date", "os.volume_date_audit", &["hub", "privacy-fs"], IntentRisk::Safe);
     }
 }

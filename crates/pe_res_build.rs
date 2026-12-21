@@ -139,7 +139,7 @@ BEGIN\n\
       VALUE \"FileDescription\", \"{FILE_DESC}\\0\"\n\
       VALUE \"FileVersion\", \"{ver_str}\\0\"\n\
       VALUE \"InternalName\", \"{ORIG_NAME}\\0\"\n\
-      VALUE \"LegalCopyright\", \"MIT License - Ishenbe\\0\"\n\
+      VALUE \"LegalCopyright\", \"Apache-2.0 License - Ishenbe\\0\"\n\
       VALUE \"OriginalFilename\", \"{ORIG_NAME}\\0\"\n\
       VALUE \"ProductName\", \"RustWin OS\\0\"\n\
       VALUE \"ProductVersion\", \"{ver_str}\\0\"\n\

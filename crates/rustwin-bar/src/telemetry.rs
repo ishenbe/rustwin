@@ -414,6 +414,113 @@ pub struct AudioInfo {
     pub available: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookMode {
+    Default,
+    Classic,
+    Full,
+}
+
+impl LookMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "classic" => Some(Self::Classic),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Classic => "classic",
+            Self::Full => "full",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LookSettings {
+    pub look_mode: LookMode,
+    pub stage_a_floating_wings: bool,
+    pub active_border: bool,
+}
+
+/// Parses `look_mode`, `stage_a_floating_wings`, and `active_border` from the root section
+/// of `rustwin-os.toml`:
+/// - `look_mode = "classic"`: forces BOTH `stage_a_floating_wings = false` and `active_border = false`
+///   so stock Windows 11 taskbar, Start, and window borders stay 100% untouched.
+/// - `look_mode = "full"`: enables BOTH `stage_a_floating_wings = true` and `active_border = true`
+///   unless explicitly overridden to `false`.
+/// - Unset `look_mode`: preserves existing behavior (`stage_a_floating_wings = false`,
+///   `active_border = true`, honoring explicit overrides).
+pub fn parse_look_settings(toml: &str) -> LookSettings {
+    let mut look_mode = LookMode::Default;
+    let mut explicit_wings: Option<bool> = None;
+    let mut explicit_border: Option<bool> = None;
+    let mut in_section = false;
+
+    for raw_line in toml.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = true;
+            continue;
+        }
+        if in_section {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+        match key {
+            "look_mode" => {
+                if let Some(lm) = LookMode::parse(val) {
+                    look_mode = lm;
+                }
+            }
+            "stage_a_floating_wings" => {
+                if val.eq_ignore_ascii_case("true") {
+                    explicit_wings = Some(true);
+                } else if val.eq_ignore_ascii_case("false") {
+                    explicit_wings = Some(false);
+                }
+            }
+            "active_border" => {
+                if val.eq_ignore_ascii_case("true") {
+                    explicit_border = Some(true);
+                } else if val.eq_ignore_ascii_case("false") {
+                    explicit_border = Some(false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (stage_a_floating_wings, active_border) = match look_mode {
+        LookMode::Classic => (false, false),
+        LookMode::Full => (
+            explicit_wings.unwrap_or(true),
+            explicit_border.unwrap_or(true),
+        ),
+        LookMode::Default => (
+            explicit_wings.unwrap_or(false),
+            explicit_border.unwrap_or(true),
+        ),
+    };
+
+    LookSettings {
+        look_mode,
+        stage_a_floating_wings,
+        active_border,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BarTelemetry {
     pub mode: String,
@@ -431,9 +538,14 @@ pub struct BarTelemetry {
     pub audio: AudioInfo,
     pub ai_online: u8,
     pub ssd_temp_c: Option<i32>,
+    pub look_mode: LookMode,
+    pub stage_a_floating_wings: bool,
     pub active_border_enabled: bool,
+    pub active_scene: String,
     smart_mtime: Option<std::time::SystemTime>,
     toml_mtime: Option<std::time::SystemTime>,
+    toml_len: u64,
+    toml_loaded: bool,
 }
 
 impl Default for BarTelemetry {
@@ -454,9 +566,14 @@ impl Default for BarTelemetry {
             audio: AudioInfo::default(),
             ai_online: 0,
             ssd_temp_c: None,
+            look_mode: LookMode::Default,
+            stage_a_floating_wings: false,
             active_border_enabled: true,
+            active_scene: "idle".into(),
             smart_mtime: None,
             toml_mtime: None,
+            toml_len: 0,
+            toml_loaded: false,
         }
     }
 }
@@ -568,11 +685,40 @@ fn query_foreground_title(own_hwnd: isize) -> String {
     }
 }
 
+/// Re-reads `rustwin-os.toml` when `(mtime, len)` changed (or when `force` is true) and
+/// updates `look_mode`, `stage_a_floating_wings`, and `active_border_enabled`.
+/// Returns `true` if any effective look setting changed.
+pub fn refresh_look_from_disk(prev: &mut BarTelemetry, force: bool) -> bool {
+    let toml_path = data_dir().join("rustwin-os.toml");
+    let (toml_mt, toml_len) = match fs::metadata(&toml_path) {
+        Ok(m) => (m.modified().ok(), m.len()),
+        Err(_) => (None, 0),
+    };
+    if !force && prev.toml_loaded && toml_mt == prev.toml_mtime && toml_len == prev.toml_len {
+        return false;
+    }
+    prev.toml_loaded = true;
+    prev.toml_mtime = toml_mt;
+    prev.toml_len = toml_len;
+    let raw = fs::read_to_string(&toml_path).unwrap_or_default();
+    let look = parse_look_settings(&raw);
+    let changed = prev.look_mode != look.look_mode
+        || prev.stage_a_floating_wings != look.stage_a_floating_wings
+        || prev.active_border_enabled != look.active_border;
+    prev.look_mode = look.look_mode;
+    prev.stage_a_floating_wings = look.stage_a_floating_wings;
+    prev.active_border_enabled = look.active_border;
+    changed
+}
+
 pub fn refresh_telemetry(prev: &mut BarTelemetry, own_hwnd: isize, ai_online: u8) {
     let dir = data_dir();
     if let Some(raw) = rustwin_vram::paths::read_daemon_state_file("rustwind-telemetry.json") {
         if let Some(m) = parse_json_str_field(&raw, "mode") {
             prev.mode = m;
+        }
+        if let Some(scene) = parse_json_str_field(&raw, "active_scene") {
+            prev.active_scene = scene;
         }
         if let Some(v) = parse_json_num_field(&raw, "vram_used_mib") {
             prev.vram_used_mib = v.max(0.0) as u64;
@@ -601,18 +747,7 @@ pub fn refresh_telemetry(prev: &mut BarTelemetry, own_hwnd: isize, ai_online: u8
             prev.ssd_temp_c = parse_smart_temp(&smart);
         }
     }
-    let toml_path = dir.join("rustwin-os.toml");
-    let toml_mt = fs::metadata(&toml_path).and_then(|m| m.modified()).ok();
-    if toml_mt != prev.toml_mtime {
-        prev.toml_mtime = toml_mt;
-        if let Ok(toml) = fs::read_to_string(&toml_path) {
-            prev.active_border_enabled = !toml.lines().any(|raw| {
-                let line = raw.split('#').next().unwrap_or("").trim();
-                line.split_once('=')
-                    .is_some_and(|(k, v)| k.trim() == "active_border" && v.trim().trim_matches('"').eq_ignore_ascii_case("false"))
-            });
-        }
-    }
+    let _ = refresh_look_from_disk(prev, false);
     let (ru, rt, rp) = query_ram_gb();
     prev.ram_used_gb = ru;
     prev.ram_total_gb = rt;
@@ -689,5 +824,42 @@ mod tests {
     fn win32_struct_sizes_match_win64() {
         assert_eq!(size_of::<MemoryStatusEx>(), 64);
         assert_eq!(size_of::<SystemTimeWin>(), 16);
+    }
+
+    #[test]
+    fn parse_look_settings_enforces_classic_full_and_default_precedence() {
+        // Default (unset look_mode): preserves existing Stage A hidden wings + enabled border
+        let def = parse_look_settings("mode = \"workstation\"\n");
+        assert_eq!(def.look_mode, LookMode::Default);
+        assert!(!def.stage_a_floating_wings);
+        assert!(def.active_border);
+
+        // Unset look_mode still respects explicit legacy keys
+        let legacy = parse_look_settings("stage_a_floating_wings = true\nactive_border = false\n");
+        assert_eq!(legacy.look_mode, LookMode::Default);
+        assert!(legacy.stage_a_floating_wings);
+        assert!(!legacy.active_border);
+
+        // Classic FORCES floating wings & active border OFF even if explicitly set true
+        let classic = parse_look_settings(
+            "mode = \"workstation\"\nlook_mode = \"classic\" # stock Win11\nstage_a_floating_wings = true\nactive_border = true\n",
+        );
+        assert_eq!(classic.look_mode, LookMode::Classic);
+        assert!(!classic.stage_a_floating_wings);
+        assert!(!classic.active_border);
+
+        // Full enables floating wings & active border by default
+        let full = parse_look_settings("mode = \"workstation\"\nlook_mode = \"full\"\n");
+        assert_eq!(full.look_mode, LookMode::Full);
+        assert!(full.stage_a_floating_wings);
+        assert!(full.active_border);
+
+        // Full respects explicit false overrides and ignores section keys
+        let full_override = parse_look_settings(
+            "look_mode = \"full\"\nactive_border = false\n[ai]\nlook_mode = \"classic\"\nstage_a_floating_wings = false\n",
+        );
+        assert_eq!(full_override.look_mode, LookMode::Full);
+        assert!(full_override.stage_a_floating_wings);
+        assert!(!full_override.active_border);
     }
 }

@@ -875,6 +875,15 @@ pub struct DriveInfo {
     /// `Some(true)` for SSD/NVMe (`IncursSeekPenalty == 0`), `Some(false)` for spinning HDD,
     /// `None` if the storage controller does not report seek penalty.
     pub is_ssd: Option<bool>,
+    pub physical_drive: Option<u32>,
+    pub trim_supported: Option<bool>,
+    pub volume_dirty: Option<bool>,
+    pub model: String,
+    pub bus_type: String,
+    pub temp_celsius: Option<i32>,
+    pub wear_pct: Option<u8>,
+    pub spare_pct: Option<u8>,
+    pub media_errors: Option<u128>,
 }
 
 #[derive(Debug, Clone)]
@@ -899,6 +908,8 @@ pub struct NetDiskSnapshot {
     pub top_folders: Vec<FolderSizeItem>,
     pub driverstore: DriverStoreSummary,
     pub net_procs: Vec<NetProcessEntry>,
+    pub trim_policy_enabled: bool,
+    pub listening_ports: Vec<rustwin_vram::privacy_ports::PortOwnerEntry>,
 }
 
 /// Queries `StorageDeviceSeekPenaltyProperty` on `\\.\<X>:` via pure Win32 `DeviceIoControl`
@@ -1072,8 +1083,11 @@ pub fn optimize_drive(target: &str, retrim_only: bool, lang: Lang) -> Result<Str
     }
 }
 
-/// Enumerates all fixed local drives (`DRIVE_FIXED`) with total/used/free GB and usage %.
-pub fn collect_drives() -> Vec<DriveInfo> {
+/// Enumerates all fixed local drives (`DRIVE_FIXED`) with total/used/free GB, usage %,
+/// and optional NVMe SMART / TRIM / dirty-volume telemetry matched from `vols_health`.
+fn collect_drives_with_health(
+    vols_health: &[rustwin_vram::storage_smart::VolumeStorageHealth],
+) -> Vec<DriveInfo> {
     let mask = unsafe { GetLogicalDrives() };
     let mut out = Vec::new();
     for i in 0..26u32 {
@@ -1106,16 +1120,39 @@ pub fn collect_drives() -> Vec<DriveInfo> {
         let free_gb = total_free as f64 / GIB;
         let used_gb = (total.saturating_sub(total_free)) as f64 / GIB;
         let used_pct = (used_gb / total_gb * 100.0).clamp(0.0, 100.0);
+        let letter = format!("{ch}:");
+        let health = vols_health
+            .iter()
+            .find(|v| v.letter.eq_ignore_ascii_case(&letter));
+        let smart = health.and_then(|h| h.smart);
         out.push(DriveInfo {
-            letter: format!("{ch}:"),
+            letter,
             total_gb,
             used_gb,
             free_gb,
             used_pct,
-            is_ssd: query_drive_is_ssd(ch),
+            is_ssd: health
+                .and_then(|h| h.is_ssd)
+                .or_else(|| query_drive_is_ssd(ch)),
+            physical_drive: health.and_then(|h| h.physical_drive),
+            trim_supported: health.and_then(|h| h.trim_supported),
+            volume_dirty: health.and_then(|h| h.volume_dirty),
+            model: health.map(|h| h.model.clone()).unwrap_or_default(),
+            bus_type: health.map(|h| h.bus_type.clone()).unwrap_or_default(),
+            temp_celsius: smart.map(|s| s.temp_celsius),
+            wear_pct: smart.map(|s| s.percentage_used),
+            spare_pct: smart.map(|s| s.available_spare_pct),
+            media_errors: smart.map(|s| u128::from(s.media_errors)),
         });
     }
     out
+}
+
+/// Enumerates all fixed local drives (`DRIVE_FIXED`) with total/used/free GB, usage %, and SMART health.
+#[allow(dead_code)]
+pub fn collect_drives() -> Vec<DriveInfo> {
+    let (vols_health, _) = rustwin_vram::storage_smart::query_all_fixed_volumes_health();
+    collect_drives_with_health(&vols_health)
 }
 
 /// Fast, strictly time- and entry-bounded top-level folder size breakdown for a drive (returns in <1.5s).
@@ -1735,9 +1772,11 @@ pub fn collect_driverstore_summary() -> DriverStoreSummary {
     parse_pnputil_output(&text)
 }
 
-/// Collects a full Net/Disk snapshot off-thread (drives + bounded top folders + DriverStore + net table).
+/// Collects a full Net/Disk snapshot off-thread (drives + SMART/TRIM + bounded top folders +
+/// DriverStore + per-process net table + IPv4/IPv6 listening ports).
 pub fn collect_net_disk_snapshot(selected_drive: Option<&str>) -> NetDiskSnapshot {
-    let drives = collect_drives();
+    let (vols_health, trim_pol) = rustwin_vram::storage_smart::query_all_fixed_volumes_health();
+    let drives = collect_drives_with_health(&vols_health);
     let chosen = selected_drive
         .filter(|d| drives.iter().any(|x| x.letter.eq_ignore_ascii_case(d)))
         .map(String::from)
@@ -1746,12 +1785,15 @@ pub fn collect_net_disk_snapshot(selected_drive: Option<&str>) -> NetDiskSnapsho
     let top_folders = scan_top_folders(&chosen, Duration::from_millis(900));
     let driverstore = collect_driverstore_summary();
     let net_procs = collect_net_processes();
+    let listening_ports = rustwin_vram::privacy_ports::list_listening_ports(None);
     NetDiskSnapshot {
         drives,
         selected_drive: chosen,
         top_folders,
         driverstore,
         net_procs,
+        trim_policy_enabled: trim_pol.trim_effectively_enabled,
+        listening_ports,
     }
 }
 
@@ -2106,5 +2148,20 @@ Driver Version:     03/14/2025 32.0.15.7283
         let procs = collect_net_processes();
         // Smoke check: must not crash and every returned entry must have pid > 0
         assert!(procs.iter().all(|p| p.pid > 0 && !p.name.is_empty()));
+    }
+
+    #[test]
+    fn live_net_disk_snapshot_populates_ports_and_drive_health() {
+        let snap = collect_net_disk_snapshot(None);
+        assert!(!snap.drives.is_empty(), "Expected at least one fixed drive in snapshot");
+        assert!(
+            !snap.listening_ports.is_empty(),
+            "Expected at least one listening TCP/UDP port on Windows"
+        );
+        assert!(
+            snap.listening_ports
+                .iter()
+                .all(|e| matches!(e.proto, "TCP" | "UDP") && matches!(e.ip_version, 4 | 6))
+        );
     }
 }

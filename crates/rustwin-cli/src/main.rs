@@ -91,6 +91,7 @@ USAGE:
   rustwin run --lease [--priority game|compute] [--yield-ai] -- <cmd> [args...]
                                          Run any game or LLM inside a Win32 Job Object with live gpu-lease/1 heartbeat
   rustwin mode [workstation|compute|gaming|stock] Show or switch declarative OS mode (rustwin-os.toml)
+  rustwin look [status|classic|full] [--no-theme] Switch visual shell look (classic Windows vs full RustWin OS)
   rustwin theme [--apply|--rollback]     Apply or rollback OS-wide Cosmic Carbon (wallpaper, DWM, Terminal)
   rustwin shell [--enable-primary|--disable-primary|--status] Set RustWin as primary Winlogon Shell (Stage B)
   rustwin daemon <start|stop|status|install-startup|uninstall-startup> Control always-on EcoQoS+VRAM+IPC daemon
@@ -103,6 +104,39 @@ USAGE:
                                          Win11 Self-Healing Doctor triage/repair (dry-run default) & HKCU fixes
   rustwin locksmith <path> [--delete-posix --apply] [--json]
                                          Native Restart Manager file lock finder (0 OpenProcess) & POSIX unlink
+  rustwin smart [--json]                 Pure Win32 NVMe SMART health, SSD/TRIM capability, dirty bit & NTFS TRIM policy
+  rustwin port [num] [--kill] [--pid <pid>] [--json]
+                                         IPv4/IPv6 listening port owner lookup & safe guarded port-owner killer
+  rustwin privacy [status|mic|cam] [--allow|--deny] [--app <key>] [--json]
+                                         Camera/Mic HKCU ConsentStore monitor & reversible Allow/Deny toggle
+  rustwin awake [mins] [--until-pid <pid>] [--display]
+                                         Kernel PowerRequest keep-awake (timer or until PID exits; optional --display)
+  rustwin monitor-off [--delay <ms>]     Instant display power-off via SC_MONITORPOWER (default 350 ms grace delay)
+  rustwin reboot-bios [--confirm]        Safe confirmed reboot directly into UEFI firmware setup (Admin + UEFI)
+  rustwin reboot-winre [--confirm]       Safe confirmed reboot into Windows Recovery Environment (Admin)
+  rustwin pending-reboot [--cbs] [--json] Pending-reboot registry/WinSxS audit & CBS.log HRESULT fault decoder
+  rustwin minidump [--max <N>] [--json]  Pure-Rust Windows BSOD Minidump (.dmp) stop-code & faulting .sys analyzer
+  rustwin rammap [--trim] [--min-mb <N>] [--json] Native RAMMap composition (Standby/Modified/Kernel) & safe working-set trim
+  rustwin ping <host> [--count <1..8>] [--timeout <ms>] [--json] Native iphlpapi ICMPv4 ping (0 subprocesses)
+  rustwin dns <domain> [--type A|AAAA|CNAME|TXT|MX] [--json] Native dnsapi DNS lookup (bypasses cache)
+  rustwin dns-flush [--json]             Flush Windows DNS resolver cache via dnsapi.dll
+  rustwin hosts [list|enable <line>|disable <line>|add <ip> <host> [comment]] [--json] Read or safely edit Windows hosts file
+  rustwin autoruns [--json]              Read-only 7-surface deep Windows autoruns audit (Run, IFEO, Winlogon, AppInit, Startup)
+  rustwin env [list [user|system]|set <name> <val> [--expand]|delete <name>] [--json] User/System environment variable manager
+  rustwin color-pick [--sample] [--json] Launch 11x11 0-VRAM Color Picker Loupe (or --sample live pixel under cursor)
+  rustwin fs-clean <path> [--apply] [--json] Lossless JPEG/PNG EXIF/ADS stripper or folder/USB tracking cleaner (dry-run default)
+  rustwin fs-inspect <path> [--json]     Read-only file ADS, JPEG/PNG metadata & PDF/OOXML/video container inspector
+  rustwin fs-traces [--clean <all|id1,id2>] [--apply] [--json] Audit or clean 8 Windows Explorer/USB privacy trace categories
+  rustwin shred <path> [--confirm] [--json] Honest media-aware CSPRNG file shredder (refuses without --confirm / system paths)
+  rustwin usb-guard [status|autorun <block|allow>|readonly <on|off>|eject <letter>] [--json] USB AutoRun/WriteProtect guard & safe eject
+  rustwin volume-audit <drive> --after YYYY-MM-DD [--max <N>] [--json]
+                                         Read-only post-cutoff volume & $Recycle.Bin audit (USN + SSD status)
+  rustwin volume-purge <drive> --after YYYY-MM-DD [--confirm] [--usn] [--mft-scrub <N>] [--trim] [--wipe-free-space] [--json]
+                                         Confirmed post-cutoff volume purge + optional USN/MFT/TRIM/cipher (refuses OS drive)
+  rustwin volume-sanitize <drive> [--confirm] [--usn|--no-usn] [--mft-scrub <N>] [--trim|--no-trim] [--wipe-free-space] [--json]
+                                         Non-destructive volume privacy sanitization (ADS, USN, MFT scrub, TRIM; refuses OS drive)
+  rustwin usn <drive> [status|delete --confirm] [--json]
+                                         Native NTFS $UsnJrnl status query or confirmed deletion (refuses OS drive)
   rustwin sovereignty [status|hkcu <on|off>|hklm --wu-no-drivers=<on|off> --block-kfm=<on|off>] [--json]
                                          Win7 Sovereignty & Clarity preset (HKCU UI + admin-gated HKLM policies)
   rustwin path-audit [--clean --apply] [--json]
@@ -2135,6 +2169,7 @@ fn main() {
                 0
             }
         },
+        "look" => os_mode::run_look_cmd(rest),
         "theme" => {
             if rest.iter().any(|a| a == "--apply") {
                 theme_os::apply_os_theme()
@@ -2241,6 +2276,32 @@ fn main() {
             }
         }
         "locksmith" => cmd_locksmith(rest),
+        "smart" => cmd_smart(rest),
+        "port" | "ports" => cmd_port(rest),
+        "privacy" => cmd_privacy(rest),
+        "awake" => cmd_awake(rest),
+        "monitor-off" => cmd_monitor_off(rest),
+        "reboot-bios" => cmd_reboot_bios(rest),
+        "reboot-winre" => cmd_reboot_winre(rest),
+        "pending-reboot" => cmd_pending_reboot(rest),
+        "minidump" => cmd_minidump(rest),
+        "rammap" => cmd_rammap(rest),
+        "ping" => cmd_ping(rest),
+        "dns" => cmd_dns(rest),
+        "dns-flush" => cmd_dns_flush(rest),
+        "hosts" => cmd_hosts(rest),
+        "autoruns" => cmd_autoruns(rest),
+        "env" => cmd_env(rest),
+        "color-pick" => cmd_color_pick(rest),
+        "fs-clean" => cmd_fs_clean(rest),
+        "fs-inspect" => cmd_fs_inspect(rest),
+        "fs-traces" => cmd_fs_traces(rest),
+        "shred" => cmd_shred(rest),
+        "usb-guard" => cmd_usb_guard(rest),
+        "volume-audit" => cmd_volume_audit(rest),
+        "volume-purge" => cmd_volume_purge(rest),
+        "volume-sanitize" => cmd_volume_sanitize(rest),
+        "usn" => cmd_usn(rest),
         "sovereignty" => cmd_sovereignty(rest),
         "path-audit" => cmd_path_audit(rest),
         "breakers" => cmd_breakers(rest),
@@ -2297,18 +2358,7 @@ fn main() {
             }
         }
         "hub" => {
-            let tab = match rest.first().map(String::as_str).unwrap_or("processes") {
-                "apps" | "programs" | "uninstall" | "appwiz" => "apps",
-                "notifications" | "notifs" | "notif" => "notifications",
-                "audio" | "mixer" => "audio",
-                "settings" | "prefs" | "control" => "settings",
-                "startup" | "autostart" => "startup",
-                "system" | "basis" | "health" => "system",
-                "netdisk" | "disks" | "disk" | "trim" | "defrag" | "optimize" => "netdisk",
-                "doctor" => "doctor",
-                "about" | "hotkeys" => "about",
-                _ => "processes",
-            };
+            let tab = resolve_hub_tab(rest.first().map(String::as_str));
             if ui::launch_native_hub(tab) {
                 0
             } else {
@@ -5053,6 +5103,3258 @@ fn cmd_debloat(args: &[String]) -> i32 {
     }
 }
 
+fn json_opt_u32(v: Option<u32>) -> String {
+    v.map_or_else(|| "null".to_string(), |n| n.to_string())
+}
+
+fn json_opt_i64(v: Option<i64>) -> String {
+    v.map_or_else(|| "null".to_string(), |n| n.to_string())
+}
+
+fn json_opt_bool(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
+    }
+}
+
+fn json_opt_str(v: Option<&str>) -> String {
+    match v {
+        Some(s) => format!("\"{}\"", rustwin_vram::json_escape(s)),
+        None => "null".to_string(),
+    }
+}
+
+fn format_smart_health_json(
+    vols: &[rustwin_vram::storage_smart::VolumeStorageHealth],
+    trim: &rustwin_vram::storage_smart::TrimPolicyStatus,
+) -> String {
+    let vol_items: Vec<String> = vols
+        .iter()
+        .map(|v| {
+            let smart_json = match v.smart {
+                Some(s) => format!(
+                    "{{\"critical_warning\":{},\"temp_celsius\":{},\"available_spare_pct\":{},\"available_spare_threshold_pct\":{},\"percentage_used\":{},\"power_on_hours\":{},\"unsafe_shutdowns\":{},\"media_errors\":{},\"error_log_entries\":{}}}",
+                    s.critical_warning,
+                    s.temp_celsius,
+                    s.available_spare_pct,
+                    s.available_spare_threshold_pct,
+                    s.percentage_used,
+                    s.power_on_hours,
+                    s.unsafe_shutdowns,
+                    s.media_errors,
+                    s.error_log_entries
+                ),
+                None => "null".to_string(),
+            };
+            format!(
+                "{{\"letter\":\"{}\",\"physical_drive\":{},\"partition_number\":{},\"is_ssd\":{},\"trim_supported\":{},\"volume_dirty\":{},\"model\":\"{}\",\"bus_type\":\"{}\",\"smart\":{smart_json}}}",
+                rustwin_vram::json_escape(&v.letter),
+                json_opt_u32(v.physical_drive),
+                json_opt_u32(v.partition_number),
+                json_opt_bool(v.is_ssd),
+                json_opt_bool(v.trim_supported),
+                json_opt_bool(v.volume_dirty),
+                rustwin_vram::json_escape(&v.model),
+                rustwin_vram::json_escape(&v.bus_type),
+            )
+        })
+        .collect();
+    format!(
+        "{{\"ok\":true,\"trim_effectively_enabled\":{},\"ntfs_disable_delete_notify\":{},\"volumes\":[{}]}}",
+        trim.trim_effectively_enabled,
+        json_opt_u32(trim.ntfs_disable_delete_notify),
+        vol_items.join(",")
+    )
+}
+
+fn cmd_smart(args: &[String]) -> i32 {
+    let mut want_json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => want_json = true,
+            other => {
+                let msg = format!("Usage: rustwin smart [--json] (unknown: {other})");
+                if want_json {
+                    println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                } else {
+                    eprintln!("{msg}");
+                }
+                return 2;
+            }
+        }
+    }
+
+    let (vols, trim) = rustwin_vram::storage_smart::query_all_fixed_volumes_health();
+    if want_json {
+        println!("{}", format_smart_health_json(&vols, &trim));
+    } else {
+        print!(
+            "{}",
+            rustwin_vram::storage_smart::format_health_report_text(&vols, &trim)
+        );
+    }
+    0
+}
+
+fn format_ports_json(entries: &[rustwin_vram::privacy_ports::PortOwnerEntry]) -> String {
+    let items: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{{\"proto\":\"{}\",\"ip_version\":{},\"local_addr\":\"{}\",\"local_port\":{},\"state\":\"{}\",\"pid\":{},\"process_name\":\"{}\",\"protected\":{}}}",
+                rustwin_vram::json_escape(e.proto),
+                e.ip_version,
+                rustwin_vram::json_escape(&e.local_addr),
+                e.local_port,
+                rustwin_vram::json_escape(e.state),
+                e.pid,
+                rustwin_vram::json_escape(&e.process_name),
+                e.protected
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+fn cmd_port(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let mut want_kill = false;
+    let mut filter_port: Option<u16> = None;
+    let mut target_pid: Option<u32> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--json" {
+            i += 1;
+            continue;
+        }
+        if a == "--kill" {
+            want_kill = true;
+            i += 1;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--pid=") {
+            match val.parse::<u32>() {
+                Ok(p) => target_pid = Some(p),
+                Err(_) => {
+                    let msg = format!("invalid --pid value '{val}' (expected integer PID)");
+                    if want_json {
+                        println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                    } else {
+                        eprintln!("ERROR: {msg}");
+                    }
+                    return 2;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--pid" {
+            let Some(val) = args.get(i + 1) else {
+                let msg = "missing value for --pid <pid>";
+                if want_json {
+                    println!("{{\"ok\":false,\"error\":\"{msg}\"}}");
+                } else {
+                    eprintln!("ERROR: {msg}");
+                }
+                return 2;
+            };
+            match val.parse::<u32>() {
+                Ok(p) => target_pid = Some(p),
+                Err(_) => {
+                    let msg = format!("invalid --pid value '{val}' (expected integer PID)");
+                    if want_json {
+                        println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                    } else {
+                        eprintln!("ERROR: {msg}");
+                    }
+                    return 2;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            let msg = format!(
+                "Usage: rustwin port [num] [--kill] [--pid <pid>] [--json] (unknown flag: {a})"
+            );
+            if want_json {
+                println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+            } else {
+                eprintln!("{msg}");
+            }
+            return 2;
+        }
+        if filter_port.is_none() {
+            match a.parse::<u16>() {
+                Ok(p) => filter_port = Some(p),
+                Err(_) => {
+                    let msg = format!("invalid port number '{a}' (expected 0..=65535)");
+                    if want_json {
+                        println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                    } else {
+                        eprintln!("ERROR: {msg}");
+                    }
+                    return 2;
+                }
+            }
+        } else {
+            let msg = format!(
+                "Usage: rustwin port [num] [--kill] [--pid <pid>] [--json] (unexpected argument: {a})"
+            );
+            if want_json {
+                println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+            } else {
+                eprintln!("{msg}");
+            }
+            return 2;
+        }
+        i += 1;
+    }
+
+    if want_kill {
+        if let Some(pid) = target_pid {
+            return match rustwin_vram::privacy_ports::kill_port_owner_pid(pid, filter_port) {
+                Ok(msg) => {
+                    if want_json {
+                        println!(
+                            "{{\"ok\":true,\"pid\":{pid},\"port\":{},\"message\":\"{}\"}}",
+                            json_opt_u32(filter_port.map(u32::from)),
+                            rustwin_vram::json_escape(&msg)
+                        );
+                    } else {
+                        println!("OK: {msg}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    if want_json {
+                        println!(
+                            "{{\"ok\":false,\"pid\":{pid},\"port\":{},\"error\":\"{}\"}}",
+                            json_opt_u32(filter_port.map(u32::from)),
+                            rustwin_vram::json_escape(&e)
+                        );
+                    } else {
+                        eprintln!("ERROR: {e}");
+                    }
+                    1
+                }
+            };
+        }
+
+        let Some(port) = filter_port else {
+            let msg = "refusing --kill without <port> or --pid <pid> (Usage: rustwin port [num] --kill [--pid <pid>])";
+            if want_json {
+                println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(msg));
+            } else {
+                eprintln!("ERROR: {msg}");
+            }
+            return 2;
+        };
+
+        let owners = rustwin_vram::privacy_ports::list_listening_ports(Some(port));
+        if owners.is_empty() {
+            let msg = format!("no listening process found on port {port}");
+            if want_json {
+                println!("{{\"ok\":false,\"port\":{port},\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+            } else {
+                eprintln!("ERROR: {msg}");
+            }
+            return 1;
+        }
+
+        let mut killable_pids: Vec<u32> = Vec::new();
+        let mut protected_desc: Vec<String> = Vec::new();
+        for entry in &owners {
+            if entry.protected {
+                let desc = format!("{} (PID {})", entry.process_name, entry.pid);
+                if !protected_desc.contains(&desc) {
+                    protected_desc.push(desc);
+                }
+            } else if !killable_pids.contains(&entry.pid) {
+                killable_pids.push(entry.pid);
+            }
+        }
+
+        if killable_pids.is_empty() {
+            let msg = format!(
+                "refusing to terminate protected process(es) owning port {port}: {}",
+                protected_desc.join(", ")
+            );
+            if want_json {
+                println!("{{\"ok\":false,\"port\":{port},\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+            } else {
+                eprintln!("ERROR: {msg}");
+            }
+            return 1;
+        }
+
+        let mut any_err = false;
+        let mut results_json: Vec<String> = Vec::new();
+        for pid in killable_pids {
+            match rustwin_vram::privacy_ports::kill_port_owner_pid(pid, Some(port)) {
+                Ok(msg) => {
+                    if want_json {
+                        results_json.push(format!(
+                            "{{\"ok\":true,\"pid\":{pid},\"message\":\"{}\"}}",
+                            rustwin_vram::json_escape(&msg)
+                        ));
+                    } else {
+                        println!("OK: {msg}");
+                    }
+                }
+                Err(e) => {
+                    any_err = true;
+                    if want_json {
+                        results_json.push(format!(
+                            "{{\"ok\":false,\"pid\":{pid},\"error\":\"{}\"}}",
+                            rustwin_vram::json_escape(&e)
+                        ));
+                    } else {
+                        eprintln!("ERROR: {e}");
+                    }
+                }
+            }
+        }
+        if want_json {
+            println!(
+                "{{\"ok\":{},\"port\":{port},\"skipped_protected\":{},\"results\":[{}]}}",
+                !any_err,
+                json_string_array(&protected_desc),
+                results_json.join(",")
+            );
+        } else if !protected_desc.is_empty() {
+            println!("NOTE: skipped protected owner(s) on port {port}: {}", protected_desc.join(", "));
+        }
+        return i32::from(any_err);
+    }
+
+    let mut entries = rustwin_vram::privacy_ports::list_listening_ports(filter_port);
+    if let Some(pid) = target_pid {
+        entries.retain(|e| e.pid == pid);
+    }
+
+    if want_json {
+        println!("{}", format_ports_json(&entries));
+    } else if entries.is_empty() {
+        match (filter_port, target_pid) {
+            (Some(p), Some(pid)) => println!("No listening endpoints found on port {p} for PID {pid}."),
+            (Some(p), None) => println!("No listening endpoints found on port {p}."),
+            (None, Some(pid)) => println!("No listening endpoints found for PID {pid}."),
+            (None, None) => println!("No listening endpoints found."),
+        }
+    } else {
+        println!(
+            "{:<5}  {:<4}  {:<30} {:<7} {:<26} PROTECTED",
+            "PROTO", "VER", "LOCAL", "PID", "PROCESS"
+        );
+        for e in &entries {
+            let local = format!("{}:{}", e.local_addr, e.local_port);
+            let ver = if e.ip_version == 6 { "IPv6" } else { "IPv4" };
+            let prot = if e.protected { "yes" } else { "no" };
+            println!(
+                "{:<5}  {:<4}  {:<30} {:<7} {:<26} {}",
+                e.proto, ver, local, e.pid, e.process_name, prot
+            );
+        }
+    }
+    0
+}
+
+fn format_privacy_snapshot_json(snap: &rustwin_vram::privacy_ports::PrivacySnapshot) -> String {
+    let entries_json: Vec<String> = snap
+        .entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{{\"device\":\"{}\",\"app_key\":\"{}\",\"display_name\":\"{}\",\"full_path_or_id\":\"{}\",\"non_packaged\":{},\"allowed\":{},\"active_now\":{},\"stale_active_hint\":{},\"last_used_unix_secs\":{}}}",
+                rustwin_vram::json_escape(e.device.as_str()),
+                rustwin_vram::json_escape(&e.app_key),
+                rustwin_vram::json_escape(&e.display_name),
+                rustwin_vram::json_escape(&e.full_path_or_id),
+                e.non_packaged,
+                json_opt_bool(e.allowed),
+                e.active_now,
+                e.stale_active_hint,
+                json_opt_i64(e.last_used_unix_secs),
+            )
+        })
+        .collect();
+    format!(
+        "{{\"ok\":true,\"mic_global_allowed\":{},\"cam_global_allowed\":{},\"entries\":[{}]}}",
+        json_opt_bool(snap.mic_global_allowed),
+        json_opt_bool(snap.cam_global_allowed),
+        entries_json.join(",")
+    )
+}
+
+fn cmd_privacy(args: &[String]) -> i32 {
+    use rustwin_vram::privacy_ports::{
+        PrivacyDevice, scan_privacy_access, set_app_privacy_consent, set_global_privacy_consent,
+    };
+
+    let want_json = args.iter().any(|a| a == "--json");
+    let mut want_allow = false;
+    let mut want_deny = false;
+    let mut app_key: Option<String> = None;
+    let mut pos: Vec<&str> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--json" {
+            i += 1;
+            continue;
+        }
+        if a == "--allow" {
+            want_allow = true;
+            i += 1;
+            continue;
+        }
+        if a == "--deny" {
+            want_deny = true;
+            i += 1;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--app=") {
+            if val.is_empty() {
+                let msg = "missing value for --app <key>";
+                if want_json {
+                    println!("{{\"ok\":false,\"error\":\"{msg}\"}}");
+                } else {
+                    eprintln!("ERROR: {msg}");
+                }
+                return 2;
+            }
+            app_key = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if a == "--app" {
+            let Some(val) = args.get(i + 1) else {
+                let msg = "missing value for --app <key>";
+                if want_json {
+                    println!("{{\"ok\":false,\"error\":\"{msg}\"}}");
+                } else {
+                    eprintln!("ERROR: {msg}");
+                }
+                return 2;
+            };
+            app_key = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            let msg = format!(
+                "Usage: rustwin privacy [status|mic|cam] [--allow|--deny] [--app <key>] [--json] (unknown flag: {a})"
+            );
+            if want_json {
+                println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+            } else {
+                eprintln!("{msg}");
+            }
+            return 2;
+        }
+        pos.push(a);
+        i += 1;
+    }
+
+    if want_allow && want_deny {
+        let msg = "cannot specify both --allow and --deny";
+        if want_json {
+            println!("{{\"ok\":false,\"error\":\"{msg}\"}}");
+        } else {
+            eprintln!("ERROR: {msg}");
+        }
+        return 2;
+    }
+    if pos.len() > 1 {
+        let msg = format!(
+            "Usage: rustwin privacy [status|mic|cam] [--allow|--deny] [--app <key>] [--json] (unexpected argument: {})",
+            pos[1]
+        );
+        if want_json {
+            println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+        } else {
+            eprintln!("{msg}");
+        }
+        return 2;
+    }
+
+    let sub = pos.first().copied().unwrap_or("status");
+    match sub {
+        "status" => {
+            if want_allow || want_deny || app_key.is_some() {
+                let msg = "use `rustwin privacy <mic|cam> <--allow|--deny> [--app <key>]` to change consent";
+                if want_json {
+                    println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(msg));
+                } else {
+                    eprintln!("ERROR: {msg}");
+                }
+                return 2;
+            }
+            let snap = scan_privacy_access();
+            if want_json {
+                println!("{}", format_privacy_snapshot_json(&snap));
+            } else {
+                let consent_label = |v: Option<bool>| match v {
+                    Some(true) => "Allow",
+                    Some(false) => "Deny",
+                    None => "unknown",
+                };
+                let active_live = snap
+                    .entries
+                    .iter()
+                    .filter(|e| e.active_now && !e.stale_active_hint)
+                    .count();
+                let active_stale = snap.entries.iter().filter(|e| e.stale_active_hint).count();
+                println!("=== RustWin Camera & Microphone Privacy (HKCU ConsentStore) ===");
+                println!("  Microphone global: {}", consent_label(snap.mic_global_allowed));
+                println!("  Camera global:     {}", consent_label(snap.cam_global_allowed));
+                println!(
+                    "  Entries:           {} total ({} active, {} stale >24h)",
+                    snap.entries.len(),
+                    active_live,
+                    active_stale
+                );
+                if !snap.entries.is_empty() {
+                    println!();
+                    println!(
+                        "  {:<10}  {:<18}  {:<7}  {:<28}  KEY",
+                        "DEVICE", "STATE", "CONSENT", "APP"
+                    );
+                    for e in &snap.entries {
+                        let state = if e.stale_active_hint {
+                            "ACTIVE(stale>24h)"
+                        } else if e.active_now {
+                            "ACTIVE"
+                        } else if e.last_used_unix_secs.is_some() {
+                            "recent"
+                        } else {
+                            "idle"
+                        };
+                        let consent = match e.allowed {
+                            Some(true) => "Allow",
+                            Some(false) => "Deny",
+                            None => "inherit",
+                        };
+                        println!(
+                            "  {:<10}  {:<18}  {:<7}  {:<28}  {}",
+                            e.device.as_str(),
+                            state,
+                            consent,
+                            e.display_name,
+                            e.app_key
+                        );
+                    }
+                }
+            }
+            0
+        }
+        "mic" | "microphone" | "cam" | "camera" | "webcam" => {
+            let dev = if matches!(sub, "mic" | "microphone") {
+                PrivacyDevice::Microphone
+            } else {
+                PrivacyDevice::Webcam
+            };
+            if !want_allow && !want_deny {
+                let msg = format!(
+                    "Usage: rustwin privacy {} <--allow|--deny> [--app <key>] [--json]",
+                    if dev == PrivacyDevice::Microphone { "mic" } else { "cam" }
+                );
+                if want_json {
+                    println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                } else {
+                    eprintln!("{msg}");
+                }
+                return 2;
+            }
+            let allow = want_allow;
+            let res = match app_key.as_deref() {
+                Some(key) => set_app_privacy_consent(dev, key, allow),
+                None => set_global_privacy_consent(dev, allow),
+            };
+            match res {
+                Ok(msg) => {
+                    if want_json {
+                        println!(
+                            "{{\"ok\":true,\"device\":\"{}\",\"scope\":\"{}\",\"app_key\":{},\"allow\":{allow},\"message\":\"{}\"}}",
+                            dev.as_str(),
+                            if app_key.is_some() { "app" } else { "global" },
+                            json_opt_str(app_key.as_deref()),
+                            rustwin_vram::json_escape(&msg)
+                        );
+                    } else {
+                        println!("OK: {msg}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    if want_json {
+                        println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&e));
+                    } else {
+                        eprintln!("ERROR: {e}");
+                    }
+                    1
+                }
+            }
+        }
+        other => {
+            let msg = format!(
+                "Usage: rustwin privacy [status|mic|cam] [--allow|--deny] [--app <key>] [--json] (unknown: {other})"
+            );
+            if want_json {
+                println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+            } else {
+                eprintln!("{msg}");
+            }
+            2
+        }
+    }
+}
+
+fn cmd_awake(args: &[String]) -> i32 {
+    let mut mins: Option<u32> = None;
+    let mut until_pid: Option<u32> = None;
+    let mut keep_display = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--display" {
+            keep_display = true;
+            i += 1;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--until-pid=") {
+            match val.parse::<u32>() {
+                Ok(p) => until_pid = Some(p),
+                Err(_) => {
+                    eprintln!("ERROR: invalid --until-pid value '{val}' (expected positive integer PID)");
+                    return 2;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--until-pid" {
+            let Some(val) = args.get(i + 1) else {
+                eprintln!("ERROR: missing value for --until-pid <pid>");
+                return 2;
+            };
+            match val.parse::<u32>() {
+                Ok(p) => until_pid = Some(p),
+                Err(_) => {
+                    eprintln!("ERROR: invalid --until-pid value '{val}' (expected positive integer PID)");
+                    return 2;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            eprintln!("Usage: rustwin awake [mins] [--until-pid <pid>] [--display] (unknown flag: {a})");
+            return 2;
+        }
+        if mins.is_none() {
+            match a.parse::<u32>() {
+                Ok(m) => mins = Some(m),
+                Err(_) => {
+                    eprintln!("ERROR: invalid minutes value '{a}' (expected non-negative integer)");
+                    return 2;
+                }
+            }
+        } else {
+            eprintln!("Usage: rustwin awake [mins] [--until-pid <pid>] [--display] (unexpected argument: {a})");
+            return 2;
+        }
+        i += 1;
+    }
+
+    let scope = if keep_display { "system+display" } else { "system" };
+    let target_desc = match (mins, until_pid) {
+        (Some(m), Some(p)) => format!("{m} min or until PID {p} exits"),
+        (Some(m), None) => format!("{m} min"),
+        (None, Some(p)) => format!("until PID {p} exits"),
+        (None, None) => "indefinite (Ctrl+C to stop)".to_string(),
+    };
+    println!("RustWin Awake ({scope}): keeping awake — {target_desc}");
+
+    match rustwin_vram::power_tools::run_awake_blocking(mins, until_pid, keep_display) {
+        Ok(msg) => {
+            println!("OK: {msg}");
+            0
+        }
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_monitor_off(args: &[String]) -> i32 {
+    let mut delay: Option<u32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if let Some(val) = a.strip_prefix("--delay=") {
+            match val.parse::<u32>() {
+                Ok(ms) => delay = Some(ms),
+                Err(_) => {
+                    eprintln!("ERROR: invalid --delay value '{val}' (expected integer ms)");
+                    return 2;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--delay" {
+            let Some(val) = args.get(i + 1) else {
+                eprintln!("ERROR: missing value for --delay <ms>");
+                return 2;
+            };
+            match val.parse::<u32>() {
+                Ok(ms) => delay = Some(ms),
+                Err(_) => {
+                    eprintln!("ERROR: invalid --delay value '{val}' (expected integer ms)");
+                    return 2;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        eprintln!("Usage: rustwin monitor-off [--delay <ms>] (unknown: {a})");
+        return 2;
+    }
+
+    let delay_ms = delay.unwrap_or(350);
+    match rustwin_vram::power_tools::turn_monitors_off(delay_ms) {
+        Ok(()) => {
+            println!("OK: monitor power-off requested (delay {delay_ms} ms).");
+            0
+        }
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_reboot_bios(args: &[String]) -> i32 {
+    let mut confirmed = false;
+    let mut want_json = false;
+    for a in args {
+        match a.as_str() {
+            "--confirm" => confirmed = true,
+            "--json" => want_json = true,
+            other => {
+                let msg = format!("Usage: rustwin reboot-bios [--confirm] [--json] (unknown: {other})");
+                if want_json {
+                    println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                } else {
+                    eprintln!("{msg}");
+                }
+                return 2;
+            }
+        }
+    }
+
+    match rustwin_vram::power_tools::reboot_to_uefi_bios(confirmed) {
+        Ok(msg) => {
+            if want_json {
+                println!("{{\"ok\":true,\"message\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+            } else {
+                println!("OK: {msg}");
+            }
+            0
+        }
+        Err(e) => {
+            if !confirmed {
+                let msg = format!("{e} Pass `--confirm` to reboot into UEFI BIOS firmware setup.");
+                if want_json {
+                    println!(
+                        "{{\"ok\":false,\"confirmed\":false,\"error\":\"{}\"}}",
+                        rustwin_vram::json_escape(&msg)
+                    );
+                } else {
+                    eprintln!("REFUSED: {msg}");
+                }
+                2
+            } else {
+                if want_json {
+                    println!("{{\"ok\":false,\"confirmed\":true,\"error\":\"{}\"}}", rustwin_vram::json_escape(&e));
+                } else {
+                    eprintln!("ERROR: {e}");
+                }
+                1
+            }
+        }
+    }
+}
+
+fn cmd_reboot_winre(args: &[String]) -> i32 {
+    let mut confirmed = false;
+    let mut want_json = false;
+    for a in args {
+        match a.as_str() {
+            "--confirm" => confirmed = true,
+            "--json" => want_json = true,
+            other => {
+                let msg = format!("Usage: rustwin reboot-winre [--confirm] [--json] (unknown: {other})");
+                if want_json {
+                    println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                } else {
+                    eprintln!("{msg}");
+                }
+                return 2;
+            }
+        }
+    }
+
+    match rustwin_vram::power_tools::reboot_to_winre(confirmed) {
+        Ok(msg) => {
+            if want_json {
+                println!("{{\"ok\":true,\"message\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+            } else {
+                println!("OK: {msg}");
+            }
+            0
+        }
+        Err(e) => {
+            if !confirmed {
+                let msg = format!("{e} Pass `--confirm` to reboot into Windows Recovery Environment (WinRE).");
+                if want_json {
+                    println!(
+                        "{{\"ok\":false,\"confirmed\":false,\"error\":\"{}\"}}",
+                        rustwin_vram::json_escape(&msg)
+                    );
+                } else {
+                    eprintln!("REFUSED: {msg}");
+                }
+                2
+            } else {
+                if want_json {
+                    println!("{{\"ok\":false,\"confirmed\":true,\"error\":\"{}\"}}", rustwin_vram::json_escape(&e));
+                } else {
+                    eprintln!("ERROR: {e}");
+                }
+                1
+            }
+        }
+    }
+}
+
+fn format_pending_reboot_json(
+    report: &rustwin_vram::power_tools::PendingRebootReport,
+    cbs: &rustwin_vram::power_tools::CbsFaultSummary,
+) -> String {
+    let fault_items: Vec<String> = cbs
+        .faults
+        .iter()
+        .map(|f| {
+            format!(
+                "{{\"line\":\"{}\",\"code\":{},\"explanation_ru\":\"{}\",\"explanation_en\":\"{}\"}}",
+                rustwin_vram::json_escape(&f.line),
+                json_opt_str(f.code.as_deref()),
+                rustwin_vram::json_escape(f.explanation_ru),
+                rustwin_vram::json_escape(f.explanation_en),
+            )
+        })
+        .collect();
+    format!(
+        "{{\"ok\":true,\"reboot_required\":{},\"cbs_reboot_pending\":{},\"cbs_packages_pending\":{},\"wu_reboot_required\":{},\"pending_file_renames_count\":{},\"computer_name_changed\":{},\"winsxs_pending_xml\":{},\"reasons\":{},\"cbs\":{{\"log_exists\":{},\"scanned_bytes\":{},\"fault_count\":{},\"faults\":[{}]}}}}",
+        report.reboot_required,
+        report.cbs_reboot_pending,
+        report.cbs_packages_pending,
+        report.wu_reboot_required,
+        report.pending_file_renames_count,
+        report.computer_name_changed,
+        report.winsxs_pending_xml,
+        json_string_array(&report.reasons),
+        cbs.log_exists,
+        cbs.scanned_bytes,
+        cbs.faults.len(),
+        fault_items.join(",")
+    )
+}
+
+fn cmd_pending_reboot(args: &[String]) -> i32 {
+    let mut show_all_cbs = false;
+    let mut want_json = false;
+    for a in args {
+        match a.as_str() {
+            "--cbs" => show_all_cbs = true,
+            "--json" => want_json = true,
+            other => {
+                let msg = format!("Usage: rustwin pending-reboot [--cbs] [--json] (unknown: {other})");
+                if want_json {
+                    println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                } else {
+                    eprintln!("{msg}");
+                }
+                return 2;
+            }
+        }
+    }
+
+    let report = rustwin_vram::power_tools::inspect_pending_reboot();
+    let cbs = rustwin_vram::power_tools::inspect_cbs_log_faults(512 * 1024);
+
+    if want_json {
+        println!("{}", format_pending_reboot_json(&report, &cbs));
+    } else {
+        let yn = |b: bool| if b { "yes" } else { "no" };
+        println!("=== RustWin Pending Reboot & Servicing Diagnostics ===");
+        println!(
+            "  Reboot Required:            {}",
+            if report.reboot_required { "YES" } else { "NO" }
+        );
+        println!("  CBS RebootPending:          {}", yn(report.cbs_reboot_pending));
+        println!("  CBS PackagesPending:        {}", yn(report.cbs_packages_pending));
+        println!("  Windows Update RebootReq:   {}", yn(report.wu_reboot_required));
+        println!("  PendingFileRenameOps:       {}", report.pending_file_renames_count);
+        println!("  ComputerName Changed:       {}", yn(report.computer_name_changed));
+        println!(
+            "  WinSxS pending.xml:         {}",
+            if report.winsxs_pending_xml { "present" } else { "absent" }
+        );
+        if report.reasons.is_empty() {
+            println!("  Pending Reasons:            none");
+        } else {
+            println!("  Pending Reasons:");
+            for r in &report.reasons {
+                println!("    - {r}");
+            }
+        }
+
+        println!();
+        println!(
+            "  CBS.log:                    {} (scanned {} bytes)",
+            if cbs.log_exists { "FOUND" } else { "NOT FOUND" },
+            cbs.scanned_bytes
+        );
+        println!("  CBS Servicing Faults:       {}", cbs.faults.len());
+        let limit = if show_all_cbs {
+            cbs.faults.len()
+        } else {
+            cbs.faults.len().min(10)
+        };
+        for f in cbs.faults.iter().take(limit) {
+            let tag = f.code.as_deref().unwrap_or("CBS/CSI");
+            println!("    [{tag}] {}", f.explanation_en);
+            println!("             RU: {}", f.explanation_ru);
+            println!("             LOG: {}", f.line);
+        }
+        if !show_all_cbs && cbs.faults.len() > limit {
+            println!(
+                "    ... and {} more fault(s); pass `--cbs` to display all.",
+                cbs.faults.len() - limit
+            );
+        }
+    }
+    0
+}
+
+// ============================================================================
+// Wave-2 Native Commands: Minidump/RAMMap, Net Diag, Autoruns/Env/Color, FS Privacy
+// ============================================================================
+
+fn resolve_hub_tab(arg: Option<&str>) -> &'static str {
+    match arg.unwrap_or("processes") {
+        "apps" | "programs" | "uninstall" | "appwiz" => "apps",
+        "notifications" | "notifs" | "notif" => "notifications",
+        "audio" | "mixer" => "audio",
+        "settings" | "prefs" | "control" => "settings",
+        "startup" | "autostart" => "startup",
+        "system" | "basis" | "health" => "system",
+        "netdisk" | "disks" | "disk" | "trim" | "defrag" | "optimize" | "smart" | "ports" => "netdisk",
+        "tools" | "locksmith" | "privacy" | "awake" | "hung" => "tools",
+        "crashes" | "bsod" | "minidump" => "crashes",
+        "privacy-fs" | "usb" | "metadata" | "shred" | "fs-privacy" => "privacy-fs",
+        "diag" | "rammap" | "hosts" | "autoruns" => "diag",
+        "doctor" => "doctor",
+        "about" | "hotkeys" => "about",
+        _ => "processes",
+    }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn parse_ping_count(raw: &str) -> Result<u32, String> {
+    let n = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("invalid --count value '{raw}' (expected integer 1..=8)"))?;
+    if !(1..=8).contains(&n) {
+        return Err(format!("--count {n} out of range (expected 1..=8)"));
+    }
+    Ok(n)
+}
+
+fn parse_drive_letter_arg(raw: &str) -> Option<char> {
+    let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+    let cleaned = trimmed.strip_suffix(':').unwrap_or(trimmed);
+    let mut chars = cleaned.chars();
+    let ch = chars.next()?;
+    if chars.next().is_none() && ch.is_ascii_alphabetic() {
+        Some(ch.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+fn parse_env_scope_arg(raw: &str) -> Option<Option<rustwin_vram::env_autoruns::EnvScope>> {
+    use rustwin_vram::env_autoruns::EnvScope;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "user" | "hkcu" => Some(Some(EnvScope::User)),
+        "system" | "machine" | "hklm" => Some(Some(EnvScope::System)),
+        "all" | "both" => Some(None),
+        _ => None,
+    }
+}
+
+const ALL_TRACE_CATEGORY_IDS: &[&str] = &[
+    "recent_links",
+    "jump_lists",
+    "thumb_cache",
+    "explorer_mru",
+    "downloads_motw",
+    "shellbags",
+    "mount_points",
+    "recent_docs_mru",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VolumeAuditCliArgs {
+    drive: char,
+    after_ymd: String,
+    max_hits: usize,
+    want_json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VolumePurgeCliArgs {
+    drive: char,
+    after_ymd: String,
+    confirmed: bool,
+    opts: rustwin_vram::fs_privacy::VolumePurgeOptions,
+    want_json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VolumeSanitizeCliArgs {
+    drive: char,
+    confirmed: bool,
+    opts: rustwin_vram::fs_privacy::VolumePurgeOptions,
+    want_json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsnCliAction {
+    Status,
+    Delete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UsnCliArgs {
+    drive: char,
+    action: UsnCliAction,
+    confirmed: bool,
+    want_json: bool,
+}
+
+fn resolve_cli_local_path(raw: &str) -> PathBuf {
+    if raw.starts_with(r"\\") || raw.starts_with("//") || raw.starts_with(r"\??\") {
+        PathBuf::from(raw)
+    } else {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            match std::env::current_dir() {
+                Ok(cwd) => cwd.join(p),
+                Err(_) => p,
+            }
+        }
+    }
+}
+
+fn parse_mft_scrub_count(raw: &str) -> Result<usize, String> {
+    raw.trim()
+        .parse::<usize>()
+        .map_err(|_| format!("invalid --mft-scrub value '{raw}' (expected non-negative integer)"))
+}
+
+fn parse_volume_audit_args(args: &[String]) -> Result<VolumeAuditCliArgs, String> {
+    const USAGE_LINE: &str =
+        "Usage: rustwin volume-audit <drive> --after YYYY-MM-DD [--max <N>] [--json]";
+    let mut want_json = false;
+    let mut drive: Option<char> = None;
+    let mut after_ymd: Option<String> = None;
+    let mut max_hits: usize = 200;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--json" {
+            want_json = true;
+            i += 1;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--after=") {
+            after_ymd = Some(val.trim().to_string());
+            i += 1;
+            continue;
+        }
+        if a == "--after" {
+            let Some(val) = args.get(i + 1) else {
+                return Err(format!("missing value for --after YYYY-MM-DD ({USAGE_LINE})"));
+            };
+            after_ymd = Some(val.trim().to_string());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--max=") {
+            let n = val
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --max value '{val}' (expected integer >= 1)"))?;
+            if n == 0 {
+                return Err("--max must be >= 1".into());
+            }
+            max_hits = n;
+            i += 1;
+            continue;
+        }
+        if a == "--max" {
+            let Some(val) = args.get(i + 1) else {
+                return Err(format!("missing value for --max <N> ({USAGE_LINE})"));
+            };
+            let n = val
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --max value '{val}' (expected integer >= 1)"))?;
+            if n == 0 {
+                return Err("--max must be >= 1".into());
+            }
+            max_hits = n;
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            return Err(format!("{USAGE_LINE} (unknown flag: {a})"));
+        }
+        if drive.is_none() {
+            let Some(ch) = parse_drive_letter_arg(a) else {
+                return Err(format!(
+                    "invalid drive letter '{a}' (expected e.g. F, F:, or F:\\)"
+                ));
+            };
+            drive = Some(ch);
+            i += 1;
+        } else {
+            return Err(format!("{USAGE_LINE} (unexpected argument: {a})"));
+        }
+    }
+
+    let Some(drive) = drive else {
+        return Err(USAGE_LINE.into());
+    };
+    let Some(after_ymd) = after_ymd else {
+        return Err(format!("missing required --after YYYY-MM-DD ({USAGE_LINE})"));
+    };
+    rustwin_vram::fs_privacy::parse_ymd_date(&after_ymd)?;
+
+    Ok(VolumeAuditCliArgs {
+        drive,
+        after_ymd,
+        max_hits,
+        want_json,
+    })
+}
+
+fn parse_volume_purge_args(args: &[String]) -> Result<VolumePurgeCliArgs, String> {
+    const USAGE_LINE: &str = "Usage: rustwin volume-purge <drive> --after YYYY-MM-DD [--confirm] [--usn] [--mft-scrub <N>] [--trim] [--wipe-free-space] [--json]";
+    let mut want_json = false;
+    let mut confirmed = false;
+    let mut drive: Option<char> = None;
+    let mut after_ymd: Option<String> = None;
+    let mut opts = rustwin_vram::fs_privacy::VolumePurgeOptions::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--json" => {
+                want_json = true;
+                i += 1;
+            }
+            "--confirm" => {
+                confirmed = true;
+                i += 1;
+            }
+            "--usn" => {
+                opts.delete_usn = true;
+                i += 1;
+            }
+            "--no-usn" => {
+                opts.delete_usn = false;
+                i += 1;
+            }
+            "--trim" => {
+                opts.run_trim = true;
+                i += 1;
+            }
+            "--no-trim" => {
+                opts.run_trim = false;
+                i += 1;
+            }
+            "--wipe-free-space" => {
+                opts.wipe_free_space = true;
+                i += 1;
+            }
+            "--after" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(format!("missing value for --after YYYY-MM-DD ({USAGE_LINE})"));
+                };
+                after_ymd = Some(val.trim().to_string());
+                i += 2;
+            }
+            "--mft-scrub" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(format!("missing value for --mft-scrub <N> ({USAGE_LINE})"));
+                };
+                opts.scrub_mft_slots = parse_mft_scrub_count(val)?;
+                i += 2;
+            }
+            _ if a.starts_with("--after=") => {
+                after_ymd = Some(a.trim_start_matches("--after=").trim().to_string());
+                i += 1;
+            }
+            _ if a.starts_with("--mft-scrub=") => {
+                opts.scrub_mft_slots = parse_mft_scrub_count(a.trim_start_matches("--mft-scrub="))?;
+                i += 1;
+            }
+            _ if a.starts_with('-') => {
+                return Err(format!("{USAGE_LINE} (unknown flag: {a})"));
+            }
+            _ => {
+                if drive.is_none() {
+                    let Some(ch) = parse_drive_letter_arg(a) else {
+                        return Err(format!(
+                            "invalid drive letter '{a}' (expected e.g. F, F:, or F:\\)"
+                        ));
+                    };
+                    drive = Some(ch);
+                    i += 1;
+                } else {
+                    return Err(format!("{USAGE_LINE} (unexpected argument: {a})"));
+                }
+            }
+        }
+    }
+
+    let Some(drive) = drive else {
+        return Err(USAGE_LINE.into());
+    };
+    let Some(after_ymd) = after_ymd else {
+        return Err(format!("missing required --after YYYY-MM-DD ({USAGE_LINE})"));
+    };
+    rustwin_vram::fs_privacy::parse_ymd_date(&after_ymd)?;
+
+    Ok(VolumePurgeCliArgs {
+        drive,
+        after_ymd,
+        confirmed,
+        opts,
+        want_json,
+    })
+}
+
+fn parse_volume_sanitize_args(args: &[String]) -> Result<VolumeSanitizeCliArgs, String> {
+    const USAGE_LINE: &str = "Usage: rustwin volume-sanitize <drive> [--confirm] [--usn|--no-usn] [--mft-scrub <N>] [--trim|--no-trim] [--wipe-free-space] [--json]";
+    let mut want_json = false;
+    let mut confirmed = false;
+    let mut drive: Option<char> = None;
+    let mut opts = rustwin_vram::fs_privacy::VolumePurgeOptions {
+        delete_usn: true,
+        scrub_mft_slots: 4096,
+        run_trim: true,
+        wipe_free_space: false,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--json" => {
+                want_json = true;
+                i += 1;
+            }
+            "--confirm" => {
+                confirmed = true;
+                i += 1;
+            }
+            "--usn" => {
+                opts.delete_usn = true;
+                i += 1;
+            }
+            "--no-usn" => {
+                opts.delete_usn = false;
+                i += 1;
+            }
+            "--trim" => {
+                opts.run_trim = true;
+                i += 1;
+            }
+            "--no-trim" => {
+                opts.run_trim = false;
+                i += 1;
+            }
+            "--wipe-free-space" => {
+                opts.wipe_free_space = true;
+                i += 1;
+            }
+            "--mft-scrub" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(format!("missing value for --mft-scrub <N> ({USAGE_LINE})"));
+                };
+                opts.scrub_mft_slots = parse_mft_scrub_count(val)?;
+                i += 2;
+            }
+            _ if a.starts_with("--mft-scrub=") => {
+                opts.scrub_mft_slots = parse_mft_scrub_count(a.trim_start_matches("--mft-scrub="))?;
+                i += 1;
+            }
+            _ if a.starts_with('-') => {
+                return Err(format!("{USAGE_LINE} (unknown flag: {a})"));
+            }
+            _ => {
+                if drive.is_none() {
+                    let Some(ch) = parse_drive_letter_arg(a) else {
+                        return Err(format!(
+                            "invalid drive letter '{a}' (expected e.g. F, F:, or F:\\)"
+                        ));
+                    };
+                    drive = Some(ch);
+                    i += 1;
+                } else {
+                    return Err(format!("{USAGE_LINE} (unexpected argument: {a})"));
+                }
+            }
+        }
+    }
+
+    let Some(drive) = drive else {
+        return Err(USAGE_LINE.into());
+    };
+
+    Ok(VolumeSanitizeCliArgs {
+        drive,
+        confirmed,
+        opts,
+        want_json,
+    })
+}
+
+fn parse_usn_args(args: &[String]) -> Result<UsnCliArgs, String> {
+    const USAGE_LINE: &str = "Usage: rustwin usn <drive> [status|delete --confirm] [--json]";
+    let mut want_json = false;
+    let mut confirmed = false;
+    let mut pos: Vec<&str> = Vec::new();
+
+    for a in args {
+        match a.as_str() {
+            "--json" => want_json = true,
+            "--confirm" => confirmed = true,
+            s if s.starts_with('-') => {
+                return Err(format!("{USAGE_LINE} (unknown flag: {s})"));
+            }
+            s => pos.push(s),
+        }
+    }
+
+    let Some(raw_drive) = pos.first().copied() else {
+        return Err(USAGE_LINE.into());
+    };
+    let Some(drive) = parse_drive_letter_arg(raw_drive) else {
+        return Err(format!(
+            "invalid drive letter '{raw_drive}' (expected e.g. F, F:, or F:\\)"
+        ));
+    };
+    if pos.len() > 2 {
+        return Err(format!("{USAGE_LINE} (unexpected argument: {})", pos[2]));
+    }
+    let action = match pos.get(1).copied().unwrap_or("status").to_ascii_lowercase().as_str() {
+        "status" => {
+            if confirmed {
+                return Err(format!("{USAGE_LINE} (--confirm is only valid with `delete`)"));
+            }
+            UsnCliAction::Status
+        }
+        "delete" => UsnCliAction::Delete,
+        other => {
+            return Err(format!("{USAGE_LINE} (unknown action: {other})"));
+        }
+    };
+
+    Ok(UsnCliArgs {
+        drive,
+        action,
+        confirmed,
+        want_json,
+    })
+}
+
+fn parse_trace_clean_ids(spec: &str) -> Result<Vec<String>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("missing category list for --clean (expected 'all' or comma-separated IDs)".into());
+    }
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Ok(ALL_TRACE_CATEGORY_IDS.iter().map(|s| (*s).to_string()).collect());
+    }
+    let ids: Vec<String> = trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if ids.is_empty() {
+        return Err("empty category list for --clean (expected 'all' or comma-separated IDs)".into());
+    }
+    Ok(ids)
+}
+
+fn emit_cli_error(want_json: bool, msg: &str) {
+    if want_json {
+        println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(msg));
+    } else {
+        eprintln!("ERROR: {msg}");
+    }
+}
+
+fn format_ram_trim_json(
+    snap: &rustwin_vram::minidump_ram::RamCompositionSnapshot,
+    trim: &rustwin_vram::minidump_ram::WorkingSetTrimSummary,
+    min_mb: f64,
+) -> String {
+    let ram_json = rustwin_vram::minidump_ram::format_ram_composition_json(snap);
+    let min_safe = if min_mb.is_finite() { min_mb } else { 40.0 };
+    let reclaimed_safe = if trim.reclaimed_mib.is_finite() { trim.reclaimed_mib } else { 0.0 };
+    format!(
+        "{{\"ok\":true,\"ram\":{ram_json},\"trim\":{{\"min_mb\":{min_safe:.2},\"trimmed_processes\":{},\"skipped_protected\":{},\"failed_access\":{},\"reclaimed_mib\":{reclaimed_safe:.2}}}}}",
+        trim.trimmed_processes, trim.skipped_protected, trim.failed_access,
+    )
+}
+
+fn format_fs_clean_preview_json(
+    path: &std::path::Path,
+    format: &str,
+    streams: &[rustwin_vram::fs_privacy::FileStreamInfo],
+) -> String {
+    let image_applicable = matches!(format, "jpeg" | "png");
+    let zone_count = streams.iter().filter(|s| s.is_zone_identifier).count();
+    let stream_items: Vec<String> = streams
+        .iter()
+        .map(|s| {
+            format!(
+                "{{\"name\":\"{}\",\"size_bytes\":{},\"is_zone_identifier\":{}}}",
+                rustwin_vram::json_escape(&s.name),
+                s.size_bytes,
+                s.is_zone_identifier,
+            )
+        })
+        .collect();
+    format!(
+        "{{\"ok\":true,\"dry_run\":true,\"kind\":\"file\",\"path\":\"{}\",\"format\":\"{}\",\"image_metadata_applicable\":{image_applicable},\"ads_count\":{},\"zone_identifier_count\":{zone_count},\"streams\":[{}]}}",
+        rustwin_vram::json_escape(&path.to_string_lossy()),
+        rustwin_vram::json_escape(format),
+        streams.len(),
+        stream_items.join(","),
+    )
+}
+
+fn format_folder_clean_json(
+    path: &std::path::Path,
+    dry_run: bool,
+    zone_count: usize,
+    clutter_count: usize,
+) -> String {
+    format!(
+        "{{\"ok\":true,\"dry_run\":{dry_run},\"kind\":\"directory\",\"path\":\"{}\",\"zone_identifier_streams\":{zone_count},\"clutter_files\":{clutter_count}}}",
+        rustwin_vram::json_escape(&path.to_string_lossy()),
+    )
+}
+
+fn format_trace_clean_json(
+    dry_run: bool,
+    res: &rustwin_vram::fs_privacy::TraceCleanResult,
+) -> String {
+    format!(
+        "{{\"ok\":true,\"dry_run\":{dry_run},\"cleaned_items\":{},\"reclaimed_bytes\":{},\"skipped_locked\":{},\"notes\":{}}}",
+        res.cleaned_items,
+        res.reclaimed_bytes,
+        res.skipped_locked,
+        json_string_array(&res.notes),
+    )
+}
+
+fn cmd_minidump(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let mut max_dumps: Option<usize> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--json" {
+            i += 1;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--max=") {
+            match val.parse::<usize>() {
+                Ok(n) => max_dumps = Some(n),
+                Err(_) => {
+                    emit_cli_error(want_json, &format!("invalid --max value '{val}' (expected non-negative integer)"));
+                    return 2;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--max" {
+            let Some(val) = args.get(i + 1) else {
+                emit_cli_error(want_json, "missing value for --max <N>");
+                return 2;
+            };
+            match val.parse::<usize>() {
+                Ok(n) => max_dumps = Some(n),
+                Err(_) => {
+                    emit_cli_error(want_json, &format!("invalid --max value '{val}' (expected non-negative integer)"));
+                    return 2;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        emit_cli_error(want_json, &format!("Usage: rustwin minidump [--max <N>] [--json] (unknown: {a})"));
+        return 2;
+    }
+
+    let dumps = rustwin_vram::minidump_ram::scan_system_minidumps(max_dumps.unwrap_or(10));
+    if want_json {
+        println!("{}", rustwin_vram::minidump_ram::format_minidumps_json(&dumps));
+        return 0;
+    }
+
+    println!("=== RustWin BSOD Minidump Analyzer ({} dump(s)) ===", dumps.len());
+    if dumps.is_empty() {
+        println!("  No readable Windows BSOD minidumps found in %SystemRoot%\\Minidump.");
+        return 0;
+    }
+    for (idx, d) in dumps.iter().enumerate() {
+        let faulting = d.faulting_module.as_deref().unwrap_or("unknown");
+        println!(
+            "\n  [{}] {} ({}) | OS {}.{}.{} | unix={} | modules={}",
+            idx + 1,
+            d.file_name,
+            format_bytes_human(d.file_size_bytes),
+            d.os_major,
+            d.os_minor,
+            d.os_build,
+            d.timestamp_unix,
+            d.module_count
+        );
+        println!(
+            "      Bugcheck: 0x{:08X} ({}) @ 0x{:016X}",
+            d.exception_code, d.bugcheck_name, d.exception_address
+        );
+        println!("      Module:   {faulting}");
+        println!("      EN:       {}", d.explanation_en);
+        println!("      RU:       {}", d.explanation_ru);
+    }
+    0
+}
+
+fn cmd_rammap(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let mut want_trim = false;
+    let mut min_mb: Option<f64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--json" {
+            i += 1;
+            continue;
+        }
+        if a == "--trim" {
+            want_trim = true;
+            i += 1;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--min-mb=") {
+            match val.parse::<f64>() {
+                Ok(n) if n.is_finite() && n > 0.0 => min_mb = Some(n),
+                _ => {
+                    emit_cli_error(want_json, &format!("invalid --min-mb value '{val}' (expected positive number)"));
+                    return 2;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--min-mb" {
+            let Some(val) = args.get(i + 1) else {
+                emit_cli_error(want_json, "missing value for --min-mb <N>");
+                return 2;
+            };
+            match val.parse::<f64>() {
+                Ok(n) if n.is_finite() && n > 0.0 => min_mb = Some(n),
+                _ => {
+                    emit_cli_error(want_json, &format!("invalid --min-mb value '{val}' (expected positive number)"));
+                    return 2;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        emit_cli_error(want_json, &format!("Usage: rustwin rammap [--trim] [--min-mb <N>] [--json] (unknown: {a})"));
+        return 2;
+    }
+
+    let snap = rustwin_vram::minidump_ram::collect_ram_composition();
+    let trim_threshold = min_mb.unwrap_or(40.0);
+    let trim_summary = if want_trim {
+        match rustwin_vram::minidump_ram::trim_background_working_sets(trim_threshold) {
+            Ok(summary) => Some(summary),
+            Err(e) => {
+                emit_cli_error(want_json, &e);
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+
+    if want_json {
+        if let Some(ref trim) = trim_summary {
+            println!("{}", format_ram_trim_json(&snap, trim, trim_threshold));
+        } else {
+            println!("{}", rustwin_vram::minidump_ram::format_ram_composition_json(&snap));
+        }
+        return 0;
+    }
+
+    println!("=== RustWin Native RAMMap Composition ===");
+    println!(
+        "  Physical RAM:   {:.1} MiB in use / {:.1} MiB total ({:.1} MiB available)",
+        snap.in_use_phys_mib, snap.total_phys_mib, snap.avail_phys_mib
+    );
+    println!(
+        "  Memory Lists:   Standby {:.1} MiB | Modified {:.1} MiB | Free+Zero {:.1} MiB",
+        snap.standby_mib, snap.modified_mib, snap.free_zero_mib
+    );
+    println!(
+        "  Kernel & Cache: System Cache {:.1} MiB | Paged {:.1} MiB | NonPaged {:.1} MiB",
+        snap.system_cache_mib, snap.kernel_paged_mib, snap.kernel_nonpaged_mib
+    );
+    println!(
+        "  Commit Charge:  {:.1} / {:.1} MiB (peak {:.1} MiB)",
+        snap.commit_total_mib, snap.commit_limit_mib, snap.commit_peak_mib
+    );
+    println!(
+        "  OS Counters:    {} processes | {} threads | {} handles",
+        snap.process_count, snap.thread_count, snap.handle_count
+    );
+
+    if !snap.top_consumers.is_empty() {
+        println!("\n  Top RAM Consumers:");
+        println!("  {:<7}  {:>11}  {:>11}  PROCESS", "PID", "WORKSET MiB", "PRIVATE MiB");
+        for c in &snap.top_consumers {
+            println!(
+                "  {:<7}  {:>11.1}  {:>11.1}  {}",
+                c.pid, c.working_set_mib, c.private_mib, c.name
+            );
+        }
+    }
+
+    if let Some(trim) = trim_summary {
+        println!(
+            "\n  Working-Set Trim (threshold >= {trim_threshold:.1} MiB): trimmed {} process(es), reclaimed {:.2} MiB (skipped protected: {}, failed/access-denied: {})",
+            trim.trimmed_processes, trim.reclaimed_mib, trim.skipped_protected, trim.failed_access
+        );
+    }
+    0
+}
+
+fn cmd_ping(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let mut host: Option<String> = None;
+    let mut count: u32 = 4;
+    let mut timeout_ms: u32 = 1000;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--json" {
+            i += 1;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--count=") {
+            match parse_ping_count(val) {
+                Ok(n) => count = n,
+                Err(e) => {
+                    emit_cli_error(want_json, &e);
+                    return 2;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--count" {
+            let Some(val) = args.get(i + 1) else {
+                emit_cli_error(want_json, "missing value for --count <1..8>");
+                return 2;
+            };
+            match parse_ping_count(val) {
+                Ok(n) => count = n,
+                Err(e) => {
+                    emit_cli_error(want_json, &e);
+                    return 2;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--timeout=") {
+            match val.parse::<u32>() {
+                Ok(ms) if ms > 0 => timeout_ms = ms,
+                _ => {
+                    emit_cli_error(want_json, &format!("invalid --timeout value '{val}' (expected positive integer ms)"));
+                    return 2;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--timeout" {
+            let Some(val) = args.get(i + 1) else {
+                emit_cli_error(want_json, "missing value for --timeout <ms>");
+                return 2;
+            };
+            match val.parse::<u32>() {
+                Ok(ms) if ms > 0 => timeout_ms = ms,
+                _ => {
+                    emit_cli_error(want_json, &format!("invalid --timeout value '{val}' (expected positive integer ms)"));
+                    return 2;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            emit_cli_error(
+                want_json,
+                &format!("Usage: rustwin ping <host> [--count <1..8>] [--timeout <ms>] [--json] (unknown flag: {a})"),
+            );
+            return 2;
+        }
+        if host.is_none() {
+            host = Some(a.to_string());
+        } else {
+            emit_cli_error(
+                want_json,
+                &format!("Usage: rustwin ping <host> [--count <1..8>] [--timeout <ms>] [--json] (unexpected argument: {a})"),
+            );
+            return 2;
+        }
+        i += 1;
+    }
+
+    let Some(target) = host else {
+        emit_cli_error(want_json, "Usage: rustwin ping <host> [--count <1..8>] [--timeout <ms>] [--json]");
+        return 2;
+    };
+
+    match rustwin_vram::net_diag::ping_host(&target, count, timeout_ms) {
+        Ok(summary) => {
+            if want_json {
+                println!("{}", rustwin_vram::net_diag::ping_to_json(&summary));
+            } else {
+                println!(
+                    "Pinging {} [{}] ({} probe(s), timeout {} ms):",
+                    summary.target,
+                    summary.resolved_ip,
+                    summary.sent,
+                    timeout_ms.clamp(200, 5000)
+                );
+                for p in &summary.probes {
+                    if let Some(rtt) = p.rtt_ms {
+                        let ttl_s = p.ttl.map_or_else(|| "?".to_string(), |t| t.to_string());
+                        println!(
+                            "  seq={:<2} reply from {}  rtt={} ms  ttl={}  [{}]",
+                            p.seq, summary.resolved_ip, rtt, ttl_s, p.status_label
+                        );
+                    } else {
+                        println!(
+                            "  seq={:<2} {} (status={})",
+                            p.seq, p.status_label, p.status
+                        );
+                    }
+                }
+                let min_s = summary.min_ms.map_or_else(|| "n/a".into(), |v| format!("{v} ms"));
+                let avg_s = summary.avg_ms.map_or_else(|| "n/a".into(), |v| format!("{v:.2} ms"));
+                let max_s = summary.max_ms.map_or_else(|| "n/a".into(), |v| format!("{v} ms"));
+                println!(
+                    "Summary: sent={}, received={}, loss={:.1}%, min={min_s}, avg={avg_s}, max={max_s}",
+                    summary.sent, summary.received, summary.loss_pct
+                );
+            }
+            0
+        }
+        Err(e) => {
+            emit_cli_error(want_json, &e);
+            1
+        }
+    }
+}
+
+fn cmd_dns(args: &[String]) -> i32 {
+    use rustwin_vram::net_diag::DnsRecordKind;
+
+    let want_json = args.iter().any(|a| a == "--json");
+    let mut domain: Option<String> = None;
+    let mut kind = DnsRecordKind::A;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--json" {
+            i += 1;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--type=") {
+            match DnsRecordKind::parse(val) {
+                Some(k) => kind = k,
+                None => {
+                    emit_cli_error(want_json, &format!("invalid --type '{val}' (expected A|AAAA|CNAME|TXT|MX)"));
+                    return 2;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--type" {
+            let Some(val) = args.get(i + 1) else {
+                emit_cli_error(want_json, "missing value for --type <A|AAAA|CNAME|TXT|MX>");
+                return 2;
+            };
+            match DnsRecordKind::parse(val) {
+                Some(k) => kind = k,
+                None => {
+                    emit_cli_error(want_json, &format!("invalid --type '{val}' (expected A|AAAA|CNAME|TXT|MX)"));
+                    return 2;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            emit_cli_error(
+                want_json,
+                &format!("Usage: rustwin dns <domain> [--type A|AAAA|CNAME|TXT|MX] [--json] (unknown flag: {a})"),
+            );
+            return 2;
+        }
+        if domain.is_none() {
+            domain = Some(a.to_string());
+        } else {
+            emit_cli_error(
+                want_json,
+                &format!("Usage: rustwin dns <domain> [--type A|AAAA|CNAME|TXT|MX] [--json] (unexpected argument: {a})"),
+            );
+            return 2;
+        }
+        i += 1;
+    }
+
+    let Some(dom) = domain else {
+        emit_cli_error(want_json, "Usage: rustwin dns <domain> [--type A|AAAA|CNAME|TXT|MX] [--json]");
+        return 2;
+    };
+
+    match rustwin_vram::net_diag::dns_lookup(&dom, kind) {
+        Ok(records) => {
+            if want_json {
+                println!("{}", rustwin_vram::net_diag::dns_records_to_json(&records));
+            } else {
+                println!(
+                    "=== RustWin Native DNS Lookup: {} ({}, {} record(s)) ===",
+                    dom,
+                    kind.as_str(),
+                    records.len()
+                );
+                if records.is_empty() {
+                    println!("  No {} records returned.", kind.as_str());
+                } else {
+                    println!("  {:<6}  {:>7}  {:<28}  VALUE", "TYPE", "TTL(s)", "NAME");
+                    for r in &records {
+                        println!("  {:<6}  {:>7}  {:<28}  {}", r.kind, r.ttl_secs, r.name, r.value);
+                    }
+                }
+            }
+            0
+        }
+        Err(e) => {
+            emit_cli_error(want_json, &e);
+            1
+        }
+    }
+}
+
+fn cmd_dns_flush(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    for a in args {
+        if a != "--json" {
+            emit_cli_error(want_json, &format!("Usage: rustwin dns-flush [--json] (unknown: {a})"));
+            return 2;
+        }
+    }
+
+    match rustwin_vram::net_diag::flush_dns_cache() {
+        Ok(msg) => {
+            if want_json {
+                println!("{{\"ok\":true,\"message\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+            } else {
+                println!("OK: {msg}");
+            }
+            0
+        }
+        Err(e) => {
+            emit_cli_error(want_json, &e);
+            1
+        }
+    }
+}
+
+fn cmd_hosts(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let mut pos: Vec<&str> = Vec::new();
+    for a in args {
+        if a == "--json" {
+            continue;
+        }
+        if a.starts_with('-') && pos.is_empty() {
+            emit_cli_error(
+                want_json,
+                &format!("Usage: rustwin hosts [list|enable <line>|disable <line>|add <ip> <host> [comment]] [--json] (unknown: {a})"),
+            );
+            return 2;
+        }
+        pos.push(a.as_str());
+    }
+
+    let sub = pos.first().copied().unwrap_or("list");
+    match sub {
+        "list" => {
+            if pos.len() > 1 {
+                emit_cli_error(want_json, "Usage: rustwin hosts list [--json]");
+                return 2;
+            }
+            match rustwin_vram::net_diag::read_hosts_file() {
+                Ok(entries) => {
+                    if want_json {
+                        println!("{}", rustwin_vram::net_diag::hosts_entries_to_json(&entries));
+                    } else {
+                        println!(
+                            "=== RustWin Hosts File: {} ({} entry/entries) ===",
+                            rustwin_vram::net_diag::hosts_file_path().display(),
+                            entries.len()
+                        );
+                        if entries.is_empty() {
+                            println!("  No active or commented host mappings found.");
+                        } else {
+                            println!("  {:<5}  {:<5}  {:<18}  {:<30}  COMMENT", "LINE", "STATE", "IP", "HOSTNAMES");
+                            for e in &entries {
+                                let state = if e.enabled { "ON" } else { "OFF" };
+                                println!(
+                                    "  {:<5}  {:<5}  {:<18}  {:<30}  {}",
+                                    e.line_no,
+                                    state,
+                                    e.ip,
+                                    e.hostnames.join(", "),
+                                    e.comment
+                                );
+                            }
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    emit_cli_error(want_json, &e);
+                    1
+                }
+            }
+        }
+        "enable" | "disable" => {
+            if pos.len() != 2 {
+                emit_cli_error(want_json, &format!("Usage: rustwin hosts {sub} <line> [--json]"));
+                return 2;
+            }
+            let Ok(line_no) = pos[1].parse::<usize>() else {
+                emit_cli_error(want_json, &format!("invalid line number '{}' (expected positive integer)", pos[1]));
+                return 2;
+            };
+            if line_no == 0 {
+                emit_cli_error(want_json, "line number must be >= 1 (1-based)");
+                return 2;
+            }
+            let enable = sub == "enable";
+            match rustwin_vram::net_diag::set_hosts_entry_enabled(line_no, enable) {
+                Ok(msg) => {
+                    if want_json {
+                        println!("{{\"ok\":true,\"line\":{line_no},\"enabled\":{enable},\"message\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                    } else {
+                        println!("OK: {msg}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    emit_cli_error(want_json, &e);
+                    1
+                }
+            }
+        }
+        "add" => {
+            if pos.len() < 3 {
+                emit_cli_error(want_json, "Usage: rustwin hosts add <ip> <host> [comment] [--json]");
+                return 2;
+            }
+            let ip = pos[1];
+            let hostname = pos[2];
+            let comment = if pos.len() > 3 { pos[3..].join(" ") } else { String::new() };
+            match rustwin_vram::net_diag::add_hosts_entry(ip, hostname, &comment) {
+                Ok(msg) => {
+                    if want_json {
+                        println!(
+                            "{{\"ok\":true,\"ip\":\"{}\",\"host\":\"{}\",\"message\":\"{}\"}}",
+                            rustwin_vram::json_escape(ip),
+                            rustwin_vram::json_escape(hostname),
+                            rustwin_vram::json_escape(&msg)
+                        );
+                    } else {
+                        println!("OK: {msg}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    emit_cli_error(want_json, &e);
+                    1
+                }
+            }
+        }
+        other => {
+            emit_cli_error(
+                want_json,
+                &format!("Usage: rustwin hosts [list|enable <line>|disable <line>|add <ip> <host> [comment]] [--json] (unknown: {other})"),
+            );
+            2
+        }
+    }
+}
+
+fn cmd_autoruns(args: &[String]) -> i32 {
+    use rustwin_vram::env_autoruns::AutorunRisk;
+
+    let want_json = args.iter().any(|a| a == "--json");
+    for a in args {
+        if a != "--json" {
+            emit_cli_error(want_json, &format!("Usage: rustwin autoruns [--json] (unknown: {a})"));
+            return 2;
+        }
+    }
+
+    let entries = rustwin_vram::env_autoruns::scan_deep_autoruns();
+    if want_json {
+        println!("{}", rustwin_vram::env_autoruns::autoruns_to_json(&entries));
+        return 0;
+    }
+
+    let suspicious = entries.iter().filter(|e| e.risk == AutorunRisk::Suspicious).count();
+    let warning = entries.iter().filter(|e| e.risk == AutorunRisk::Warning).count();
+    let clean = entries.iter().filter(|e| e.risk == AutorunRisk::Clean).count();
+    println!(
+        "=== RustWin Deep 7-Surface Autoruns Audit ({} entries: {} suspicious, {} warning, {} clean) ===",
+        entries.len(),
+        suspicious,
+        warning,
+        clean
+    );
+    if entries.is_empty() {
+        println!("  No autorun entries discovered.");
+        return 0;
+    }
+    println!("  {:<10}  {:<18}  {:<6}  {:<24}  TARGET / REASON", "RISK", "SURFACE", "EXISTS", "NAME");
+    for e in &entries {
+        let risk_tag = match e.risk {
+            AutorunRisk::Suspicious => "SUSPICIOUS",
+            AutorunRisk::Warning => "WARNING",
+            AutorunRisk::Clean => "CLEAN",
+        };
+        let exists = match e.target_exists {
+            Some(true) => "yes",
+            Some(false) => "NO",
+            None => "n/a",
+        };
+        let target = if e.extracted_exe.is_empty() {
+            e.command.as_str()
+        } else {
+            e.extracted_exe.as_str()
+        };
+        if e.risk_reason.is_empty() {
+            println!("  {:<10}  {:<18}  {:<6}  {:<24}  {}", risk_tag, e.surface, exists, e.name, target);
+        } else {
+            println!(
+                "  {:<10}  {:<18}  {:<6}  {:<24}  {} [{}]",
+                risk_tag, e.surface, exists, e.name, target, e.risk_reason
+            );
+        }
+    }
+    0
+}
+
+fn cmd_env(args: &[String]) -> i32 {
+    use rustwin_vram::env_autoruns::{EnvScope, delete_user_env_var, env_vars_to_json, list_env_vars, set_user_env_var};
+
+    let want_json = args.iter().any(|a| a == "--json");
+    let mut expand_sz = false;
+    let mut pos: Vec<&str> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--json" => continue,
+            "--expand" => {
+                expand_sz = true;
+                continue;
+            }
+            s if s.starts_with('-') && (pos.is_empty() || pos[0] != "set" || pos.len() != 2) => {
+                emit_cli_error(
+                    want_json,
+                    &format!("Usage: rustwin env [list [user|system]|set <name> <val> [--expand]|delete <name>] [--json] (unknown flag: {s})"),
+                );
+                return 2;
+            }
+            s => pos.push(s),
+        }
+    }
+
+    let sub = pos.first().copied().unwrap_or("list");
+    match sub {
+        "list" => {
+            if expand_sz || pos.len() > 2 {
+                emit_cli_error(want_json, "Usage: rustwin env list [user|system] [--json]");
+                return 2;
+            }
+            let scope_opt = match pos.get(1).copied() {
+                None => None,
+                Some(raw) => match parse_env_scope_arg(raw) {
+                    Some(sc) => sc,
+                    None => {
+                        emit_cli_error(want_json, &format!("unknown env scope '{raw}' (expected user|system)"));
+                        return 2;
+                    }
+                },
+            };
+            let entries = match scope_opt {
+                Some(sc) => list_env_vars(sc),
+                None => {
+                    let mut all = list_env_vars(EnvScope::User);
+                    all.extend(list_env_vars(EnvScope::System));
+                    all
+                }
+            };
+            if want_json {
+                println!("{}", env_vars_to_json(&entries));
+            } else {
+                let scope_label = match scope_opt {
+                    Some(sc) => sc.as_str(),
+                    None => "user+system",
+                };
+                println!(
+                    "=== RustWin Environment Variables ({scope_label}, {} entries) ===",
+                    entries.len()
+                );
+                println!("  {:<6}  {:<10}  {:<28}  VALUE", "SCOPE", "TYPE", "NAME");
+                for e in &entries {
+                    let kind = if e.expand_sz { "EXPAND_SZ" } else { "REG_SZ" };
+                    println!("  {:<6}  {:<10}  {:<28}  {}", e.scope.as_str(), kind, e.name, e.value);
+                }
+            }
+            0
+        }
+        "set" => {
+            if pos.len() != 3 {
+                emit_cli_error(want_json, "Usage: rustwin env set <name> <val> [--expand] [--json]");
+                return 2;
+            }
+            let name = pos[1];
+            let value = pos[2];
+            match set_user_env_var(name, value, expand_sz) {
+                Ok(msg) => {
+                    if want_json {
+                        println!(
+                            "{{\"ok\":true,\"name\":\"{}\",\"expand_sz\":{expand_sz},\"message\":\"{}\"}}",
+                            rustwin_vram::json_escape(name),
+                            rustwin_vram::json_escape(&msg)
+                        );
+                    } else {
+                        println!("OK: {msg}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    emit_cli_error(want_json, &e);
+                    1
+                }
+            }
+        }
+        "delete" => {
+            if expand_sz || pos.len() != 2 {
+                emit_cli_error(want_json, "Usage: rustwin env delete <name> [--json]");
+                return 2;
+            }
+            let name = pos[1];
+            match delete_user_env_var(name) {
+                Ok(msg) => {
+                    if want_json {
+                        println!(
+                            "{{\"ok\":true,\"name\":\"{}\",\"message\":\"{}\"}}",
+                            rustwin_vram::json_escape(name),
+                            rustwin_vram::json_escape(&msg)
+                        );
+                    } else {
+                        println!("OK: {msg}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    emit_cli_error(want_json, &e);
+                    1
+                }
+            }
+        }
+        other => {
+            emit_cli_error(
+                want_json,
+                &format!("Usage: rustwin env [list [user|system]|set <name> <val> [--expand]|delete <name>] [--json] (unknown: {other})"),
+            );
+            2
+        }
+    }
+}
+
+fn cmd_color_pick(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let mut sample_only = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => {}
+            "--sample" => sample_only = true,
+            other => {
+                emit_cli_error(want_json, &format!("Usage: rustwin color-pick [--sample] [--json] (unknown: {other})"));
+                return 2;
+            }
+        }
+    }
+
+    if sample_only {
+        return match rustwin_vram::env_autoruns::sample_cursor_color() {
+            Ok(color) => {
+                if want_json {
+                    println!("{}", rustwin_vram::env_autoruns::sampled_color_to_json(&color));
+                } else {
+                    println!(
+                        "Cursor ({}, {}): {} / {} / {} / COLORREF {}",
+                        color.x,
+                        color.y,
+                        color.hex(),
+                        color.rgb_css(),
+                        color.hsl_css(),
+                        color.colorref_hex()
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                emit_cli_error(want_json, &e);
+                1
+            }
+        };
+    }
+
+    let exe = rustwin_vram::paths::sibling_exe("rustwin-palette.exe");
+    if !exe.is_file() {
+        emit_cli_error(want_json, &format!("rustwin-palette.exe not found at {}", exe.display()));
+        return 1;
+    }
+    match Command::new(&exe)
+        .arg("--color")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(_) => {
+            if want_json {
+                println!(
+                    "{{\"ok\":true,\"launched\":\"{}\",\"mode\":\"color\"}}",
+                    rustwin_vram::json_escape(&exe.to_string_lossy())
+                );
+            } else {
+                println!("OK: launched 11x11 Color Picker Loupe (rustwin-palette.exe --color)");
+            }
+            0
+        }
+        Err(e) => {
+            emit_cli_error(want_json, &format!("failed to launch rustwin-palette.exe --color: {e}"));
+            1
+        }
+    }
+}
+
+fn cmd_fs_clean(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let mut apply = false;
+    let mut target_arg: Option<String> = None;
+
+    for a in args {
+        match a.as_str() {
+            "--json" => {}
+            "--apply" => apply = true,
+            "--dry-run" => apply = false,
+            s if s.starts_with('-') => {
+                emit_cli_error(want_json, &format!("Usage: rustwin fs-clean <path> [--apply] [--json] (unknown flag: {s})"));
+                return 2;
+            }
+            s => {
+                if target_arg.is_none() {
+                    target_arg = Some(s.to_string());
+                } else {
+                    emit_cli_error(want_json, &format!("Usage: rustwin fs-clean <path> [--apply] [--json] (unexpected argument: {s})"));
+                    return 2;
+                }
+            }
+        }
+    }
+
+    let Some(raw_target) = target_arg else {
+        emit_cli_error(want_json, "Usage: rustwin fs-clean <path> [--apply] [--json]");
+        return 2;
+    };
+
+    let target_path = if raw_target.starts_with(r"\\")
+        || raw_target.starts_with("//")
+        || raw_target.starts_with(r"\??\")
+    {
+        PathBuf::from(&raw_target)
+    } else {
+        let p = PathBuf::from(&raw_target);
+        if p.is_absolute() {
+            p
+        } else {
+            match std::env::current_dir() {
+                Ok(cwd) => cwd.join(p),
+                Err(_) => p,
+            }
+        }
+    };
+
+    let meta = match fs::symlink_metadata(&target_path) {
+        Ok(m) => m,
+        Err(e) => {
+            emit_cli_error(want_json, &format!("failed to stat '{}': {e}", target_path.display()));
+            return 1;
+        }
+    };
+    if meta.file_type().is_symlink() {
+        emit_cli_error(want_json, &format!("refusing fs-clean on symlink '{}'", target_path.display()));
+        return 1;
+    }
+
+    if meta.is_dir() {
+        let dry_run = !apply;
+        return match rustwin_vram::fs_privacy::sanitize_folder_tracking(&target_path, 10_000, dry_run) {
+            Ok((zone_count, clutter_count)) => {
+                if want_json {
+                    println!("{}", format_folder_clean_json(&target_path, dry_run, zone_count, clutter_count));
+                } else {
+                    let mode = if dry_run { "DRY-RUN" } else { "APPLIED" };
+                    println!("=== RustWin Folder / USB Tracking Sanitizer ({mode}) ===");
+                    println!("  Target:                 {}", target_path.display());
+                    println!("  Zone.Identifier ADS:    {zone_count}");
+                    println!("  Clutter (Thumbs/.DS):   {clutter_count}");
+                    if dry_run {
+                        println!("  Pass `--apply` to remove detected Zone.Identifier streams and clutter files.");
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                emit_cli_error(want_json, &e);
+                1
+            }
+        };
+    }
+
+    if !meta.is_file() {
+        emit_cli_error(want_json, &format!("target '{}' is neither a regular file nor a directory", target_path.display()));
+        return 1;
+    }
+
+    if !apply {
+        let ext_lower = target_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let format = match ext_lower.as_str() {
+            "jpg" | "jpeg" => "jpeg",
+            "png" => "png",
+            _ => "other",
+        };
+        return match rustwin_vram::fs_privacy::list_alternate_streams(&target_path) {
+            Ok(streams) => {
+                if want_json {
+                    println!("{}", format_fs_clean_preview_json(&target_path, format, &streams));
+                } else {
+                    let zone_n = streams.iter().filter(|s| s.is_zone_identifier).count();
+                    println!("=== RustWin File Metadata & ADS Preview (DRY-RUN) ===");
+                    println!("  File:          {}", target_path.display());
+                    println!(
+                        "  Image Strip:   {}",
+                        match format {
+                            "jpeg" => "JPEG (APP1/EXIF/GPS/XMP, APP12, APP13, COM would be stripped losslessly)",
+                            "png" => "PNG (tEXt, zTXt, iTXt, eXIf, tIME, pHYs would be stripped losslessly)",
+                            _ => "not JPEG/PNG (ADS-only cleanup)",
+                        }
+                    );
+                    println!("  NTFS ADS:      {} stream(s) ({} Zone.Identifier)", streams.len(), zone_n);
+                    for s in &streams {
+                        println!(
+                            "    - {} ({} bytes{})",
+                            s.name,
+                            s.size_bytes,
+                            if s.is_zone_identifier { ", MOTW" } else { "" }
+                        );
+                    }
+                    println!("  Pass `--apply` to strip metadata and alternate data streams.");
+                }
+                0
+            }
+            Err(e) => {
+                emit_cli_error(want_json, &e);
+                1
+            }
+        };
+    }
+
+    match rustwin_vram::fs_privacy::sanitize_file_metadata(&target_path) {
+        Ok(report) => {
+            if want_json {
+                println!("{}", rustwin_vram::fs_privacy::metadata_report_to_json(&report));
+            } else {
+                let saved = report.bytes_before.saturating_sub(report.bytes_after);
+                println!("=== RustWin File Metadata & ADS Sanitized ===");
+                println!("  File:              {}", report.file_path);
+                println!("  Format:            {}", report.format);
+                println!("  Stripped Segments: {}", report.stripped_segments);
+                println!("  ADS Removed:       {}", report.ads_removed);
+                println!(
+                    "  Size:              {} -> {} (saved {})",
+                    format_bytes_human(report.bytes_before),
+                    format_bytes_human(report.bytes_after),
+                    format_bytes_human(saved)
+                );
+            }
+            0
+        }
+        Err(e) => {
+            emit_cli_error(want_json, &e);
+            1
+        }
+    }
+}
+
+fn cmd_fs_traces(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let mut clean_spec: Option<String> = None;
+    let mut apply = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--json" {
+            i += 1;
+            continue;
+        }
+        if a == "--apply" {
+            apply = true;
+            i += 1;
+            continue;
+        }
+        if a == "--dry-run" {
+            apply = false;
+            i += 1;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--clean=") {
+            clean_spec = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if a == "--clean" {
+            let Some(val) = args.get(i + 1) else {
+                emit_cli_error(want_json, "missing value for --clean <all|id1,id2>");
+                return 2;
+            };
+            clean_spec = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        emit_cli_error(
+            want_json,
+            &format!("Usage: rustwin fs-traces [--clean <all|id1,id2>] [--apply] [--json] (unknown: {a})"),
+        );
+        return 2;
+    }
+
+    if let Some(spec) = clean_spec {
+        let ids = match parse_trace_clean_ids(&spec) {
+            Ok(v) => v,
+            Err(e) => {
+                emit_cli_error(want_json, &e);
+                return 2;
+            }
+        };
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let dry_run = !apply;
+        return match rustwin_vram::fs_privacy::clean_windows_fs_traces(&id_refs, dry_run) {
+            Ok(res) => {
+                if want_json {
+                    println!("{}", format_trace_clean_json(dry_run, &res));
+                } else {
+                    let mode = if dry_run { "DRY-RUN" } else { "APPLIED" };
+                    println!("=== RustWin Windows Privacy Traces Clean ({mode}) ===");
+                    println!(
+                        "  Items: {} | Reclaimed: {} | Skipped/Locked: {}",
+                        res.cleaned_items,
+                        format_bytes_human(res.reclaimed_bytes),
+                        res.skipped_locked
+                    );
+                    for note in &res.notes {
+                        println!("  - {note}");
+                    }
+                    if dry_run {
+                        println!("  Pass `--apply` to execute trace cleanup.");
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                emit_cli_error(want_json, &e);
+                if e.starts_with("unknown privacy trace category") { 2 } else { 1 }
+            }
+        };
+    }
+
+    let cats = rustwin_vram::fs_privacy::scan_windows_fs_traces();
+    if want_json {
+        println!("{}", rustwin_vram::fs_privacy::traces_to_json(&cats));
+        return 0;
+    }
+
+    let total_items: usize = cats.iter().map(|c| c.item_count).sum();
+    let total_bytes: u64 = cats.iter().map(|c| c.total_bytes).sum();
+    println!(
+        "=== RustWin Windows Explorer & FS Privacy Traces ({} items, {}) ===",
+        total_items,
+        format_bytes_human(total_bytes)
+    );
+    println!("  {:<16}  {:>7}  {:>11}  CATEGORY / DETAIL", "ID", "COUNT", "SIZE");
+    for c in &cats {
+        println!(
+            "  {:<16}  {:>7}  {:>11}  {} — {}",
+            c.id,
+            c.item_count,
+            format_bytes_human(c.total_bytes),
+            c.title_en,
+            c.detail
+        );
+    }
+    println!("\n  Dry-run cleanup: rustwin fs-traces --clean all (add `--apply` to commit).");
+    0
+}
+
+fn cmd_shred(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let mut confirmed = false;
+    let mut target: Option<String> = None;
+
+    for a in args {
+        match a.as_str() {
+            "--json" => {}
+            "--confirm" => confirmed = true,
+            s if s.starts_with('-') => {
+                emit_cli_error(want_json, &format!("Usage: rustwin shred <path> [--confirm] [--json] (unknown flag: {s})"));
+                return 2;
+            }
+            s => {
+                if target.is_none() {
+                    target = Some(s.to_string());
+                } else {
+                    emit_cli_error(want_json, &format!("Usage: rustwin shred <path> [--confirm] [--json] (unexpected argument: {s})"));
+                    return 2;
+                }
+            }
+        }
+    }
+
+    let Some(path_str) = target else {
+        emit_cli_error(want_json, "Usage: rustwin shred <path> [--confirm] [--json]");
+        return 2;
+    };
+
+    match rustwin_vram::fs_privacy::shred_file_honest(std::path::Path::new(&path_str), confirmed) {
+        Ok(report) => {
+            if want_json {
+                println!("{}", rustwin_vram::fs_privacy::shred_report_to_json(&report));
+            } else {
+                let media = match report.media_is_ssd {
+                    Some(true) => "SSD/NVMe",
+                    Some(false) => "HDD",
+                    None => "Unknown",
+                };
+                println!(
+                    "OK: Shredded '{}' ({} overwritten with CSPRNG, media={media})",
+                    report.path,
+                    format_bytes_human(report.bytes_overwritten)
+                );
+                println!("  EN: {}", report.honest_note_en);
+                println!("  RU: {}", report.honest_note_ru);
+            }
+            0
+        }
+        Err(e) => {
+            if !confirmed {
+                let msg = format!("{e}. Pass `--confirm` to permanently overwrite and unlink this file.");
+                if want_json {
+                    println!(
+                        "{{\"ok\":false,\"confirmed\":false,\"error\":\"{}\"}}",
+                        rustwin_vram::json_escape(&msg)
+                    );
+                } else {
+                    eprintln!("REFUSED: {msg}");
+                }
+                2
+            } else {
+                if want_json {
+                    println!(
+                        "{{\"ok\":false,\"confirmed\":true,\"error\":\"{}\"}}",
+                        rustwin_vram::json_escape(&e)
+                    );
+                } else {
+                    eprintln!("ERROR: {e}");
+                }
+                1
+            }
+        }
+    }
+}
+
+fn cmd_usb_guard(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let mut pos: Vec<&str> = Vec::new();
+    for a in args {
+        if a == "--json" {
+            continue;
+        }
+        if a.starts_with('-') {
+            emit_cli_error(
+                want_json,
+                &format!("Usage: rustwin usb-guard [status|autorun <block|allow>|readonly <on|off>|eject <letter>] [--json] (unknown flag: {a})"),
+            );
+            return 2;
+        }
+        pos.push(a.as_str());
+    }
+
+    let sub = pos.first().copied().unwrap_or("status");
+    match sub {
+        "status" => {
+            if pos.len() > 1 {
+                emit_cli_error(want_json, "Usage: rustwin usb-guard status [--json]");
+                return 2;
+            }
+            let posture = rustwin_vram::fs_privacy::scan_disk_and_usb_security();
+            if want_json {
+                println!("{}", rustwin_vram::fs_privacy::usb_security_to_json(&posture));
+                return 0;
+            }
+            let yn = |b: bool| if b { "yes" } else { "no" };
+            println!("=== RustWin USB & Disk Security Guard ===");
+            println!("  AutoRun Blocked (HKCU): {}", yn(posture.autorun_blocked_hkcu));
+            println!("  AutoRun Blocked (HKLM): {}", yn(posture.autorun_blocked_hklm));
+            println!(
+                "  USB Write-Protect:      {}",
+                if posture.usb_write_protect { "ON (read-only)" } else { "OFF (read/write)" }
+            );
+            println!("  USBSTOR Driver Enabled: {}", yn(posture.usbstor_enabled));
+            println!("  USB Device History:     {} device(s)", posture.usb_history_count);
+            println!("\n  Mounted Drives ({}):", posture.drives.len());
+            println!(
+                "  {:<5}  {:<15}  {:<8}  {:<7}  {:<5}  {:<3}  {:<11}  {:>15}  LABEL",
+                "DRIVE", "KIND", "BUS", "FS", "MEDIA", "RO", "BITLOCKER", "FREE / TOTAL"
+            );
+            for d in &posture.drives {
+                let media = match d.is_ssd {
+                    Some(true) => "SSD",
+                    Some(false) => "HDD",
+                    None => "?",
+                };
+                let bus = if d.bus_type.is_empty() {
+                    "Unknown"
+                } else {
+                    d.bus_type.as_str()
+                };
+                let ro = if d.read_only_volume { "yes" } else { "no" };
+                let cap = if d.total_gb > 0.0 {
+                    format!("{:.1}/{:.1} GB", d.free_gb, d.total_gb)
+                } else {
+                    "-".to_string()
+                };
+                println!(
+                    "  {:<5}  {:<15}  {:<8}  {:<7}  {:<5}  {:<3}  {:<11}  {:>15}  {}",
+                    d.letter, d.drive_kind, bus, d.filesystem, media, ro, d.bitlocker_status, cap, d.label
+                );
+            }
+            0
+        }
+        "autorun" => {
+            if pos.len() != 2 {
+                emit_cli_error(want_json, "Usage: rustwin usb-guard autorun <block|allow> [--json]");
+                return 2;
+            }
+            let block = match pos[1].to_ascii_lowercase().as_str() {
+                "block" => true,
+                "allow" => false,
+                other => {
+                    emit_cli_error(want_json, &format!("invalid autorun mode '{other}' (expected block|allow)"));
+                    return 2;
+                }
+            };
+            match rustwin_vram::fs_privacy::set_usb_autorun_guard(block) {
+                Ok(msg) => {
+                    if want_json {
+                        println!("{{\"ok\":true,\"autorun_blocked\":{block},\"message\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                    } else {
+                        println!("OK: {msg}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    emit_cli_error(want_json, &e);
+                    1
+                }
+            }
+        }
+        "readonly" => {
+            if pos.len() != 2 {
+                emit_cli_error(want_json, "Usage: rustwin usb-guard readonly <on|off> [--json]");
+                return 2;
+            }
+            let read_only = match pos[1].to_ascii_lowercase().as_str() {
+                "on" => true,
+                "off" => false,
+                other => {
+                    emit_cli_error(want_json, &format!("invalid readonly mode '{other}' (expected on|off)"));
+                    return 2;
+                }
+            };
+            match rustwin_vram::fs_privacy::set_usb_write_protect(read_only) {
+                Ok(msg) => {
+                    if want_json {
+                        println!("{{\"ok\":true,\"usb_write_protect\":{read_only},\"message\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                    } else {
+                        println!("OK: {msg}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    emit_cli_error(want_json, &e);
+                    1
+                }
+            }
+        }
+        "eject" => {
+            if pos.len() != 2 {
+                emit_cli_error(want_json, "Usage: rustwin usb-guard eject <letter> [--json]");
+                return 2;
+            }
+            let Some(letter) = parse_drive_letter_arg(pos[1]) else {
+                emit_cli_error(want_json, &format!("invalid drive letter '{}' (expected e.g. F or F:)", pos[1]));
+                return 2;
+            };
+            match rustwin_vram::fs_privacy::safe_eject_removable_drive(letter) {
+                Ok(msg) => {
+                    if want_json {
+                        println!("{{\"ok\":true,\"drive\":\"{letter}:\",\"message\":\"{}\"}}", rustwin_vram::json_escape(&msg));
+                    } else {
+                        println!("OK: {msg}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    emit_cli_error(want_json, &e);
+                    1
+                }
+            }
+        }
+        other => {
+            emit_cli_error(
+                want_json,
+                &format!("Usage: rustwin usb-guard [status|autorun <block|allow>|readonly <on|off>|eject <letter>] [--json] (unknown: {other})"),
+            );
+            2
+        }
+    }
+}
+
+fn cmd_fs_inspect(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let mut target_arg: Option<String> = None;
+
+    for a in args {
+        match a.as_str() {
+            "--json" => {}
+            s if s.starts_with('-') => {
+                emit_cli_error(
+                    want_json,
+                    &format!("Usage: rustwin fs-inspect <path> [--json] (unknown flag: {s})"),
+                );
+                return 2;
+            }
+            s => {
+                if target_arg.is_none() {
+                    target_arg = Some(s.to_string());
+                } else {
+                    emit_cli_error(
+                        want_json,
+                        &format!("Usage: rustwin fs-inspect <path> [--json] (unexpected argument: {s})"),
+                    );
+                    return 2;
+                }
+            }
+        }
+    }
+
+    let Some(raw_target) = target_arg else {
+        emit_cli_error(want_json, "Usage: rustwin fs-inspect <path> [--json]");
+        return 2;
+    };
+
+    let target_path = resolve_cli_local_path(&raw_target);
+    match rustwin_vram::fs_privacy::inspect_file_privacy(&target_path) {
+        Ok(info) => {
+            if want_json {
+                println!("{}", rustwin_vram::fs_privacy::file_inspection_to_json(&info));
+            } else {
+                let zone_n = info.ads_streams.iter().filter(|s| s.is_zone_identifier).count();
+                println!("=== RustWin File Privacy Inspection (Read-Only) ===");
+                println!("  File:                {}", info.path);
+                println!("  Format:              {}", info.format);
+                println!("  Strippable Segments: {}", info.strippable_segments);
+                println!(
+                    "  NTFS ADS Streams:    {} ({} Zone.Identifier)",
+                    info.ads_streams.len(),
+                    zone_n
+                );
+                for s in &info.ads_streams {
+                    println!(
+                        "    - {} ({} bytes{})",
+                        s.name,
+                        s.size_bytes,
+                        if s.is_zone_identifier { ", MOTW" } else { "" }
+                    );
+                }
+                if !info.container_warning_en.is_empty() || !info.container_warning_ru.is_empty() {
+                    println!("  Container Warning (EN): {}", info.container_warning_en);
+                    println!("  Container Warning (RU): {}", info.container_warning_ru);
+                }
+            }
+            0
+        }
+        Err(e) => {
+            emit_cli_error(want_json, &e);
+            1
+        }
+    }
+}
+
+fn cmd_volume_audit(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let parsed = match parse_volume_audit_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            emit_cli_error(want_json, &e);
+            return 2;
+        }
+    };
+
+    match rustwin_vram::fs_privacy::scan_volume_after_date(
+        parsed.drive,
+        &parsed.after_ymd,
+        parsed.max_hits,
+    ) {
+        Ok(report) => {
+            if parsed.want_json {
+                println!("{}", rustwin_vram::fs_privacy::volume_cutoff_to_json(&report));
+            } else {
+                let usn_label = match report.usn_active {
+                    Some(true) => "ACTIVE",
+                    Some(false) => "INACTIVE",
+                    None => "UNKNOWN (requires Admin)",
+                };
+                let media_label = match report.media_is_ssd {
+                    Some(true) => "SSD",
+                    Some(false) => "HDD",
+                    None => "Unknown",
+                };
+                println!(
+                    "=== RustWin Volume Date-Cutoff Audit ({} after {}) ===",
+                    report.drive, report.cutoff_ymd
+                );
+                println!(
+                    "  Media: {} | NTFS $UsnJrnl: {} | Total Hit Size: {}",
+                    media_label,
+                    usn_label,
+                    format_bytes_human(report.total_hit_bytes)
+                );
+                println!("\n  Post-Cutoff Items ({}):", report.hits.len());
+                if report.hits.is_empty() {
+                    println!("    (none)");
+                } else {
+                    println!(
+                        "    {:<4}  {:<10}  {:<10}  {:>11}  PATH",
+                        "TYPE", "CREATED", "MODIFIED", "SIZE"
+                    );
+                    for h in &report.hits {
+                        println!(
+                            "    {:<4}  {:<10}  {:<10}  {:>11}  {}",
+                            if h.is_dir { "DIR" } else { "FILE" },
+                            h.created_ymd,
+                            h.modified_ymd,
+                            format_bytes_human(h.size_bytes),
+                            h.path
+                        );
+                    }
+                }
+                println!(
+                    "\n  $Recycle.Bin Post-Cutoff Hits ({}):",
+                    report.recycle_bin_hits.len()
+                );
+                if report.recycle_bin_hits.is_empty() {
+                    println!("    (none)");
+                } else {
+                    println!(
+                        "    {:<4}  {:<10}  {:<10}  {:>11}  PATH",
+                        "TYPE", "CREATED", "MODIFIED", "SIZE"
+                    );
+                    for h in &report.recycle_bin_hits {
+                        println!(
+                            "    {:<4}  {:<10}  {:<10}  {:>11}  {}",
+                            if h.is_dir { "DIR" } else { "FILE" },
+                            h.created_ymd,
+                            h.modified_ymd,
+                            format_bytes_human(h.size_bytes),
+                            h.path
+                        );
+                    }
+                }
+            }
+            0
+        }
+        Err(e) => {
+            emit_cli_error(parsed.want_json, &e);
+            1
+        }
+    }
+}
+
+fn cmd_volume_purge(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let parsed = match parse_volume_purge_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            emit_cli_error(want_json, &e);
+            return 2;
+        }
+    };
+
+    match rustwin_vram::fs_privacy::purge_volume_after_date(
+        parsed.drive,
+        &parsed.after_ymd,
+        parsed.opts,
+        parsed.confirmed,
+    ) {
+        Ok(report) => {
+            if parsed.want_json {
+                println!("{}", rustwin_vram::fs_privacy::volume_purge_to_json(&report));
+            } else {
+                println!(
+                    "=== RustWin Volume Date-Cutoff Purge ({} after {}) ===",
+                    report.drive, report.cutoff_ymd
+                );
+                println!("  Removed Items:           {}", report.removed_items);
+                println!("  Removed $Recycle.Bin:    {}", report.removed_recycle_entries);
+                println!(
+                    "  Bytes Removed:           {}",
+                    format_bytes_human(report.bytes_removed)
+                );
+                println!(
+                    "  NTFS $UsnJrnl Deleted:   {}",
+                    if report.usn_deleted { "yes" } else { "no" }
+                );
+                println!("  MFT Slots Scrubbed:      {}", report.mft_slots_scrubbed);
+                println!(
+                    "  SSD TRIM Executed:       {}",
+                    if report.trim_executed { "yes" } else { "no" }
+                );
+                println!(
+                    "  Free Space Wiped:        {}",
+                    if report.free_space_wiped { "yes" } else { "no" }
+                );
+                println!("  Honest Note (EN): {}", report.honest_note_en);
+                println!("  Honest Note (RU): {}", report.honest_note_ru);
+            }
+            0
+        }
+        Err(e) => {
+            if !parsed.confirmed {
+                let preview = format!(
+                    "rustwin volume-audit {}: --after {}",
+                    parsed.drive, parsed.after_ymd
+                );
+                let msg = format!(
+                    "{e}. Preview targets first with `{preview}`, then re-run with `--confirm` to permanently purge post-cutoff items."
+                );
+                if parsed.want_json {
+                    println!(
+                        "{{\"ok\":false,\"confirmed\":false,\"drive\":\"{}:\",\"cutoff_ymd\":\"{}\",\"preview_cmd\":\"{}\",\"error\":\"{}\"}}",
+                        parsed.drive,
+                        rustwin_vram::json_escape(&parsed.after_ymd),
+                        rustwin_vram::json_escape(&preview),
+                        rustwin_vram::json_escape(&msg)
+                    );
+                } else {
+                    eprintln!("REFUSED: {msg}");
+                }
+                2
+            } else {
+                if parsed.want_json {
+                    println!(
+                        "{{\"ok\":false,\"confirmed\":true,\"drive\":\"{}:\",\"cutoff_ymd\":\"{}\",\"error\":\"{}\"}}",
+                        parsed.drive,
+                        rustwin_vram::json_escape(&parsed.after_ymd),
+                        rustwin_vram::json_escape(&e)
+                    );
+                } else {
+                    eprintln!("ERROR: {e}");
+                }
+                1
+            }
+        }
+    }
+}
+
+fn cmd_volume_sanitize(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let parsed = match parse_volume_sanitize_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            emit_cli_error(want_json, &e);
+            return 2;
+        }
+    };
+
+    match rustwin_vram::fs_privacy::sanitize_volume_privacy(
+        parsed.drive,
+        parsed.opts,
+        parsed.confirmed,
+    ) {
+        Ok(report) => {
+            if parsed.want_json {
+                println!("{}", rustwin_vram::fs_privacy::volume_purge_to_json(&report));
+            } else {
+                println!(
+                    "=== RustWin Volume Privacy Sanitization ({}) ===",
+                    report.drive
+                );
+                println!("  ADS / Clutter Removed:   {}", report.removed_items);
+                println!(
+                    "  NTFS $UsnJrnl Deleted:   {}",
+                    if report.usn_deleted { "yes" } else { "no" }
+                );
+                println!("  MFT Slots Scrubbed:      {}", report.mft_slots_scrubbed);
+                println!(
+                    "  SSD TRIM Executed:       {}",
+                    if report.trim_executed { "yes" } else { "no" }
+                );
+                println!(
+                    "  Free Space Wiped:        {}",
+                    if report.free_space_wiped { "yes" } else { "no" }
+                );
+                println!("  Honest Note (EN): {}", report.honest_note_en);
+                println!("  Honest Note (RU): {}", report.honest_note_ru);
+            }
+            0
+        }
+        Err(e) => {
+            if !parsed.confirmed {
+                let msg = format!(
+                    "{e}. Planned non-destructive sanitization on {}: (usn={}, mft_scrub={}, trim={}, wipe_free_space={}). Pass `--confirm` to execute.",
+                    parsed.drive,
+                    parsed.opts.delete_usn,
+                    parsed.opts.scrub_mft_slots,
+                    parsed.opts.run_trim,
+                    parsed.opts.wipe_free_space
+                );
+                if parsed.want_json {
+                    println!(
+                        "{{\"ok\":false,\"confirmed\":false,\"drive\":\"{}:\",\"delete_usn\":{},\"scrub_mft_slots\":{},\"run_trim\":{},\"wipe_free_space\":{},\"error\":\"{}\"}}",
+                        parsed.drive,
+                        parsed.opts.delete_usn,
+                        parsed.opts.scrub_mft_slots,
+                        parsed.opts.run_trim,
+                        parsed.opts.wipe_free_space,
+                        rustwin_vram::json_escape(&msg)
+                    );
+                } else {
+                    eprintln!("REFUSED: {msg}");
+                }
+                2
+            } else {
+                if parsed.want_json {
+                    println!(
+                        "{{\"ok\":false,\"confirmed\":true,\"drive\":\"{}:\",\"error\":\"{}\"}}",
+                        parsed.drive,
+                        rustwin_vram::json_escape(&e)
+                    );
+                } else {
+                    eprintln!("ERROR: {e}");
+                }
+                1
+            }
+        }
+    }
+}
+
+fn cmd_usn(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let parsed = match parse_usn_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            emit_cli_error(want_json, &e);
+            return 2;
+        }
+    };
+
+    match parsed.action {
+        UsnCliAction::Status => match rustwin_vram::fs_privacy::query_usn_journal(parsed.drive) {
+            Ok(status) => {
+                if parsed.want_json {
+                    println!("{}", rustwin_vram::fs_privacy::usn_status_to_json(&status));
+                } else {
+                    println!("=== RustWin NTFS $UsnJrnl Status ({}) ===", status.drive);
+                    println!("  Active:      {}", if status.active { "YES" } else { "NO" });
+                    if status.active {
+                        println!("  Journal ID:  0x{:016X}", status.journal_id);
+                        println!("  Max Size:    {}", format_bytes_human(status.max_size_bytes));
+                        println!("  Next USN:    {}", status.next_usn);
+                    }
+                    println!("  Note:        {}", status.note);
+                }
+                0
+            }
+            Err(e) => {
+                emit_cli_error(parsed.want_json, &e);
+                1
+            }
+        },
+        UsnCliAction::Delete => {
+            match rustwin_vram::fs_privacy::delete_usn_journal(parsed.drive, parsed.confirmed) {
+                Ok(msg) => {
+                    if parsed.want_json {
+                        println!(
+                            "{{\"ok\":true,\"drive\":\"{}:\",\"message\":\"{}\"}}",
+                            parsed.drive,
+                            rustwin_vram::json_escape(&msg)
+                        );
+                    } else {
+                        println!("OK: {msg}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    if !parsed.confirmed {
+                        let msg = format!(
+                            "{e}. Pass `--confirm` to delete NTFS $UsnJrnl on {}:. Check status first with `rustwin usn {}: status`.",
+                            parsed.drive, parsed.drive
+                        );
+                        if parsed.want_json {
+                            println!(
+                                "{{\"ok\":false,\"confirmed\":false,\"drive\":\"{}:\",\"error\":\"{}\"}}",
+                                parsed.drive,
+                                rustwin_vram::json_escape(&msg)
+                            );
+                        } else {
+                            eprintln!("REFUSED: {msg}");
+                        }
+                        2
+                    } else {
+                        if parsed.want_json {
+                            println!(
+                                "{{\"ok\":false,\"confirmed\":true,\"drive\":\"{}:\",\"error\":\"{}\"}}",
+                                parsed.drive,
+                                rustwin_vram::json_escape(&e)
+                            );
+                        } else {
+                            eprintln!("ERROR: {e}");
+                        }
+                        1
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5116,18 +8418,22 @@ mod tests {
         };
         let entries = vec![
             mk("SearchHost.exe", true),
+            mk("StartMenuExperienceHost.exe", true),
             mk("msedgewebview2.exe", true),
             mk("brave.exe", true),
             mk("user_custom.exe", false),
         ];
 
-        // Workstation/Gaming: only interactive apps outside LEAN_WARP_SHELL_APPS are unexpected
+        // Workstation/Gaming: apps outside LEAN_WARP_SHELL_APPS (including shared WebView2 & browsers) are unexpected
         let ws_unexp = unexpected_managed_warp_apps(os_mode::OsMode::Workstation, &entries);
-        assert_eq!(ws_unexp, vec!["brave.exe"]);
+        assert_eq!(ws_unexp, vec!["msedgewebview2.exe", "brave.exe"]);
         let ws_kept = desired_managed_warp_apps_for_mode(os_mode::OsMode::Workstation, &entries);
-        assert_eq!(ws_kept, vec!["SearchHost.exe", "msedgewebview2.exe"]);
+        assert_eq!(ws_kept, vec!["SearchHost.exe", "StartMenuExperienceHost.exe"]);
 
-        let lean_only = vec![mk("SearchHost.exe", true), mk("msedgewebview2.exe", true)];
+        let lean_only = vec![
+            mk("SearchHost.exe", true),
+            mk("StartMenuExperienceHost.exe", true),
+        ];
         assert!(unexpected_managed_warp_apps(os_mode::OsMode::Workstation, &lean_only).is_empty());
         assert!(unexpected_managed_warp_apps(os_mode::OsMode::Gaming, &lean_only).is_empty());
 
@@ -5136,7 +8442,7 @@ mod tests {
 
         // Stock: ANY managed ForceWARP=1 entry is unexpected and cleared
         let stock_unexp = unexpected_managed_warp_apps(os_mode::OsMode::Stock, &lean_only);
-        assert_eq!(stock_unexp, vec!["SearchHost.exe", "msedgewebview2.exe"]);
+        assert_eq!(stock_unexp, vec!["SearchHost.exe", "StartMenuExperienceHost.exe"]);
         assert!(desired_managed_warp_apps_for_mode(os_mode::OsMode::Stock, &lean_only).is_empty());
 
         let (ok, issues) = evaluate_warp_sanity(
@@ -5308,5 +8614,318 @@ mod tests {
         assert!(want_json);
         assert_eq!(exe.as_deref(), Some(r"C:\Windows\System32\cmd.exe"));
         assert_eq!(child_args, vec!["/C", "echo", "hi"]);
+    }
+
+    #[test]
+    fn wave1_json_formatters_emit_expected_fields() {
+        use rustwin_vram::power_tools::{CbsFaultEntry, CbsFaultSummary, PendingRebootReport};
+        use rustwin_vram::privacy_ports::{PortOwnerEntry, PrivacyAccessEntry, PrivacyDevice, PrivacySnapshot};
+        use rustwin_vram::storage_smart::{NvmeSmartHealth, TrimPolicyStatus, VolumeStorageHealth};
+
+        let vols = vec![VolumeStorageHealth {
+            letter: "C:".into(),
+            physical_drive: Some(0),
+            partition_number: Some(3),
+            is_ssd: Some(true),
+            trim_supported: Some(true),
+            volume_dirty: Some(false),
+            model: "NVMe \"Test\"".into(),
+            bus_type: "NVMe".into(),
+            smart: Some(NvmeSmartHealth {
+                critical_warning: 0,
+                temp_celsius: 39,
+                available_spare_pct: 100,
+                available_spare_threshold_pct: 10,
+                percentage_used: 2,
+                power_on_hours: 1200,
+                unsafe_shutdowns: 5,
+                media_errors: 0,
+                error_log_entries: 0,
+            }),
+        }];
+        let trim = TrimPolicyStatus {
+            ntfs_disable_delete_notify: Some(0),
+            trim_effectively_enabled: true,
+        };
+        let smart_j = format_smart_health_json(&vols, &trim);
+        assert!(smart_j.contains("\"trim_effectively_enabled\":true"));
+        assert!(smart_j.contains("\"ntfs_disable_delete_notify\":0"));
+        assert!(smart_j.contains("\"model\":\"NVMe \\\"Test\\\"\""));
+        assert!(smart_j.contains("\"temp_celsius\":39"));
+
+        let ports = vec![PortOwnerEntry {
+            proto: "TCP",
+            ip_version: 4,
+            local_addr: "127.0.0.1".into(),
+            local_port: 3000,
+            state: "LISTEN",
+            pid: 4242,
+            process_name: "node.exe".into(),
+            protected: false,
+        }];
+        let ports_j = format_ports_json(&ports);
+        assert!(ports_j.starts_with('[') && ports_j.ends_with(']'));
+        assert!(ports_j.contains("\"local_port\":3000"));
+        assert!(ports_j.contains("\"protected\":false"));
+
+        let priv_snap = PrivacySnapshot {
+            mic_global_allowed: Some(true),
+            cam_global_allowed: Some(false),
+            entries: vec![PrivacyAccessEntry {
+                device: PrivacyDevice::Microphone,
+                app_key: r"NonPackaged\C:#demo.exe".into(),
+                display_name: "demo.exe".into(),
+                full_path_or_id: r"C:\demo.exe".into(),
+                non_packaged: true,
+                allowed: Some(true),
+                active_now: true,
+                stale_active_hint: false,
+                last_used_unix_secs: Some(1_700_000_000),
+            }],
+        };
+        let priv_j = format_privacy_snapshot_json(&priv_snap);
+        assert!(priv_j.contains("\"mic_global_allowed\":true"));
+        assert!(priv_j.contains("\"cam_global_allowed\":false"));
+        assert!(priv_j.contains("\"display_name\":\"demo.exe\""));
+
+        let pending = PendingRebootReport {
+            reboot_required: true,
+            cbs_reboot_pending: true,
+            cbs_packages_pending: false,
+            wu_reboot_required: false,
+            pending_file_renames_count: 2,
+            computer_name_changed: false,
+            winsxs_pending_xml: false,
+            reasons: vec!["CBS RebootPending registry key is present".into()],
+        };
+        let cbs = CbsFaultSummary {
+            log_exists: true,
+            scanned_bytes: 1024,
+            faults: vec![CbsFaultEntry {
+                line: "Error 0x800f081f".into(),
+                code: Some("0x800f081f".into()),
+                explanation_ru: "RU",
+                explanation_en: "EN",
+            }],
+        };
+        let pend_j = format_pending_reboot_json(&pending, &cbs);
+        assert!(pend_j.contains("\"reboot_required\":true"));
+        assert!(pend_j.contains("\"fault_count\":1"));
+        assert!(pend_j.contains("\"code\":\"0x800f081f\""));
+    }
+
+    #[test]
+    fn wave2_cli_parsers_hub_tabs_and_json_helpers() {
+        use rustwin_vram::env_autoruns::EnvScope;
+        use rustwin_vram::fs_privacy::{FileStreamInfo, TraceCleanResult};
+        use rustwin_vram::minidump_ram::{RamCompositionSnapshot, WorkingSetTrimSummary};
+
+        // Wave-2 hub tab routing
+        assert_eq!(resolve_hub_tab(Some("crashes")), "crashes");
+        assert_eq!(resolve_hub_tab(Some("bsod")), "crashes");
+        assert_eq!(resolve_hub_tab(Some("minidump")), "crashes");
+        assert_eq!(resolve_hub_tab(Some("privacy-fs")), "privacy-fs");
+        assert_eq!(resolve_hub_tab(Some("usb")), "privacy-fs");
+        assert_eq!(resolve_hub_tab(Some("metadata")), "privacy-fs");
+        assert_eq!(resolve_hub_tab(Some("shred")), "privacy-fs");
+        assert_eq!(resolve_hub_tab(Some("fs-privacy")), "privacy-fs");
+        assert_eq!(resolve_hub_tab(Some("diag")), "diag");
+        assert_eq!(resolve_hub_tab(Some("rammap")), "diag");
+        assert_eq!(resolve_hub_tab(Some("hosts")), "diag");
+        assert_eq!(resolve_hub_tab(Some("autoruns")), "diag");
+        assert_eq!(resolve_hub_tab(None), "processes");
+
+        // Ping count bounds
+        assert_eq!(parse_ping_count("1").unwrap(), 1);
+        assert_eq!(parse_ping_count("8").unwrap(), 8);
+        assert!(parse_ping_count("0").is_err());
+        assert!(parse_ping_count("9").is_err());
+        assert!(parse_ping_count("abc").is_err());
+
+        // Drive letter parser
+        assert_eq!(parse_drive_letter_arg("f"), Some('F'));
+        assert_eq!(parse_drive_letter_arg("F:"), Some('F'));
+        assert_eq!(parse_drive_letter_arg(r"e:\"), Some('E'));
+        assert_eq!(parse_drive_letter_arg(""), None);
+        assert_eq!(parse_drive_letter_arg("1:"), None);
+        assert_eq!(parse_drive_letter_arg("CD:"), None);
+
+        // Env scope parser
+        assert_eq!(parse_env_scope_arg("user"), Some(Some(EnvScope::User)));
+        assert_eq!(parse_env_scope_arg("SYSTEM"), Some(Some(EnvScope::System)));
+        assert_eq!(parse_env_scope_arg("all"), Some(None));
+        assert_eq!(parse_env_scope_arg("bogus"), None);
+
+        // FS traces --clean parser (all 8 categories including Wave 2.5 ShellBags/MountPoints2/RecentDocs)
+        let all_ids = parse_trace_clean_ids("all").unwrap();
+        assert_eq!(all_ids.len(), 8);
+        assert!(all_ids.iter().any(|id| id == "shellbags"));
+        assert!(all_ids.iter().any(|id| id == "mount_points"));
+        assert!(all_ids.iter().any(|id| id == "recent_docs_mru"));
+        assert_eq!(
+            parse_trace_clean_ids("recent_links, explorer_mru").unwrap(),
+            vec!["recent_links", "explorer_mru"]
+        );
+        assert!(parse_trace_clean_ids(" , ").is_err());
+
+        // JSON helpers
+        let snap = RamCompositionSnapshot {
+            total_phys_mib: 32768.0,
+            avail_phys_mib: 16384.0,
+            in_use_phys_mib: 16384.0,
+            standby_mib: 4096.0,
+            modified_mib: 512.0,
+            free_zero_mib: 12288.0,
+            system_cache_mib: 1024.0,
+            kernel_paged_mib: 512.0,
+            kernel_nonpaged_mib: 256.0,
+            commit_total_mib: 18000.0,
+            commit_limit_mib: 36000.0,
+            commit_peak_mib: 20000.0,
+            handle_count: 100_000,
+            process_count: 150,
+            thread_count: 2500,
+            top_consumers: Vec::new(),
+        };
+        let trim = WorkingSetTrimSummary {
+            trimmed_processes: 3,
+            skipped_protected: 12,
+            failed_access: 1,
+            reclaimed_mib: 128.5,
+        };
+        let ram_trim_j = format_ram_trim_json(&snap, &trim, 40.0);
+        assert!(ram_trim_j.contains("\"reclaimed_mib\":128.50"));
+        assert!(ram_trim_j.contains("\"trimmed_processes\":3"));
+
+        let prev_j = format_fs_clean_preview_json(
+            std::path::Path::new(r"C:\Temp\sample.jpg"),
+            "jpeg",
+            &[FileStreamInfo {
+                name: ":Zone.Identifier:$DATA".into(),
+                size_bytes: 28,
+                is_zone_identifier: true,
+            }],
+        );
+        assert!(prev_j.contains("\"dry_run\":true"));
+        assert!(prev_j.contains("\"image_metadata_applicable\":true"));
+        assert!(prev_j.contains("\"zone_identifier_count\":1"));
+
+        let dir_j = format_folder_clean_json(std::path::Path::new(r"F:\"), true, 2, 1);
+        assert!(dir_j.contains("\"kind\":\"directory\""));
+        assert!(dir_j.contains("\"zone_identifier_streams\":2"));
+        assert!(dir_j.contains("\"clutter_files\":1"));
+
+        let trace_j = format_trace_clean_json(
+            true,
+            &TraceCleanResult {
+                cleaned_items: 4,
+                reclaimed_bytes: 2048,
+                skipped_locked: 1,
+                notes: vec!["recent_links: 4 would remove, 1 skipped".into()],
+            },
+        );
+        assert!(trace_j.contains("\"dry_run\":true"));
+        assert!(trace_j.contains("\"cleaned_items\":4"));
+        assert!(trace_j.contains("\"reclaimed_bytes\":2048"));
+    }
+
+    #[test]
+    fn wave25_high_confidentiality_cli_parsers() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<String>>();
+
+        // volume-audit parser
+        let audit_default = parse_volume_audit_args(&s(&["f:", "--after", "2026-08-31"])).unwrap();
+        assert_eq!(audit_default.drive, 'F');
+        assert_eq!(audit_default.after_ymd, "2026-08-31");
+        assert_eq!(audit_default.max_hits, 200);
+        assert!(!audit_default.want_json);
+
+        let audit_custom =
+            parse_volume_audit_args(&s(&["--after=2026-08-31", r"F:\", "--max=50", "--json"]))
+                .unwrap();
+        assert_eq!(audit_custom.drive, 'F');
+        assert_eq!(audit_custom.max_hits, 50);
+        assert!(audit_custom.want_json);
+
+        assert!(parse_volume_audit_args(&s(&["F:"])).is_err());
+        assert!(parse_volume_audit_args(&s(&["F:", "--after", "2026-02-29"])).is_err());
+        assert!(parse_volume_audit_args(&s(&["F:", "--after", "2026-08-31", "--max", "0"])).is_err());
+        assert!(parse_volume_audit_args(&s(&["12:", "--after", "2026-08-31"])).is_err());
+
+        // volume-purge parser
+        let purge_dry = parse_volume_purge_args(&s(&["F", "--after", "2026-08-31"])).unwrap();
+        assert_eq!(purge_dry.drive, 'F');
+        assert!(!purge_dry.confirmed);
+        assert!(!purge_dry.opts.delete_usn);
+        assert_eq!(purge_dry.opts.scrub_mft_slots, 0);
+        assert!(!purge_dry.opts.run_trim);
+        assert!(!purge_dry.opts.wipe_free_space);
+
+        let purge_full = parse_volume_purge_args(&s(&[
+            "F:",
+            "--after=2026-08-31",
+            "--confirm",
+            "--usn",
+            "--mft-scrub",
+            "2048",
+            "--trim",
+            "--wipe-free-space",
+            "--json",
+        ]))
+        .unwrap();
+        assert!(purge_full.confirmed);
+        assert!(purge_full.opts.delete_usn);
+        assert_eq!(purge_full.opts.scrub_mft_slots, 2048);
+        assert!(purge_full.opts.run_trim);
+        assert!(purge_full.opts.wipe_free_space);
+        assert!(purge_full.want_json);
+        assert!(parse_volume_purge_args(&s(&["F:", "--after", "2026-08-31", "--mft-scrub", "nan"])).is_err());
+
+        // volume-sanitize parser (defaults: usn=true, mft=4096, trim=true, wipe=false)
+        let san_def = parse_volume_sanitize_args(&s(&["F:"])).unwrap();
+        assert_eq!(san_def.drive, 'F');
+        assert!(!san_def.confirmed);
+        assert!(san_def.opts.delete_usn);
+        assert_eq!(san_def.opts.scrub_mft_slots, 4096);
+        assert!(san_def.opts.run_trim);
+        assert!(!san_def.opts.wipe_free_space);
+
+        let san_override = parse_volume_sanitize_args(&s(&[
+            "F:",
+            "--confirm",
+            "--no-usn",
+            "--mft-scrub=0",
+            "--no-trim",
+            "--wipe-free-space",
+            "--json",
+        ]))
+        .unwrap();
+        assert!(san_override.confirmed);
+        assert!(!san_override.opts.delete_usn);
+        assert_eq!(san_override.opts.scrub_mft_slots, 0);
+        assert!(!san_override.opts.run_trim);
+        assert!(san_override.opts.wipe_free_space);
+        assert!(san_override.want_json);
+        assert!(parse_volume_sanitize_args(&s(&["--confirm"])).is_err());
+
+        // usn parser
+        let usn_def = parse_usn_args(&s(&["F:"])).unwrap();
+        assert_eq!(usn_def.drive, 'F');
+        assert_eq!(usn_def.action, UsnCliAction::Status);
+        assert!(!usn_def.confirmed);
+
+        let usn_del_no_confirm = parse_usn_args(&s(&["f", "delete", "--json"])).unwrap();
+        assert_eq!(usn_del_no_confirm.drive, 'F');
+        assert_eq!(usn_del_no_confirm.action, UsnCliAction::Delete);
+        assert!(!usn_del_no_confirm.confirmed);
+        assert!(usn_del_no_confirm.want_json);
+
+        let usn_del_ok = parse_usn_args(&s(&["F:", "delete", "--confirm"])).unwrap();
+        assert_eq!(usn_del_ok.action, UsnCliAction::Delete);
+        assert!(usn_del_ok.confirmed);
+
+        assert!(parse_usn_args(&s(&["F:", "status", "--confirm"])).is_err());
+        assert!(parse_usn_args(&s(&["F:", "bogus"])).is_err());
+        assert!(parse_usn_args(&s(&[])).is_err());
     }
 }

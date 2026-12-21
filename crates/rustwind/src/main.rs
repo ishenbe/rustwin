@@ -37,6 +37,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static BAR_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static MANIFEST_RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// `0 = auto` (opt-in via `high_res_timer = true`, off on battery), `1 = force high (off on battery)`, `2 = force stock`.
 static TIMER_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -395,6 +396,21 @@ unsafe extern "system" {
 }
 
 const WM_CLOSE: u32 = 0x0010;
+const WM_BORDER_HIDE: u32 = 0x8003; // WM_APP + 3 (RustWinActiveBorderClass)
+const WM_RELOAD_LOOK: u32 = 0x8005; // WM_APP + 5 (RustWinBarRightClass)
+const PANIC_CLASSIC_TOAST: &str = "ПРИВЫЧНЫЙ WINDOWS ВОССТАНОВЛЕН (Ctrl+Win+Esc)";
+const AUTO_SCENE_BUILD_MIN_TICKS: u32 = 2;
+const AUTO_SCENE_CALL_POLL_SECS: u64 = 10;
+const BUILD_SCENE_EXES: &[&str] = &[
+    "cl.exe",
+    "rustc.exe",
+    "cargo.exe",
+    "msbuild.exe",
+    "ninja.exe",
+    "cmake.exe",
+    "lld-link.exe",
+    "unrealbuildtool.exe",
+];
 
 /// Exponential crash-backoff supervisor state for a critical RustWin OS child component.
 #[derive(Default)]
@@ -607,6 +623,12 @@ fn query_c_free_gb() -> f64 {
 struct ManifestConfig {
     mode: String,
     #[allow(dead_code)]
+    look_mode: Option<String>,
+    #[allow(dead_code)]
+    stage_a_floating_wings: bool,
+    #[allow(dead_code)]
+    active_border: bool,
+    #[allow(dead_code)]
     renderer_policy: String,
     vram_threshold_pct: u32,
     auto_minimize_occluded: bool,
@@ -656,6 +678,9 @@ impl Default for ManifestConfig {
     fn default() -> Self {
         Self {
             mode: "workstation".into(),
+            look_mode: None,
+            stage_a_floating_wings: false,
+            active_border: true,
             renderer_policy: "auto".into(),
             vram_threshold_pct: PRESSURE_VRAM_PCT,
             auto_minimize_occluded: false,
@@ -683,6 +708,8 @@ impl Default for ManifestConfig {
 
 fn parse_manifest_str(text: &str) -> ManifestConfig {
     let mut cfg = ManifestConfig::default();
+    let mut explicit_wings: Option<bool> = None;
+    let mut explicit_border: Option<bool> = None;
     let mut in_section = false;
     for raw_line in text.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -700,9 +727,29 @@ fn parse_manifest_str(text: &str) -> ManifestConfig {
             continue;
         };
         let key = k.trim();
-        let val = v.trim().trim_matches('"');
+        let val = v.trim().trim_matches('"').trim_matches('\'').trim();
         match key {
             "mode" if !val.is_empty() => cfg.mode = val.to_string(),
+            "look_mode" => {
+                let low = val.to_ascii_lowercase();
+                if matches!(low.as_str(), "classic" | "full") {
+                    cfg.look_mode = Some(low);
+                }
+            }
+            "stage_a_floating_wings" => {
+                if val.eq_ignore_ascii_case("true") {
+                    explicit_wings = Some(true);
+                } else if val.eq_ignore_ascii_case("false") {
+                    explicit_wings = Some(false);
+                }
+            }
+            "active_border" => {
+                if val.eq_ignore_ascii_case("true") {
+                    explicit_border = Some(true);
+                } else if val.eq_ignore_ascii_case("false") {
+                    explicit_border = Some(false);
+                }
+            }
             "renderer_policy" if !val.is_empty() => {
                 cfg.renderer_policy = val.to_ascii_lowercase();
             }
@@ -771,6 +818,20 @@ fn parse_manifest_str(text: &str) -> ManifestConfig {
             _ => {}
         }
     }
+    match cfg.look_mode.as_deref() {
+        Some("classic") => {
+            cfg.stage_a_floating_wings = false;
+            cfg.active_border = false;
+        }
+        Some("full") => {
+            cfg.stage_a_floating_wings = explicit_wings.unwrap_or(true);
+            cfg.active_border = explicit_border.unwrap_or(true);
+        }
+        _ => {
+            cfg.stage_a_floating_wings = explicit_wings.unwrap_or(false);
+            cfg.active_border = explicit_border.unwrap_or(true);
+        }
+    }
     cfg
 }
 
@@ -790,6 +851,12 @@ struct ManifestCache {
 }
 
 impl ManifestCache {
+    fn invalidate(&mut self) {
+        self.loaded = false;
+        self.mtime = None;
+        self.len = 0;
+    }
+
     fn read(&mut self, dir: &Path) -> ManifestConfig {
         let path = dir.join("rustwin-os.toml");
         if let Ok(meta) = fs::metadata(&path) {
@@ -813,6 +880,244 @@ impl ManifestCache {
         self.loaded = true;
         self.cfg.clone()
     }
+}
+
+/// Cleanly rewrites root-level Dual-Look keys in `rustwin-os.toml` to `"classic"` while
+/// preserving all other root keys, comments, and `[section]` blocks verbatim.
+fn rewrite_manifest_for_classic_look(existing: &str) -> String {
+    let base = if existing.trim().is_empty() {
+        "# RustWin OS Declarative State Manifest\nmode = \"workstation\"\n"
+    } else {
+        existing
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut in_section = false;
+    let mut found_look = false;
+    let mut found_border = false;
+    let mut found_wings = false;
+
+    let push_missing = |dst: &mut Vec<String>, f_look: bool, f_border: bool, f_wings: bool| {
+        if !f_look {
+            dst.push("look_mode = \"classic\"".into());
+        }
+        if !f_border {
+            dst.push("active_border = false".into());
+        }
+        if !f_wings {
+            dst.push("stage_a_floating_wings = false".into());
+        }
+    };
+
+    for raw_line in base.lines() {
+        let stripped = raw_line.split('#').next().unwrap_or("").trim();
+        if !in_section && stripped.starts_with('[') && stripped.ends_with(']') {
+            push_missing(&mut out, found_look, found_border, found_wings);
+            found_look = true;
+            found_border = true;
+            found_wings = true;
+            in_section = true;
+            out.push(raw_line.to_string());
+            continue;
+        }
+        if !in_section
+            && let Some((k, _)) = stripped.split_once('=')
+        {
+            match k.trim() {
+                "look_mode" => {
+                    if !found_look {
+                        out.push("look_mode = \"classic\"".into());
+                        found_look = true;
+                    }
+                    continue;
+                }
+                "active_border" => {
+                    if !found_border {
+                        out.push("active_border = false".into());
+                        found_border = true;
+                    }
+                    continue;
+                }
+                "stage_a_floating_wings" => {
+                    if !found_wings {
+                        out.push("stage_a_floating_wings = false".into());
+                        found_wings = true;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(raw_line.to_string());
+    }
+    if !in_section {
+        push_missing(&mut out, found_look, found_border, found_wings);
+    }
+    let mut body = out.join("\n");
+    body.push('\n');
+    body
+}
+
+fn apply_classic_look_to_manifest(dir: &Path) -> Result<(), String> {
+    let path = dir.join("rustwin-os.toml");
+    let tmp = dir.join(format!("rustwin-os.{}.classic.tmp", std::process::id()));
+    if !rustwin_vram::paths::has_no_reparse_in_chain(&path)
+        || !rustwin_vram::paths::has_no_reparse_in_chain(&tmp)
+    {
+        return Err("refusing to write manifest through reparse point".into());
+    }
+    let _ = fs::create_dir_all(dir);
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let body = rewrite_manifest_for_classic_look(&existing);
+    fs::write(&tmp, body).map_err(|e| format!("write classic manifest tmp: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("replace classic manifest: {e}"));
+    }
+    Ok(())
+}
+
+fn os_theme_snapshot_present(dir: &Path) -> bool {
+    let snap = dir.join("rustwin-theme-snapshot.tsv");
+    rustwin_vram::paths::has_no_reparse_in_chain(&snap) && snap.is_file()
+}
+
+fn notify_bar_reload_look_now() {
+    for (cls, msg) in [
+        ("RustWinBarRightClass", WM_RELOAD_LOOK),
+        ("RustWinActiveBorderClass", WM_BORDER_HIDE),
+    ] {
+        let class_w: Vec<u16> = OsStr::new(cls).encode_wide().chain(Some(0)).collect();
+        unsafe {
+            let hwnd = FindWindowW(class_w.as_ptr(), std::ptr::null());
+            if hwnd != 0 {
+                let _ = PostMessageW(hwnd, msg, 0, 0);
+            }
+        }
+    }
+}
+
+/// Panic Rescue (`Ctrl+Win+Esc`): restores stock Windows 11 look cleanly in one chord.
+fn trigger_panic_classic_rescue(osd_queue: &rustwin_vram::ipc::OsdRingQueue) {
+    let dir = data_dir();
+    let _ = apply_classic_look_to_manifest(&dir);
+    MANIFEST_RELOAD_REQUESTED.store(true, Ordering::Release);
+    if os_theme_snapshot_present(&dir) {
+        let cli_exe = rustwin_vram::paths::sibling_exe("rustwin.exe");
+        if cli_exe.is_file() {
+            let _ = nt_basis::spawn_medium_integrity(&cli_exe, &["theme", "--rollback"], true);
+        }
+    }
+    notify_bar_reload_look_now();
+    osd_queue.push(rustwin_vram::ipc::OsdEvent {
+        title: "RUSTWIN CLASSIC".into(),
+        value: PANIC_CLASSIC_TOAST.into(),
+        pct: 100,
+        tone: "banner:green".into(),
+    });
+}
+
+/// Pure Auto-Scene v0 compiler/build detector (0 syscalls, 0 `OpenProcess`).
+fn detect_build_scene_from_names<I, S>(names: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    names.into_iter().any(|raw| {
+        let base = exe_basename_lower(raw.as_ref());
+        BUILD_SCENE_EXES.contains(&base.as_str())
+    })
+}
+
+/// Pure Auto-Scene v0 active-call detector over a read-only `PrivacySnapshot`.
+fn has_active_mic_call(snap: &rustwin_vram::privacy_ports::PrivacySnapshot) -> bool {
+    snap.entries.iter().any(|e| {
+        e.device == rustwin_vram::privacy_ports::PrivacyDevice::Microphone
+            && e.active_now
+            && !e.stale_active_hint
+    })
+}
+
+fn resolve_active_scene(build_active: bool, call_active: bool) -> &'static str {
+    if build_active {
+        "build"
+    } else if call_active {
+        "call"
+    } else {
+        "idle"
+    }
+}
+
+struct AutoSceneState {
+    active_scene: &'static str,
+    build_consecutive_ticks: u32,
+    build_awake_guard: Option<rustwin_vram::power_tools::AwakeGuard>,
+}
+
+impl Default for AutoSceneState {
+    fn default() -> Self {
+        Self {
+            active_scene: "idle",
+            build_consecutive_ticks: 0,
+            build_awake_guard: None,
+        }
+    }
+}
+
+impl AutoSceneState {
+    fn step(&mut self, mode: &str, build_process_seen: bool, call_active: bool) -> &'static str {
+        if mode.eq_ignore_ascii_case("stock") {
+            self.reset();
+            return self.active_scene;
+        }
+        if build_process_seen {
+            self.build_consecutive_ticks = self.build_consecutive_ticks.saturating_add(1);
+        } else {
+            self.build_consecutive_ticks = 0;
+        }
+        let build_active = self.build_consecutive_ticks >= AUTO_SCENE_BUILD_MIN_TICKS;
+        if build_active {
+            if self.build_awake_guard.is_none()
+                && let Ok(guard) = rustwin_vram::power_tools::acquire_awake(
+                    false,
+                    "RustWin Auto-Scene: Active Build",
+                )
+            {
+                self.build_awake_guard = Some(guard);
+            }
+        } else if self.build_awake_guard.is_some() {
+            self.build_awake_guard = None;
+        }
+        self.active_scene = resolve_active_scene(build_active, call_active);
+        self.active_scene
+    }
+
+    fn reset(&mut self) {
+        self.build_consecutive_ticks = 0;
+        self.build_awake_guard = None;
+        self.active_scene = "idle";
+    }
+}
+
+/// Spawns one lightweight non-blocking background watcher that scans HKCU microphone
+/// ConsentStore every 10 seconds via `privacy_ports::scan_privacy_access()` (read-only, 0 OpenProcess).
+fn spawn_call_scene_watcher(stop: Arc<AtomicBool>) -> Arc<AtomicBool> {
+    let active = Arc::new(AtomicBool::new(false));
+    let active_bg = Arc::clone(&active);
+    let _ = std::thread::Builder::new()
+        .name("rustwind-call-scene".into())
+        .spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let snap = rustwin_vram::privacy_ports::scan_privacy_access();
+                active_bg.store(has_active_mic_call(&snap), Ordering::Release);
+                for _ in 0..AUTO_SCENE_CALL_POLL_SECS {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        });
+    active
 }
 
 const FG_GPU_GAME_MIN_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB local VRAM = active 3D game
@@ -1127,14 +1432,25 @@ fn should_minimize_occluded_now(cfg: &ManifestConfig, _vram: &VramSnapshot) -> b
     cfg.mode != "stock" && cfg.auto_minimize_occluded
 }
 
+struct GovernorPassOutcome {
+    fg_pid: u32,
+    fg_exe: Option<String>,
+    anticheat_active: bool,
+    fg_is_gpu_game: bool,
+    stage_b_rustyfiles_active: bool,
+    build_process_seen: bool,
+}
+
 fn run_governor_pass(
     state: &mut GovernorState,
     cfg: &ManifestConfig,
     vram: &VramSnapshot,
     topo: &HybridTopology,
-) -> (u32, Option<String>, bool, bool, bool) {
+) -> GovernorPassOutcome {
     let fg_pid = foreground_pid();
     let procs = list_processes_with_parent();
+    let build_process_seen =
+        detect_build_scene_from_names(procs.iter().map(|(_, _, n)| n.as_str()));
     let anticheat_active = procs
         .iter()
         .any(|(_, _, n)| is_anticheat_process_name(&exe_basename_lower(n)));
@@ -1158,7 +1474,14 @@ fn run_governor_pass(
             let _ = vdesk::restore_all_desktop_windows();
             state.was_stock = true;
         }
-        return (fg_pid, fg_exe, anticheat_active, false, stage_b_rustyfiles_active);
+        return GovernorPassOutcome {
+            fg_pid,
+            fg_exe,
+            anticheat_active,
+            fg_is_gpu_game: false,
+            stage_b_rustyfiles_active,
+            build_process_seen,
+        };
     }
     state.was_stock = false;
 
@@ -1541,13 +1864,21 @@ fn run_governor_pass(
     });
     PAGE_THROTTLED_LIVE.store(state.page_throttled.len() as u64, Ordering::Relaxed);
 
-    (fg_pid, fg_exe, anticheat_active, fg_is_gpu_game, stage_b_rustyfiles_active)
+    GovernorPassOutcome {
+        fg_pid,
+        fg_exe,
+        anticheat_active,
+        fg_is_gpu_game,
+        stage_b_rustyfiles_active,
+        build_process_seen,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn format_telemetry_json(
     uptime_secs: u64,
     mode: &str,
+    active_scene: &str,
     fg_pid: u32,
     state: &GovernorState,
     topo: &HybridTopology,
@@ -1594,7 +1925,7 @@ fn format_telemetry_json(
         .map_or_else(|| "null".into(), |p| format!("\"{p}\""));
 
     format!(
-        "{{\n  \"pid\": {},\n  \"timestamp_unix\": {now},\n  \"uptime_secs\": {uptime_secs},\n  \"mode\": \"{}\",\n  \"vram_profile\": \"{profile}\",\n  \"active_desktop\": {active_desk},\n  \"foreground_pid\": {fg_pid},\n  \"hybrid_cpu\": {},\n  \"p_threads\": {},\n  \"e_threads\": {},\n  \"pcore_shielded_procs\": {},\n  \"ecore_quarantined_procs\": {},\n  \"io_throttled_procs\": {},\n  \"eco_throttled_procs\": {},\n  \"gpu_demoted_procs\": {},\n  \"gpu_boosted_procs\": {},\n  \"occluded_minimized_total\": {},\n  \"reaped_xaml_total\": {},\n  \"c_free_gb\": {c_free_gb:.2},\n  \"gpu_temp_c\": {gpu_temp_json},\n  \"gpu_util_pct\": {gpu_util_json},\n  \"gpu_power_w\": {gpu_power_json},\n  \"gpu_power_limit_w\": {gpu_power_limit_json},\n  \"gpu_gfx_mhz\": {gpu_gfx_mhz_json},\n  \"gpu_mem_mhz\": {gpu_mem_mhz_json},\n  \"gpu_pstate\": {gpu_pstate_json},\n  \"vram_adapter\": \"{}\",\n  \"vram_used_mib\": {},\n  \"vram_total_mib\": {},\n  \"vram_budget_mib\": {budget_mib},\n  \"vram_pct\": {},\n  \"desktop_vram_mib\": {:.1},\n  \"compositor_vram_mib\": {:.1},\n  \"shell_vram_mib\": {:.1},\n  \"compute_vram_mib\": {:.1},\n  \"active_leases\": [{}],\n  \"top_vram_procs\": {}\n}}\n",
+        "{{\n  \"pid\": {},\n  \"timestamp_unix\": {now},\n  \"uptime_secs\": {uptime_secs},\n  \"mode\": \"{}\",\n  \"active_scene\": \"{active_scene}\",\n  \"vram_profile\": \"{profile}\",\n  \"active_desktop\": {active_desk},\n  \"foreground_pid\": {fg_pid},\n  \"hybrid_cpu\": {},\n  \"p_threads\": {},\n  \"e_threads\": {},\n  \"pcore_shielded_procs\": {},\n  \"ecore_quarantined_procs\": {},\n  \"io_throttled_procs\": {},\n  \"eco_throttled_procs\": {},\n  \"gpu_demoted_procs\": {},\n  \"gpu_boosted_procs\": {},\n  \"occluded_minimized_total\": {},\n  \"reaped_xaml_total\": {},\n  \"c_free_gb\": {c_free_gb:.2},\n  \"gpu_temp_c\": {gpu_temp_json},\n  \"gpu_util_pct\": {gpu_util_json},\n  \"gpu_power_w\": {gpu_power_json},\n  \"gpu_power_limit_w\": {gpu_power_limit_json},\n  \"gpu_gfx_mhz\": {gpu_gfx_mhz_json},\n  \"gpu_mem_mhz\": {gpu_mem_mhz_json},\n  \"gpu_pstate\": {gpu_pstate_json},\n  \"vram_adapter\": \"{}\",\n  \"vram_used_mib\": {},\n  \"vram_total_mib\": {},\n  \"vram_budget_mib\": {budget_mib},\n  \"vram_pct\": {},\n  \"desktop_vram_mib\": {:.1},\n  \"compositor_vram_mib\": {:.1},\n  \"shell_vram_mib\": {:.1},\n  \"compute_vram_mib\": {:.1},\n  \"active_leases\": [{}],\n  \"top_vram_procs\": {}\n}}\n",
         std::process::id(),
         json_escape(mode),
         topo.is_hybrid,
@@ -1692,6 +2023,7 @@ struct CachedShellSnapshot {
     fullscreen: bool,
     battery: bool,
     pins_count: u32,
+    active_scene: &'static str,
 }
 
 impl CachedShellSnapshot {
@@ -1718,6 +2050,7 @@ impl CachedShellSnapshot {
             fullscreen: false,
             battery,
             pins_count: 0,
+            active_scene: "idle",
         }
     }
 
@@ -1748,7 +2081,7 @@ impl CachedShellSnapshot {
             .as_deref()
             .map_or_else(|| "null".to_string(), |p| format!("\"{}\"", json_escape(p)));
         format!(
-            "{{\"ok\":true,\"v\":1,\"protocol\":\"{}\",\"epoch\":\"{}\",\"rev\":{},\"mode\":\"{}\",\"gpu_used_mib\":{},\"gpu_total_mib\":{},\"gpu_free_mib\":{},\"gpu_temp_c\":{temp_json},\"gpu_power_w\":{power_json},\"gpu_power_limit_w\":{limit_json},\"gpu_gfx_mhz\":{gfx_json},\"gpu_mem_mhz\":{mem_json},\"gpu_pstate\":{pstate_json},\"sample_age_ms\":{reported_age},\"gpu_available\":{},\"leases_active\":{},\"yield_requested\":{},\"anti_cheat\":{},\"fullscreen\":{},\"battery\":{},\"pins_count\":{}}}",
+            "{{\"ok\":true,\"v\":1,\"protocol\":\"{}\",\"epoch\":\"{}\",\"rev\":{},\"mode\":\"{}\",\"gpu_used_mib\":{},\"gpu_total_mib\":{},\"gpu_free_mib\":{},\"gpu_temp_c\":{temp_json},\"gpu_power_w\":{power_json},\"gpu_power_limit_w\":{limit_json},\"gpu_gfx_mhz\":{gfx_json},\"gpu_mem_mhz\":{mem_json},\"gpu_pstate\":{pstate_json},\"sample_age_ms\":{reported_age},\"gpu_available\":{},\"leases_active\":{},\"yield_requested\":{},\"anti_cheat\":{},\"fullscreen\":{},\"battery\":{},\"pins_count\":{},\"active_scene\":\"{}\"}}",
             rustwin_vram::ipc::OS_PROTOCOL,
             json_escape(&self.epoch),
             self.rev,
@@ -1763,6 +2096,7 @@ impl CachedShellSnapshot {
             self.fullscreen,
             self.battery,
             self.pins_count,
+            self.active_scene,
         )
     }
 }
@@ -2062,6 +2396,7 @@ fn main() {
         let json = format_telemetry_json(
             0,
             &cfg.mode,
+            "idle",
             foreground_pid(),
             &state,
             &topo,
@@ -2141,11 +2476,16 @@ fn main() {
             s.rev = s.rev.saturating_add(1);
         }
     });
+    let panic_osd_ref = Arc::clone(&osd_queue);
+    let on_panic_classic: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        trigger_panic_classic_rescue(&panic_osd_ref);
+    });
     let hotkey_guard = hotkey::HotkeyGuard::spawn(
         Arc::clone(&osd_queue),
         Arc::clone(&win_ops_state),
         &ANTICHEAT_ACTIVE_FLAG,
         on_pins_changed,
+        on_panic_classic,
     );
     let lease_broker = Arc::new(rustwin_vram::gpu_lease::SharedLeaseBroker::new());
     let ipc_fg = Arc::clone(&fg_hook.shared);
@@ -2829,7 +3169,12 @@ fn main() {
 
     let mut last_anticheat = false;
     let mut manifest_cache = ManifestCache::default();
+    let call_scene_active = spawn_call_scene_watcher(Arc::clone(&bg_stop));
+    let mut auto_scenes = AutoSceneState::default();
     loop {
+        if MANIFEST_RELOAD_REQUESTED.swap(false, Ordering::AcqRel) {
+            manifest_cache.invalidate();
+        }
         let cfg = manifest_cache.read(&dir);
         let on_battery = is_on_battery();
         kbd_ctrl.sync_config(
@@ -2970,8 +3315,19 @@ fn main() {
             state.page_throttled.remove(&key);
         }
 
-        let (fg_pid, fg_exe, anticheat_active, fg_is_gpu_game, stage_b_rustyfiles_active) =
-            run_governor_pass(&mut state, &cfg, &cached_vram, &topo);
+        let GovernorPassOutcome {
+            fg_pid,
+            fg_exe,
+            anticheat_active,
+            fg_is_gpu_game,
+            stage_b_rustyfiles_active,
+            build_process_seen,
+        } = run_governor_pass(&mut state, &cfg, &cached_vram, &topo);
+        let active_scene = auto_scenes.step(
+            &cfg.mode,
+            build_process_seen,
+            call_scene_active.load(Ordering::Acquire),
+        );
         last_anticheat = anticheat_active;
         ANTICHEAT_ACTIVE_FLAG.store(anticheat_active, Ordering::Release);
 
@@ -3142,6 +3498,7 @@ fn main() {
                 snap.fullscreen = fullscreen;
                 snap.battery = on_battery;
                 snap.pins_count = live_pins;
+                snap.active_scene = active_scene;
             }
         }
 
@@ -3155,6 +3512,7 @@ fn main() {
             let json = format_telemetry_json(
                 started.elapsed().as_secs(),
                 &cfg.mode,
+                active_scene,
                 fg_pid,
                 &state,
                 &topo,
@@ -3180,6 +3538,9 @@ fn main() {
                 stop = true;
                 break;
             }
+            if MANIFEST_RELOAD_REQUESTED.load(Ordering::Acquire) {
+                break;
+            }
             let want_hi = match TIMER_OVERRIDE.load(Ordering::Acquire) {
                 1 => !is_on_battery(),
                 2 => false,
@@ -3197,6 +3558,7 @@ fn main() {
             }
         }
         if stop {
+            auto_scenes.reset();
             bg_stop.store(true, Ordering::Release);
             fg_hook.set_active(false);
             let _ = timer_guard.sync(false);
@@ -3572,11 +3934,21 @@ vram_threshold_pct = 50
         assert_eq!(rustwin_vram::ipc::ipc_get_bool(&json, "fullscreen"), Some(false));
         assert_eq!(rustwin_vram::ipc::ipc_get_bool(&json, "battery"), Some(false));
         assert_eq!(rustwin_vram::ipc::ipc_get_u32(&json, "pins_count"), Some(3));
+        assert_eq!(
+            rustwin_vram::ipc::ipc_get_str(&json, "active_scene").as_deref(),
+            Some("idle")
+        );
 
-        // Null gpu_temp_c on battery / no NVML
+        // Null gpu_temp_c on battery / no NVML and active_scene propagation
         snap.gpu_temp_c = None;
         snap.battery = true;
-        assert!(snap.to_json().contains("\"gpu_temp_c\":null"));
+        snap.active_scene = "build";
+        let build_json = snap.to_json();
+        assert!(build_json.contains("\"gpu_temp_c\":null"));
+        assert_eq!(
+            rustwin_vram::ipc::ipc_get_str(&build_json, "active_scene").as_deref(),
+            Some("build")
+        );
     }
 
     #[test]
@@ -3631,5 +4003,180 @@ vram_threshold_pct = 50
         // Heavy pressure (gaming / compute / VRAM pressure) governs them normally
         assert!(should_govern_when_background_for_pressure("discord.exe", true));
         assert!(should_govern_when_background_for_pressure("spotify.exe", true));
+    }
+
+    #[test]
+    fn manifest_look_mode_classic_forces_off_and_full_enables_wings_and_border() {
+        // Default (unset look_mode) preserves existing behavior
+        let def = parse_manifest_str("mode = \"workstation\"\n");
+        assert_eq!(def.look_mode, None);
+        assert!(!def.stage_a_floating_wings);
+        assert!(def.active_border);
+
+        // Classic FORCES floating wings & active border OFF even when explicitly true
+        let classic = parse_manifest_str(
+            "mode = \"workstation\"\nlook_mode = \"classic\"\nstage_a_floating_wings = true\nactive_border = true\n",
+        );
+        assert_eq!(classic.look_mode.as_deref(), Some("classic"));
+        assert!(!classic.stage_a_floating_wings);
+        assert!(!classic.active_border);
+
+        // Full turns floating wings & active border ON by default
+        let full = parse_manifest_str("mode = \"workstation\"\nlook_mode = \"full\"\n");
+        assert_eq!(full.look_mode.as_deref(), Some("full"));
+        assert!(full.stage_a_floating_wings);
+        assert!(full.active_border);
+
+        // Full respects explicit false overrides
+        let full_override = parse_manifest_str(
+            "look_mode = \"full\"\nstage_a_floating_wings = false\nactive_border = false\n",
+        );
+        assert_eq!(full_override.look_mode.as_deref(), Some("full"));
+        assert!(!full_override.stage_a_floating_wings);
+        assert!(!full_override.active_border);
+    }
+
+    #[test]
+    fn panic_classic_rewrite_sets_classic_keys_before_sections_and_preserves_other_keys() {
+        let original = "\
+# RustWin OS Declarative State Manifest
+mode = \"compute\"
+look_mode = \"full\"
+top_bar = true
+hotkeys_profile = \"safe\"
+
+[ai]
+endpoint = \"http://127.0.0.1:8780\"
+";
+        let rewritten = rewrite_manifest_for_classic_look(original);
+        let parsed = parse_manifest_str(&rewritten);
+        assert_eq!(parsed.mode, "compute");
+        assert!(parsed.top_bar);
+        assert_eq!(parsed.look_mode.as_deref(), Some("classic"));
+        assert!(!parsed.stage_a_floating_wings);
+        assert!(!parsed.active_border);
+        assert!(rewritten.contains("hotkeys_profile = \"safe\""));
+        assert!(rewritten.contains("[ai]\nendpoint = \"http://127.0.0.1:8780\""));
+        let ai_pos = rewritten.find("[ai]").expect("[ai] preserved");
+        let look_pos = rewritten
+            .find("look_mode = \"classic\"")
+            .expect("look_mode present");
+        let border_pos = rewritten
+            .find("active_border = false")
+            .expect("active_border present");
+        let wings_pos = rewritten
+            .find("stage_a_floating_wings = false")
+            .expect("stage_a_floating_wings present");
+        assert!(look_pos < ai_pos && border_pos < ai_pos && wings_pos < ai_pos);
+        assert_eq!(
+            PANIC_CLASSIC_TOAST,
+            "ПРИВЫЧНЫЙ WINDOWS ВОССТАНОВЛЕН (Ctrl+Win+Esc)"
+        );
+    }
+
+    #[test]
+    fn detect_build_scene_from_names_matches_compilers_and_ignores_unrelated() {
+        assert!(detect_build_scene_from_names(["explorer.exe", "cl.exe"]));
+        assert!(detect_build_scene_from_names([r"C:\Program Files\MSVC\CL.EXE"]));
+        assert!(detect_build_scene_from_names(["rustc.exe"]));
+        assert!(detect_build_scene_from_names(["cargo.exe"]));
+        assert!(detect_build_scene_from_names(["MSBuild.exe"]));
+        assert!(detect_build_scene_from_names(["ninja.exe"]));
+        assert!(detect_build_scene_from_names(["cmake.exe"]));
+        assert!(detect_build_scene_from_names(["lld-link.exe"]));
+        assert!(detect_build_scene_from_names(["UnrealBuildTool.exe"]));
+
+        // Idle & unrelated processes (including substring lookalikes like claude.exe) must NOT trigger
+        assert!(!detect_build_scene_from_names::<[&str; 0], &str>([]));
+        assert!(!detect_build_scene_from_names([
+            "explorer.exe",
+            "code.exe",
+            "claude.exe",
+            "brave.exe",
+            "rustwind.exe",
+            "rustwin-bar.exe",
+            "notepad.exe",
+        ]));
+    }
+
+    #[test]
+    fn auto_scene_priority_and_mic_call_detection_respect_stale_hints() {
+        use rustwin_vram::privacy_ports::{PrivacyAccessEntry, PrivacyDevice, PrivacySnapshot};
+
+        assert_eq!(resolve_active_scene(true, true), "build");
+        assert_eq!(resolve_active_scene(true, false), "build");
+        assert_eq!(resolve_active_scene(false, true), "call");
+        assert_eq!(resolve_active_scene(false, false), "idle");
+
+        // Stale mic hint or webcam-only entry must NOT activate call scene
+        let stale_and_cam = PrivacySnapshot {
+            mic_global_allowed: Some(true),
+            cam_global_allowed: Some(true),
+            entries: vec![
+                PrivacyAccessEntry {
+                    device: PrivacyDevice::Microphone,
+                    app_key: "NonPackaged\\discord.exe".into(),
+                    display_name: "discord.exe".into(),
+                    full_path_or_id: "discord.exe".into(),
+                    non_packaged: true,
+                    allowed: Some(true),
+                    active_now: true,
+                    stale_active_hint: true,
+                    last_used_unix_secs: Some(1_000_000),
+                },
+                PrivacyAccessEntry {
+                    device: PrivacyDevice::Webcam,
+                    app_key: "NonPackaged\\obs64.exe".into(),
+                    display_name: "obs64.exe".into(),
+                    full_path_or_id: "obs64.exe".into(),
+                    non_packaged: true,
+                    allowed: Some(true),
+                    active_now: true,
+                    stale_active_hint: false,
+                    last_used_unix_secs: Some(1_700_000_000),
+                },
+            ],
+        };
+        assert!(!has_active_mic_call(&stale_and_cam));
+
+        let live_mic = PrivacySnapshot {
+            mic_global_allowed: Some(true),
+            cam_global_allowed: Some(true),
+            entries: vec![PrivacyAccessEntry {
+                device: PrivacyDevice::Microphone,
+                app_key: "NonPackaged\\teams.exe".into(),
+                display_name: "teams.exe".into(),
+                full_path_or_id: "teams.exe".into(),
+                non_packaged: true,
+                allowed: Some(true),
+                active_now: true,
+                stale_active_hint: false,
+                last_used_unix_secs: Some(1_700_000_000),
+            }],
+        };
+        assert!(has_active_mic_call(&live_mic));
+
+        // Verify AutoSceneState debounce (>= 2 build ticks), AwakeGuard lifecycle, and stock reset
+        let mut scenes = AutoSceneState::default();
+        assert_eq!(scenes.active_scene, "idle");
+        // Tick 1: single transient build process does not trigger yet (< 2 ticks)
+        assert_eq!(scenes.step("workstation", true, false), "idle");
+        assert!(scenes.build_awake_guard.is_none());
+        // Tick 2: sustained build activates "build" scene and acquires keep_display=false AwakeGuard
+        assert_eq!(scenes.step("workstation", true, false), "build");
+        let guard = scenes
+            .build_awake_guard
+            .as_ref()
+            .expect("build scene should acquire AwakeGuard on tick 2");
+        assert!(!guard.keep_display());
+        // Tick 3: build takes precedence over active mic call
+        assert_eq!(scenes.step("workstation", true, true), "build");
+        assert!(scenes.build_awake_guard.is_some());
+        // Tick 4: build ends -> drops AwakeGuard cleanly and falls back to active mic "call"
+        assert_eq!(scenes.step("workstation", false, true), "call");
+        assert!(scenes.build_awake_guard.is_none());
+        // Tick 5: stock mode resets to idle with no AwakeGuard
+        assert_eq!(scenes.step("stock", true, true), "idle");
+        assert!(scenes.build_awake_guard.is_none());
     }
 }

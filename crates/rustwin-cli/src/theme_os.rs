@@ -4,9 +4,9 @@
 //! - Injects the `RustWin Cosmic Carbon` color scheme into Windows Terminal `settings.json` (with atomic `.bak` backup)
 //! - Snapshots all prior HKCU values before first mutation for clean 1-click rollback.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use crate::sys::{reg_query_value, run_silent_result};
@@ -15,17 +15,50 @@ const SPI_SETDESKWALLPAPER: u32 = 0x0014;
 const SPIF_UPDATEINIFILE: u32 = 0x01;
 const SPIF_SENDCHANGE: u32 = 0x02;
 
+fn system32_reg_exe() -> String {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: u32) -> u32;
+    }
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` is valid writable UTF-16 storage of length `buf.len()`.
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let dir = if n > 0 && n < buf.len() {
+        let p = PathBuf::from(OsString::from_wide(&buf[..n]));
+        if p.is_absolute() {
+            p
+        } else {
+            PathBuf::from(format!(
+                "{}:\\Windows\\System32",
+                rustwin_vram::paths::system_drive_letter()
+            ))
+        }
+    } else {
+        PathBuf::from(format!(
+            "{}:\\Windows\\System32",
+            rustwin_vram::paths::system_drive_letter()
+        ))
+    };
+    dir.join("reg.exe").to_string_lossy().into_owned()
+}
+
 fn hero_wallpaper_path() -> PathBuf {
     let data = rustwin_vram::paths::data_dir();
     let installed = data.join(r"themes\cosmic-carbon\hero.jpg");
-    if installed.is_file() {
+    if installed.is_file() && rustwin_vram::paths::has_no_reparse_in_chain(&installed) {
         return installed;
     }
     let sibling = rustwin_vram::paths::install_dir().join(r"themes\cosmic-carbon\hero.jpg");
-    if sibling.is_file() {
+    if sibling.is_file() && rustwin_vram::paths::has_no_reparse_in_chain(&sibling) {
         return sibling;
     }
     installed
+}
+
+/// Returns `true` when `themes\cosmic-carbon\hero.jpg` exists as a safe non-reparse file.
+pub fn has_hero_wallpaper() -> bool {
+    let p = hero_wallpaper_path();
+    p.is_file() && rustwin_vram::paths::has_no_reparse_in_chain(&p)
 }
 
 #[link(name = "user32")]
@@ -68,8 +101,36 @@ fn snapshot_file() -> PathBuf {
     rustwin_vram::paths::data_dir().join("rustwin-theme-snapshot.tsv")
 }
 
+/// Resolves the theme rollback snapshot safely.
+/// Checks `data_dir()` first, then falls back to per-user `%LOCALAPPDATA%\RustWin\data`
+/// during elevated Machine-scope uninstall so user-applied themes still roll back without
+/// ever writing or deleting inside user-writable `%LOCALAPPDATA%` from High IL.
+fn resolve_rollback_snapshot() -> Option<(PathBuf, bool)> {
+    let primary = snapshot_file();
+    if primary.is_file() && rustwin_vram::paths::is_safe_local_path(&primary, false) {
+        return Some((primary, true));
+    }
+    let user_fallback = rustwin_vram::paths::local_appdata_root()
+        .join("data")
+        .join("rustwin-theme-snapshot.tsv");
+    if user_fallback != primary
+        && user_fallback.is_file()
+        && rustwin_vram::paths::is_safe_local_path(&user_fallback, false)
+    {
+        let can_delete = rustwin_vram::paths::is_confirmed_unprivileged();
+        return Some((user_fallback, can_delete));
+    }
+    None
+}
+
 fn save_theme_snapshot_once() -> Result<(), String> {
     let path = snapshot_file();
+    if !rustwin_vram::paths::has_no_reparse_in_chain(&path) {
+        return Err(format!(
+            "refusing to write theme snapshot through reparse point: {}",
+            path.display()
+        ));
+    }
     if path.exists() {
         return Ok(());
     }
@@ -93,21 +154,38 @@ fn save_theme_snapshot_once() -> Result<(), String> {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p).map_err(|e| format!("create snapshot dir: {e}"))?;
     }
-    let tmp = path.with_extension("tsv.tmp");
+    let tmp = path.with_extension(format!("tsv.{}.tmp", std::process::id()));
+    if !rustwin_vram::paths::has_no_reparse_in_chain(&tmp) {
+        return Err(format!(
+            "refusing to write temp theme snapshot through reparse point: {}",
+            tmp.display()
+        ));
+    }
     fs::write(&tmp, body).map_err(|e| format!("write theme snapshot: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("commit theme snapshot: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("commit theme snapshot: {e}"));
+    }
     Ok(())
 }
 
 fn find_windows_terminal_settings() -> Option<PathBuf> {
+    // Security (Machine-scope High-IL): never trust %LOCALAPPDATA% or mutate user-writable
+    // Windows Terminal Packages files from an elevated Admin process.
+    if !rustwin_vram::paths::is_confirmed_unprivileged() {
+        return None;
+    }
     let local = std::env::var("LOCALAPPDATA").ok()?;
     let pkg_root = PathBuf::from(local).join("Packages");
+    if !rustwin_vram::paths::has_no_reparse_in_chain(&pkg_root) {
+        return None;
+    }
     let rd = fs::read_dir(pkg_root).ok()?;
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         if name.starts_with("microsoft.windowsterminal_") {
             let candidate = entry.path().join(r"LocalState\settings.json");
-            if candidate.is_file() {
+            if candidate.is_file() && rustwin_vram::paths::has_no_reparse_in_chain(&candidate) {
                 return Some(candidate);
             }
         }
@@ -307,9 +385,17 @@ pub fn inject_terminal_scheme_str(json: &str) -> Result<(String, bool), String> 
 
 fn apply_windows_terminal_theme() -> Result<String, String> {
     let Some(path) = find_windows_terminal_settings() else {
+        if !rustwin_vram::paths::is_confirmed_unprivileged() {
+            return Ok("elevated context: skipped user-writable Windows Terminal settings.json".into());
+        }
         return Ok("Windows Terminal not installed (skipped)".into());
     };
     let bak = path.with_extension("json.rustwin.bak");
+    if !rustwin_vram::paths::has_no_reparse_in_chain(&path)
+        || !rustwin_vram::paths::has_no_reparse_in_chain(&bak)
+    {
+        return Err("refusing to touch Windows Terminal settings through reparse point".into());
+    }
     let raw = fs::read_to_string(&path).map_err(|e| format!("read terminal settings: {e}"))?;
     let (updated, changed) = inject_terminal_scheme_str(&raw)?;
     if !changed {
@@ -318,18 +404,31 @@ fn apply_windows_terminal_theme() -> Result<String, String> {
     if !bak.exists() {
         let _ = fs::copy(&path, &bak);
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if !rustwin_vram::paths::has_no_reparse_in_chain(&tmp) {
+        return Err("refusing to write temp Windows Terminal settings through reparse point".into());
+    }
     fs::write(&tmp, updated).map_err(|e| format!("write temp settings: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("replace settings.json: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("replace settings.json: {e}"));
+    }
     Ok(format!("injected RustWin Cosmic Carbon into {}", path.display()))
 }
 
 fn reg_sz(key: &str, name: &str, val: &str) -> Result<(), String> {
-    run_silent_result("reg.exe", &["add", key, "/v", name, "/t", "REG_SZ", "/d", val, "/f"]).map(|_| ())
+    let reg = system32_reg_exe();
+    run_silent_result(&reg, &["add", key, "/v", name, "/t", "REG_SZ", "/d", val, "/f"]).map(|_| ())
 }
 
 fn reg_dword(key: &str, name: &str, val: &str) -> Result<(), String> {
-    run_silent_result("reg.exe", &["add", key, "/v", name, "/t", "REG_DWORD", "/d", val, "/f"]).map(|_| ())
+    let reg = system32_reg_exe();
+    run_silent_result(&reg, &["add", key, "/v", name, "/t", "REG_DWORD", "/d", val, "/f"]).map(|_| ())
+}
+
+fn is_safe_small_numeric_sz(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty() && t.len() <= 8 && t.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn parse_reg_dword_dec(raw: &str) -> Option<String> {
@@ -345,15 +444,16 @@ fn parse_reg_dword_dec(raw: &str) -> Option<String> {
 }
 
 fn reg_delete_val(key: &str, name: &str) -> Result<(), String> {
-    let _ = run_silent_result("reg.exe", &["delete", key, "/v", name, "/f"]);
+    let reg = system32_reg_exe();
+    let _ = run_silent_result(&reg, &["delete", key, "/v", name, "/f"]);
     Ok(())
 }
 
-fn restore_reg_sz(key: &str, name: &str, raw: Option<&String>) -> Result<(), String> {
+fn restore_reg_numeric_sz(key: &str, name: &str, raw: Option<&String>) -> Result<(), String> {
     match raw.map(String::as_str) {
         Some(ABSENT_MARKER) => reg_delete_val(key, name),
-        Some(v) => reg_sz(key, name, v),
-        None => Ok(()),
+        Some(v) if is_safe_small_numeric_sz(v) => reg_sz(key, name, v.trim()),
+        _ => Ok(()),
     }
 }
 
@@ -417,7 +517,11 @@ pub fn apply_os_theme() -> i32 {
     // Sync theme.toml into active RustWin data/themes folder from install_dir if present
     let src_toml = rustwin_vram::paths::install_dir().join(r"themes\cosmic-carbon\theme.toml");
     let dst_toml = rustwin_vram::paths::data_dir().join(r"themes\cosmic-carbon\theme.toml");
-    if src_toml.is_file() && src_toml != dst_toml {
+    if src_toml.is_file()
+        && src_toml != dst_toml
+        && rustwin_vram::paths::has_no_reparse_in_chain(&src_toml)
+        && rustwin_vram::paths::has_no_reparse_in_chain(&dst_toml)
+    {
         if let Some(p) = dst_toml.parent() {
             let _ = fs::create_dir_all(p);
         }
@@ -436,7 +540,11 @@ pub fn apply_os_theme() -> i32 {
 
 pub fn rollback_os_theme() -> i32 {
     println!("=== Rolling Back OS Theme from Snapshot ===");
-    let Ok(text) = fs::read_to_string(snapshot_file()) else {
+    let Some((snap_path, can_delete_snap)) = resolve_rollback_snapshot() else {
+        println!("  No theme snapshot found (nothing to restore).");
+        return 0;
+    };
+    let Ok(text) = fs::read_to_string(&snap_path) else {
         println!("  No theme snapshot found (nothing to restore).");
         return 0;
     };
@@ -448,11 +556,11 @@ pub fn rollback_os_theme() -> i32 {
     }
     let mut errs = 0usize;
     let desk = r"HKCU\Control Panel\Desktop";
-    if let Err(e) = restore_reg_sz(desk, "WallpaperStyle", vals.get("wall_style")) {
+    if let Err(e) = restore_reg_numeric_sz(desk, "WallpaperStyle", vals.get("wall_style")) {
         eprintln!("  [ERR] WallpaperStyle restore: {e}");
         errs += 1;
     }
-    if let Err(e) = restore_reg_sz(desk, "TileWallpaper", vals.get("tile_wall")) {
+    if let Err(e) = restore_reg_numeric_sz(desk, "TileWallpaper", vals.get("tile_wall")) {
         eprintln!("  [ERR] TileWallpaper restore: {e}");
         errs += 1;
     }
@@ -465,13 +573,18 @@ pub fn rollback_os_theme() -> i32 {
                 println!("  [OK] Desktop wallpaper cleared to solid-color baseline");
             }
         }
-        Some(wall) if Path::new(wall).is_file() => match set_desktop_wallpaper(Path::new(wall)) {
-            Ok(()) => println!("  [OK] Wallpaper restored -> {wall}"),
-            Err(e) => {
-                eprintln!("  [ERR] Wallpaper restore: {e}");
-                errs += 1;
+        Some(wall)
+            if Path::new(wall).is_file()
+                && rustwin_vram::paths::is_safe_local_path(Path::new(wall), false) =>
+        {
+            match set_desktop_wallpaper(Path::new(wall)) {
+                Ok(()) => println!("  [OK] Wallpaper restored -> {wall}"),
+                Err(e) => {
+                    eprintln!("  [ERR] Wallpaper restore: {e}");
+                    errs += 1;
+                }
             }
-        },
+        }
         _ => {}
     }
     let pers = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
@@ -494,11 +607,16 @@ pub fn rollback_os_theme() -> i32 {
     }
     if errs == 0 {
         println!("  [OK] DWM Accent, ColorPrevalence, and Light/Dark theme state restored");
-        let _ = fs::remove_file(snapshot_file());
+        if can_delete_snap && rustwin_vram::paths::has_no_reparse_in_chain(&snap_path) {
+            let _ = fs::remove_file(&snap_path);
+        }
     }
     if let Some(term_path) = find_windows_terminal_settings() {
         let bak = term_path.with_extension("json.rustwin.bak");
-        if bak.is_file() {
+        if bak.is_file()
+            && rustwin_vram::paths::has_no_reparse_in_chain(&bak)
+            && rustwin_vram::paths::has_no_reparse_in_chain(&term_path)
+        {
             match fs::copy(&bak, &term_path) {
                 Ok(_) => println!("  [OK] Windows Terminal settings restored from backup"),
                 Err(e) => {
@@ -582,5 +700,20 @@ mod tests {
         let (out2, changed2) = inject_terminal_scheme_str(&out).unwrap();
         assert!(!changed2);
         assert_eq!(out, out2);
+    }
+
+    #[test]
+    fn hardens_numeric_sz_and_system32_reg_path() {
+        assert!(is_safe_small_numeric_sz("0"));
+        assert!(is_safe_small_numeric_sz("10"));
+        assert!(is_safe_small_numeric_sz(" 22 "));
+        assert!(!is_safe_small_numeric_sz(""));
+        assert!(!is_safe_small_numeric_sz("-1"));
+        assert!(!is_safe_small_numeric_sz("/f"));
+        assert!(!is_safe_small_numeric_sz("10 & calc"));
+
+        let reg = system32_reg_exe();
+        assert!(Path::new(&reg).is_absolute());
+        assert!(reg.to_ascii_lowercase().ends_with(r"\reg.exe"));
     }
 }

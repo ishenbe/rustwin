@@ -15,6 +15,8 @@ pub mod display_mode;
 pub mod doctor;
 pub mod dpapi;
 pub mod drift;
+pub mod env_autoruns;
+pub mod fs_privacy;
 pub mod gguf;
 pub mod gpu_lease;
 pub mod gpu_prio;
@@ -27,15 +29,21 @@ pub mod locksmith;
 pub mod mcp_setup;
 #[cfg(feature = "ai-ecosystem")]
 pub mod mei_bridge;
+pub mod minidump_ram;
+pub mod net_diag;
 pub mod nt_basis;
 pub mod occlusion;
 pub mod os_native;
 pub mod paths;
 pub mod policy;
+pub mod power_tools;
+pub mod privacy_ports;
 pub mod profiles;
 pub mod radar;
 pub mod sandbox;
 pub mod space_clean;
+pub mod storage_smart;
+pub mod suite_catalog;
 pub mod telemetry;
 pub mod tray_host;
 pub mod unattend;
@@ -135,6 +143,44 @@ pub const WARP_FORBIDDEN_LIST: &[&str] = &[
     "rustwin.exe",
     "rustyfiles.exe",
     "rustyfiles-shellguard.exe",
+    // Verified IDEs, compilers, build toolchains, terminals, and creative suites.
+    "devenv.exe",
+    "msbuild.exe",
+    "cl.exe",
+    "link.exe",
+    "lld-link.exe",
+    "clang.exe",
+    "clang-cl.exe",
+    "cmake.exe",
+    "ninja.exe",
+    "sccache.exe",
+    "code.exe",
+    "vscodium.exe",
+    "cursor.exe",
+    "zed.exe",
+    "idea64.exe",
+    "rider64.exe",
+    "clion64.exe",
+    "pycharm64.exe",
+    "rust-analyzer.exe",
+    "clangd.exe",
+    "dotnet.exe",
+    "node.exe",
+    "windowsterminal.exe",
+    "unrealbuildtool.exe",
+    "resolve.exe",
+    "tenacity.exe",
+    "audacity.exe",
+    "ffmpeg.exe",
+    "handbrake.exe",
+    "handbrakecli.exe",
+    "kdenlive.exe",
+    "shotcut.exe",
+    "gimp-3.exe",
+    "krita.exe",
+    "photocraft.exe",
+    "darktable.exe",
+    "godot.exe",
 ];
 
 /// Processes that MUST NEVER be CPU/GPU throttled or auto-minimized.
@@ -161,9 +207,47 @@ pub const PROTECTED_NEVER_THROTTLE: &[&str] = &[
     "cargo.exe",
     "rustc.exe",
     "obs64.exe",
+    // Verified IDEs, compilers, build toolchains, terminals, and creative suites.
+    "devenv.exe",
+    "msbuild.exe",
+    "cl.exe",
+    "link.exe",
+    "lld-link.exe",
+    "clang.exe",
+    "clang-cl.exe",
+    "cmake.exe",
+    "ninja.exe",
+    "sccache.exe",
+    "code.exe",
+    "vscodium.exe",
+    "cursor.exe",
+    "zed.exe",
+    "idea64.exe",
+    "rider64.exe",
+    "clion64.exe",
+    "pycharm64.exe",
+    "rust-analyzer.exe",
+    "clangd.exe",
+    "dotnet.exe",
+    "node.exe",
+    "windowsterminal.exe",
+    "unrealbuildtool.exe",
+    "resolve.exe",
+    "tenacity.exe",
+    "audacity.exe",
+    "ffmpeg.exe",
+    "handbrake.exe",
+    "handbrakecli.exe",
+    "kdenlive.exe",
+    "shotcut.exe",
+    "gimp-3.exe",
+    "krita.exe",
+    "photocraft.exe",
+    "darktable.exe",
+    "godot.exe",
 ];
 
-/// Compute / AI / 3D processes eligible for WDDM HIGH GPU scheduling priority when holding VRAM.
+/// Compute / AI / 3D / GPU video engines eligible for WDDM HIGH GPU scheduling priority when holding VRAM.
 pub const COMPUTE_PRIORITY_APPS: &[&str] = &[
     "llama-server.exe",
     "llama-cli.exe",
@@ -175,6 +259,13 @@ pub const COMPUTE_PRIORITY_APPS: &[&str] = &[
     "ollama.exe",
     "ollama_llama_server.exe",
     "comfyui.exe",
+    "resolve.exe",
+    "kdenlive.exe",
+    "handbrake.exe",
+    "ffmpeg.exe",
+    "photocraft.exe",
+    "darktable.exe",
+    "godot.exe",
 ];
 
 /// Active communication & media apps whose audio/call/playback threads must NOT be
@@ -194,7 +285,6 @@ pub const GOVERNED_DESKTOP_HOGS: &[&str] = &[
     "brave.exe",
     "chrome.exe",
     "msedge.exe",
-    "msedgewebview2.exe",
     "discord.exe",
     "ayugram.exe",
     "telegram.exe",
@@ -211,7 +301,7 @@ pub const GOVERNED_DESKTOP_HOGS: &[&str] = &[
     "systemsettings.exe",
 ];
 
-/// Tier 1 (`lean`) WARP offload targets: Windows 11 background XAML / WebView2 shell hosts.
+/// Tier 1 (`lean`) WARP offload targets: Windows 11 background XAML shell hosts.
 /// Empirically verified on Windows 11 24H2 build 26100 to route DXGI/D3D11 to Microsoft Basic Render Driver (0 MiB RTX VRAM).
 pub const LEAN_WARP_SHELL_APPS: &[&str] = &[
     "SearchHost.exe",
@@ -224,7 +314,6 @@ pub const LEAN_WARP_SHELL_APPS: &[&str] = &[
     "SystemSettings.exe",
     "Widgets.exe",
     "WidgetService.exe",
-    "msedgewebview2.exe",
     "PhoneExperienceHost.exe",
     "LockApp.exe",
 ];
@@ -469,5 +558,87 @@ mod tests {
         // Protected & compute apps remain never-throttled even under pressure
         assert!(!should_govern_when_background_for_pressure("audiodg.exe", true));
         assert!(!should_govern_when_background_for_pressure("llama-server.exe", true));
+    }
+
+    #[test]
+    fn ide_compiler_creative_protection_and_webview2_non_aggression() {
+        // Shared WebView2 runtime must not be aggressively throttled or ForceWARP-routed by default
+        assert!(
+            !GOVERNED_DESKTOP_HOGS
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("msedgewebview2.exe"))
+        );
+        assert!(
+            !LEAN_WARP_SHELL_APPS
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("msedgewebview2.exe"))
+        );
+        assert!(!should_govern_when_background("msedgewebview2.exe"));
+
+        // IDEs, compilers, and language servers are protected & WARP-forbidden, NEVER GPU compute priority
+        for dev_app in [
+            "devenv.exe",
+            "msbuild.exe",
+            "cl.exe",
+            "link.exe",
+            "lld-link.exe",
+            "clang.exe",
+            "clang-cl.exe",
+            "cmake.exe",
+            "ninja.exe",
+            "sccache.exe",
+            "code.exe",
+            "vscodium.exe",
+            "cursor.exe",
+            "zed.exe",
+            "idea64.exe",
+            "rider64.exe",
+            "clion64.exe",
+            "pycharm64.exe",
+            "rust-analyzer.exe",
+            "clangd.exe",
+            "dotnet.exe",
+            "node.exe",
+            "windowsterminal.exe",
+            "unrealbuildtool.exe",
+            "tenacity.exe",
+            "audacity.exe",
+            "handbrakecli.exe",
+            "shotcut.exe",
+            "gimp-3.exe",
+            "krita.exe",
+        ] {
+            assert!(is_protected_app(dev_app), "{dev_app} must be protected");
+            assert!(is_warp_forbidden(dev_app), "{dev_app} must be WARP-forbidden");
+            assert!(
+                !should_govern_when_background(dev_app),
+                "{dev_app} must never be background-throttled"
+            );
+            assert!(
+                !is_compute_app(dev_app),
+                "{dev_app} must NOT be in COMPUTE_PRIORITY_APPS"
+            );
+        }
+
+        // True GPU-compute / 3D / video engines ARE in COMPUTE_PRIORITY_APPS, protected & WARP-forbidden
+        for gpu_engine in [
+            "resolve.exe",
+            "kdenlive.exe",
+            "handbrake.exe",
+            "ffmpeg.exe",
+            "photocraft.exe",
+            "darktable.exe",
+            "godot.exe",
+        ] {
+            assert!(is_compute_app(gpu_engine), "{gpu_engine} must be in COMPUTE_PRIORITY_APPS");
+            assert!(is_protected_app(gpu_engine), "{gpu_engine} must be protected");
+            assert!(is_warp_forbidden(gpu_engine), "{gpu_engine} must be WARP-forbidden");
+            assert!(!should_govern_when_background(gpu_engine));
+        }
+
+        // Telemetry helper vctip.exe must NEVER be protected
+        assert!(!is_protected_app("vctip.exe"));
+        assert!(!is_warp_forbidden("vctip.exe"));
+        assert!(!is_compute_app("vctip.exe"));
     }
 }

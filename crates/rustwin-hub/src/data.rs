@@ -369,6 +369,7 @@ pub struct SettingsState {
     pub night_strength: u32,
     pub hdr_active: bool,
     pub os_mode: String,
+    pub look_mode: String,
     pub dnd_on: bool,
     pub hotkeys_profile: String,
     pub altgr_detected: bool,
@@ -387,6 +388,7 @@ impl Default for SettingsState {
             night_strength: DEFAULT_NIGHT_STRENGTH,
             hdr_active: false,
             os_mode: "workstation".into(),
+            look_mode: "classic".into(),
             dnd_on: false,
             hotkeys_profile: "auto".into(),
             altgr_detected: false,
@@ -1196,6 +1198,56 @@ pub fn parse_dnd_policy(raw: &str) -> bool {
     })
 }
 
+/// Parses the effective Dual-Look mode (`"classic"` or `"full"`) from `rustwin-os.toml`,
+/// matching the exact precedence of `rustwin look status`:
+/// 1. Explicit root-level `look_mode` (`classic|windows|native` or `full|rustwin|cosmic`).
+/// 2. Legacy fallback: `"full"` iff `active_border` (default `true`) AND `stage_a_floating_wings` (default `false`) are both `true`.
+/// 3. Default: `"classic"`.
+pub fn parse_look_mode_from_manifest(raw: &str) -> String {
+    let mut explicit: Option<&'static str> = None;
+    let mut active_border: Option<bool> = None;
+    let mut floating_wings: Option<bool> = None;
+    for line in raw.lines() {
+        let clean = line.split('#').next().unwrap_or("").trim();
+        if clean.starts_with('[') && clean.ends_with(']') {
+            break;
+        }
+        if let Some((k, v)) = clean.split_once('=') {
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            match k.trim() {
+                "look_mode" => match val.to_ascii_lowercase().as_str() {
+                    "classic" | "windows" | "native" => explicit = Some("classic"),
+                    "full" | "rustwin" | "cosmic" => explicit = Some("full"),
+                    _ => {}
+                },
+                "active_border" => {
+                    if val.eq_ignore_ascii_case("true") {
+                        active_border = Some(true);
+                    } else if val.eq_ignore_ascii_case("false") {
+                        active_border = Some(false);
+                    }
+                }
+                "stage_a_floating_wings" => {
+                    if val.eq_ignore_ascii_case("true") {
+                        floating_wings = Some(true);
+                    } else if val.eq_ignore_ascii_case("false") {
+                        floating_wings = Some(false);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(mode) = explicit {
+        return mode.to_string();
+    }
+    if active_border.unwrap_or(true) && floating_wings.unwrap_or(false) {
+        "full".to_string()
+    } else {
+        "classic".to_string()
+    }
+}
+
 pub fn read_settings_snapshot(
     audio: &crate::audio::AudioSnapshot,
     probe_ddc: bool,
@@ -1220,9 +1272,12 @@ pub fn read_settings_snapshot(
         }
     }
     let manifest =
-        fs::read_to_string(rustwin_vram::data_dir().join("rustwin-os.toml")).unwrap_or_default();
+        fs::read_to_string(rustwin_vram::paths::data_dir().join("rustwin-os.toml")).unwrap_or_default();
     for line in manifest.lines() {
         let clean = line.split('#').next().unwrap_or("").trim();
+        if clean.starts_with('[') && clean.ends_with(']') {
+            break;
+        }
         if let Some((k, v)) = clean.split_once('=') {
             let val = v.trim().trim_matches('"');
             match k.trim() {
@@ -1232,6 +1287,7 @@ pub fn read_settings_snapshot(
             }
         }
     }
+    s.look_mode = parse_look_mode_from_manifest(&manifest);
     s.hdr_active = rustwin_vram::os_native::is_hdr_or_acm_active();
     s.altgr_detected = rustwin_vram::os_native::detect_altgr_keyboard_layout();
     let np = fs::read_to_string(rustwin_vram::data_dir().join("notify-policy.tsv"))
@@ -2215,5 +2271,39 @@ mod tests {
         let mut toggled = a.clone();
         toggled.enabled = false;
         assert_eq!(a.stable_id(), toggled.stable_id());
+    }
+
+    #[test]
+    fn parse_look_mode_matches_cli_precedence() {
+        assert_eq!(SettingsState::default().look_mode, "classic");
+        assert_eq!(parse_look_mode_from_manifest(""), "classic");
+        assert_eq!(
+            parse_look_mode_from_manifest("mode = \"workstation\"\n"),
+            "classic"
+        );
+        assert_eq!(
+            parse_look_mode_from_manifest("look_mode = \"full\"\nactive_border = false\nstage_a_floating_wings = false\n"),
+            "full"
+        );
+        assert_eq!(
+            parse_look_mode_from_manifest("look_mode = \"classic\"\nactive_border = true\nstage_a_floating_wings = true\n"),
+            "classic"
+        );
+        assert_eq!(
+            parse_look_mode_from_manifest("active_border = true\nstage_a_floating_wings = true\n"),
+            "full"
+        );
+        assert_eq!(
+            parse_look_mode_from_manifest("active_border = false\nstage_a_floating_wings = true\n"),
+            "classic"
+        );
+        assert_eq!(
+            parse_look_mode_from_manifest("stage_a_floating_wings = true\n"),
+            "full"
+        );
+        assert_eq!(
+            parse_look_mode_from_manifest("# look_mode = \"full\"\n[section]\nlook_mode = \"full\"\n"),
+            "classic"
+        );
     }
 }

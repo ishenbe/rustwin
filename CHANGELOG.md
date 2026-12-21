@@ -2,6 +2,31 @@
 
 All notable changes to **RustWin** are documented in this file.
 
+## [2.1.0] - 2026-12-21
+
+> **Status:** Major User-Ready Release (`v2.1.0`). Adds the **1-Click Dual-Look Setup Wizard** (`Familiar Windows` default vs `Full RustWin OS`), **91 optional curated WinGet apps across 6 packs** (including Visual Studio 2022/2026), **Static CRT (`+crt-static`, `0` `VCRUNTIME140.dll`)**, **37-app IDE/Compiler Shield**, **Auto-Scenes v0**, **Waves 1–2.5 Native OS & High-Confidentiality FS/USB Privacy Tools**, and **native `atlas/1` cross-vendor verification** (**18 MCP tools**, **12 Amazon Kani proofs**).
+
+### Added
+- **1-Click Dual-Look Setup Wizard (`rustwin-setup.exe`):**
+  - Side-by-side interactive visual look picker on Screen 1 (**Familiar Windows** [default] vs **Full RustWin OS**), optional 6-pack selector on Screen 2 (all unchecked by default), live async progress + **Before/After Diff Fingerprint** on Screen 3, and in-setup **`Restore Windows`** rescue button.
+  - Packs `themes/cosmic-carbon/hero.jpg` in 1-file standalone bundles, writes `installed-manifest.txt` for strict owned-file `0-diff` uninstall, performs Medium-IL user rollback from Machine scope, cleans `%ProgramData%\RustWin`, and sends graceful `WM_CLOSE` (never force-killing unsaved `rustwin-pad.exe`).
+- **Unified 6-Pack Curated WinGet Catalog (`suite_catalog.rs`, `rustwin-hub --apply-packs`):**
+  - **91 verified official WinGet packages** across 6 packs: **Coding Lite**, **Coding Heavy** (Visual Studio 2022 Build Tools with C++ `--override`, VS 2022 Community, VS 2026 Community, JetBrains Toolbox, CMake/Ninja/LLVM/.NET/Podman), **Office & PDF**, **Creative & 3D**, **Gaming & Hardware**, and **Privacy & Essentials**.
+  - Radio-group mutual exclusion (ONLYOFFICE/LibreOffice, VS Code/VSCodium, Obsidian/Joplin/Logseq, VS editions, mpv/VLC), license/size/`⚠` warning pills, and sequential Medium-IL background install queue (`0x8A15002B`/`0x8A150061` already-installed handling + Retry Failed).
+- **Live Dual-Look Mode, `Ctrl+Win+Esc` Panic Rescue & Auto-Scenes v0:**
+  - `rustwin look [status|classic|full] [--no-theme] [--json]` + live Hub switcher with **15-second auto-revert confirmation** when entering `Full` mode and instant **`Ctrl+Win+Esc`** panic rescue in `rustwind`.
+  - **Auto-Scenes v0:** Build Scene auto-acquires `AwakeGuard` while compiling (`cl.exe`, `rustc.exe`, `cargo.exe`, `msbuild.exe`, etc.); Call Scene suppresses non-critical OSD banners during active mic usage.
+- **IDE, Compiler & Creative Shield + `.wslconfig` Fix:**
+  - Protected **37** IDEs, compilers, language servers, and creative tools in `PROTECTED_NEVER_THROTTLE` & `WARP_FORBIDDEN_LIST` (zero editors in `COMPUTE_PRIORITY_APPS`, zero telemetry `vctip.exe`), removed `msedgewebview2.exe` from aggressive global throttling, and fixed `.wslconfig` to place `autoMemoryReclaim=gradual` strictly under `[experimental]` with dynamic `clamp(35% RAM, 2GB..16GB)`.
+- **Waves 1–2.5 Native OS Utilities & High-Confidentiality FS/USB Guard:**
+  - `storage_smart.rs` (NVMe/SATA SMART health + native TRIM), `power_tools.rs` (Stay Awake + Display Off), `privacy_ports.rs` (Camera/Mic live audit + IPv4/IPv6 Port Killer), `minidump_ram.rs` (BSOD `MDMP` parser + RAMMap / `K32EmptyWorkingSet`), `net_diag.rs` (native ICMP Ping, `DnsQuery_W`, DNS flush, `hosts`), `env_autoruns.rs` (7-surface Deep Autoruns & Env editor), and `fs_privacy.rs` (lossless JPEG/PNG/ADS metadata stripper, 8 Windows FS trace categories incl. `ShellBags`/`MountPoints2`/`RecentDocs`, honest media-aware `BCryptGenRandom` shredder, USB AutoRun/Read-Only + external USB SSD detection, NTFS USN Journal management, and date-cutoff volume audit/purge).
+- **Native `atlas/1` Verification Protocol (`atlas.rs`, `rustwin atlas`, +3 MCP Tools, +4 Kani Proofs):**
+  - Added `rustwin_atlas_status`, `rustwin_atlas_oracle`, and `rustwin_atlas_record` (**18 MCP tools total**), Kani Proof Suite 4 (**12 CBMC proofs total**), `.verify-oracle.toml`, `.atlas/entries.jsonl`, and `docs/VERIFICATION_ATLAS.md`.
+- **Static CRT (`+crt-static`) & Gate G7 + Legal PE Hygiene:**
+  - Enabled `-C target-feature=+crt-static` across `.cargo/config.toml` and `ci.yml` with **Gate G7** verifying `0` `VCRUNTIME140.dll` imports across all 8 release EXEs; added `crates/rustwin-mcp/build.rs`; updated PE `LegalCopyright` to `Apache-2.0 License - Ishenbe`; added GitHub issue templates & refreshed real English HiDPI screenshots.
+
+---
+
 ## [2.0.0] - 2026-12-21
 
 > **Status:** Major `Apache-2.0` Agent-Native OS Control Plane release (`0` external crates, `0.0 MiB` UI VRAM, `1` audited `OpenProcess` gateway, 8 Amazon Kani formal verification proofs in CI).

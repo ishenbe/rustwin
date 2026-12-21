@@ -209,7 +209,7 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
         );
     }
 
-    // ---- RIGHT CARD: Look (2×3 Theme Grid) + Safe Hotkeys ----
+    // ---- RIGHT CARD: Look (2×3 Theme Grid) + Dual-Look Mode + Safe Hotkeys ----
     let right_x = area.left + col_w + gap;
     let right_rc = Rect::new(right_x, mid_top, col_w, mid_h);
     draw_round_box(hdc, right_rc, p.surface, p.border, d(12));
@@ -219,9 +219,9 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
         hdc,
         ctx.f_title,
         p.text,
-        tr(lang, "2. Тема и безопасные хоткеи", "2. Theme & Safe Hotkeys"),
+        tr(lang, "2. Тема, вид и безопасные хоткеи", "2. Theme, Look & Safe Hotkeys"),
         Rect::new(right_x + ip, ry, col_w - ip * 2, d(24)),
-        DT_LEFT | DT_SINGLELINE,
+        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
     ry += d(28);
 
@@ -272,37 +272,43 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
             action: HitAction::SetTheme(*t),
         });
     }
-    ry = theme_bottom + d(10);
+    let compact_card = right_rc.bottom - theme_bottom < d(210);
+    ry = theme_bottom + if compact_card { d(8) } else { d(12) };
 
+    // Compact Dual-Look Choice (Familiar Windows vs Full RustWin OS)
+    let look_lbl_h = if compact_card { d(16) } else { d(18) };
     draw_text(
         hdc,
         ctx.f_sub,
         p.muted,
-        tr(lang, "Профиль глобальных горячих клавиш", "Global Hotkey Profile"),
-        Rect::new(right_x + ip, ry, col_w - ip * 2, d(18)),
-        DT_LEFT | DT_SINGLELINE,
+        tr(lang, "Внешний вид Windows (Dual-Look)", "Desktop Look Mode"),
+        Rect::new(right_x + ip, ry, col_w - ip * 2, look_lbl_h),
+        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
-    ry += d(22);
+    ry += look_lbl_h + d(4);
 
-    let hk_modes = [
-        ("auto", "AUTO", tr(lang, "Авто-защита AltGr", "Auto AltGr guard")),
-        ("safe", "SAFE (Win+Alt)", tr(lang, "0 конфликтов IDE/AltGr", "0 IDE/AltGr conflicts")),
-        ("classic", "CLASSIC", tr(lang, "Ctrl+Alt+... (US/RU)", "Ctrl+Alt+... (US/RU)")),
-        ("off", "OFF", tr(lang, "Без глобальных биндов", "No global hotkeys")),
+    let look_col_w = (col_w - ip * 2 - d(10)) / 2;
+    let look_h = if compact_card { d(46) } else { d(54) };
+    let look_opts = [
+        (
+            "classic",
+            tr(lang, "Привычный Windows", "Familiar Windows"),
+            tr(lang, "Стандартная панель, 0 виджетов", "Standard taskbar, 0 overlays"),
+        ),
+        (
+            "full",
+            tr(lang, "Полный RustWin OS", "Full RustWin OS"),
+            tr(lang, "Виджеты + тема · Ctrl+Win+Esc", "Widgets + theme · Ctrl+Win+Esc"),
+        ),
     ];
-    let hk_col_w = (col_w - ip * 2 - d(10)) / 2;
-    let hk_gap = d(6);
-    let hk_h = ((right_rc.bottom - ry - d(10) - hk_gap) / 2).clamp(d(34), d(46));
-    for (i, (id, title, desc)) in hk_modes.iter().enumerate() {
-        let c = (i % 2) as i32;
-        let r = (i / 2) as i32;
+    for (i, (id, title, desc)) in look_opts.iter().enumerate() {
         let rc = Rect::new(
-            right_x + ip + c * (hk_col_w + d(10)),
-            ry + r * (hk_h + hk_gap),
-            hk_col_w,
-            hk_h,
+            right_x + ip + i as i32 * (look_col_w + d(10)),
+            ry,
+            look_col_w,
+            look_h,
         );
-        let active = ctx.settings.hotkeys_profile.eq_ignore_ascii_case(id);
+        let active = ctx.settings.look_mode.eq_ignore_ascii_case(id);
         let hov = rc.contains(ctx.hover_pt.0, ctx.hover_pt.1);
         draw_round_box(
             hdc,
@@ -311,7 +317,7 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
             if active { p.accent } else { p.border },
             d(9),
         );
-        let title_h = (hk_h / 2).max(d(16));
+        let title_h = (look_h / 2).max(d(18));
         draw_text(
             hdc,
             ctx.f_sub,
@@ -327,7 +333,7 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
             desc,
             Rect::new(
                 rc.left + d(10),
-                rc.top + title_h + d(1),
+                rc.top + title_h,
                 rc.width() - d(16),
                 (rc.height() - title_h - d(4)).max(d(14)),
             ),
@@ -335,8 +341,111 @@ pub fn paint_onboarding(ctx: &mut OnboardingCtx<'_>) {
         );
         ctx.hits.push(HitZone {
             rect: rc,
-            action: HitAction::SetHotkeyProfile(id),
+            action: HitAction::SetLookMode(id),
         });
+    }
+    ry += look_h + if compact_card { d(8) } else { d(12) };
+
+    draw_text(
+        hdc,
+        ctx.f_sub,
+        p.muted,
+        tr(lang, "Профиль глобальных горячих клавиш", "Global Hotkey Profile"),
+        Rect::new(right_x + ip, ry, col_w - ip * 2, d(18)),
+        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    ry += d(20);
+
+    let hk_modes = [
+        ("auto", "AUTO", tr(lang, "Авто-защита AltGr", "Auto AltGr guard")),
+        ("safe", "SAFE (Win+Alt)", tr(lang, "0 конфликтов IDE/AltGr", "0 IDE/AltGr conflicts")),
+        ("classic", "CLASSIC", tr(lang, "Ctrl+Alt+... (US/RU)", "Ctrl+Alt+... (US/RU)")),
+        ("off", "OFF", tr(lang, "Без глобальных биндов", "No global hotkeys")),
+    ];
+    let avail_hk_h = (right_rc.bottom - ry - d(8)).max(d(26));
+    if avail_hk_h < d(78) {
+        // Compact 1×4 pill strip for minimum 880×580 DIP window height (0 overflow!)
+        let hk_w = (col_w - ip * 2 - d(18)) / 4;
+        let pill_h = avail_hk_h.clamp(d(26), d(36));
+        for (i, (id, _, _)) in hk_modes.iter().enumerate() {
+            let short_lbl = match *id {
+                "safe" => "SAFE",
+                "classic" => "CLASSIC",
+                "off" => "OFF",
+                _ => "AUTO",
+            };
+            let rc = Rect::new(right_x + ip + i as i32 * (hk_w + d(6)), ry, hk_w, pill_h);
+            let active = ctx.settings.hotkeys_profile.eq_ignore_ascii_case(id);
+            let hov = rc.contains(ctx.hover_pt.0, ctx.hover_pt.1);
+            draw_round_box(
+                hdc,
+                rc,
+                if active { p.selected } else if hov { p.hover } else { p.pill_bg },
+                if active { p.accent } else { p.border },
+                d(8),
+            );
+            draw_text(
+                hdc,
+                ctx.f_mono_s,
+                if active { p.accent } else { p.text },
+                short_lbl,
+                rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            ctx.hits.push(HitZone {
+                rect: rc,
+                action: HitAction::SetHotkeyProfile(id),
+            });
+        }
+    } else {
+        let hk_col_w = (col_w - ip * 2 - d(10)) / 2;
+        let hk_gap = d(6);
+        let hk_h = ((avail_hk_h - hk_gap) / 2).clamp(d(34), d(46));
+        for (i, (id, title, desc)) in hk_modes.iter().enumerate() {
+            let c = (i % 2) as i32;
+            let r = (i / 2) as i32;
+            let rc = Rect::new(
+                right_x + ip + c * (hk_col_w + d(10)),
+                ry + r * (hk_h + hk_gap),
+                hk_col_w,
+                hk_h,
+            );
+            let active = ctx.settings.hotkeys_profile.eq_ignore_ascii_case(id);
+            let hov = rc.contains(ctx.hover_pt.0, ctx.hover_pt.1);
+            draw_round_box(
+                hdc,
+                rc,
+                if active { p.selected } else if hov { p.hover } else { p.pill_bg },
+                if active { p.accent } else { p.border },
+                d(9),
+            );
+            let title_h = (hk_h / 2).max(d(16));
+            draw_text(
+                hdc,
+                ctx.f_sub,
+                if active { p.accent } else { p.text },
+                title,
+                Rect::new(rc.left + d(10), rc.top + d(3), rc.width() - d(16), title_h),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_text(
+                hdc,
+                ctx.f_small,
+                p.muted,
+                desc,
+                Rect::new(
+                    rc.left + d(10),
+                    rc.top + title_h + d(1),
+                    rc.width() - d(16),
+                    (rc.height() - title_h - d(4)).max(d(14)),
+                ),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            ctx.hits.push(HitZone {
+                rect: rc,
+                action: HitAction::SetHotkeyProfile(id),
+            });
+        }
     }
 
     // 3. Bottom Safety Commitment & CTA Bar

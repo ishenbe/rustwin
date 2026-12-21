@@ -1,12 +1,65 @@
-//! Declarative OS State & Mode Profiles (`rustwin-os.toml` + `rustwin mode <workstation|compute|gaming|stock>`).
+//! Declarative OS State, Mode Profiles (`rustwin mode <workstation|compute|gaming|stock>`),
+//! and Visual Shell Look (`rustwin look [status|classic|full] [--no-theme]`).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::{fixes, theme_os};
+use crate::{fixes, hardware, theme_os};
 use rustwin_vram::VramProfile;
 use rustwin_vram::display_mode::{restore_display_mode, saved_display_snapshot};
 use rustwin_vram::policy::apply_vram_profile;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookMode {
+    Classic,
+    Full,
+}
+
+impl LookMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "classic" | "windows" | "native" => Some(Self::Classic),
+            "full" | "rustwin" | "cosmic" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic Windows",
+            Self::Full => "Full RustWin OS",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookStatus {
+    pub look_mode: LookMode,
+    pub active_border: bool,
+    pub stage_a_floating_wings: bool,
+    pub ui_theme: String,
+    pub manifest: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookAction {
+    Status,
+    Set(LookMode),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LookCliArgs {
+    pub action: LookAction,
+    pub no_theme: bool,
+    pub want_json: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsMode {
@@ -46,9 +99,13 @@ pub fn read_active_mode() -> OsMode {
         return OsMode::Workstation;
     };
     for line in text.lines() {
-        if let Some((k, v)) = line.split_once('=')
+        let t = line.split('#').next().unwrap_or("").trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            break;
+        }
+        if let Some((k, v)) = t.split_once('=')
             && k.trim() == "mode"
-            && let Some(m) = OsMode::parse(v.trim().trim_matches('"'))
+            && let Some(m) = OsMode::parse(v.trim().trim_matches('"').trim_matches('\''))
         {
             return m;
         }
@@ -59,6 +116,9 @@ pub fn read_active_mode() -> OsMode {
 fn read_existing_bool_key(raw: &str, key_name: &str) -> Option<bool> {
     for line in raw.lines() {
         let t = line.split('#').next().unwrap_or("").trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            break;
+        }
         if let Some((k, v)) = t.split_once('=')
             && k.trim() == key_name
         {
@@ -72,6 +132,324 @@ fn read_existing_bool_key(raw: &str, key_name: &str) -> Option<bool> {
         }
     }
     None
+}
+
+/// Inserts or updates a root-level TOML key (`key = value_toml`) before any `[section]` block,
+/// preserving comments, `mode = "..."`, custom keys, and section blocks without duplicating keys.
+pub fn upsert_toml_kv(raw: &str, key: &str, value_toml: &str) -> String {
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_section = false;
+    let mut replaced = false;
+    let new_line = format!("{key} = {value_toml}");
+
+    for line in raw.lines() {
+        let code = line.split('#').next().unwrap_or("").trim();
+        if !in_section && code.starts_with('[') && code.ends_with(']') {
+            if !replaced {
+                out_lines.push(new_line.clone());
+                replaced = true;
+            }
+            in_section = true;
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if !in_section
+            && let Some((k, _)) = code.split_once('=')
+            && k.trim() == key
+        {
+            if !replaced {
+                out_lines.push(new_line.clone());
+                replaced = true;
+            }
+            continue;
+        }
+        out_lines.push(line.to_string());
+    }
+
+    if !replaced {
+        out_lines.push(new_line);
+    }
+
+    let mut out = out_lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn parse_look_mode_key(raw: &str) -> Option<LookMode> {
+    for line in raw.lines() {
+        let t = line.split('#').next().unwrap_or("").trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            break;
+        }
+        if let Some((k, v)) = t.split_once('=')
+            && k.trim() == "look_mode"
+        {
+            return LookMode::parse(v.trim().trim_matches('"').trim_matches('\''));
+        }
+    }
+    None
+}
+
+fn read_look_mode_from_toml(raw: &str) -> LookMode {
+    if let Some(explicit) = parse_look_mode_key(raw) {
+        return explicit;
+    }
+    let ab = read_existing_bool_key(raw, "active_border").unwrap_or(true);
+    let wings = read_existing_bool_key(raw, "stage_a_floating_wings").unwrap_or(false);
+    if ab && wings {
+        LookMode::Full
+    } else {
+        LookMode::Classic
+    }
+}
+
+pub fn apply_look_to_manifest_str(existing: &str, look: LookMode) -> String {
+    let enabled = match look {
+        LookMode::Classic => "false",
+        LookMode::Full => "true",
+    };
+    let look_val = format!("\"{}\"", look.as_str());
+    let s1 = upsert_toml_kv(existing, "look_mode", &look_val);
+    let s2 = upsert_toml_kv(&s1, "active_border", enabled);
+    upsert_toml_kv(&s2, "stage_a_floating_wings", enabled)
+}
+
+fn target_ui_theme_for_look(look: LookMode, current_theme: &str) -> String {
+    match look {
+        LookMode::Classic => "system".to_string(),
+        LookMode::Full => {
+            let cur = current_theme.trim().to_ascii_lowercase();
+            if matches!(
+                cur.as_str(),
+                "solar-forge" | "nebula-glass" | "orbital-cockpit" | "luminous-studio"
+            ) {
+                cur
+            } else {
+                "solar-forge".to_string()
+            }
+        }
+    }
+}
+
+fn write_manifest_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if !rustwin_vram::paths::has_no_reparse_in_chain(path) {
+        return Err(format!(
+            "refusing to write manifest through reparse point: {}",
+            path.display()
+        ));
+    }
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).map_err(|e| format!("create manifest dir: {e}"))?;
+    }
+    let tmp = path.with_extension(format!("{}.toml.tmp", std::process::id()));
+    if !rustwin_vram::paths::has_no_reparse_in_chain(&tmp) {
+        return Err(format!(
+            "refusing to write temp manifest through reparse point: {}",
+            tmp.display()
+        ));
+    }
+    fs::write(&tmp, content).map_err(|e| format!("write manifest tmp: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("replace manifest: {e}"));
+    }
+    Ok(())
+}
+
+fn signal_daemon_reload() -> bool {
+    let kbd_ok = rustwin_vram::ipc::send_request("{\"cmd\":\"kbd.reload\"}", 150).is_ok();
+    let hk_ok = rustwin_vram::ipc::send_request("{\"cmd\":\"hotkey.reload\"}", 150).is_ok();
+    kbd_ok || hk_ok
+}
+
+pub fn read_look_status() -> LookStatus {
+    let path = manifest_path();
+    let raw = fs::read_to_string(&path).unwrap_or_default();
+    let look_mode = read_look_mode_from_toml(&raw);
+    let active_border = match look_mode {
+        LookMode::Classic => false,
+        LookMode::Full => read_existing_bool_key(&raw, "active_border").unwrap_or(true),
+    };
+    let stage_a_floating_wings = match look_mode {
+        LookMode::Classic => false,
+        LookMode::Full => read_existing_bool_key(&raw, "stage_a_floating_wings").unwrap_or(true),
+    };
+    let ui_theme = hardware::get_night_light().ui_theme;
+    LookStatus {
+        look_mode,
+        active_border,
+        stage_a_floating_wings,
+        ui_theme,
+        manifest: path,
+    }
+}
+
+pub fn format_look_status_json(st: &LookStatus) -> String {
+    format!(
+        "{{\"ok\":true,\"look_mode\":\"{}\",\"active_border\":{},\"stage_a_floating_wings\":{},\"ui_theme\":\"{}\",\"manifest\":\"{}\"}}",
+        st.look_mode.as_str(),
+        st.active_border,
+        st.stage_a_floating_wings,
+        rustwin_vram::json_escape(&st.ui_theme),
+        rustwin_vram::json_escape(&st.manifest.display().to_string()),
+    )
+}
+
+pub fn print_look_status(want_json: bool) {
+    let st = read_look_status();
+    if want_json {
+        println!("{}", format_look_status_json(&st));
+        return;
+    }
+    println!("=== RustWin OS Look Mode ===");
+    println!("  look_mode:              {} ({})", st.look_mode.as_str(), st.look_mode.label());
+    println!("  active_border:          {}", st.active_border);
+    println!("  stage_a_floating_wings: {}", st.stage_a_floating_wings);
+    println!("  ui_theme:               {}", st.ui_theme);
+    println!("  manifest:               {}", st.manifest.display());
+}
+
+pub fn parse_look_args(rest: &[String]) -> Result<LookCliArgs, String> {
+    let mut action: Option<LookAction> = None;
+    let mut no_theme = false;
+    let mut want_json = false;
+
+    for arg in rest {
+        match arg.as_str() {
+            "--no-theme" => no_theme = true,
+            "--json" => want_json = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!(
+                    "Unknown flag '{flag}' (usage: rustwin look [status|classic|full] [--no-theme] [--json])"
+                ));
+            }
+            pos => {
+                if action.is_some() {
+                    return Err(format!(
+                        "Unexpected argument '{pos}' (usage: rustwin look [status|classic|full] [--no-theme] [--json])"
+                    ));
+                }
+                if pos.eq_ignore_ascii_case("status") {
+                    action = Some(LookAction::Status);
+                } else if let Some(m) = LookMode::parse(pos) {
+                    action = Some(LookAction::Set(m));
+                } else {
+                    return Err(format!(
+                        "Unknown look mode '{pos}' (expected: status, classic, full)"
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(LookCliArgs {
+        action: action.unwrap_or(LookAction::Status),
+        no_theme,
+        want_json,
+    })
+}
+
+pub fn switch_look_mode(look: LookMode, no_theme: bool) -> i32 {
+    let prev = read_look_status();
+    if let Err(e) = rustwin_vram::journal::record_before_mutation(
+        "os_look",
+        "switch_look_mode",
+        "rustwin-os.toml",
+        "LOOK_MODE",
+        prev.look_mode.as_str(),
+        look.as_str(),
+    ) {
+        eprintln!("  [ERR] Failed to write pre-mutation change journal (aborted fail-closed): {e}");
+        return 1;
+    }
+
+    println!(
+        "=== Switching RustWin OS Look -> {} ({}) ===",
+        look.as_str().to_uppercase(),
+        look.label()
+    );
+    let mut exit_code = 0;
+
+    let path = manifest_path();
+    let existing = match fs::read_to_string(&path) {
+        Ok(raw) if !raw.trim().is_empty() => raw,
+        _ => format_manifest_preserving(OsMode::Workstation, None, None, None, None, None, ""),
+    };
+    let updated = apply_look_to_manifest_str(&existing, look);
+    if let Err(e) = write_manifest_atomic(&path, &updated) {
+        eprintln!("  [ERR] Failed to save rustwin-os.toml: {e}");
+        return 1;
+    }
+    let enabled = look == LookMode::Full;
+    println!(
+        "  [OK] Updated {} (look_mode=\"{}\", active_border={}, stage_a_floating_wings={})",
+        path.display(),
+        look.as_str(),
+        enabled,
+        enabled
+    );
+
+    let cur_comfort = hardware::get_night_light();
+    let next_theme = target_ui_theme_for_look(look, &cur_comfort.ui_theme);
+    match hardware::set_ui_theme(&next_theme, &cur_comfort.ui_font) {
+        Ok((t, f)) => {
+            println!("  [OK] Persisted Hub/Bar UI theme -> ui_theme=\"{t}\", ui_font=\"{f}\"");
+        }
+        Err(e) => {
+            eprintln!("  [ERR] Failed to persist ui_theme in display-comfort.toml: {e}");
+            exit_code = 1;
+        }
+    }
+
+    if no_theme {
+        println!("  [SKIP] OS wallpaper/DWM theme step skipped (--no-theme)");
+    } else {
+        match look {
+            LookMode::Classic => {
+                if theme_os::rollback_os_theme() != 0 {
+                    exit_code = 1;
+                }
+            }
+            LookMode::Full => {
+                if theme_os::has_hero_wallpaper() {
+                    if theme_os::apply_os_theme() != 0 {
+                        exit_code = 1;
+                    }
+                } else {
+                    println!(
+                        "  [SKIP] themes/cosmic-carbon/hero.jpg not found (OS wallpaper/DWM apply skipped gracefully)"
+                    );
+                }
+            }
+        }
+    }
+
+    if signal_daemon_reload() {
+        println!("  [OK] Signaled rustwind IPC reload (wings/borders policy synced)");
+    } else {
+        println!("  [INFO] rustwind daemon offline (settings will apply on next start)");
+    }
+
+    exit_code
+}
+
+pub fn run_look_cmd(rest: &[String]) -> i32 {
+    let args = match parse_look_args(rest) {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+    match args.action {
+        LookAction::Status => {
+            print_look_status(args.want_json);
+            0
+        }
+        LookAction::Set(mode) => switch_look_mode(mode, args.no_theme),
+    }
 }
 
 fn parse_vram_threshold_pct(raw: &str) -> Option<u32> {
@@ -112,12 +490,18 @@ const MANAGED_MANIFEST_KEYS: &[&str] = &[
 
 fn extract_extra_manifest_lines(existing: &str) -> Vec<String> {
     let mut extras = Vec::new();
+    let mut in_section = false;
     for line in existing.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if trimmed.starts_with('[') {
+            in_section = true;
+            extras.push(line.to_string());
+            continue;
+        }
+        if in_section {
             extras.push(line.to_string());
             continue;
         }
@@ -264,21 +648,13 @@ pub fn set_kbd_hook_flag(alt_tab: Option<bool>, win_key: Option<bool>) -> Result
         Some(next_wk),
         &existing,
     );
-    let tmp = path.with_extension(format!("{}.toml.tmp", std::process::id()));
-    fs::write(&tmp, content).map_err(|e| format!("write manifest tmp: {e}"))?;
-    if let Err(e) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("replace manifest: {e}"));
-    }
+    write_manifest_atomic(&path, &content)?;
     let _ = rustwin_vram::ipc::send_request("{\"cmd\":\"kbd.reload\"}", 150);
     Ok((next_at, next_wk))
 }
 
 pub fn write_manifest(mode: OsMode) -> Result<(), String> {
     let path = manifest_path();
-    if let Some(p) = path.parent() {
-        let _ = fs::create_dir_all(p);
-    }
     let existing = fs::read_to_string(&path).unwrap_or_default();
     let active_border = read_existing_bool_key(&existing, "active_border");
     let top_bar = read_existing_bool_key(&existing, "top_bar");
@@ -294,13 +670,7 @@ pub fn write_manifest(mode: OsMode) -> Result<(), String> {
         intercept_win_key,
         &existing,
     );
-    let tmp = path.with_extension(format!("{}.toml.tmp", std::process::id()));
-    fs::write(&tmp, content).map_err(|e| format!("write manifest tmp: {e}"))?;
-    if let Err(e) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("replace manifest: {e}"));
-    }
-    Ok(())
+    write_manifest_atomic(&path, &content)
 }
 
 pub fn switch_mode(mode: OsMode) -> i32 {
@@ -313,8 +683,14 @@ pub fn switch_mode(mode: OsMode) -> i32 {
         prev_mode.as_str(),
         mode.as_str(),
     ) {
-        eprintln!("  [ERR] Failed to write pre-mutation change journal (aborted fail-closed): {e}");
-        return 1;
+        if mode == OsMode::Stock {
+            // Hardened Stock rollback (e.g. Machine-scope uninstall / emergency recovery):
+            // warn when journal cannot be appended, but NEVER abort restoring Stock Windows!
+            eprintln!("  [WARN] Pre-mutation change journal unavailable during stock rollback (continuing): {e}");
+        } else {
+            eprintln!("  [ERR] Failed to write pre-mutation change journal (aborted fail-closed): {e}");
+            return 1;
+        }
     }
     println!("=== Switching RustWin OS Mode -> {} ===", mode.as_str().to_uppercase());
     let mut exit_code = 0;
@@ -341,16 +717,20 @@ pub fn switch_mode(mode: OsMode) -> i32 {
         }
         OsMode::Compute => {
             match apply_vram_profile(VramProfile::Compute) {
-                Ok(r) => println!(
-                    "  [OK] VRAM Profile -> COMPUTE ({} desktop/shell/browser apps routed to WARP, DWM Diet ON, RUSTYFILES_RENDERER=cpu)",
-                    r.warp_apps_configured
-                ),
+                Ok(r) => {
+                    println!(
+                        "  [OK] VRAM Profile -> COMPUTE ({} desktop/shell/browser apps routed to ForceWARP, DWM Diet ON, Chromium GPU accel OFF, WebView2 WARP ON)",
+                        r.warp_apps_configured
+                    );
+                    println!(
+                        "  [OK] Browser/WebView2 software offload active (user shell RUSTYFILES_RENDERER preserved; not forced to cpu)"
+                    );
+                }
                 Err(e) => {
                     eprintln!("  [ERR] VRAM Compute profile: {e}");
                     exit_code = 1;
                 }
             }
-            println!("  [OK] Locked shell renderer to CPU WARP (0 MiB VRAM reserved for AI/PyTorch/UE5)");
             println!("  [OK] Aggressive EcoQoS + WDDM IDLE GPU prio enabled (occluded-window auto-minimize stays opt-in OFF)");
         }
         OsMode::Gaming => {
@@ -387,7 +767,17 @@ pub fn switch_mode(mode: OsMode) -> i32 {
     }
     if let Err(e) = write_manifest(mode) {
         eprintln!("  [ERR] Failed to save rustwin-os.toml: {e}");
+        if mode == OsMode::Stock {
+            let _ = rustwin_vram::ipc::signal_bar_stop_via_ipc();
+            let _ = signal_daemon_reload();
+        }
         return 1;
+    }
+    if mode == OsMode::Stock {
+        let _ = rustwin_vram::ipc::signal_bar_stop_via_ipc();
+        let _ = signal_daemon_reload();
+    } else {
+        let _ = rustwin_vram::ipc::send_request("{\"cmd\":\"kbd.reload\"}", 150);
     }
     println!("  [OK] Saved declarative manifest -> {}", manifest_path().display());
     exit_code
@@ -471,5 +861,143 @@ mod tests {
             assert_eq!(read_existing_bool_key(&generated, "reap_legacy_xaml"), Some(false));
             assert_eq!(read_existing_bool_key(&generated, "auto_standby_purge"), Some(false));
         }
+    }
+
+    #[test]
+    fn parses_look_mode_aliases_and_defaults() {
+        assert_eq!(LookMode::parse("classic"), Some(LookMode::Classic));
+        assert_eq!(LookMode::parse("CLASSIC"), Some(LookMode::Classic));
+        assert_eq!(LookMode::parse("windows"), Some(LookMode::Classic));
+        assert_eq!(LookMode::parse("native"), Some(LookMode::Classic));
+        assert_eq!(LookMode::parse("full"), Some(LookMode::Full));
+        assert_eq!(LookMode::parse("FULL"), Some(LookMode::Full));
+        assert_eq!(LookMode::parse("rustwin"), Some(LookMode::Full));
+        assert_eq!(LookMode::parse("cosmic"), Some(LookMode::Full));
+        assert_eq!(LookMode::parse("unknown"), None);
+        assert_eq!(LookMode::parse(""), None);
+
+        // Inference when explicit look_mode key is absent
+        assert_eq!(read_look_mode_from_toml("mode = \"workstation\"\n"), LookMode::Classic);
+        assert_eq!(
+            read_look_mode_from_toml("active_border = false\nstage_a_floating_wings = false\n"),
+            LookMode::Classic
+        );
+        assert_eq!(
+            read_look_mode_from_toml("active_border = true\nstage_a_floating_wings = true\n"),
+            LookMode::Full
+        );
+        // Explicit key wins over individual flags and ignores keys inside [section]
+        assert_eq!(
+            read_look_mode_from_toml("look_mode = \"classic\"\n[extra]\nlook_mode = \"full\"\n"),
+            LookMode::Classic
+        );
+    }
+
+    #[test]
+    fn upsert_toml_kv_roundtrips_look_mode_without_clobbering_mode_or_other_lines() {
+        let base = concat!(
+            "# RustWin OS Declarative State Manifest\n",
+            "# look_mode = \"commented\"\n",
+            "mode = \"compute\"\n",
+            "renderer_policy = \"cpu\"\n",
+            "active_border = true\n",
+            "hotkeys_profile = \"safe\"\n",
+            "[ai]\n",
+            "endpoint = \"http://127.0.0.1:8780\"\n",
+            "mode = \"nested-untouched\"\n",
+            "look_mode = \"section-untouched\"\n",
+        );
+
+        let classic = apply_look_to_manifest_str(base, LookMode::Classic);
+        assert_eq!(parse_look_mode_key(&classic), Some(LookMode::Classic));
+        assert_eq!(read_existing_bool_key(&classic, "active_border"), Some(false));
+        assert_eq!(read_existing_bool_key(&classic, "stage_a_floating_wings"), Some(false));
+        assert!(classic.contains("# look_mode = \"commented\""));
+        assert!(classic.contains("mode = \"compute\""));
+        assert!(classic.contains("renderer_policy = \"cpu\""));
+        assert!(classic.contains("hotkeys_profile = \"safe\""));
+        assert!(classic.contains("[ai]\nendpoint = \"http://127.0.0.1:8780\"\nmode = \"nested-untouched\"\nlook_mode = \"section-untouched\""));
+
+        let full = apply_look_to_manifest_str(&classic, LookMode::Full);
+        assert_eq!(parse_look_mode_key(&full), Some(LookMode::Full));
+        assert_eq!(read_existing_bool_key(&full, "active_border"), Some(true));
+        assert_eq!(read_existing_bool_key(&full, "stage_a_floating_wings"), Some(true));
+        assert!(full.contains("mode = \"compute\""));
+        assert!(full.contains("hotkeys_profile = \"safe\""));
+        assert!(full.contains("look_mode = \"section-untouched\""));
+        assert_eq!(full.matches("active_border =").count(), 1);
+        assert_eq!(full.matches("stage_a_floating_wings =").count(), 1);
+
+        let classic_again = apply_look_to_manifest_str(&full, LookMode::Classic);
+        assert_eq!(classic_again, classic, "classic -> full -> classic must round-trip cleanly");
+
+        // Direct upsert_toml_kv deduplicates duplicate root keys without touching mode
+        let dup = "mode = \"gaming\"\nlook_mode = \"classic\"\nlook_mode = \"full\"\n";
+        let deduped = upsert_toml_kv(dup, "look_mode", "\"classic\"");
+        assert_eq!(deduped, "mode = \"gaming\"\nlook_mode = \"classic\"\n");
+
+        // Survives format_manifest_preserving across OS mode changes
+        let after_mode = format_manifest_preserving(
+            OsMode::Gaming,
+            read_existing_bool_key(&classic, "active_border"),
+            None,
+            None,
+            None,
+            None,
+            &classic,
+        );
+        assert!(after_mode.contains("mode = \"gaming\""));
+        assert_eq!(parse_look_mode_key(&after_mode), Some(LookMode::Classic));
+        assert_eq!(read_existing_bool_key(&after_mode, "active_border"), Some(false));
+        assert_eq!(read_existing_bool_key(&after_mode, "stage_a_floating_wings"), Some(false));
+        assert!(after_mode.contains("mode = \"nested-untouched\""));
+    }
+
+    #[test]
+    fn target_ui_theme_and_look_cli_arg_parsing() {
+        assert_eq!(target_ui_theme_for_look(LookMode::Classic, "solar-forge"), "system");
+        assert_eq!(target_ui_theme_for_look(LookMode::Classic, "nebula-glass"), "system");
+        assert_eq!(target_ui_theme_for_look(LookMode::Full, "system"), "solar-forge");
+        assert_eq!(target_ui_theme_for_look(LookMode::Full, "daylight-studio"), "solar-forge");
+        assert_eq!(target_ui_theme_for_look(LookMode::Full, "nebula-glass"), "nebula-glass");
+        assert_eq!(target_ui_theme_for_look(LookMode::Full, "orbital-cockpit"), "orbital-cockpit");
+
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<String>>();
+        assert_eq!(
+            parse_look_args(&s(&[])).unwrap(),
+            LookCliArgs { action: LookAction::Status, no_theme: false, want_json: false }
+        );
+        assert_eq!(
+            parse_look_args(&s(&["status", "--json"])).unwrap(),
+            LookCliArgs { action: LookAction::Status, no_theme: false, want_json: true }
+        );
+        assert_eq!(
+            parse_look_args(&s(&["--json"])).unwrap(),
+            LookCliArgs { action: LookAction::Status, no_theme: false, want_json: true }
+        );
+        assert_eq!(
+            parse_look_args(&s(&["classic", "--no-theme"])).unwrap(),
+            LookCliArgs { action: LookAction::Set(LookMode::Classic), no_theme: true, want_json: false }
+        );
+        assert_eq!(
+            parse_look_args(&s(&["--no-theme", "full"])).unwrap(),
+            LookCliArgs { action: LookAction::Set(LookMode::Full), no_theme: true, want_json: false }
+        );
+        assert!(parse_look_args(&s(&["bogus"])).is_err());
+        assert!(parse_look_args(&s(&["--unknown"])).is_err());
+        assert!(parse_look_args(&s(&["classic", "full"])).is_err());
+
+        let j = format_look_status_json(&LookStatus {
+            look_mode: LookMode::Classic,
+            active_border: false,
+            stage_a_floating_wings: false,
+            ui_theme: "system".into(),
+            manifest: PathBuf::from(r"C:\Users\Test\AppData\Local\RustWin\data\rustwin-os.toml"),
+        });
+        assert!(j.contains("\"ok\":true"));
+        assert!(j.contains("\"look_mode\":\"classic\""));
+        assert!(j.contains("\"active_border\":false"));
+        assert!(j.contains("\"stage_a_floating_wings\":false"));
+        assert!(j.contains("\"ui_theme\":\"system\""));
     }
 }

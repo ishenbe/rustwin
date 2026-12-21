@@ -31,7 +31,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use dock_slots::{BottomDockLayout, SlotRect, discover_bottom_dock_layout};
-use telemetry::{AudioInfo, BarTelemetry, data_dir, refresh_telemetry, spawn_ai_probe_thread};
+use telemetry::{
+    AudioInfo, BarTelemetry, LookMode, data_dir, refresh_look_from_disk, refresh_telemetry,
+    spawn_ai_probe_thread,
+};
 use theme::{FontFaces, LoadedFonts, ThemePalette, UiTheme, register_private_fonts, resolve_fonts};
 
 const CS_HREDRAW: u32 = 0x0002;
@@ -76,6 +79,7 @@ const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_TOGGLE_QS: u32 = 0x8004; // WM_APP + 4
+const WM_RELOAD_LOOK: u32 = 0x8005; // WM_APP + 5 (instant Dual-Look / Panic Rescue sync)
 
 const TIMER_REFRESH_ID: usize = 1;
 const TIMER_OSD_ID: usize = 2;
@@ -896,20 +900,31 @@ fn wing_needs_topmost_repair(hwnd: isize) -> bool {
 /// the desktop host.
 unsafe fn sync_bottom_wings(cell: &RefCell<BarState>, force_apply: bool) {
     unsafe {
-        let Ok((hwnd_r, hwnd_l, cur_dpi, prev_left, prev_right, yielded, prev_docked, border_col)) =
-            cell.try_borrow().map(|st| {
-                (
-                    st.hwnd_right,
-                    st.hwnd_left,
-                    st.dpi,
-                    st.left_rect,
-                    st.right_rect,
-                    st.fullscreen_yielded,
-                    st.dock_attached,
-                    st.pal.border,
-                )
-            })
-        else {
+        let Ok((
+            hwnd_r,
+            hwnd_l,
+            cur_dpi,
+            prev_left,
+            prev_right,
+            yielded,
+            prev_docked,
+            border_col,
+            stage_a_wings,
+            look_classic,
+        )) = cell.try_borrow().map(|st| {
+            (
+                st.hwnd_right,
+                st.hwnd_left,
+                st.dpi,
+                st.left_rect,
+                st.right_rect,
+                st.fullscreen_yielded,
+                st.dock_attached,
+                st.pal.border,
+                st.tel.stage_a_floating_wings,
+                st.tel.look_mode == LookMode::Classic,
+            )
+        }) else {
             return;
         };
         let dpi = (GetDpiForWindow(hwnd_r) as i32).max(96);
@@ -923,20 +938,28 @@ unsafe fn sync_bottom_wings(cell: &RefCell<BarState>, force_apply: bool) {
             st.brand_icon = load_brand_icon(st.scale(20).max(16));
         }
 
-        let lay = discover_bottom_dock_layout(dpi);
+        let lay = discover_bottom_dock_layout(dpi, stage_a_wings);
         let sc = |px: i32| (px * dpi.max(96) + 48) / 96;
         // Fit tightly around actual pills (`Brand 32 + 6×20 + 5×2 + gaps + ОКНА 48 + AI 46 + pads ≈ 326`)
         // and (`RTX 106 + УВЕД 48 + ПУЛЬТ·Н 74 + gaps + pads ≈ 258`) — zero clipping AND zero dead tails!
-        let fit_left = lay.left_slot.map(|s| {
-            let ideal_w = sc(326).min(s.width());
-            SlotRect { left: s.right - ideal_w, top: s.top, right: s.right, bottom: s.bottom }
-        });
-        let fit_right = lay.right_slot.map(|s| {
-            let ideal_w = sc(258).min(s.width());
-            SlotRect { left: s.left, top: s.top, right: s.left + ideal_w, bottom: s.bottom }
-        });
+        let fit_left = if look_classic {
+            None
+        } else {
+            lay.left_slot.map(|s| {
+                let ideal_w = sc(326).min(s.width());
+                SlotRect { left: s.right - ideal_w, top: s.top, right: s.right, bottom: s.bottom }
+            })
+        };
+        let fit_right = if look_classic {
+            None
+        } else {
+            lay.right_slot.map(|s| {
+                let ideal_w = sc(258).min(s.width());
+                SlotRect { left: s.left, top: s.top, right: s.left + ideal_w, bottom: s.bottom }
+            })
+        };
 
-        let eff_yielded = yielded || (lay.dock_detected && !lay.dock_visible);
+        let eff_yielded = yielded || look_classic || (lay.dock_detected && !lay.dock_visible);
         let changed = prev_left != fit_left || prev_right != fit_right || prev_docked != lay.dock_detected;
         if let Ok(mut st) = cell.try_borrow_mut() {
             st.layout = Some(lay);
@@ -1324,9 +1347,20 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                         let _ = DestroyWindow(hwnd);
                         return 0;
                     }
-                    let Ok((yield_change, hl)) = cell.try_borrow_mut().map(|mut state| {
+                    let Ok((yield_change, look_changed, hl)) = cell.try_borrow_mut().map(|mut state| {
+                        let prev_look = (
+                            state.tel.look_mode,
+                            state.tel.stage_a_floating_wings,
+                            state.tel.active_border_enabled,
+                        );
                         let ai_n = state.ai_live.load(Ordering::Relaxed);
                         refresh_telemetry(&mut state.tel, hwnd, ai_n);
+                        let look_changed = prev_look
+                            != (
+                                state.tel.look_mode,
+                                state.tel.stage_a_floating_wings,
+                                state.tel.active_border_enabled,
+                            );
                         let hw_snap = state.hw.snapshot();
                         state.tel.audio = hw_snap.audio;
                         state.last_audio = hw_snap.audio;
@@ -1384,8 +1418,9 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                         }
                         let gpu_hot = state.tel.gpu_temp_c.is_some_and(|t| t >= 85);
                         let vram_high = state.tel.vram_pct >= 95;
-                        let suppress_gpu_alert =
-                            state.fullscreen_yielded || state.tel.mode.eq_ignore_ascii_case("gaming");
+                        let suppress_gpu_alert = state.fullscreen_yielded
+                            || state.tel.mode.eq_ignore_ascii_case("gaming")
+                            || state.tel.active_scene == "call";
                         if (gpu_hot || vram_high) && !suppress_gpu_alert {
                             let since = *state.gpu_hot_since.get_or_insert_with(Instant::now);
                             if since.elapsed() >= Duration::from_secs(30)
@@ -1406,11 +1441,11 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                         } else {
                             state.gpu_hot_since = None;
                         }
-                        (yz, state.hwnd_left)
+                        (yz, look_changed, state.hwnd_left)
                     }) else {
                         return 0;
                     };
-                    sync_bottom_wings(cell, yield_change.is_some());
+                    sync_bottom_wings(cell, yield_change.is_some() || look_changed);
                     let _ = InvalidateRect(hwnd, null(), 0);
                     if hl != 0 {
                         let _ = InvalidateRect(hl, null(), 0);
@@ -1453,6 +1488,15 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                             for (title, val, pct, tone) in pending {
                                 if let Some(detail_lvl) = tone.strip_prefix("toast:") {
                                     osd.enqueue_intercepted_toast(&title, &val, detail_lvl, pal.secondary);
+                                } else if let Some(banner_tone) = tone.strip_prefix("banner:") {
+                                    let col = match banner_tone {
+                                        "coral" => pal.coral,
+                                        "green" => pal.green,
+                                        "warm" => pal.warm,
+                                        "amber" | "accent" => pal.accent,
+                                        _ => pal.secondary,
+                                    };
+                                    osd.enqueue_banner(&title, &val, None, col, 2800);
                                 } else {
                                     let col = match tone.as_str() {
                                         "coral" => pal.coral,
@@ -1465,7 +1509,18 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                                 }
                             }
                         }
+                        let mut look_changed = false;
                         if had_events {
+                            look_changed = refresh_look_from_disk(&mut state.tel, false);
+                            if look_changed {
+                                let show_border = !state.tel.mode.eq_ignore_ascii_case("stock")
+                                    && state.tel.active_border_enabled
+                                    && !state.fullscreen_yielded;
+                                let mode_s = state.tel.mode.clone();
+                                if let Some(ref mut brd) = state.border {
+                                    brd.update_policy(show_border, &mode_s);
+                                }
+                            }
                             state.active_desk = read_active_vdesk();
                             state.rebuild_layouts();
                             let _ = InvalidateRect(state.hwnd_right, null(), 0);
@@ -1512,7 +1567,8 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                             }
                         }
                         let changed_fs = fs_changed.is_some();
-                        (changed_fs, changed_fs)
+                        let need_sync = changed_fs || look_changed;
+                        (need_sync, need_sync)
                     }) else {
                         return 0;
                     };
@@ -1564,6 +1620,25 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
             }
             WM_TOGGLE_QS => {
                 toggle_qs_panel(cell);
+                0
+            }
+            WM_RELOAD_LOOK if !is_left => {
+                let hl = cell.try_borrow_mut().map_or(0, |mut state| {
+                    let _ = refresh_look_from_disk(&mut state.tel, true);
+                    let show_border = !state.tel.mode.eq_ignore_ascii_case("stock")
+                        && state.tel.active_border_enabled
+                        && !state.fullscreen_yielded;
+                    let mode_s = state.tel.mode.clone();
+                    if let Some(ref mut brd) = state.border {
+                        brd.update_policy(show_border, &mode_s);
+                    }
+                    state.hwnd_left
+                });
+                sync_bottom_wings(cell, true);
+                let _ = InvalidateRect(hwnd, null(), 0);
+                if hl != 0 {
+                    let _ = InvalidateRect(hl, null(), 0);
+                }
                 0
             }
             WM_MOUSEMOVE => {
@@ -1823,6 +1898,8 @@ fn main() {
         let hw = hw_worker::HwWorker::spawn();
         let init_audio = hw.snapshot().audio;
         tel.audio = init_audio;
+        let initial_border_enabled =
+            !tel.mode.eq_ignore_ascii_case("stock") && tel.active_border_enabled;
         let mut state = Box::new(BarState {
             hwnd_right: hwnd_r,
             hwnd_left: hwnd_l,
@@ -1830,7 +1907,7 @@ fn main() {
             ai_live,
             hw: Arc::clone(&hw),
             osd: osd::FloatingOsd::create(init_cfg.ui_theme, init_faces),
-            border: border::ActiveWindowBorder::create(),
+            border: border::ActiveWindowBorder::create(initial_border_enabled),
             qs: quick_settings::QuickSettingsFlyout::create(init_faces, Arc::clone(&hw)),
             loaded_fonts,
             ui_theme: init_cfg.ui_theme,
@@ -1927,5 +2004,38 @@ mod tests {
         assert!(should_skip_top_workarea_cleanup(Some("RUSTYFILES.EXE")));
         assert!(!should_skip_top_workarea_cleanup(Some("explorer.exe")));
         assert!(!should_skip_top_workarea_cleanup(None));
+    }
+
+    #[test]
+    fn dual_look_mode_controls_stage_a_wings_and_active_border() {
+        let classic = telemetry::parse_look_settings(
+            "mode = \"workstation\"\nlook_mode = \"classic\"\nstage_a_floating_wings = true\nactive_border = true\n",
+        );
+        assert_eq!(classic.look_mode, LookMode::Classic);
+        assert!(!classic.stage_a_floating_wings);
+        assert!(!classic.active_border);
+        let lay_classic = dock_slots::solve_bottom_slots(
+            1920,
+            1080,
+            1032,
+            96,
+            &[],
+            classic.stage_a_floating_wings,
+        );
+        assert!(lay_classic.left_slot.is_none() && lay_classic.right_slot.is_none());
+
+        let full = telemetry::parse_look_settings("mode = \"workstation\"\nlook_mode = \"full\"\n");
+        assert_eq!(full.look_mode, LookMode::Full);
+        assert!(full.stage_a_floating_wings);
+        assert!(full.active_border);
+        let lay_full = dock_slots::solve_bottom_slots(
+            1920,
+            1080,
+            1032,
+            96,
+            &[],
+            full.stage_a_floating_wings,
+        );
+        assert!(lay_full.left_slot.is_some() && lay_full.right_slot.is_some());
     }
 }

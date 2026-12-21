@@ -88,7 +88,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $sysroot = (rustc --print sysroot).Trim()
-          $env:RUSTFLAGS = "-C link-arg=/Brepro -C link-arg=/PDBALTPATH:%_PDB% --remap-path-prefix=$PWD=/rustwin --remap-path-prefix=$sysroot=/rustc --remap-path-prefix=$($env:USERPROFILE)=/user"
+          $env:RUSTFLAGS = "-C link-arg=/Brepro -C link-arg=/PDBALTPATH:%_PDB% --remap-path-prefix=$PWD=/rustwin --remap-path-prefix=$sysroot=/rustc --remap-path-prefix=$($env:USERPROFILE)=/user -C target-feature=+crt-static"
           cargo build --release --workspace --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -112,7 +112,23 @@ jobs:
               }
             }
           }
-          Write-Host "Gate G6 PASSED: 0 ecosystem strings & 0 local paths across all 7 clean Core release EXEs."
+          Write-Host "Gate G6 PASSED: 0 ecosystem strings & 0 local paths across all 8 clean Core release EXEs."
+
+      - name: Gate G7 — Static CRT Verification (0 VCRUNTIME140 Imports Across All 8 EXEs)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $allCoreBins = @('rustwin.exe','rustwind.exe','rustwin-bar.exe','rustwin-hub.exe','rustwin-palette.exe','rustwin-pad.exe','rustwin-setup.exe','rustwin-mcp.exe')
+          foreach ($bin in $allCoreBins) {
+            $path = Join-Path $PWD "target\release\$bin"
+            if (-not (Test-Path $path)) { throw "GATE G7 FAILED: missing release binary $bin" }
+            $bytes = [System.IO.File]::ReadAllBytes($path)
+            $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+            if ($ascii.IndexOf('VCRUNTIME140', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+              throw "GATE G7 FAILED: $bin dynamically references VCRUNTIME140 (+crt-static broken)"
+            }
+          }
+          Write-Host "Gate G7 PASSED: 0 VCRUNTIME140 dynamic VC++ CRT imports across all 8 release EXEs."
 
       - name: Stage 1-File Offline Installer, Lean Stage-A ZIP & SHA256SUMS
         shell: pwsh
@@ -127,10 +143,13 @@ jobs:
           foreach ($b in @('rustwin.exe','rustwind.exe','rustwin-bar.exe','rustwin-hub.exe','rustwin-palette.exe','rustwin-pad.exe','rustwin-setup.exe','rustwin-mcp.exe')) {
             Copy-Item (Join-Path $PWD "target\release\$b") $stage
           }
-          # Copy only native Win32 assets (TTF fonts + OFL notice + OS .ico) — skip web .woff2
+          # Copy only native Win32 assets (TTF fonts + OFL notice + OS .ico + hero wallpaper) — skip web .woff2
           Copy-Item (Join-Path $PWD 'themes\cosmic-carbon\fonts\*.ttf') (Join-Path $stage 'themes\cosmic-carbon\fonts')
           Copy-Item (Join-Path $PWD 'themes\cosmic-carbon\fonts\OFL_NOTICE.txt') (Join-Path $stage 'themes\cosmic-carbon\fonts')
           Copy-Item (Join-Path $PWD 'themes\cosmic-carbon\rustwin-os.ico') (Join-Path $stage 'themes\cosmic-carbon')
+          if (Test-Path (Join-Path $PWD 'themes\cosmic-carbon\hero.jpg')) {
+            Copy-Item (Join-Path $PWD 'themes\cosmic-carbon\hero.jpg') (Join-Path $stage 'themes\cosmic-carbon')
+          }
           Copy-Item (Join-Path $PWD 'LICENSE') $stage
           Copy-Item (Join-Path $PWD 'THIRD_PARTY_LICENSES.md') $stage
 

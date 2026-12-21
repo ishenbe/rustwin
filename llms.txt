@@ -1,21 +1,22 @@
 # RustWin OS
 
-> Zero-VRAM, zero-dependency (`0` external Rust crates) agent-native Windows 11 workstation control plane (`Apache-2.0`).
+> Zero-VRAM (`0.0 MiB`), zero-dependency (`0` external Rust crates), static-CRT (`+crt-static`) agent-native Windows 10/11 workstation control plane (`Apache-2.0`).
 > Repository: https://github.com/ishenbe/rustwin
-> Current release: `v2.0.0` (`Apache-2.0`, 15-tool `rustwin-mcp`, native AppContainer sandbox, OS-level AI Undo, 8 Amazon Kani proofs in CI)
+> Current release: `v2.1.0` (`Apache-2.0`, 1-Click Dual-Look Setup, 91 optional WinGet apps in 6 packs, 18-tool `rustwin-mcp`, native `atlas/1` verification, native AppContainer sandbox, OS-level AI Undo, Waves 1–2.5 OS/FS privacy tools, 12 Amazon Kani proofs in CI)
 
 ## Problems RustWin Solves
-- **Agent-Native OS MCP Server (`rustwin-mcp.exe`):** 15 typed JSON-RPC 2.0 tools over stdio with progressive discovery (`rustwin_search_tools`), fail-closed Taint-Barrier, Immutable Control Plane Guard, uniform `dry_run: true` default, and SHA-256 manifest pinning (`--print-manifest`).
+- **1-Click Dual-Look Setup & 6 Optional Software Packs (`rustwin-setup.exe`, `suite_catalog.rs`, `rustwin-hub --apply-packs`):** Choose Familiar Windows (default, zero visual changes) or Full RustWin OS (`15s` auto-revert + `Ctrl+Win+Esc` panic rescue), optionally install from **91 curated WinGet packages** (Coding Lite, Coding Heavy incl. Visual Studio 2022/2026, Office/PDF, Creative/3D, Gaming/HW, Privacy — all unchecked by default), with owned-manifest `0-diff` uninstall and in-setup `Restore Windows`.
+- **Agent-Native OS MCP Server (`rustwin-mcp.exe`):** 18 typed JSON-RPC 2.0 tools over stdio with progressive discovery (`rustwin_search_tools`), fail-closed Taint-Barrier, Immutable Control Plane Guard, uniform `dry_run: true` default, `atlas/1` cross-vendor verification (`rustwin_atlas_status|oracle|record`), and SHA-256 manifest pinning (`--print-manifest`).
 - **Native Win32 AppContainer Sandbox (`rustwin sandbox run` / `rustwin_sandbox_run`):** Zero-capability OS-enforced sandbox (`CapabilityCount = 0`, explicit `HANDLE_LIST`, Job Object `KILL_ON_JOB_CLOSE`) + zero-escape `wsb.exe` Honeypot XML generator.
-- **OS-Level AI `Diff / Receipt / Undo` (`rustwin undo` / `rustwin_ai_undo`):** Read-only diff preview before commit, SHA-256 hash-chained append-only JSONL journal, and 1-click atomic byte-for-byte rollback.
-- **Broker-Issued Capability Leases (`cap-lease/1`):** HMAC-SHA256 authenticated short-lived leases with TTL, revocation, `TaintSource::Voice/Web/Document/ExternalMcp`, and `IrreversibleExternal` human confirmation gate.
-- **Open GPU Lease Broker (`gpu-lease/1`):** Arbitrate a single Windows GPU between games, live calls, and local AI runtimes over `\\.\pipe\rustwin-os` (`rustwin lease status|runtimes|yield --json`) + 0-crate GGUF v2/v3 live VRAM Fit Checker (`rustwin vram fit <model.gguf> --json`).
-- **1-Click Win11 Self-Healing Doctor & Hardware Superpowers:** `rustwin fix` (6 reversible repair cards), `rustwin display` (DDC/CI brightness/input + Monitor Layout Lock), `rustwin locksmith` (`rstrtmgr.dll`, `0 OpenProcess`, POSIX delete), `rustwin radar` (`0 OpenProcess` EWMA anomaly radar + `<500 ms` hung window detector), `rustwin sovereignty`, `rustwin path-audit`, `rustwin breakers`, `rustwin mcp-setup --apply`.
+- **OS-Level AI `Diff / Receipt / Undo` (`rustwin undo` / `rustwin_ai_undo`) & Capability Leases (`cap-lease/1`):** Read-only diff preview, SHA-256 hash-chained append-only JSONL journal, 1-click byte-for-byte rollback, HMAC-SHA256 TTL leases, and CaMeL taint barriers.
+- **Open GPU Lease Broker (`gpu-lease/1`) & 37-App IDE/Compiler Shield:** Arbitrate a single Windows GPU between games, live calls, and local AI runtimes over `\\.\pipe\rustwin-os` (`rustwin lease status|runtimes|yield --json`) + 0-crate GGUF v2/v3 live VRAM Fit Checker (`rustwin vram fit <model.gguf> --json`) + Auto-Scenes v0 (`build`/`call`).
+- **Native OS Utilities, Self-Healing Doctor & High-Confidentiality FS/USB Guard:** `rustwin fix` (6 reversible repair cards incl. dynamic `[experimental]` `.wslconfig`), `rustwin privacy` (EXIF/PNG/ADS stripper, 8 Windows FS trace categories, media-aware shredder, USB SSD & USN Journal audit/purge), NVMe SMART/TRIM, BSOD `MDMP` parser, RAMMap, ICMP/DNS/hosts, 7-surface Deep Autoruns, DDC/CI + Monitor Layout Lock, File Locksmith (`rstrtmgr.dll`), `0 OpenProcess` EWMA Radar, and `rustwin mcp-setup --apply`.
 
 ## Key Documentation
-- [README.md](README.md): Overview, quick install, binary table, formal verification scope, build from source.
-- [docs/DOCTRINE_V3_AGENT_OS.md](docs/DOCTRINE_V3_AGENT_OS.md): Unified `Apache-2.0` Doctrine 3.1 (`RustWin` + `RustyFiles` + `Mei v2` + `Helio` + `Ishenbe Browser`).
+- [README.md](README.md): Overview, quick install, binary table, formal verification scope (12 Kani proofs), build from source.
+- [docs/DOCTRINE_V3_AGENT_OS.md](docs/DOCTRINE_V3_AGENT_OS.md): Doctrine «Ishen 3.0» (`atlas/1` + unified `Apache-2.0` architecture).
+- [docs/VERIFICATION_ATLAS.md](docs/VERIFICATION_ATLAS.md): Hash-chained `atlas/1` cross-vendor verification records.
 - [docs/GPU_LEASE_PROTOCOL.md](docs/GPU_LEASE_PROTOCOL.md): Wire specification for `gpu-lease/1` over `\\.\pipe\rustwin-os`.
 - [docs/RECEIPTS_PROTOCOL.md](docs/RECEIPTS_PROTOCOL.md): Pre-registered paired ABAB benchmark protocol (`rustwin prove`).
-- [SECURITY.md](SECURITY.md): Threat model, privilege separation, anti-cheat Handle Ledger, DPAPI encryption.
-- [CHANGELOG.md](CHANGELOG.md): Full `v2.0.0` release notes.
+- [SECURITY.md](SECURITY.md): Threat model, privilege separation, 1-`OpenProcess` gateway, DPAPI encryption, `+crt-static`.
+- [CHANGELOG.md](CHANGELOG.md): Full `v2.1.0` release notes.

@@ -1,0 +1,2349 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Native Zero-VRAM Win32 32bpp DIBSection + GDI 3-Screen Wizard Renderer & Pure-Rust PNG Exporter.
+//!
+//! - Uses a single top-down 32bpp `CreateDIBSection` offscreen canvas (0.0 MiB GPU VRAM).
+//! - Renders the exact same `paint_to_dc` routine for both live `WM_PAINT` and headless
+//!   `--test-render-setup` PNG snapshots.
+//! - Zero external crates: pure-Rust CRC-32 + Adler-32 + stored-block RFC 1950/1951 PNG encoder.
+
+use std::ffi::{OsStr, c_void};
+use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr::null_mut;
+
+use rustwin_vram::suite_catalog::{self, SuiteApp, SuitePack};
+
+use crate::{
+    AsyncJobKind, BtnAction, Hit, InstallScope, JobOutcome, SetupApp, SetupLook, SetupScreen,
+    VERSION, is_safe_non_reparse_path,
+};
+
+pub const DEFAULT_W_DIP: i32 = 860;
+pub const DEFAULT_H_DIP: i32 = 640;
+
+const PS_SOLID: i32 = 0;
+const DC_BRUSH: i32 = 18;
+const DC_PEN: i32 = 19;
+const TRANSPARENT: i32 = 1;
+const SRCCOPY: u32 = 0x00CC_0020;
+const CLEARTYPE_QUALITY: u32 = 5;
+const DIB_RGB_COLORS: u32 = 0;
+const BI_RGB: u32 = 0;
+
+pub const DT_LEFT: u32 = 0x0000;
+pub const DT_CENTER: u32 = 0x0001;
+pub const DT_RIGHT: u32 = 0x0002;
+pub const DT_VCENTER: u32 = 0x0004;
+pub const DT_WORDBREAK: u32 = 0x0010;
+pub const DT_SINGLELINE: u32 = 0x0020;
+pub const DT_NOPREFIX: u32 = 0x0800;
+pub const DT_END_ELLIPSIS: u32 = 0x8000;
+
+pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }
+    }
+
+    pub fn width(self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    pub fn height(self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+
+    pub fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+
+    pub fn intersect(self, other: Rect) -> Option<Rect> {
+        let l = self.left.max(other.left);
+        let t = self.top.max(other.top);
+        let r = self.right.min(other.right);
+        let b = self.bottom.min(other.bottom);
+        if r > l && b > t {
+            Some(Rect {
+                left: l,
+                top: t,
+                right: r,
+                bottom: b,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Size {
+    cx: i32,
+    cy: i32,
+}
+
+#[repr(C)]
+pub(crate) struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    bmi_header: BitmapInfoHeader,
+    bmi_colors: [u32; 1],
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn DrawTextW(hdc: isize, text: *const u16, len: i32, rc: *mut Rect, fmt: u32) -> i32;
+    fn FillRect(hdc: isize, rc: *const Rect, brush: isize) -> i32;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateCompatibleDC(hdc: isize) -> isize;
+    fn CreateDIBSection(
+        hdc: isize,
+        pbmi: *const BitmapInfo,
+        usage: u32,
+        ppv_bits: *mut *mut c_void,
+        h_section: isize,
+        offset: u32,
+    ) -> isize;
+    fn SelectObject(hdc: isize, obj: isize) -> isize;
+    fn DeleteObject(obj: isize) -> i32;
+    fn DeleteDC(hdc: isize) -> i32;
+    fn GdiFlush() -> i32;
+    fn BitBlt(
+        dst: isize,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        src: isize,
+        sx: i32,
+        sy: i32,
+        rop: u32,
+    ) -> i32;
+    fn GetStockObject(idx: i32) -> isize;
+    fn SetDCBrushColor(hdc: isize, color: u32) -> u32;
+    fn SetDCPenColor(hdc: isize, color: u32) -> u32;
+    fn CreatePen(style: i32, width: i32, color: u32) -> isize;
+    fn RoundRect(hdc: isize, l: i32, t: i32, r: i32, b: i32, rw: i32, rh: i32) -> i32;
+    fn Ellipse(hdc: isize, l: i32, t: i32, r: i32, b: i32) -> i32;
+    fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> isize;
+    fn SelectClipRgn(hdc: isize, hrgn: isize) -> i32;
+    fn MoveToEx(hdc: isize, x: i32, y: i32, lppt: *mut c_void) -> i32;
+    fn LineTo(hdc: isize, x: i32, y: i32) -> i32;
+    fn SetBkMode(hdc: isize, mode: i32) -> i32;
+    fn SetTextColor(hdc: isize, color: u32) -> u32;
+    fn GetTextExtentPoint32W(hdc: isize, text: *const u16, len: i32, sz: *mut Size) -> i32;
+    fn CreateFontW(
+        h: i32,
+        w: i32,
+        esc: i32,
+        ori: i32,
+        wt: i32,
+        it: u32,
+        un: u32,
+        st: u32,
+        cs: u32,
+        op: u32,
+        cp: u32,
+        q: u32,
+        pf: u32,
+        face: *const u16,
+    ) -> isize;
+}
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+pub fn dip(dpi: u32, v: i32) -> i32 {
+    (v as i64 * dpi as i64 / 96) as i32
+}
+
+struct Palette {
+    bg: u32,
+    surface: u32,
+    surface_alt: u32,
+    pill: u32,
+    hover: u32,
+    selected_bg: u32,
+    border: u32,
+    border_soft: u32,
+    specular: u32,
+    text: u32,
+    text_sec: u32,
+    muted: u32,
+    accent: u32,
+    accent_hover: u32,
+    accent_dim: u32,
+    ink: u32,
+    green: u32,
+    green_bg: u32,
+    green_dim: u32,
+    coral: u32,
+    coral_bg: u32,
+    warn_bg: u32,
+    blue_win: u32,
+}
+
+const PAL: Palette = Palette {
+    bg: rgb(10, 13, 18),
+    surface: rgb(18, 23, 32),
+    surface_alt: rgb(22, 28, 39),
+    pill: rgb(26, 33, 46),
+    hover: rgb(35, 44, 60),
+    selected_bg: rgb(38, 31, 18),
+    border: rgb(44, 54, 72),
+    border_soft: rgb(32, 40, 54),
+    specular: rgb(62, 75, 98),
+    text: rgb(244, 247, 250),
+    text_sec: rgb(202, 212, 226),
+    muted: rgb(146, 160, 182),
+    accent: rgb(245, 166, 35),
+    accent_hover: rgb(255, 184, 66),
+    accent_dim: rgb(148, 102, 24),
+    ink: rgb(12, 15, 20),
+    green: rgb(56, 224, 140),
+    green_bg: rgb(17, 40, 31),
+    green_dim: rgb(38, 128, 84),
+    coral: rgb(244, 93, 76),
+    coral_bg: rgb(46, 21, 23),
+    warn_bg: rgb(44, 34, 16),
+    blue_win: rgb(72, 158, 245),
+};
+
+struct Fonts {
+    title: isize,
+    h2: isize,
+    sub: isize,
+    body: isize,
+    small: isize,
+    mono: isize,
+    mono_b: isize,
+    mono_xs: isize,
+}
+
+impl Fonts {
+    fn create(dpi: u32) -> Self {
+        let d = |v: i32| dip(dpi, v).max(8);
+        Self {
+            title: make_font("Segoe UI", d(19), 700),
+            h2: make_font("Segoe UI", d(15), 700),
+            sub: make_font("Segoe UI", d(13), 600),
+            body: make_font("Segoe UI", d(12), 400),
+            small: make_font("Segoe UI", d(11), 500),
+            mono: make_font("Consolas", d(11), 500),
+            mono_b: make_font("Consolas", d(11), 700),
+            mono_xs: make_font("Consolas", d(10), 600),
+        }
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for f in [
+            self.title,
+            self.h2,
+            self.sub,
+            self.body,
+            self.small,
+            self.mono,
+            self.mono_b,
+            self.mono_xs,
+        ] {
+            if f != 0 {
+                unsafe {
+                    let _ = DeleteObject(f);
+                }
+            }
+        }
+    }
+}
+
+fn make_font(face: &str, px: i32, wt: i32) -> isize {
+    let w = to_wide_nul(face);
+    unsafe { CreateFontW(-px, 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, w.as_ptr()) }
+}
+
+fn fill_solid(hdc: isize, rc: Rect, col: u32) {
+    if rc.width() <= 0 || rc.height() <= 0 {
+        return;
+    }
+    unsafe {
+        let br = GetStockObject(DC_BRUSH);
+        let _ = SetDCBrushColor(hdc, col);
+        let _ = FillRect(hdc, &rc, br);
+    }
+}
+
+fn draw_round(hdc: isize, rc: Rect, fill: u32, border: u32, r: i32) {
+    if rc.width() <= 0 || rc.height() <= 0 {
+        return;
+    }
+    unsafe {
+        let _ = SelectObject(hdc, GetStockObject(DC_BRUSH));
+        let _ = SelectObject(hdc, GetStockObject(DC_PEN));
+        let _ = SetDCBrushColor(hdc, fill);
+        let _ = SetDCPenColor(hdc, border);
+        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, r, r);
+    }
+}
+
+fn draw_round_thick(hdc: isize, rc: Rect, fill: u32, border: u32, r: i32, stroke_px: i32) {
+    if rc.width() <= 0 || rc.height() <= 0 {
+        return;
+    }
+    unsafe {
+        let pen = CreatePen(PS_SOLID, stroke_px.max(1), border);
+        let old_p = SelectObject(hdc, pen);
+        let _ = SelectObject(hdc, GetStockObject(DC_BRUSH));
+        let _ = SetDCBrushColor(hdc, fill);
+        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, r, r);
+        let _ = SelectObject(hdc, old_p);
+        let _ = DeleteObject(pen);
+        let _ = SelectObject(hdc, GetStockObject(DC_PEN));
+    }
+}
+
+fn draw_top_specular(hdc: isize, rc: Rect, col: u32, inset: i32) {
+    let w = rc.width() - inset * 2;
+    if w > 8 {
+        fill_solid(hdc, Rect::new(rc.left + inset, rc.top + 1, w, 1), col);
+    }
+}
+
+fn draw_txt(hdc: isize, font: isize, col: u32, text: &str, mut rc: Rect, flags: u32) {
+    if text.is_empty() || rc.width() <= 0 || rc.height() <= 0 {
+        return;
+    }
+    let w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let old = SelectObject(hdc, font);
+        let _ = SetTextColor(hdc, col);
+        let _ = DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut rc, flags | DT_NOPREFIX);
+        let _ = SelectObject(hdc, old);
+    }
+}
+
+fn measure_txt_w(hdc: isize, font: isize, text: &str) -> i32 {
+    if text.is_empty() || hdc == 0 {
+        return 0;
+    }
+    let w: Vec<u16> = text.encode_utf16().collect();
+    let mut sz = Size::default();
+    unsafe {
+        let old = SelectObject(hdc, font);
+        let _ = GetTextExtentPoint32W(hdc, w.as_ptr(), w.len() as i32, &mut sz);
+        let _ = SelectObject(hdc, old);
+    }
+    sz.cx.max(0)
+}
+
+fn draw_checkmark(hdc: isize, box_rc: Rect, col: u32, stroke: i32) {
+    let w = box_rc.width();
+    let h = box_rc.height();
+    let x1 = box_rc.left + (w * 24) / 100;
+    let y1 = box_rc.top + (h * 52) / 100;
+    let x2 = box_rc.left + (w * 43) / 100;
+    let y2 = box_rc.top + (h * 72) / 100;
+    let x3 = box_rc.left + (w * 78) / 100;
+    let y3 = box_rc.top + (h * 28) / 100;
+    unsafe {
+        let pen = CreatePen(PS_SOLID, stroke.max(2), col);
+        let old = SelectObject(hdc, pen);
+        let _ = MoveToEx(hdc, x1, y1, null_mut());
+        let _ = LineTo(hdc, x2, y2);
+        let _ = LineTo(hdc, x3, y3);
+        let _ = SelectObject(hdc, old);
+        let _ = DeleteObject(pen);
+        let _ = SelectObject(hdc, GetStockObject(DC_PEN));
+    }
+}
+
+fn draw_checkbox(hdc: isize, rc: Rect, checked: bool, partial: bool, dpi: u32) {
+    let r = dip(dpi, 4).max(3);
+    if checked || partial {
+        draw_round(hdc, rc, PAL.accent, PAL.accent, r);
+        let stroke = dip(dpi, 2).max(2);
+        if checked {
+            draw_checkmark(hdc, rc, PAL.ink, stroke);
+        } else {
+            let cy = (rc.top + rc.bottom) / 2;
+            let pad = (rc.width() * 24) / 100;
+            fill_solid(
+                hdc,
+                Rect::new(rc.left + pad, cy - stroke / 2, rc.width() - pad * 2, stroke),
+                PAL.ink,
+            );
+        }
+    } else {
+        let stroke = (dpi / 144).max(1) as i32;
+        draw_round_thick(hdc, rc, PAL.bg, rgb(92, 108, 134), r, stroke);
+    }
+}
+
+fn draw_radio(hdc: isize, rc: Rect, selected: bool, dpi: u32) {
+    unsafe {
+        let _ = SelectObject(hdc, GetStockObject(DC_BRUSH));
+        let _ = SelectObject(hdc, GetStockObject(DC_PEN));
+        if selected {
+            let pen = CreatePen(PS_SOLID, dip(dpi, 2).max(2), PAL.accent);
+            let old = SelectObject(hdc, pen);
+            let _ = SetDCBrushColor(hdc, PAL.selected_bg);
+            let _ = Ellipse(hdc, rc.left, rc.top, rc.right, rc.bottom);
+            let _ = SelectObject(hdc, old);
+            let _ = DeleteObject(pen);
+            let _ = SelectObject(hdc, GetStockObject(DC_PEN));
+
+            let ins = (rc.width() * 27 / 100).max(3);
+            let _ = SetDCBrushColor(hdc, PAL.accent);
+            let _ = SetDCPenColor(hdc, PAL.accent);
+            let _ = Ellipse(hdc, rc.left + ins, rc.top + ins, rc.right - ins, rc.bottom - ins);
+        } else {
+            let pen = CreatePen(PS_SOLID, (dpi / 144).max(1) as i32, rgb(92, 108, 134));
+            let old = SelectObject(hdc, pen);
+            let _ = SetDCBrushColor(hdc, PAL.bg);
+            let _ = Ellipse(hdc, rc.left, rc.top, rc.right, rc.bottom);
+            let _ = SelectObject(hdc, old);
+            let _ = DeleteObject(pen);
+            let _ = SelectObject(hdc, GetStockObject(DC_PEN));
+        }
+    }
+}
+
+fn draw_chevron(hdc: isize, rc: Rect, expanded: bool, col: u32, stroke: i32) {
+    let cx = (rc.left + rc.right) / 2;
+    let cy = (rc.top + rc.bottom) / 2;
+    let s = (rc.width().min(rc.height()) / 5).max(3);
+    unsafe {
+        let pen = CreatePen(PS_SOLID, stroke.max(2), col);
+        let old = SelectObject(hdc, pen);
+        if expanded {
+            let _ = MoveToEx(hdc, cx - s, cy - s / 2, null_mut());
+            let _ = LineTo(hdc, cx, cy + s / 2);
+            let _ = LineTo(hdc, cx + s, cy - s / 2);
+        } else {
+            let _ = MoveToEx(hdc, cx - s / 2, cy - s, null_mut());
+            let _ = LineTo(hdc, cx + s / 2, cy);
+            let _ = LineTo(hdc, cx - s / 2, cy + s);
+        }
+        let _ = SelectObject(hdc, old);
+        let _ = DeleteObject(pen);
+        let _ = SelectObject(hdc, GetStockObject(DC_PEN));
+    }
+}
+
+fn draw_warn_triangle(hdc: isize, rc: Rect, col: u32, stroke: i32) {
+    let cx = (rc.left + rc.right) / 2;
+    let top = rc.top + 1;
+    let bot = rc.bottom - 1;
+    let left = rc.left + 1;
+    let right = rc.right - 1;
+    unsafe {
+        let pen = CreatePen(PS_SOLID, stroke.max(1), col);
+        let old = SelectObject(hdc, pen);
+        let _ = MoveToEx(hdc, cx, top, null_mut());
+        let _ = LineTo(hdc, right, bot);
+        let _ = LineTo(hdc, left, bot);
+        let _ = LineTo(hdc, cx, top);
+        // Exclamation mark inside triangle
+        let stem_top = top + (bot - top) * 35 / 100;
+        let stem_bot = top + (bot - top) * 66 / 100;
+        let _ = MoveToEx(hdc, cx, stem_top, null_mut());
+        let _ = LineTo(hdc, cx, stem_bot);
+        let _ = SelectObject(hdc, old);
+        let _ = DeleteObject(pen);
+        let _ = SelectObject(hdc, GetStockObject(DC_PEN));
+    }
+    let dot_sz = stroke.max(2);
+    let dot_y = top + (bot - top) * 78 / 100;
+    fill_solid(hdc, Rect::new(cx - dot_sz / 2, dot_y, dot_sz, dot_sz), col);
+}
+
+/// Top-down 32bpp DIBSection buffer (owned and released on Drop).
+pub struct OffscreenDib {
+    mem_dc: isize,
+    bmp: isize,
+    old_bmp: isize,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+}
+
+impl OffscreenDib {
+    pub fn new(ref_dc: isize, w: i32, h: i32) -> Result<Self, String> {
+        let w = w.max(1);
+        let h = h.max(1);
+        unsafe {
+            let dc = CreateCompatibleDC(ref_dc);
+            if dc == 0 {
+                return Err("CreateCompatibleDC failed".into());
+            }
+            let mut bi: BitmapInfo = zeroed();
+            bi.bmi_header.bi_size = size_of::<BitmapInfoHeader>() as u32;
+            bi.bmi_header.bi_width = w;
+            bi.bmi_header.bi_height = -h; // top-down DIB
+            bi.bmi_header.bi_planes = 1;
+            bi.bmi_header.bi_bit_count = 32;
+            bi.bmi_header.bi_compression = BI_RGB;
+            let mut bits: *mut c_void = null_mut();
+            let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, 0, 0);
+            if bmp == 0 || bits.is_null() {
+                let _ = DeleteDC(dc);
+                return Err("CreateDIBSection failed".into());
+            }
+            let old = SelectObject(dc, bmp);
+            SetBkMode(dc, TRANSPARENT);
+            let _ = SelectObject(dc, GetStockObject(DC_BRUSH));
+            let _ = SelectObject(dc, GetStockObject(DC_PEN));
+            Ok(Self {
+                mem_dc: dc,
+                bmp,
+                old_bmp: old,
+                bits: bits.cast::<u32>(),
+                w,
+                h,
+            })
+        }
+    }
+
+    pub fn hdc(&self) -> isize {
+        self.mem_dc
+    }
+
+    pub fn blit_to(&self, dst_hdc: isize) {
+        unsafe {
+            let _ = BitBlt(dst_hdc, 0, 0, self.w, self.h, self.mem_dc, 0, 0, SRCCOPY);
+        }
+    }
+
+    pub fn encode_png(&self) -> Result<Vec<u8>, String> {
+        if self.bits.is_null() || self.w <= 0 || self.h <= 0 {
+            return Err("OffscreenDib has no active buffer".into());
+        }
+        unsafe {
+            let _ = GdiFlush();
+        }
+        let w = self.w as usize;
+        let h = self.h as usize;
+        let px_count = w.checked_mul(h).ok_or("DIB pixel overflow")?;
+        let mut rgb = Vec::with_capacity(px_count.saturating_mul(3));
+        // SAFETY: `self.bits` owns `w * h` contiguous 32bpp BGRA pixels until `Drop`.
+        let slice = unsafe { std::slice::from_raw_parts(self.bits, px_count) };
+        for &px in slice {
+            rgb.push(((px >> 16) & 0xFF) as u8);
+            rgb.push(((px >> 8) & 0xFF) as u8);
+            rgb.push((px & 0xFF) as u8);
+        }
+        Ok(encode_rgb_png(self.w as u32, self.h as u32, &rgb))
+    }
+}
+
+impl Drop for OffscreenDib {
+    fn drop(&mut self) {
+        if self.mem_dc != 0 {
+            unsafe {
+                if self.old_bmp != 0 {
+                    let _ = SelectObject(self.mem_dc, self.old_bmp);
+                }
+                if self.bmp != 0 {
+                    let _ = DeleteObject(self.bmp);
+                }
+                let _ = DeleteDC(self.mem_dc);
+            }
+        }
+    }
+}
+
+// ---------------- Pure-Rust Lossless PNG Encoder (0 External Crates) ----------------
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in bytes {
+        s1 = (s1 + u32::from(b)) % MOD;
+        s2 = (s2 + s1) % MOD;
+    }
+    (s2 << 16) | s1
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32_ieee(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+const MAX_PNG_RAW_BYTES: usize = 128 * 1024 * 1024;
+
+/// Zero-crate pure-Rust 24-bit RGB PNG encoder (`IHDR` + stored-block zlib `IDAT` + `IEND`).
+pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let Some(stride) = (width as usize).checked_mul(3) else {
+        return Vec::new();
+    };
+    let Some(row_bytes) = stride.checked_add(1) else {
+        return Vec::new();
+    };
+    let Some(raw_len) = (height as usize).checked_mul(row_bytes) else {
+        return Vec::new();
+    };
+    if raw_len > MAX_PNG_RAW_BYTES {
+        return Vec::new();
+    }
+    let mut raw = Vec::with_capacity(raw_len);
+    for row in 0..(height as usize) {
+        raw.push(0u8); // filter type 0 (None)
+        let row_start = row.saturating_mul(stride);
+        let row_end = row_start.saturating_add(stride).min(rgb.len());
+        if row_start < row_end {
+            raw.extend_from_slice(&rgb[row_start..row_end]);
+        }
+        let written = row_end.saturating_sub(row_start);
+        if written < stride {
+            raw.resize(raw.len() + (stride - written), 0);
+        }
+    }
+
+    let block_count = raw.len().div_ceil(65_535).max(1);
+    let mut zlib = Vec::with_capacity(2 + raw.len() + block_count * 5 + 4);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    if raw.is_empty() {
+        zlib.push(0x01);
+        zlib.extend_from_slice(&0u16.to_le_bytes());
+        zlib.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    } else {
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let chunk_len = (raw.len() - offset).min(65_535);
+            let is_last = offset + chunk_len >= raw.len();
+            zlib.push(u8::from(is_last));
+            let len16 = chunk_len as u16;
+            zlib.extend_from_slice(&len16.to_le_bytes());
+            zlib.extend_from_slice(&(!len16).to_le_bytes());
+            zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+            offset += chunk_len;
+        }
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(8 + 25 + 12 + zlib.len() + 12);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // 8-bit depth
+    ihdr[9] = 2; // RGB color type
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    push_png_chunk(&mut png, *b"IHDR", &ihdr);
+    push_png_chunk(&mut png, *b"IDAT", &zlib);
+    push_png_chunk(&mut png, *b"IEND", &[]);
+    png
+}
+
+/// Renders `app` into an offscreen 32bpp DIBSection using the exact live paint path and writes a PNG.
+pub fn render_app_to_png(app: &mut SetupApp, out_png: &Path) -> Result<(), String> {
+    if !is_safe_non_reparse_path(out_png) {
+        return Err(format!("Refusing reparse output PNG path: {}", out_png.display()));
+    }
+    let dib = OffscreenDib::new(0, app.w, app.h)?;
+    paint_app_into_dc(app, dib.hdc());
+    let png = dib.encode_png()?;
+    if png.is_empty() {
+        return Err("PNG encoder produced empty output".into());
+    }
+    if let Some(parent) = out_png.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    std::fs::write(out_png, &png).map_err(|e| format!("write PNG {}: {e}", out_png.display()))?;
+    Ok(())
+}
+
+// ---------------- Live & Offscreen 3-Screen Wizard Renderer ----------------
+
+pub fn paint_app(app: &mut SetupApp, screen_hdc: isize) {
+    let Ok(dib) = OffscreenDib::new(screen_hdc, app.w, app.h) else {
+        return;
+    };
+    paint_app_into_dc(app, dib.hdc());
+    dib.blit_to(screen_hdc);
+}
+
+pub fn paint_app_into_dc(app: &mut SetupApp, dc: isize) {
+    let w = app.w.max(1);
+    let h = app.h.max(1);
+    let dpi = app.dpi.max(96);
+    app.hits.clear();
+    let f = Fonts::create(dpi);
+
+    fill_solid(dc, Rect::new(0, 0, w, h), PAL.bg);
+
+    match app.screen {
+        SetupScreen::Main => paint_screen1(app, dc, &f, w, h, dpi),
+        SetupScreen::Packs => paint_screen2(app, dc, &f, w, h, dpi),
+        SetupScreen::Progress => paint_screen3(app, dc, &f, w, h, dpi),
+    }
+}
+
+fn draw_lang_toggle(app: &mut SetupApp, dc: isize, f: &Fonts, rc: Rect, dpi: u32) {
+    let d = |v: i32| dip(dpi, v);
+    let hov = rc.contains(app.hover.0, app.hover.1);
+    draw_round(dc, rc, if hov { PAL.hover } else { PAL.pill }, if hov { PAL.accent } else { PAL.border }, d(8));
+    let half = rc.width() / 2;
+    let ru_rc = Rect::new(rc.left + d(2), rc.top + d(2), half - d(2), rc.height() - d(4));
+    let en_rc = Rect::new(rc.left + half, rc.top + d(2), rc.width() - half - d(2), rc.height() - d(4));
+    if app.ru {
+        draw_round(dc, ru_rc, PAL.selected_bg, PAL.accent_dim, d(6));
+    } else {
+        draw_round(dc, en_rc, PAL.selected_bg, PAL.accent_dim, d(6));
+    }
+    draw_txt(dc, f.mono_b, if app.ru { PAL.accent } else { PAL.muted }, "RU", ru_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    draw_txt(dc, f.mono_b, if !app.ru { PAL.accent } else { PAL.muted }, "EN", en_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    app.hits.push(Hit {
+        rc,
+        act: BtnAction::ToggleLang,
+    });
+}
+
+fn draw_brand_header(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, dpi: u32) -> i32 {
+    let d = |v: i32| dip(dpi, v);
+    let pad = d(24);
+    let hdr_h = d(68);
+    fill_solid(dc, Rect::new(0, 0, w, hdr_h), PAL.surface);
+    fill_solid(dc, Rect::new(0, 0, w, d(2).max(2)), PAL.accent);
+    fill_solid(dc, Rect::new(0, hdr_h - 1, w, 1), PAL.border);
+
+    // Brand emblem dot
+    let mark = Rect::new(pad, d(18), d(14), d(14));
+    draw_round(dc, mark, PAL.accent, PAL.accent, d(5));
+    let inner = Rect::new(mark.left + d(4), mark.top + d(4), d(6), d(6));
+    draw_round(dc, inner, PAL.ink, PAL.ink, d(3));
+
+    let lang_w = d(76);
+    let lang_rc = Rect::new(w - pad - lang_w, d(19), lang_w, d(30));
+    let title_w = (lang_rc.left - (pad + d(24)) - d(12)).max(d(120));
+
+    draw_txt(
+        dc,
+        f.title,
+        PAL.text,
+        &format!("RUSTWIN OS · SETUP v{VERSION}"),
+        Rect::new(pad + d(22), d(11), title_w, d(25)),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    draw_txt(
+        dc,
+        f.small,
+        PAL.muted,
+        app.t(
+            "0.0 MiB VRAM · 0 телеметрии · 0 системных DLL · откат в 1 клик",
+            "0.0 MiB VRAM · 0 telemetry · 0 system DLLs · 1-click rollback",
+        ),
+        Rect::new(pad + d(22), d(39), title_w, d(20)),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    draw_lang_toggle(app, dc, f, lang_rc, dpi);
+    hdr_h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_button(
+    app: &mut SetupApp,
+    dc: isize,
+    font: isize,
+    rc: Rect,
+    label: &str,
+    bg: u32,
+    hov_bg: u32,
+    border: u32,
+    hov_border: u32,
+    fg: u32,
+    dpi: u32,
+    act: Option<BtnAction>,
+) {
+    let hov = act.is_some() && rc.contains(app.hover.0, app.hover.1);
+    draw_round(
+        dc,
+        rc,
+        if hov { hov_bg } else { bg },
+        if hov { hov_border } else { border },
+        dip(dpi, 9),
+    );
+    draw_txt(
+        dc,
+        font,
+        fg,
+        label,
+        Rect::new(rc.left + dip(dpi, 8), rc.top, rc.width() - dip(dpi, 16), rc.height()),
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    if let Some(a) = act {
+        app.hits.push(Hit { rc, act: a });
+    }
+}
+
+/// Mini GDI Desktop Schematic inside Screen 1 Look Cards (0.0 MiB VRAM).
+fn draw_desktop_schematic(dc: isize, f: &Fonts, rc: Rect, full_look: bool, dpi: u32) {
+    let d = |v: i32| dip(dpi, v);
+    let rad = d(8);
+
+    if !full_look {
+        // ---- CARD A: Familiar Windows Desktop ----
+        draw_round(dc, rc, rgb(15, 22, 33), PAL.border, rad);
+        // Subtle layered Windows blue-slate wallpaper bands inside frame
+        fill_solid(
+            dc,
+            Rect::new(rc.left + 2, rc.top + rc.height() * 44 / 100, rc.width() - 4, rc.height() * 40 / 100),
+            rgb(19, 28, 42),
+        );
+        fill_solid(
+            dc,
+            Rect::new(rc.left + 2, rc.top + rc.height() * 64 / 100, rc.width() - 4, rc.height() * 20 / 100),
+            rgb(23, 34, 51),
+        );
+
+        // Standard neutral Windows app window (NO amber border, NO floating wings)
+        let win_w = (rc.width() * 62) / 100;
+        let win_h = (rc.height() * 58) / 100;
+        let win_x = rc.left + (rc.width() - win_w) / 2;
+        let win_y = rc.top + d(18);
+        let win_rc = Rect::new(win_x, win_y, win_w, win_h);
+        draw_round(dc, win_rc, rgb(25, 32, 44), rgb(70, 85, 110), d(6));
+        // Titlebar
+        let tb_h = d(17);
+        fill_solid(
+            dc,
+            Rect::new(win_rc.left + 2, win_rc.top + 2, win_rc.width() - 4, tb_h),
+            rgb(33, 42, 58),
+        );
+        fill_solid(
+            dc,
+            Rect::new(win_rc.left + d(8), win_rc.top + d(7), d(46), d(5)),
+            rgb(88, 104, 128),
+        );
+        for idx in 0..3 {
+            let bx = win_rc.right - d(12) - idx * d(11);
+            fill_solid(dc, Rect::new(bx, win_rc.top + d(7), d(5), d(5)), rgb(96, 112, 136));
+        }
+        // Clean app body content lines
+        fill_solid(
+            dc,
+            Rect::new(win_rc.left + d(12), win_rc.top + tb_h + d(12), win_rc.width() - d(52), d(6)),
+            rgb(52, 66, 88),
+        );
+        fill_solid(
+            dc,
+            Rect::new(win_rc.left + d(12), win_rc.top + tb_h + d(24), win_rc.width() - d(84), d(6)),
+            rgb(42, 54, 74),
+        );
+        fill_solid(
+            dc,
+            Rect::new(win_rc.left + d(12), win_rc.top + tb_h + d(36), win_rc.width() - d(66), d(6)),
+            rgb(42, 54, 74),
+        );
+
+        // Standard Windows 11 bottom taskbar
+        let bar_h = d(22);
+        let bar_rc = Rect::new(rc.left + 1, rc.bottom - bar_h - 1, rc.width() - 2, bar_h);
+        fill_solid(dc, bar_rc, rgb(22, 28, 39));
+        fill_solid(dc, Rect::new(bar_rc.left, bar_rc.top, bar_rc.width(), 1), rgb(52, 64, 84));
+
+        // Centered Start icon (blue 4-pane square) + 4 app tiles
+        let icon_s = d(11);
+        let icon_gap = d(7);
+        let total_icons_w = 5 * icon_s + 4 * icon_gap;
+        let mut ix = bar_rc.left + (bar_rc.width() - total_icons_w) / 2;
+        let iy = bar_rc.top + (bar_h - icon_s) / 2;
+        draw_round(dc, Rect::new(ix, iy, icon_s, icon_s), PAL.blue_win, PAL.blue_win, d(2));
+        ix += icon_s + icon_gap;
+        for col in [rgb(72, 86, 110), rgb(88, 106, 134), rgb(64, 78, 102), rgb(94, 110, 138)] {
+            draw_round(dc, Rect::new(ix, iy, icon_s, icon_s), col, col, d(2));
+            ix += icon_s + icon_gap;
+        }
+
+        // Right system tray: tiny amber RustWin tray icon + clock bars
+        let clock_x = bar_rc.right - d(32);
+        fill_solid(dc, Rect::new(clock_x, bar_rc.top + d(6), d(22), d(4)), rgb(104, 118, 140));
+        fill_solid(dc, Rect::new(clock_x + d(4), bar_rc.top + d(12), d(18), d(3)), rgb(72, 84, 104));
+        draw_round(
+            dc,
+            Rect::new(clock_x - d(13), bar_rc.top + d(8), d(6), d(6)),
+            PAL.accent,
+            PAL.accent,
+            d(3),
+        );
+    } else {
+        // ---- CARD B: Full RustWin OS (Solar Forge + Active Amber Border + Floating Wings) ----
+        draw_round(dc, rc, rgb(11, 14, 20), PAL.accent_dim, rad);
+        // Subtle warm solar forge horizon layers
+        fill_solid(
+            dc,
+            Rect::new(rc.left + 2, rc.top + rc.height() * 48 / 100, rc.width() - 4, rc.height() * 34 / 100),
+            rgb(23, 18, 15),
+        );
+        fill_solid(
+            dc,
+            Rect::new(rc.left + 2, rc.top + rc.height() * 68 / 100, rc.width() - 4, rc.height() * 14 / 100),
+            rgb(30, 22, 14),
+        );
+
+        // Top-right emergency hotkey micro-badge (strictly clear of the active window below!)
+        let hk_w = d(86);
+        let hk_rc = Rect::new(rc.right - hk_w - d(8), rc.top + d(6), hk_w, d(16));
+        draw_round(dc, hk_rc, rgb(32, 25, 14), PAL.accent_dim, d(5));
+        draw_txt(dc, f.mono_xs, PAL.accent, "Ctrl+Win+Esc", hk_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        // Active application window with crisp 2px Solar Amber active border (zero overlap with hotkey pill)
+        let win_w = (rc.width() * 58) / 100;
+        let win_h = (rc.height() * 50) / 100;
+        let win_x = rc.left + (rc.width() - win_w) / 2;
+        let win_y = hk_rc.bottom + d(6);
+        let win_rc = Rect::new(win_x, win_y, win_w, win_h);
+        draw_round_thick(dc, win_rc, rgb(19, 24, 34), PAL.accent, d(6), d(2).max(2));
+        let tb_h = d(15);
+        fill_solid(
+            dc,
+            Rect::new(win_rc.left + d(2), win_rc.top + d(2), win_rc.width() - d(4), tb_h),
+            rgb(28, 33, 45),
+        );
+        // Amber active indicator dot on titlebar
+        draw_round(
+            dc,
+            Rect::new(win_rc.left + d(8), win_rc.top + d(6), d(6), d(6)),
+            PAL.accent,
+            PAL.accent,
+            d(3),
+        );
+        fill_solid(
+            dc,
+            Rect::new(win_rc.left + d(18), win_rc.top + d(7), d(48), d(4)),
+            rgb(154, 166, 188),
+        );
+        // Dark UI bars inside active window
+        fill_solid(
+            dc,
+            Rect::new(win_rc.left + d(12), win_rc.top + tb_h + d(9), win_rc.width() - d(46), d(5)),
+            rgb(72, 58, 34),
+        );
+        fill_solid(
+            dc,
+            Rect::new(win_rc.left + d(12), win_rc.top + tb_h + d(20), win_rc.width() - d(76), d(5)),
+            rgb(44, 54, 72),
+        );
+        fill_solid(
+            dc,
+            Rect::new(win_rc.left + d(12), win_rc.top + tb_h + d(31), win_rc.width() - d(58), d(5)),
+            rgb(44, 54, 72),
+        );
+
+        // Bottom: Windows Taskbar flanked by glowing Solar Amber Floating Telemetry Wings
+        let wing_y = rc.bottom - d(25);
+        let wing_h = d(19);
+        let margin = d(8);
+        let mid_w = d(110);
+        let wing_w = ((rc.width() - margin * 2 - mid_w - d(14)) / 2).max(d(72));
+
+        // Left Telemetry Wing (CPU / GPU)
+        let lw_rc = Rect::new(rc.left + margin, wing_y, wing_w, wing_h);
+        draw_round(dc, lw_rc, rgb(24, 21, 16), PAL.accent, d(7));
+        draw_txt(
+            dc,
+            f.mono_xs,
+            PAL.accent,
+            "CPU 12% · GPU",
+            Rect::new(lw_rc.left + d(4), lw_rc.top, lw_rc.width() - d(8), lw_rc.height()),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        // Center Windows Taskbar pill
+        let tb_rc = Rect::new(rc.left + (rc.width() - mid_w) / 2, wing_y, mid_w, wing_h);
+        draw_round(dc, tb_rc, rgb(22, 28, 40), PAL.border, d(7));
+        let icon_s = d(10);
+        let icon_gap = d(6);
+        let mut ix = tb_rc.left + (tb_rc.width() - (4 * icon_s + 3 * icon_gap)) / 2;
+        let iy = tb_rc.top + (wing_h - icon_s) / 2;
+        draw_round(dc, Rect::new(ix, iy, icon_s, icon_s), PAL.blue_win, PAL.blue_win, d(2));
+        ix += icon_s + icon_gap;
+        for col in [PAL.accent, rgb(84, 98, 122), rgb(68, 82, 106)] {
+            draw_round(dc, Rect::new(ix, iy, icon_s, icon_s), col, col, d(2));
+            ix += icon_s + icon_gap;
+        }
+
+        // Right Telemetry Wing (Audio / Timer / 0.0 VRAM)
+        let rw_rc = Rect::new(rc.right - margin - wing_w, wing_y, wing_w, wing_h);
+        draw_round(dc, rw_rc, rgb(24, 21, 16), PAL.accent, d(7));
+        draw_txt(
+            dc,
+            f.mono_xs,
+            PAL.green,
+            "VOL · 0.0 MiB",
+            Rect::new(rw_rc.left + d(4), rw_rc.top, rw_rc.width() - d(8), rw_rc.height()),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+}
+
+fn paint_screen1(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: u32) {
+    let d = |v: i32| dip(dpi, v);
+    let pad = d(24);
+    let gap = d(16);
+    let content_w = w - pad * 2;
+    let hdr_h = draw_brand_header(app, dc, f, w, dpi);
+
+    // 1. Visual Look Picker Section Label
+    let mut y = hdr_h + d(12);
+    draw_txt(
+        dc,
+        f.sub,
+        PAL.text_sec,
+        app.t(
+            "1. Выберите внешний вид Windows (переключается в любой момент):",
+            "1. Choose your Windows visual look (switchable anytime):",
+        ),
+        Rect::new(pad, y, content_w, d(22)),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    y += d(28);
+
+    // 2. Two Side-by-Side Interactive Look Cards
+    let card_w = (content_w - gap) / 2;
+    let card_h = d(280);
+    let classic_rc = Rect::new(pad, y, card_w, card_h);
+    let full_rc = Rect::new(pad + card_w + gap, y, content_w - card_w - gap, card_h);
+
+    let cards = [
+        (
+            classic_rc,
+            SetupLook::Classic,
+            BtnAction::SelectLook(SetupLook::Classic),
+            app.t("Привычный Windows", "Familiar Windows"),
+            app.t("ПО УМОЛЧАНИЮ", "DEFAULT"),
+            [
+                app.t(
+                    "Обычная панель задач и меню «Пуск» Windows",
+                    "Standard Windows taskbar & Start menu untouched",
+                ),
+                app.t(
+                    "Фоновое ускорение VRAM / CPU / дисков + Hub",
+                    "Background VRAM / CPU / disk governor + Hub",
+                ),
+                app.t(
+                    "Нативный дизайн в стиле вашей темы Windows",
+                    "Native design matching your Windows system theme",
+                ),
+            ],
+            false,
+        ),
+        (
+            full_rc,
+            SetupLook::Full,
+            BtnAction::SelectLook(SetupLook::Full),
+            app.t("Полный RustWin OS", "Full RustWin OS"),
+            "SOLAR FORGE",
+            [
+                app.t(
+                    "Плавающие виджеты (CPU/GPU/Звук/Таймер)",
+                    "Floating telemetry wings (CPU/GPU/Audio/Timer)",
+                ),
+                app.t(
+                    "Тёмная тема Solar Forge + рамка активного окна",
+                    "Solar Forge dark theme + active window border",
+                ),
+                app.t(
+                    "Мгновенный возврат в любой момент: Ctrl+Win+Esc",
+                    "Instant rescue rollback anytime: Ctrl+Win+Esc",
+                ),
+            ],
+            true,
+        ),
+    ];
+
+    for (rc, look_kind, act, title, badge, bullets, is_full) in cards {
+        let selected = app.look == look_kind;
+        let hov = rc.contains(app.hover.0, app.hover.1);
+        let fill = if selected {
+            PAL.selected_bg
+        } else if hov {
+            PAL.hover
+        } else {
+            PAL.surface
+        };
+        if selected {
+            draw_round_thick(dc, rc, fill, PAL.accent, d(12), d(2).max(2));
+        } else {
+            draw_round(dc, rc, fill, if hov { PAL.specular } else { PAL.border }, d(12));
+        }
+        draw_top_specular(dc, rc, if selected { PAL.accent_dim } else { PAL.specular }, d(12));
+
+        // Radio + Title + Badge row
+        let radio_rc = Rect::new(rc.left + d(14), rc.top + d(14), d(18), d(18));
+        draw_radio(dc, radio_rc, selected, dpi);
+
+        let badge_w = d(106);
+        let badge_rc = Rect::new(rc.right - d(14) - badge_w, rc.top + d(12), badge_w, d(22));
+        draw_round(
+            dc,
+            badge_rc,
+            if selected { PAL.accent } else { PAL.pill },
+            if selected { PAL.accent } else { PAL.border },
+            d(6),
+        );
+        draw_txt(
+            dc,
+            f.mono_xs,
+            if selected { PAL.ink } else { PAL.muted },
+            badge,
+            badge_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let title_x = radio_rc.right + d(10);
+        draw_txt(
+            dc,
+            f.h2,
+            if selected { PAL.accent } else { PAL.text },
+            title,
+            Rect::new(title_x, rc.top + d(11), (badge_rc.left - title_x - d(8)).max(d(40)), d(24)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        // Mini GDI Desktop Schematic
+        let schem_rc = Rect::new(rc.left + d(14), rc.top + d(44), rc.width() - d(28), d(138));
+        draw_desktop_schematic(dc, f, schem_rc, is_full, dpi);
+
+        // 3 Crisp Bullets
+        let mut by = schem_rc.bottom + d(12);
+        for line in bullets {
+            draw_round(
+                dc,
+                Rect::new(rc.left + d(16), by + d(7), d(5), d(5)),
+                if selected { PAL.accent } else { PAL.muted },
+                if selected { PAL.accent } else { PAL.muted },
+                d(3),
+            );
+            draw_txt(
+                dc,
+                f.body,
+                if selected { PAL.text } else { PAL.text_sec },
+                line,
+                Rect::new(rc.left + d(28), by, rc.width() - d(42), d(20)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            by += d(26);
+        }
+
+        app.hits.push(Hit { rc, act });
+    }
+    y += card_h + d(14);
+
+    // 3. Compact Install Options Row: Scope Pills
+    let scope_h = d(36);
+    let user_rc = Rect::new(pad, y, card_w, scope_h);
+    let mach_rc = Rect::new(pad + card_w + gap, y, content_w - card_w - gap, scope_h);
+    for (rc, sc, label, act) in [
+        (
+            user_rc,
+            InstallScope::User,
+            app.t("Текущий пользователь (%LOCALAPPDATA%)", "Current User (%LOCALAPPDATA%)"),
+            BtnAction::ScopeUser,
+        ),
+        (
+            mach_rc,
+            InstallScope::Machine,
+            app.t("Весь компьютер (%ProgramFiles% · Admin)", "All Users (%ProgramFiles% · Admin)"),
+            BtnAction::ScopeMachine,
+        ),
+    ] {
+        let active = app.scope == sc;
+        let hov = rc.contains(app.hover.0, app.hover.1);
+        draw_round(
+            dc,
+            rc,
+            if active {
+                PAL.selected_bg
+            } else if hov {
+                PAL.hover
+            } else {
+                PAL.surface
+            },
+            if active { PAL.accent } else { PAL.border },
+            d(8),
+        );
+        let dot_rc = Rect::new(rc.left + d(12), rc.top + d(12), d(12), d(12));
+        draw_radio(dc, dot_rc, active, dpi);
+        draw_txt(
+            dc,
+            f.small,
+            if active { PAL.accent } else { PAL.text_sec },
+            label,
+            Rect::new(dot_rc.right + d(8), rc.top, rc.width() - d(38), rc.height()),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        app.hits.push(Hit { rc, act });
+    }
+    y += scope_h + d(10);
+
+    // 4. Autostart Checkbox Row
+    let auto_h = d(36);
+    let auto_rc = Rect::new(pad, y, content_w, auto_h);
+    let auto_hov = auto_rc.contains(app.hover.0, app.hover.1);
+    draw_round(dc, auto_rc, if auto_hov { PAL.hover } else { PAL.surface }, PAL.border, d(8));
+    let cb_rc = Rect::new(auto_rc.left + d(12), auto_rc.top + d(10), d(16), d(16));
+    draw_checkbox(dc, cb_rc, app.autostart, false, dpi);
+    let path_tag = match app.scope {
+        InstallScope::User => "%LOCALAPPDATA%\\RustWin",
+        InstallScope::Machine => "%ProgramFiles%\\RustWin",
+    };
+    let path_w = d(190);
+    draw_txt(
+        dc,
+        f.body,
+        PAL.text,
+        app.t(
+            "Запускать движок rustwind при входе в Windows",
+            "Start rustwind background engine at Windows logon",
+        ),
+        Rect::new(cb_rc.right + d(10), auto_rc.top, auto_rc.width() - path_w - d(48), auto_h),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    draw_txt(
+        dc,
+        f.mono_xs,
+        PAL.muted,
+        path_tag,
+        Rect::new(auto_rc.right - path_w - d(12), auto_rc.top, path_w, auto_h),
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    app.hits.push(Hit {
+        rc: auto_rc,
+        act: BtnAction::ToggleAutoStart,
+    });
+    y += auto_h + d(10);
+
+    // 5. Optional Software Packs Summary + Open Screen 2 Button (single unified hit rect -> 0 overlap)
+    let packs_h = d(42);
+    let packs_rc = Rect::new(pad, y, content_w, packs_h);
+    let packs_hov = packs_rc.contains(app.hover.0, app.hover.1);
+    let sel_cnt = app.selected_apps.len();
+    let sel_ids: Vec<&str> = app.selected_apps.iter().copied().collect();
+    let sel_mb = suite_catalog::estimate_total_mb(&sel_ids);
+    let size_s = suite_catalog::format_est_size(sel_mb, app.ru);
+
+    draw_round(
+        dc,
+        packs_rc,
+        if packs_hov {
+            PAL.hover
+        } else if sel_cnt > 0 {
+            PAL.selected_bg
+        } else {
+            PAL.surface
+        },
+        if sel_cnt > 0 || packs_hov {
+            PAL.accent_dim
+        } else {
+            PAL.border
+        },
+        d(8),
+    );
+    let btn_pill_w = d(274);
+    let btn_pill_rc = Rect::new(
+        packs_rc.right - btn_pill_w - d(6),
+        packs_rc.top + d(6),
+        btn_pill_w,
+        packs_h - d(12),
+    );
+    let summary_txt = if sel_cnt == 0 {
+        app.t(
+            "Паки программ (WinGet, опционально): все сняты по умолчанию",
+            "Optional software packs (WinGet): all unchecked by default",
+        )
+        .to_string()
+    } else if app.ru {
+        format!("Выбрано программ через WinGet: {sel_cnt} ({size_s})")
+    } else {
+        format!("Queued WinGet apps: {sel_cnt} ({size_s})")
+    };
+    draw_txt(
+        dc,
+        f.body,
+        if sel_cnt > 0 { PAL.text } else { PAL.text_sec },
+        &summary_txt,
+        Rect::new(
+            packs_rc.left + d(14),
+            packs_rc.top,
+            (btn_pill_rc.left - packs_rc.left - d(22)).max(d(80)),
+            packs_h,
+        ),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    draw_round(
+        dc,
+        btn_pill_rc,
+        if packs_hov { PAL.accent } else { PAL.pill },
+        if packs_hov { PAL.accent } else { PAL.accent_dim },
+        d(7),
+    );
+    let packs_btn_label = if app.ru {
+        format!("Выбрать паки программ ({sel_cnt} выбрано) →")
+    } else {
+        format!("Choose Software Packs ({sel_cnt} selected) →")
+    };
+    draw_txt(
+        dc,
+        f.small,
+        if packs_hov { PAL.ink } else { PAL.accent },
+        &packs_btn_label,
+        Rect::new(btn_pill_rc.left + d(8), btn_pill_rc.top, btn_pill_rc.width() - d(16), btn_pill_rc.height()),
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    app.hits.push(Hit {
+        rc: packs_rc,
+        act: BtnAction::OpenPacks,
+    });
+    y += packs_h + d(6);
+
+    // 6. Optional Inline Status Line
+    if !app.status.is_empty() {
+        draw_txt(
+            dc,
+            f.small,
+            if app.status_err { PAL.coral } else { PAL.green },
+            &app.status,
+            Rect::new(pad, y, content_w, d(20)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+
+    // 7. Bottom Action Row (3 crisp buttons)
+    let btn_h = d(46);
+    let btn_y = h - d(20) - btn_h;
+    let bgap = d(12);
+    let unin_w = d(188);
+    let rest_w = d(236);
+    let inst_w = (content_w - bgap * 2 - rest_w - unin_w).max(d(160));
+    let inst_rc = Rect::new(pad, btn_y, inst_w, btn_h);
+    let rest_rc = Rect::new(inst_rc.right + bgap, btn_y, rest_w, btn_h);
+    let unin_rc = Rect::new(rest_rc.right + bgap, btn_y, unin_w, btn_h);
+
+    let not_busy = !app.busy;
+    let active_act = |a: BtnAction| not_busy.then_some(a);
+    draw_button(
+        app,
+        dc,
+        f.h2,
+        inst_rc,
+        app.t("Установить в 1 клик", "1-Click Install"),
+        PAL.accent,
+        PAL.accent_hover,
+        PAL.accent,
+        PAL.accent_hover,
+        PAL.ink,
+        dpi,
+        active_act(BtnAction::DoInstall),
+    );
+    draw_button(
+        app,
+        dc,
+        f.sub,
+        rest_rc,
+        app.t("Восстановить Windows", "Restore Windows"),
+        PAL.pill,
+        PAL.hover,
+        PAL.border,
+        PAL.specular,
+        PAL.text,
+        dpi,
+        active_act(BtnAction::DoRestoreWindows),
+    );
+    draw_button(
+        app,
+        dc,
+        f.sub,
+        unin_rc,
+        app.t("Удалить (0-diff)", "Uninstall (0-diff)"),
+        PAL.surface,
+        PAL.coral_bg,
+        PAL.coral,
+        PAL.coral,
+        PAL.coral,
+        dpi,
+        active_act(BtnAction::DoUninstall),
+    );
+}
+
+fn license_is_oss(lic: &str) -> bool {
+    let u = lic.to_ascii_uppercase();
+    u.starts_with("MIT")
+        || u.starts_with("APACHE")
+        || u.starts_with("GPL")
+        || u.starts_with("LGPL")
+        || u.starts_with("AGPL")
+        || u.starts_with("BSD")
+        || u.starts_with("MPL")
+        || u.starts_with("ISC")
+        || u.starts_with("ZLIB")
+        || u.starts_with("CC0")
+        || u.starts_with("UNLICENSE")
+        || u.starts_with("BSL")
+}
+
+pub fn compute_packs_viewport(w: i32, h: i32, dpi: u32) -> (Rect, Rect) {
+    let d = |v: i32| dip(dpi, v);
+    let pad = d(24);
+    let top = d(86);
+    let bot = h - d(72);
+    let sb_w = d(8);
+    let list_w = (w - pad * 2 - sb_w - d(10)).max(d(200));
+    let vp = Rect::new(pad, top, list_w, (bot - top).max(d(120)));
+    let sb = Rect::new(vp.right + d(10), top, sb_w, vp.height());
+    (vp, sb)
+}
+
+fn paint_screen2(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: u32) {
+    let d = |v: i32| dip(dpi, v);
+    let pad = d(24);
+    let hdr_h = d(78);
+
+    // Header surface
+    fill_solid(dc, Rect::new(0, 0, w, hdr_h), PAL.surface);
+    fill_solid(dc, Rect::new(0, 0, w, d(2).max(2)), PAL.accent);
+    fill_solid(dc, Rect::new(0, hdr_h - 1, w, 1), PAL.border);
+
+    let back_rc = Rect::new(pad, d(12), d(96), d(30));
+    draw_button(
+        app,
+        dc,
+        f.small,
+        back_rc,
+        app.t("← Назад", "← Back"),
+        PAL.pill,
+        PAL.hover,
+        PAL.border,
+        PAL.specular,
+        PAL.text,
+        dpi,
+        Some(BtnAction::BackToMain),
+    );
+
+    let lang_w = d(76);
+    let lang_rc = Rect::new(w - pad - lang_w, d(12), lang_w, d(30));
+    draw_lang_toggle(app, dc, f, lang_rc, dpi);
+
+    let title_x = back_rc.right + d(14);
+    draw_txt(
+        dc,
+        f.h2,
+        PAL.text,
+        app.t(
+            "Дополнительные паки программ (опционально)",
+            "Optional Software Packs",
+        ),
+        Rect::new(title_x, d(12), (lang_rc.left - title_x - d(12)).max(d(120)), d(30)),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+
+    // Header row 2: disclaimer + live selection badge
+    let sel_cnt = app.selected_apps.len();
+    let sel_ids: Vec<&str> = app.selected_apps.iter().copied().collect();
+    let sel_mb = suite_catalog::estimate_total_mb(&sel_ids);
+    let size_s = suite_catalog::format_est_size(sel_mb, app.ru);
+    let badge_txt = if app.ru {
+        format!("Выбрано: {sel_cnt} прог. · {size_s} (WinGet)")
+    } else {
+        format!("Selected: {sel_cnt} apps · {size_s} (WinGet)")
+    };
+    let badge_w = d(276);
+    let badge_rc = Rect::new(w - pad - badge_w, d(48), badge_w, d(22));
+    draw_round(
+        dc,
+        badge_rc,
+        if sel_cnt > 0 { PAL.selected_bg } else { PAL.pill },
+        if sel_cnt > 0 { PAL.accent } else { PAL.border },
+        d(6),
+    );
+    draw_txt(
+        dc,
+        f.mono_xs,
+        if sel_cnt > 0 { PAL.accent } else { PAL.muted },
+        &badge_txt,
+        Rect::new(badge_rc.left + d(6), badge_rc.top, badge_rc.width() - d(12), badge_rc.height()),
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+
+    draw_txt(
+        dc,
+        f.small,
+        PAL.muted,
+        app.t(
+            "Все паки сняты по умолчанию · ставятся через официальный WinGet после установки",
+            "All packs unchecked by default · installed via official WinGet after setup",
+        ),
+        Rect::new(pad, d(48), (badge_rc.left - pad - d(12)).max(d(120)), d(22)),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+
+    // Scrollable Pack & App List
+    let (vp, sb_track) = compute_packs_viewport(w, h, dpi);
+    let pack_h = d(62);
+    let pack_gap = d(8);
+    let app_h_plain = d(60);
+    let app_h_warn = d(86);
+    let app_gap = d(6);
+    let indent = d(18);
+
+    // First compute total virtual height
+    let mut total_h = 0i32;
+    for &pack in SuitePack::all() {
+        total_h += pack_h + pack_gap;
+        if app.expanded_packs.contains(&pack) {
+            for item in suite_catalog::apps_in_pack(pack) {
+                let row_h = if item.warn(app.ru).is_some() {
+                    app_h_warn
+                } else {
+                    app_h_plain
+                };
+                total_h += row_h + app_gap;
+            }
+            total_h += d(4);
+        }
+    }
+    app.pack_max_scroll = (total_h - vp.height()).max(0);
+    app.pack_scroll_y = app.pack_scroll_y.clamp(0, app.pack_max_scroll);
+
+    // Clip GDI rendering strictly inside viewport
+    let clip_rgn = unsafe { CreateRectRgn(vp.left, vp.top, vp.right, vp.bottom) };
+    if clip_rgn != 0 {
+        unsafe {
+            let _ = SelectClipRgn(dc, clip_rgn);
+        }
+    }
+
+    let mut cur_y = vp.top - app.pack_scroll_y;
+    for &pack in SuitePack::all() {
+        let apps: Vec<&'static SuiteApp> = suite_catalog::apps_in_pack(pack).collect();
+        let total_in_pack = apps.len();
+        let sel_in_pack: Vec<&'static SuiteApp> = apps
+            .iter()
+            .copied()
+            .filter(|a| app.selected_apps.contains(a.id))
+            .collect();
+        let sel_count_pack = sel_in_pack.len();
+        let defaults = suite_catalog::pack_default_ids(pack);
+        let all_defaults_sel = !defaults.is_empty()
+            && defaults.iter().all(|id| app.selected_apps.contains(id));
+        let pack_mb = if sel_count_pack > 0 {
+            sel_in_pack.iter().fold(0u32, |acc, a| acc.saturating_add(a.est_mb))
+        } else {
+            suite_catalog::pack_default_mb(pack)
+        };
+        let expanded = app.expanded_packs.contains(&pack);
+
+        let prc = Rect::new(vp.left, cur_y, vp.width(), pack_h);
+        if prc.bottom > vp.top && prc.top < vp.bottom {
+            let hov = prc.contains(app.hover.0, app.hover.1) && vp.contains(app.hover.0, app.hover.1);
+            let fill = if sel_count_pack > 0 {
+                PAL.selected_bg
+            } else if hov {
+                PAL.hover
+            } else {
+                PAL.surface
+            };
+            let bdr = if sel_count_pack > 0 || expanded {
+                PAL.accent_dim
+            } else {
+                PAL.border
+            };
+            draw_round(dc, prc, fill, bdr, d(10));
+
+            // Disjoint hit areas: master checkbox zone [left..cb_zone_r] vs expand row [cb_zone_r..right]
+            let cb_zone_w = d(42);
+            let cb_zone = Rect::new(prc.left, prc.top, cb_zone_w, prc.height());
+            let exp_zone = Rect::new(prc.left + cb_zone_w, prc.top, prc.width() - cb_zone_w, prc.height());
+
+            let cb_rc = Rect::new(prc.left + d(12), prc.top + (pack_h - d(18)) / 2, d(18), d(18));
+            draw_checkbox(dc, cb_rc, all_defaults_sel, sel_count_pack > 0 && !all_defaults_sel, dpi);
+
+            let chev_rc = Rect::new(prc.right - d(34), prc.top + (pack_h - d(24)) / 2, d(24), d(24));
+            draw_chevron(dc, chev_rc, expanded, if expanded { PAL.accent } else { PAL.muted }, d(2));
+
+            let count_w = d(136);
+            let count_rc = Rect::new(chev_rc.left - count_w - d(8), prc.top + (pack_h - d(24)) / 2, count_w, d(24));
+            draw_round(
+                dc,
+                count_rc,
+                if sel_count_pack > 0 { PAL.bg } else { PAL.pill },
+                if sel_count_pack > 0 { PAL.accent_dim } else { PAL.border_soft },
+                d(6),
+            );
+            let count_txt = format!(
+                "{sel_count_pack}/{total_in_pack} · {}",
+                suite_catalog::format_est_size(pack_mb, app.ru)
+            );
+            draw_txt(
+                dc,
+                f.mono_xs,
+                if sel_count_pack > 0 { PAL.accent } else { PAL.muted },
+                &count_txt,
+                Rect::new(count_rc.left + d(4), count_rc.top, count_rc.width() - d(8), count_rc.height()),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+
+            let text_x = prc.left + cb_zone_w;
+            let text_w = (count_rc.left - text_x - d(10)).max(d(80));
+            draw_txt(
+                dc,
+                f.sub,
+                if sel_count_pack > 0 { PAL.accent } else { PAL.text },
+                pack.title(app.ru),
+                Rect::new(text_x, prc.top + d(10), text_w, d(22)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_txt(
+                dc,
+                f.small,
+                PAL.muted,
+                pack.subtitle(app.ru),
+                Rect::new(text_x, prc.top + d(34), text_w, d(18)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+
+            if let Some(hit_cb) = cb_zone.intersect(vp) {
+                app.hits.push(Hit {
+                    rc: hit_cb,
+                    act: BtnAction::TogglePack(pack),
+                });
+            }
+            if let Some(hit_exp) = exp_zone.intersect(vp) {
+                app.hits.push(Hit {
+                    rc: hit_exp,
+                    act: BtnAction::ExpandPack(pack),
+                });
+            }
+        }
+        cur_y += pack_h + pack_gap;
+
+        if expanded {
+            for item in apps {
+                let warn_opt = item.warn(app.ru);
+                let row_h = if warn_opt.is_some() {
+                    app_h_warn
+                } else {
+                    app_h_plain
+                };
+                let arc = Rect::new(vp.left + indent, cur_y, vp.width() - indent, row_h);
+                if arc.bottom > vp.top && arc.top < vp.bottom {
+                    let is_sel = app.selected_apps.contains(item.id);
+                    let hov = arc.contains(app.hover.0, app.hover.1) && vp.contains(app.hover.0, app.hover.1);
+                    let fill = if is_sel {
+                        PAL.selected_bg
+                    } else if hov {
+                        PAL.hover
+                    } else {
+                        PAL.surface_alt
+                    };
+                    let bdr = if is_sel { PAL.accent_dim } else { PAL.border_soft };
+                    draw_round(dc, arc, fill, bdr, d(8));
+
+                    // Left radio circle (exclusive_group) OR checkbox
+                    let sel_rc = Rect::new(arc.left + d(12), arc.top + d(12), d(16), d(16));
+                    if item.exclusive_group.is_some() {
+                        draw_radio(dc, sel_rc, is_sel, dpi);
+                    } else {
+                        draw_checkbox(dc, sel_rc, is_sel, false, dpi);
+                    }
+
+                    // Right-aligned fixed non-overlapping Size + License badges on Line 1
+                    let size_w = d(72);
+                    let size_rc = Rect::new(arc.right - d(12) - size_w, arc.top + d(9), size_w, d(20));
+                    draw_txt(
+                        dc,
+                        f.mono_xs,
+                        PAL.muted,
+                        &suite_catalog::format_est_size(item.est_mb, app.ru),
+                        size_rc,
+                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                    );
+
+                    let lic_w = d(134);
+                    let lic_rc = Rect::new(size_rc.left - lic_w - d(8), arc.top + d(9), lic_w, d(20));
+                    let oss = license_is_oss(item.license);
+                    draw_round(
+                        dc,
+                        lic_rc,
+                        if oss { PAL.green_bg } else { PAL.pill },
+                        if oss { PAL.green_dim } else { PAL.border },
+                        d(5),
+                    );
+                    draw_txt(
+                        dc,
+                        f.mono_xs,
+                        if oss { PAL.green } else { PAL.text_sec },
+                        item.license,
+                        Rect::new(lic_rc.left + d(4), lic_rc.top, lic_rc.width() - d(8), lic_rc.height()),
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+
+                    // Left Line 1: App Name + "replaces ..."
+                    let name_x = sel_rc.right + d(10);
+                    let line1_max_w = (lic_rc.left - name_x - d(10)).max(d(60));
+                    let name_w = measure_txt_w(dc, f.sub, item.name).min(line1_max_w);
+                    draw_txt(
+                        dc,
+                        f.sub,
+                        if is_sel { PAL.accent } else { PAL.text },
+                        item.name,
+                        Rect::new(name_x, arc.top + d(8), name_w, d(22)),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    let rep_x = name_x + name_w + d(8);
+                    let rep_w = lic_rc.left - rep_x - d(8);
+                    if rep_w > d(40) {
+                        let rep_txt = if app.ru {
+                            format!("· вместо {}", item.replaces)
+                        } else {
+                            format!("· replaces {}", item.replaces)
+                        };
+                        draw_txt(
+                            dc,
+                            f.small,
+                            PAL.muted,
+                            &rep_txt,
+                            Rect::new(rep_x, arc.top + d(9), rep_w, d(20)),
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                    }
+
+                    // Line 2: Plain-language description
+                    draw_txt(
+                        dc,
+                        f.body,
+                        PAL.text_sec,
+                        item.desc(app.ru),
+                        Rect::new(name_x, arc.top + d(33), arc.right - name_x - d(12), d(20)),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+
+                    // Line 3: Amber warning badge when `item.warn(app.ru).is_some()`
+                    if let Some(warn_txt) = warn_opt {
+                        let wrc = Rect::new(name_x, arc.top + d(56), arc.right - name_x - d(12), d(22));
+                        draw_round(dc, wrc, PAL.warn_bg, PAL.accent_dim, d(5));
+                        let tri_rc = Rect::new(wrc.left + d(7), wrc.top + d(4), d(13), d(13));
+                        draw_warn_triangle(dc, tri_rc, PAL.accent, d(1).max(1));
+                        draw_txt(
+                            dc,
+                            f.small,
+                            PAL.accent,
+                            warn_txt,
+                            Rect::new(tri_rc.right + d(6), wrc.top, (wrc.right - tri_rc.right - d(12)).max(d(20)), wrc.height()),
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                    }
+
+                    if let Some(hit_app) = arc.intersect(vp) {
+                        app.hits.push(Hit {
+                            rc: hit_app,
+                            act: BtnAction::ToggleApp(item.id),
+                        });
+                    }
+                }
+                cur_y += row_h + app_gap;
+            }
+            cur_y += d(4);
+        }
+    }
+
+    if clip_rgn != 0 {
+        unsafe {
+            let _ = SelectClipRgn(dc, 0);
+            let _ = DeleteObject(clip_rgn);
+        }
+    }
+
+    // Slim Vertical Scrollbar
+    if app.pack_max_scroll > 0 && sb_track.height() > d(24) {
+        draw_round(dc, sb_track, PAL.surface, PAL.border_soft, sb_track.width());
+        let ratio = (vp.height() as f64 / total_h.max(1) as f64).clamp(0.10, 1.0);
+        let thumb_h = ((sb_track.height() as f64 * ratio).round() as i32)
+            .max(d(26))
+            .min(sb_track.height());
+        let frac = app.pack_scroll_y as f64 / app.pack_max_scroll.max(1) as f64;
+        let thumb_y = sb_track.top + ((sb_track.height() - thumb_h) as f64 * frac).round() as i32;
+        let thumb_rc = Rect::new(sb_track.left, thumb_y, sb_track.width(), thumb_h);
+        draw_round(dc, thumb_rc, PAL.accent_dim, PAL.accent, sb_track.width());
+        app.hits.push(Hit {
+            rc: sb_track,
+            act: BtnAction::ScrollTrackClick,
+        });
+    }
+
+    // Footer bar
+    let foot_y = h - d(64);
+    fill_solid(dc, Rect::new(0, foot_y, w, h - foot_y), PAL.surface);
+    fill_solid(dc, Rect::new(0, foot_y, w, 1), PAL.border);
+
+    let btn_y = foot_y + d(11);
+    let btn_h = d(42);
+    let bgap = d(12);
+    let clear_w = d(168);
+    let back2_w = d(188);
+    let done_w = (w - pad * 2 - clear_w - back2_w - bgap * 2).max(d(180));
+
+    let clear_rc = Rect::new(pad, btn_y, clear_w, btn_h);
+    let back2_rc = Rect::new(clear_rc.right + bgap, btn_y, back2_w, btn_h);
+    let done_rc = Rect::new(back2_rc.right + bgap, btn_y, done_w, btn_h);
+
+    draw_button(
+        app,
+        dc,
+        f.sub,
+        clear_rc,
+        app.t("Сбросить всё", "Clear All"),
+        PAL.pill,
+        PAL.hover,
+        PAL.border,
+        PAL.specular,
+        PAL.text_sec,
+        dpi,
+        Some(BtnAction::ClearPacks),
+    );
+    draw_button(
+        app,
+        dc,
+        f.sub,
+        back2_rc,
+        app.t("← К выбору вида", "← Back to Look"),
+        PAL.pill,
+        PAL.hover,
+        PAL.border,
+        PAL.specular,
+        PAL.text,
+        dpi,
+        Some(BtnAction::BackToMain),
+    );
+    draw_button(
+        app,
+        dc,
+        f.h2,
+        done_rc,
+        app.t("Готово — Установить в 1 клик →", "Done — 1-Click Install →"),
+        PAL.accent,
+        PAL.accent_hover,
+        PAL.accent,
+        PAL.accent_hover,
+        PAL.ink,
+        dpi,
+        (!app.busy).then_some(BtnAction::DoInstall),
+    );
+}
+
+fn paint_screen3(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: u32) {
+    let d = |v: i32| dip(dpi, v);
+    let pad = d(24);
+    let content_w = w - pad * 2;
+    let hdr_h = draw_brand_header(app, dc, f, w, dpi);
+
+    if app.busy {
+        let card_rc = Rect::new(pad, hdr_h + d(52), content_w, d(236));
+        draw_round(dc, card_rc, PAL.surface, PAL.border, d(12));
+        draw_top_specular(dc, card_rc, PAL.specular, d(12));
+
+        let heading = match app.active_job {
+            AsyncJobKind::Install => app.t("Установка RustWin OS...", "Installing RustWin OS..."),
+            AsyncJobKind::Uninstall => app.t("Удаление RustWin OS (0-diff)...", "Uninstalling RustWin OS (0-diff)..."),
+            AsyncJobKind::RestoreWindows => app.t("Восстановление стандартного вида Windows...", "Restoring standard Windows state..."),
+        };
+        let pct_str = format!("{}%", app.progress_pct);
+        draw_txt(
+            dc,
+            f.title,
+            PAL.text,
+            heading,
+            Rect::new(card_rc.left + d(24), card_rc.top + d(28), card_rc.width() - d(120), d(30)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        draw_txt(
+            dc,
+            f.title,
+            PAL.accent,
+            &pct_str,
+            Rect::new(card_rc.right - d(96), card_rc.top + d(28), d(72), d(30)),
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // Progress bar
+        let bar_rc = Rect::new(card_rc.left + d(24), card_rc.top + d(80), card_rc.width() - d(48), d(18));
+        draw_round(dc, bar_rc, PAL.bg, PAL.border, d(9));
+        let fill_w = ((bar_rc.width() as i64 * i64::from(app.progress_pct.clamp(4, 100))) / 100) as i32;
+        draw_round(dc, Rect::new(bar_rc.left, bar_rc.top, fill_w.max(d(14)), bar_rc.height()), PAL.accent, PAL.accent, d(9));
+
+        let step = if app.ru { &app.progress_step_ru } else { &app.progress_step_en };
+        draw_txt(
+            dc,
+            f.sub,
+            PAL.text_sec,
+            step,
+            Rect::new(card_rc.left + d(24), card_rc.top + d(120), card_rc.width() - d(48), d(26)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        draw_txt(
+            dc,
+            f.body,
+            PAL.muted,
+            app.t(
+                "Операция выполняется в фоновом потоке. Системные DLL и ядро Windows не затрагиваются.",
+                "Running asynchronously on a background thread. Zero Windows system DLLs are modified.",
+            ),
+            Rect::new(card_rc.left + d(24), card_rc.top + d(162), card_rc.width() - d(48), d(42)),
+            DT_LEFT | DT_WORDBREAK,
+        );
+        return;
+    }
+
+    let btn_h = d(46);
+    let btn_y = h - d(20) - btn_h;
+    let bgap = d(12);
+
+    match app.job_outcome.clone() {
+        Some(JobOutcome::Installed(rep)) => {
+            // Success banner
+            let ban_rc = Rect::new(pad, hdr_h + d(18), content_w, d(68));
+            draw_round(dc, ban_rc, PAL.green_bg, PAL.green_dim, d(12));
+            let chk_rc = Rect::new(ban_rc.left + d(18), ban_rc.top + d(19), d(30), d(30));
+            draw_round(dc, chk_rc, PAL.green, PAL.green, d(15));
+            draw_checkmark(dc, chk_rc, PAL.ink, d(3));
+
+            let done_title = if app.ru {
+                format!("Установка RustWin OS v{VERSION} успешно завершена")
+            } else {
+                format!("RustWin OS v{VERSION} Installed Successfully")
+            };
+            draw_txt(
+                dc,
+                f.h2,
+                PAL.green,
+                &done_title,
+                Rect::new(chk_rc.right + d(14), ban_rc.top + d(12), ban_rc.width() - d(80), d(24)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_txt(
+                dc,
+                f.body,
+                PAL.text_sec,
+                app.t(
+                    "Фоновый движок rustwind запущен в Medium-IL. Ниже — прозрачный отчёт всех изменений.",
+                    "rustwind engine launched in Medium-IL. Full transparent Before / After change report below.",
+                ),
+                Rect::new(chk_rc.right + d(14), ban_rc.top + d(38), ban_rc.width() - d(80), d(20)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+
+            // Before / After Diff Fingerprint Card
+            let card_y = ban_rc.bottom + d(16);
+            let card_h = (btn_y - d(18) - card_y).max(d(260));
+            let card_rc = Rect::new(pad, card_y, content_w, card_h);
+            draw_round(dc, card_rc, PAL.surface, PAL.border, d(12));
+            draw_top_specular(dc, card_rc, PAL.specular, d(12));
+
+            let hdr_row = Rect::new(card_rc.left + d(18), card_rc.top + d(14), card_rc.width() - d(36), d(24));
+            draw_txt(
+                dc,
+                f.mono_b,
+                PAL.accent,
+                app.t(
+                    "ОТЧЁТ ИЗМЕНЕНИЙ (BEFORE / AFTER DIFF)",
+                    "CHANGE FINGERPRINT (BEFORE / AFTER DIFF)",
+                ),
+                hdr_row,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            let scope_badge = match rep.scope {
+                InstallScope::User => "USER · MEDIUM-IL",
+                InstallScope::Machine => "MACHINE · ADMIN ACL",
+            };
+            draw_txt(
+                dc,
+                f.mono_xs,
+                PAL.muted,
+                scope_badge,
+                hdr_row,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            let mb = rep.total_bytes as f64 / (1024.0 * 1024.0);
+            let row_files = if app.ru {
+                format!(
+                    "Установлено файлов RustWin: {} ({:.2} МБ) -> {}",
+                    rep.file_count,
+                    mb,
+                    rep.target_dir.display()
+                )
+            } else {
+                format!(
+                    "Installed RustWin files: {} ({:.2} MB) -> {}",
+                    rep.file_count,
+                    mb,
+                    rep.target_dir.display()
+                )
+            };
+            let row_look = match rep.look {
+                SetupLook::Classic => app.t(
+                    "Выбранный вид: Привычный Windows (classic) — панель задач и тема Windows не менялись",
+                    "Selected look: Familiar Windows (classic) — Windows taskbar & theme preserved",
+                ),
+                SetupLook::Full => app.t(
+                    "Выбранный вид: Полный RustWin OS (full) — Solar Forge + плавающие виджеты + рамка",
+                    "Selected look: Full RustWin OS (full) — Solar Forge + floating wings + border",
+                ),
+            }
+            .to_string();
+            let row_packs = if rep.selected_apps.is_empty() {
+                app.t(
+                    "Дополнительные паки: не выбраны (доступны в любое время в RustWin Hub -> Программы)",
+                    "Optional packs: none queued (available anytime in RustWin Hub -> Apps)",
+                )
+                .to_string()
+            } else {
+                let sz = suite_catalog::format_est_size(rep.selected_est_mb, app.ru);
+                let n = rep.selected_apps.len();
+                if app.ru {
+                    let noun = match (n % 10, n % 100) {
+                        (1, m) if m != 11 => "программа",
+                        (2..=4, m) if !(12..=14).contains(&m) => "программы",
+                        _ => "программ",
+                    };
+                    format!("Запланировано {n} {noun} ({sz}) — установка запустится в Hub (Medium-IL)")
+                } else {
+                    let noun = if n == 1 { "app" } else { "apps" };
+                    format!("Queued {n} {noun} ({sz}) — WinGet install will run inside Hub (Medium-IL)")
+                }
+            };
+
+            let rows: [(&str, u32, u32, String); 5] = [
+                (
+                    "0 DIFF",
+                    PAL.green,
+                    PAL.green_bg,
+                    app.t(
+                        "Системные DLL / ядро Windows: 0 изменено (Explorer и системные файлы не тронуты)",
+                        "Windows system DLLs / kernel: 0 modified (Explorer & OS files untouched)",
+                    )
+                    .to_string(),
+                ),
+                ("FILES", PAL.accent, PAL.selected_bg, row_files),
+                (
+                    "LOOK",
+                    if rep.look == SetupLook::Classic { PAL.blue_win } else { PAL.accent },
+                    PAL.pill,
+                    row_look,
+                ),
+                (
+                    "SAFE",
+                    PAL.green,
+                    PAL.green_bg,
+                    app.t(
+                        "Экстренный откат вида: Ctrl+Win+Esc · Полный откат: Удалить (0-diff)",
+                        "Emergency look rollback: Ctrl+Win+Esc · Full removal: Uninstall (0-diff)",
+                    )
+                    .to_string(),
+                ),
+                (
+                    "PACKS",
+                    if rep.selected_apps.is_empty() { PAL.muted } else { PAL.accent },
+                    if rep.selected_apps.is_empty() { PAL.pill } else { PAL.selected_bg },
+                    row_packs,
+                ),
+            ];
+
+            let list_top = card_rc.top + d(48);
+            let row_h = ((card_rc.bottom - d(14) - list_top) / 5).max(d(42));
+            for (idx, (tag, fg, bg, text_line)) in rows.iter().enumerate() {
+                let ry = list_top + idx as i32 * row_h;
+                if idx > 0 {
+                    fill_solid(
+                        dc,
+                        Rect::new(card_rc.left + d(18), ry, card_rc.width() - d(36), 1),
+                        PAL.border_soft,
+                    );
+                }
+                let tag_rc = Rect::new(card_rc.left + d(18), ry + (row_h - d(24)) / 2, d(64), d(24));
+                draw_round(dc, tag_rc, *bg, *fg, d(6));
+                draw_txt(dc, f.mono_xs, *fg, tag, tag_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                draw_txt(
+                    dc,
+                    f.body,
+                    PAL.text,
+                    text_line,
+                    Rect::new(
+                        tag_rc.right + d(14),
+                        ry,
+                        card_rc.right - tag_rc.right - d(30),
+                        row_h,
+                    ),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+
+            // Bottom Action Row
+            let close_w = d(170);
+            let back_w = d(190);
+            let hub_w = (content_w - bgap * 2 - close_w - back_w).max(d(220));
+            let hub_rc = Rect::new(pad, btn_y, hub_w, btn_h);
+            let back_rc = Rect::new(hub_rc.right + bgap, btn_y, back_w, btn_h);
+            let close_rc = Rect::new(back_rc.right + bgap, btn_y, close_w, btn_h);
+
+            let hub_label = if rep.selected_apps.is_empty() {
+                app.t("Открыть RustWin Hub", "Open RustWin Hub")
+            } else {
+                app.t(
+                    "Открыть RustWin Hub и установить паки →",
+                    "Open RustWin Hub & Install Packs →",
+                )
+            };
+            draw_button(
+                app,
+                dc,
+                f.sub,
+                hub_rc,
+                hub_label,
+                PAL.accent,
+                PAL.accent_hover,
+                PAL.accent,
+                PAL.accent_hover,
+                PAL.ink,
+                dpi,
+                Some(BtnAction::LaunchHubAndClose),
+            );
+            draw_button(
+                app,
+                dc,
+                f.sub,
+                back_rc,
+                app.t("← На главный экран", "← Back to Start"),
+                PAL.pill,
+                PAL.hover,
+                PAL.border,
+                PAL.specular,
+                PAL.text,
+                dpi,
+                Some(BtnAction::BackToMain),
+            );
+            draw_button(
+                app,
+                dc,
+                f.sub,
+                close_rc,
+                app.t("Закрыть", "Close"),
+                PAL.surface,
+                PAL.hover,
+                PAL.border,
+                PAL.specular,
+                PAL.text_sec,
+                dpi,
+                Some(BtnAction::CloseSetup),
+            );
+        }
+        Some(JobOutcome::Uninstalled { msg, .. }) | Some(JobOutcome::Restored(msg)) => {
+            let card_rc = Rect::new(pad, hdr_h + d(42), content_w, d(240));
+            draw_round(dc, card_rc, PAL.green_bg, PAL.green_dim, d(12));
+            let chk_rc = Rect::new(card_rc.left + d(24), card_rc.top + d(26), d(32), d(32));
+            draw_round(dc, chk_rc, PAL.green, PAL.green, d(16));
+            draw_checkmark(dc, chk_rc, PAL.ink, d(3));
+            draw_txt(
+                dc,
+                f.title,
+                PAL.green,
+                app.t("Готово — 0-diff состояние Windows", "Done — Clean 0-Diff Windows State"),
+                Rect::new(chk_rc.right + d(14), card_rc.top + d(26), card_rc.width() - d(90), d(32)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_txt(
+                dc,
+                f.sub,
+                PAL.text,
+                &msg,
+                Rect::new(card_rc.left + d(24), card_rc.top + d(82), card_rc.width() - d(48), d(120)),
+                DT_LEFT | DT_WORDBREAK,
+            );
+
+            let close_w = d(210);
+            let back_w = content_w - bgap - close_w;
+            let back_rc = Rect::new(pad, btn_y, back_w, btn_h);
+            let close_rc = Rect::new(back_rc.right + bgap, btn_y, close_w, btn_h);
+            draw_button(
+                app,
+                dc,
+                f.sub,
+                back_rc,
+                app.t("← На главный экран", "← Back to Start"),
+                PAL.pill,
+                PAL.hover,
+                PAL.border,
+                PAL.specular,
+                PAL.text,
+                dpi,
+                Some(BtnAction::BackToMain),
+            );
+            draw_button(
+                app,
+                dc,
+                f.h2,
+                close_rc,
+                app.t("Закрыть", "Close"),
+                PAL.accent,
+                PAL.accent_hover,
+                PAL.accent,
+                PAL.accent_hover,
+                PAL.ink,
+                dpi,
+                Some(BtnAction::CloseSetup),
+            );
+        }
+        Some(JobOutcome::Failed(err)) => {
+            let card_rc = Rect::new(pad, hdr_h + d(42), content_w, d(260));
+            draw_round(dc, card_rc, PAL.coral_bg, PAL.coral, d(12));
+            let tri_rc = Rect::new(card_rc.left + d(24), card_rc.top + d(28), d(26), d(26));
+            draw_warn_triangle(dc, tri_rc, PAL.coral, d(2));
+            draw_txt(
+                dc,
+                f.title,
+                PAL.coral,
+                app.t("Операция остановлена безопасно", "Operation Stopped Safely"),
+                Rect::new(tri_rc.right + d(14), card_rc.top + d(26), card_rc.width() - d(86), d(32)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_txt(
+                dc,
+                f.sub,
+                PAL.text,
+                &err,
+                Rect::new(card_rc.left + d(24), card_rc.top + d(78), card_rc.width() - d(48), d(154)),
+                DT_LEFT | DT_WORDBREAK,
+            );
+
+            let close_w = d(210);
+            let back_w = content_w - bgap - close_w;
+            let back_rc = Rect::new(pad, btn_y, back_w, btn_h);
+            let close_rc = Rect::new(back_rc.right + bgap, btn_y, close_w, btn_h);
+            draw_button(
+                app,
+                dc,
+                f.sub,
+                back_rc,
+                app.t("← Назад", "← Back"),
+                PAL.accent,
+                PAL.accent_hover,
+                PAL.accent,
+                PAL.accent_hover,
+                PAL.ink,
+                dpi,
+                Some(BtnAction::BackToMain),
+            );
+            draw_button(
+                app,
+                dc,
+                f.sub,
+                close_rc,
+                app.t("Закрыть", "Close"),
+                PAL.pill,
+                PAL.hover,
+                PAL.border,
+                PAL.specular,
+                PAL.text,
+                dpi,
+                Some(BtnAction::CloseSetup),
+            );
+        }
+        None => {
+            let back_rc = Rect::new(pad, btn_y, d(220), btn_h);
+            draw_button(
+                app,
+                dc,
+                f.sub,
+                back_rc,
+                app.t("← Назад", "← Back"),
+                PAL.pill,
+                PAL.hover,
+                PAL.border,
+                PAL.specular,
+                PAL.text,
+                dpi,
+                Some(BtnAction::BackToMain),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_encoder_and_bitmap_header_match_spec() {
+        assert_eq!(size_of::<BitmapInfoHeader>(), 40);
+        assert_eq!(crc32_ieee(b"IEND"), 0xAE42_6082);
+        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+        let rgb = [10u8, 13, 18, 245, 166, 35, 56, 224, 140, 244, 247, 250];
+        let png = encode_rgb_png(2, 2, &rgb);
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes([png[16], png[17], png[18], png[19]]), 2);
+        assert_eq!(u32::from_be_bytes([png[20], png[21], png[22], png[23]]), 2);
+        assert_eq!(
+            &png[png.len() - 12..],
+            &[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]
+        );
+    }
+}

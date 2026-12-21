@@ -4,10 +4,39 @@
 //! Persists a pre-apply snapshot of original values before first mutation.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
+use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
 use crate::sys::{reg_query_value, run_silent_result};
+
+fn system32_reg_exe() -> String {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: u32) -> u32;
+    }
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` is valid writable UTF-16 storage of length `buf.len()`.
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let dir = if n > 0 && n < buf.len() {
+        let p = PathBuf::from(OsString::from_wide(&buf[..n]));
+        if p.is_absolute() {
+            p
+        } else {
+            PathBuf::from(format!(
+                "{}:\\Windows\\System32",
+                rustwin_vram::paths::system_drive_letter()
+            ))
+        }
+    } else {
+        PathBuf::from(format!(
+            "{}:\\Windows\\System32",
+            rustwin_vram::paths::system_drive_letter()
+        ))
+    };
+    dir.join("reg.exe").to_string_lossy().into_owned()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixScope {
@@ -406,6 +435,12 @@ fn snapshot_key(op: &RegOp) -> String {
 /// newly added catalog keys) so rollback restores exact prior state.
 fn ensure_snapshot_saved() -> Result<(), String> {
     let path = snapshot_path();
+    if !rustwin_vram::paths::has_no_reparse_in_chain(&path) {
+        return Err(format!(
+            "refusing to write registry snapshot through reparse point: {}",
+            path.display()
+        ));
+    }
     let existing = load_snapshot();
     let mut lines: Vec<String> = fs::read_to_string(&path)
         .map(|t| t.lines().map(ToString::to_string).collect())
@@ -435,6 +470,12 @@ fn ensure_snapshot_saved() -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| format!("create snapshot dir: {e}"))?;
     }
     let tmp = path.with_extension(format!("{}.tsv.tmp", std::process::id()));
+    if !rustwin_vram::paths::has_no_reparse_in_chain(&tmp) {
+        return Err(format!(
+            "refusing to write temp registry snapshot through reparse point: {}",
+            tmp.display()
+        ));
+    }
     fs::write(&tmp, lines.join("\n")).map_err(|e| format!("write snapshot tmp: {e}"))?;
     if let Err(e) = fs::rename(&tmp, &path) {
         let _ = fs::remove_file(&tmp);
@@ -500,9 +541,29 @@ pub fn apply_live_spi_responsiveness(fast: bool) {
     }
 }
 
+fn resolve_snapshot_read_path() -> Option<PathBuf> {
+    let primary = snapshot_path();
+    if primary.is_file() && rustwin_vram::paths::is_safe_local_path(&primary, false) {
+        return Some(primary);
+    }
+    let user_fallback = rustwin_vram::paths::local_appdata_root()
+        .join("data")
+        .join("rustwin-reg-snapshot.tsv");
+    if user_fallback != primary
+        && user_fallback.is_file()
+        && rustwin_vram::paths::is_safe_local_path(&user_fallback, false)
+    {
+        return Some(user_fallback);
+    }
+    None
+}
+
 fn load_snapshot() -> HashMap<String, Option<String>> {
     let mut map = HashMap::new();
-    let Ok(text) = fs::read_to_string(snapshot_path()) else {
+    let Some(path) = resolve_snapshot_read_path() else {
+        return map;
+    };
+    let Ok(text) = fs::read_to_string(path) else {
         return map;
     };
     for line in text.lines() {
@@ -549,7 +610,25 @@ pub fn audit_all() -> Vec<FixStatus> {
     results
 }
 
+fn normalize_snapshot_value(kind: RegKind, raw: &str) -> Option<String> {
+    if raw.contains(['\0', '\r', '\n']) {
+        return None;
+    }
+    match kind {
+        RegKind::Dword => {
+            let trimmed = raw.trim();
+            if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok().map(|n| n.to_string())
+            } else {
+                trimmed.parse::<u64>().ok().map(|n| n.to_string())
+            }
+        }
+        RegKind::Sz => Some(raw.to_string()),
+    }
+}
+
 fn reg_set(key: &str, value_name: Option<&str>, kind: RegKind, val: &str) -> Result<(), String> {
+    let reg = system32_reg_exe();
     let reg_type = match kind {
         RegKind::Sz => "REG_SZ",
         RegKind::Dword => "REG_DWORD",
@@ -563,13 +642,14 @@ fn reg_set(key: &str, value_name: Option<&str>, kind: RegKind, val: &str) -> Res
         None => args.push("/ve"),
     }
     args.extend(["/t", reg_type, "/d", val, "/f"]);
-    run_silent_result("reg.exe", &args).map(|_| ())
+    run_silent_result(&reg, &args).map(|_| ())
 }
 
 fn reg_delete_value_or_absent(key: &str, value_name: Option<&str>) -> Result<(), String> {
     if reg_query_value(key, value_name).is_none() {
         return Ok(());
     }
+    let reg = system32_reg_exe();
     let mut args = vec!["delete", key];
     match value_name {
         Some(v) => {
@@ -579,34 +659,25 @@ fn reg_delete_value_or_absent(key: &str, value_name: Option<&str>) -> Result<(),
         None => args.push("/ve"),
     }
     args.push("/f");
-    run_silent_result("reg.exe", &args).map(|_| ())
+    run_silent_result(&reg, &args).map(|_| ())
 }
 
 fn rollback_reg_op(op: &RegOp, snap: &HashMap<String, Option<String>>) -> Result<(), String> {
     let restore_target: Option<String> = match snap.get(&snapshot_key(op)) {
-        Some(orig) => orig.clone(),
+        Some(Some(orig)) => normalize_snapshot_value(op.kind, orig)
+            .or_else(|| op.stock.map(ToString::to_string)),
+        Some(None) => None,
         None => op.stock.map(ToString::to_string),
     };
     match restore_target {
-        Some(val) => {
-            // Convert hex DWORD from `reg query` (e.g. "0x1") back to decimal for `reg add`
-            let normalized = if op.kind == RegKind::Dword {
-                if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
-                    u64::from_str_radix(hex, 16).map_or(val.clone(), |n| n.to_string())
-                } else {
-                    val
-                }
-            } else {
-                val
-            };
-            reg_set(op.key, op.value_name, op.kind, &normalized)
-        }
+        Some(val) => reg_set(op.key, op.value_name, op.kind, &val),
         None => {
             if let Some(tree) = op.rollback_delete_tree {
-                if run_silent_result("reg.exe", &["query", tree]).is_err() {
+                let reg = system32_reg_exe();
+                if run_silent_result(&reg, &["query", tree]).is_err() {
                     return Ok(());
                 }
-                return run_silent_result("reg.exe", &["delete", tree, "/f"]).map(|_| ());
+                return run_silent_result(&reg, &["delete", tree, "/f"]).map(|_| ());
             }
             reg_delete_value_or_absent(op.key, op.value_name)
         }
@@ -763,5 +834,19 @@ mod tests {
         let kb = input.ops.iter().find(|o| o.value_name == Some("KeyboardDelay")).unwrap();
         assert_eq!(hover.target, "100");
         assert_eq!(kb.target, "1");
+    }
+
+    #[test]
+    fn sanitizes_snapshot_values_and_resolves_system32_reg() {
+        assert_eq!(normalize_snapshot_value(RegKind::Dword, "0x1"), Some("1".into()));
+        assert_eq!(normalize_snapshot_value(RegKind::Dword, "0x10"), Some("16".into()));
+        assert_eq!(normalize_snapshot_value(RegKind::Dword, "400"), Some("400".into()));
+        assert_eq!(normalize_snapshot_value(RegKind::Dword, "/f /v Evil"), None);
+        assert_eq!(normalize_snapshot_value(RegKind::Sz, "400"), Some("400".into()));
+        assert_eq!(normalize_snapshot_value(RegKind::Sz, "bad\nline"), None);
+
+        let reg = system32_reg_exe();
+        assert!(std::path::Path::new(&reg).is_absolute());
+        assert!(reg.to_ascii_lowercase().ends_with(r"\reg.exe"));
     }
 }

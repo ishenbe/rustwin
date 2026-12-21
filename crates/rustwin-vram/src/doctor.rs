@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::journal::record_before_mutation;
 use crate::json_escape;
-use crate::nt_basis::is_process_elevated;
+use crate::nt_basis::{is_process_elevated, query_global_memory_status};
 use crate::paths::{
     has_no_reparse_in_chain, local_appdata_root, program_data_recovery_dir, system_drive_letter,
     user_profile_dir,
@@ -986,7 +986,18 @@ fn triage_network_dns_smb() -> DoctorTriage {
     }
 }
 
+fn recommended_wsl_memory_gb_from_total_gb(total_gb: u64) -> u64 {
+    (total_gb.saturating_mul(35) / 100).clamp(2, 16)
+}
+
+fn recommended_wsl_memory_gb() -> u64 {
+    let (_, _, total_mib) = query_global_memory_status();
+    let total_gb = total_mib.saturating_add(512) / 1024;
+    recommended_wsl_memory_gb_from_total_gb(total_gb)
+}
+
 fn parse_wslconfig_flags(raw: &str) -> (bool, bool) {
+    let mut section = String::new();
     let mut has_memory = false;
     let mut has_reclaim = false;
     for line in raw.lines() {
@@ -994,12 +1005,25 @@ fn parse_wslconfig_flags(raw: &str) -> (bool, bool) {
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
+        let header_candidate = trimmed.split(['#', ';']).next().map_or("", str::trim);
+        if header_candidate.starts_with('[')
+            && header_candidate.ends_with(']')
+            && header_candidate.len() >= 2
+        {
+            section = header_candidate[1..header_candidate.len() - 1]
+                .trim()
+                .to_ascii_lowercase();
+            continue;
+        }
         if let Some((k, v)) = trimmed.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "memory" && !val.is_empty() {
+            let val = v.split(['#', ';']).next().map_or("", str::trim);
+            if val.is_empty() {
+                continue;
+            }
+            if section == "wsl2" && key == "memory" {
                 has_memory = true;
-            } else if key == "automemoryreclaim" && !val.is_empty() {
+            } else if section == "experimental" && key == "automemoryreclaim" {
                 has_reclaim = true;
             }
         }
@@ -1009,28 +1033,38 @@ fn parse_wslconfig_flags(raw: &str) -> (bool, bool) {
 
 fn triage_wsl_vmmem() -> DoctorTriage {
     let cfg_path = user_profile_dir().join(".wslconfig");
+    let rec_gb = recommended_wsl_memory_gb();
     let mut details = Vec::new();
     let mut plan = Vec::new();
 
     let (status, summary) = if let Ok(raw) = fs::read_to_string(&cfg_path) {
         let (has_mem, has_reclaim) = parse_wslconfig_flags(&raw);
-        details.push(format!(".wslconfig found: memory={has_mem}, autoMemoryReclaim={has_reclaim}"));
+        details.push(format!(
+            ".wslconfig found: [wsl2].memory={has_mem}, [experimental].autoMemoryReclaim={has_reclaim} (recommended cap: {rec_gb}GB)"
+        ));
         if has_mem && has_reclaim {
-            plan.push("WSL2 memory cap & autoMemoryReclaim already configured".into());
+            plan.push("WSL2 memory cap & [experimental] autoMemoryReclaim already configured".into());
             ("ok", "WSL2 .wslconfig memory guardrails configured".into())
         } else {
             plan.push("Back up existing .wslconfig to backups\\wslconfig.bak.<ts>".into());
             if !has_mem {
-                plan.push("Add memory=6GB under [wsl2]".into());
+                plan.push(format!("Add memory={rec_gb}GB under [wsl2]"));
             }
             if !has_reclaim {
-                plan.push("Add autoMemoryReclaim=gradual under [wsl2]".into());
+                plan.push("Add autoMemoryReclaim=gradual under [experimental]".into());
             }
-            ("warn", "WSL2 .wslconfig missing memory or autoMemoryReclaim limit".into())
+            (
+                "warn",
+                "WSL2 .wslconfig missing [wsl2] memory or [experimental] autoMemoryReclaim".into(),
+            )
         }
     } else {
-        details.push(".wslconfig not present in user profile".into());
-        plan.push("Create %USERPROFILE%\\.wslconfig with [wsl2] memory=6GB & autoMemoryReclaim=gradual".into());
+        details.push(format!(
+            ".wslconfig not present in user profile (recommended cap: {rec_gb}GB)"
+        ));
+        plan.push(format!(
+            "Create %USERPROFILE%\\.wslconfig with [wsl2] memory={rec_gb}GB & [experimental] autoMemoryReclaim=gradual"
+        ));
         ("warn", "No .wslconfig found (vmmem may consume up to 50% RAM)".into())
     };
 
@@ -1378,44 +1412,79 @@ fn repair_network_dns_smb() -> DoctorRepairResult {
     }
 }
 
-fn insert_wsl2_guardrails(existing: &str, add_mem: bool, add_reclaim: bool) -> String {
-    if !add_mem && !add_reclaim {
-        return existing.to_string();
-    }
-    let mut additions = Vec::new();
-    if add_mem {
-        additions.push("memory=6GB");
-    }
-    if add_reclaim {
-        additions.push("autoMemoryReclaim=gradual");
-    }
+fn insert_ini_entry(lines: &mut Vec<String>, section_name: &str, entry: &str) {
+    let target_header = format!("[{section_name}]");
+    let sec_idx = lines.iter().position(|l| {
+        let cand = l.trim().split(['#', ';']).next().map_or("", str::trim);
+        cand.starts_with('[')
+            && cand.ends_with(']')
+            && cand.len() >= 2
+            && cand[1..cand.len() - 1].trim().eq_ignore_ascii_case(section_name)
+    });
 
-    let mut lines: Vec<String> = existing.lines().map(ToString::to_string).collect();
-    let wsl2_idx = lines
-        .iter()
-        .position(|l| l.trim().eq_ignore_ascii_case("[wsl2]"));
-
-    if let Some(start_idx) = wsl2_idx {
-        // Insert strictly inside [wsl2], immediately before the next [section] header (e.g. [experimental]).
-        let mut insert_at = lines.len();
+    if let Some(start_idx) = sec_idx {
+        let mut end_idx = lines.len();
         for (idx, line) in lines.iter().enumerate().skip(start_idx + 1) {
-            let t = line.trim();
-            if t.starts_with('[') && t.ends_with(']') {
-                insert_at = idx;
+            let cand = line.trim().split(['#', ';']).next().map_or("", str::trim);
+            if cand.starts_with('[') && cand.ends_with(']') && cand.len() >= 2 {
+                end_idx = idx;
                 break;
             }
         }
-        for (offset, item) in additions.into_iter().enumerate() {
-            lines.insert(insert_at + offset, item.to_string());
+        let mut insert_at = end_idx;
+        while insert_at > start_idx + 1 && lines[insert_at - 1].trim().is_empty() {
+            insert_at -= 1;
         }
+        lines.insert(insert_at, entry.to_string());
     } else {
         if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
             lines.push(String::new());
         }
-        lines.push("[wsl2]".to_string());
-        for item in additions {
-            lines.push(item.to_string());
-        }
+        lines.push(target_header);
+        lines.push(entry.to_string());
+    }
+}
+
+fn insert_wsl2_guardrails(
+    existing: &str,
+    add_mem: bool,
+    add_reclaim: bool,
+    memory_gb: u64,
+) -> String {
+    if !add_mem && !add_reclaim {
+        return existing.to_string();
+    }
+
+    let mut lines: Vec<String> = existing.lines().map(ToString::to_string).collect();
+
+    // Remove misplaced autoMemoryReclaim under [wsl2] when migrating it to [experimental].
+    if add_reclaim {
+        let mut current_sec = String::new();
+        lines.retain(|line| {
+            let trimmed = line.trim();
+            let cand = trimmed.split(['#', ';']).next().map_or("", str::trim);
+            if cand.starts_with('[') && cand.ends_with(']') && cand.len() >= 2 {
+                current_sec = cand[1..cand.len() - 1].trim().to_ascii_lowercase();
+                return true;
+            }
+            if current_sec == "wsl2"
+                && !trimmed.starts_with('#')
+                && !trimmed.starts_with(';')
+                && let Some((k, _)) = trimmed.split_once('=')
+                && k.trim().eq_ignore_ascii_case("automemoryreclaim")
+            {
+                return false;
+            }
+            true
+        });
+    }
+
+    if add_mem {
+        let mem_entry = format!("memory={memory_gb}GB");
+        insert_ini_entry(&mut lines, "wsl2", &mem_entry);
+    }
+    if add_reclaim {
+        insert_ini_entry(&mut lines, "experimental", "autoMemoryReclaim=gradual");
     }
 
     let mut out = lines.join("\n");
@@ -1450,14 +1519,15 @@ fn repair_wsl_vmmem() -> DoctorRepairResult {
     }
 
     let (has_mem, has_reclaim) = parse_wslconfig_flags(&existing);
+    let rec_gb = recommended_wsl_memory_gb();
     let mut actions = Vec::new();
     if !has_mem || !has_reclaim {
-        let updated = insert_wsl2_guardrails(&existing, !has_mem, !has_reclaim);
+        let updated = insert_wsl2_guardrails(&existing, !has_mem, !has_reclaim, rec_gb);
         if !has_mem {
-            actions.push("Added memory=6GB under [wsl2]".into());
+            actions.push(format!("Added memory={rec_gb}GB under [wsl2]"));
         }
         if !has_reclaim {
-            actions.push("Added autoMemoryReclaim=gradual under [wsl2]".into());
+            actions.push("Added autoMemoryReclaim=gradual under [experimental]".into());
         }
         let tmp_path = cfg_path.with_file_name(format!(".wslconfig.{}.tmp", std::process::id()));
         if !has_no_reparse_in_chain(&tmp_path) {
@@ -2202,16 +2272,41 @@ mod tests {
     }
 
     #[test]
-    fn wslconfig_parser_detects_memory_and_reclaim() {
+    fn wslconfig_parser_is_section_aware_for_wsl2_and_experimental() {
         assert_eq!(parse_wslconfig_flags(""), (false, false));
         assert_eq!(
             parse_wslconfig_flags("# memory=4GB\n[wsl2]\nmemory = 8GB\n"),
             (true, false)
         );
+        // autoMemoryReclaim under [wsl2] is ignored by WSL2 — must NOT count as configured!
         assert_eq!(
-            parse_wslconfig_flags("[wsl2]\nmemory=6GB\nautoMemoryReclaim=gradual\n"),
+            parse_wslconfig_flags("[wsl2]\nmemory=8GB\nautoMemoryReclaim=gradual\n"),
+            (true, false)
+        );
+        // memory under [experimental] must NOT count as [wsl2].memory!
+        assert_eq!(
+            parse_wslconfig_flags("[experimental]\nmemory=8GB\nautoMemoryReclaim=gradual\n"),
+            (false, true)
+        );
+        // Properly separated [wsl2] and [experimental] sections
+        assert_eq!(
+            parse_wslconfig_flags("[wsl2]\nmemory=11GB\n\n[experimental]\nautoMemoryReclaim=gradual\n"),
             (true, true)
         );
+    }
+
+    #[test]
+    fn wslconfig_dynamic_memory_recommendation_scales_and_clamps() {
+        assert_eq!(recommended_wsl_memory_gb_from_total_gb(0), 2);
+        assert_eq!(recommended_wsl_memory_gb_from_total_gb(4), 2);
+        assert_eq!(recommended_wsl_memory_gb_from_total_gb(8), 2);
+        assert_eq!(recommended_wsl_memory_gb_from_total_gb(16), 5);
+        assert_eq!(recommended_wsl_memory_gb_from_total_gb(32), 11);
+        assert_eq!(recommended_wsl_memory_gb_from_total_gb(48), 16);
+        assert_eq!(recommended_wsl_memory_gb_from_total_gb(64), 16);
+        assert_eq!(recommended_wsl_memory_gb_from_total_gb(128), 16);
+        let live = recommended_wsl_memory_gb();
+        assert!((2..=16).contains(&live));
     }
 
     #[test]
@@ -2271,14 +2366,31 @@ mod tests {
     }
 
     #[test]
-    fn wslconfig_inserts_guardrails_inside_wsl2_before_experimental() {
+    fn wslconfig_places_memory_under_wsl2_and_reclaim_under_experimental() {
         let input = "[wsl2]\nprocessors=4\n\n[experimental]\nsparseVhd=true\n";
-        let out = insert_wsl2_guardrails(input, true, true);
+        let out = insert_wsl2_guardrails(input, true, true, 11);
         let wsl2_pos = out.find("[wsl2]").unwrap();
-        let mem_pos = out.find("memory=6GB").unwrap();
-        let reclaim_pos = out.find("autoMemoryReclaim=gradual").unwrap();
+        let mem_pos = out.find("memory=11GB").unwrap();
         let exp_pos = out.find("[experimental]").unwrap();
+        let reclaim_pos = out.find("autoMemoryReclaim=gradual").unwrap();
         assert!(wsl2_pos < mem_pos && mem_pos < exp_pos);
-        assert!(wsl2_pos < reclaim_pos && reclaim_pos < exp_pos);
+        assert!(exp_pos < reclaim_pos);
+        assert_eq!(parse_wslconfig_flags(&out), (true, true));
+
+        // Legacy file with misplaced autoMemoryReclaim inside [wsl2] migrates cleanly to [experimental]
+        let legacy = "[wsl2]\nmemory=8GB\nautoMemoryReclaim=gradual\n";
+        assert_eq!(parse_wslconfig_flags(legacy), (true, false));
+        let migrated = insert_wsl2_guardrails(legacy, false, true, 11);
+        let m_exp = migrated.find("[experimental]").unwrap();
+        let m_reclaim = migrated.find("autoMemoryReclaim=gradual").unwrap();
+        assert!(m_exp < m_reclaim);
+        assert_eq!(migrated.matches("autoMemoryReclaim").count(), 1);
+        assert_eq!(parse_wslconfig_flags(&migrated), (true, true));
+
+        // Fresh empty file creates both [wsl2] and [experimental] with dynamic RAM cap
+        let fresh = insert_wsl2_guardrails("", true, true, 5);
+        assert!(fresh.contains("[wsl2]\nmemory=5GB\n"));
+        assert!(fresh.contains("[experimental]\nautoMemoryReclaim=gradual\n"));
+        assert_eq!(parse_wslconfig_flags(&fresh), (true, true));
     }
 }

@@ -222,7 +222,7 @@ pub fn solve_bottom_slots(
     }
 }
 
-pub fn discover_bottom_dock_layout(dpi: i32) -> BottomDockLayout {
+pub fn discover_bottom_dock_layout(dpi: i32, stage_a_floating_wings: bool) -> BottomDockLayout {
     struct Ctx {
         sw: i32,
         sh: i32,
@@ -298,9 +298,7 @@ pub fn discover_bottom_dock_layout(dpi: i32) -> BottomDockLayout {
     unsafe {
         let _ = EnumWindows(cb, (&raw mut ctx) as isize);
     }
-    let stage_a_wings = rustwin_vram::paths::read_os_config_value("stage_a_floating_wings")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    solve_bottom_slots(sw, sh, work_bottom, dpi, &ctx.islands, stage_a_wings)
+    solve_bottom_slots(sw, sh, work_bottom, dpi, &ctx.islands, stage_a_floating_wings)
 }
 
 #[cfg(test)]

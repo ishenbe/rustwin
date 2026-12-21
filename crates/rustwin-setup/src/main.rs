@@ -1,22 +1,28 @@
-//! `rustwin-setup` — Native Zero-VRAM Win32 GUI Installer & 0-Diff Uninstaller for RustWin OS.
+// SPDX-License-Identifier: Apache-2.0
+//! `rustwin-setup` — Native Zero-VRAM Win32 GUI 3-Screen Wizard Installer & 0-Diff Uninstaller for RustWin OS.
 //!
 //! Security & Reliability Invariants:
 //! - Strictly separates **User Scope** (`%LOCALAPPDATA%\RustWin`, strictly Medium-IL — REFUSES
-//!   elevated execution to prevent Medium→High IL hijacking) from **Machine Scope**
+//!   elevated execution to prevent Medium->High IL hijacking) from **Machine Scope**
 //!   (`%ProgramFiles%\RustWin`, strictly Admin-only).
 //! - Fail-closed NTFS junction / reparse-point guard (`FILE_ATTRIBUTE_REPARSE_POINT`) checked on
-//!   target root, ancestors, subdirectories, and binaries before every write or launch.
-//! - Isolated uninstall env (`RUSTWIN_HOME` + `RUSTWIN_DATA_DIR`, strips `RUSTYFILES_CONFIG_DIR`)
-//!   so uninstalling one copy can NEVER touch another RustWin installation on the same PC.
-//! - Stops running processes owned by the target directory before deleting files, propagates real
-//!   uninstall/registry errors (never masks failures with exit 0), registers ARP `UninstallString`
-//!   + `QuietUninstallString` + `DisplayIcon`, and schedules clean self-removal on ARP uninstall.
+//!   target root, ancestors, subdirectories, manifest entries, and binaries before every write,
+//!   delete, or launch.
+//! - Graceful `WM_CLOSE` before `TerminateProcess`; NEVER kills `rustwin-pad.exe` (aborts cleanly
+//!   if an unsaved RustWin Pad window remains open).
+//! - Owned file manifest (`installed-manifest.txt`) guarantees 0-diff removal of RustWin files
+//!   without ever blanket-deleting foreign user files (`remove_dir` only, never `remove_dir_all`).
+//! - Zero High-IL -> Medium-IL LPE on Machine-Scope uninstall: delegates `mode stock`, `look classic`,
+//!   and `mcp-setup --uninstall` strictly through `spawn_medium_integrity_wait_timeout`.
+//! - Non-blocking background `std::thread` execution for Install / Uninstall / Restore Windows.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bundle;
+mod render;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs;
 use std::io::ErrorKind;
@@ -27,9 +33,16 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rustwin_vram::suite_catalog::{self, SuitePack};
+
+use crate::render::{DEFAULT_H_DIP, DEFAULT_W_DIP, Rect, compute_packs_viewport, dip};
 
 const SETUP_CLASS: &str = "RustWinSetupWndClass";
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MANIFEST_FILE: &str = "installed-manifest.txt";
 
 const CORE_BINS: &[&str] = &[
     "rustwin.exe",
@@ -48,7 +61,9 @@ const INVALID_HANDLE_VALUE: isize = -1;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const PROCESS_TERMINATE: u32 = 0x0001;
 const SYNCHRONIZE: u32 = 0x0010_0000;
+const WAIT_OBJECT_0: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_DIR_NOT_EMPTY: i32 = 145;
 
 const HKEY_CURRENT_USER: isize = -2147483647isize;
 const HKEY_LOCAL_MACHINE: isize = -2147483646isize;
@@ -61,26 +76,35 @@ const REG_EXPAND_SZ: u32 = 2;
 const REG_DWORD: u32 = 4;
 const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
 const HWND_BROADCAST: isize = 0xFFFF;
+const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
+const WM_PAINT: u32 = 0x000F;
+const WM_CLOSE: u32 = 0x0010;
+const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
+const WM_SETICON: u32 = 0x0080;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_DPICHANGED: u32 = 0x02E0;
+const WM_APP_SETUP_PROGRESS: u32 = 0x8010;
+const WM_APP_SETUP_DONE: u32 = 0x8011;
+
 const VK_RETURN: usize = 0x0D;
 const VK_ESCAPE: usize = 0x1B;
+const VK_PRIOR: usize = 0x21;
+const VK_NEXT: usize = 0x22;
+const VK_UP: usize = 0x26;
+const VK_DOWN: usize = 0x28;
+
 const SMTO_ABORTIFHUNG: u32 = 0x0002;
 const COINIT_APARTMENTTHREADED: u32 = 0x2;
 const CLSCTX_INPROC_SERVER: u32 = 0x1;
 const SW_SHOWNORMAL: i32 = 1;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
-
-const WM_DESTROY: u32 = 0x0002;
-const WM_SIZE: u32 = 0x0005;
-const WM_PAINT: u32 = 0x000F;
-const WM_ERASEBKGND: u32 = 0x0014;
-const WM_SETICON: u32 = 0x0080;
-const WM_MOUSEMOVE: u32 = 0x0200;
-const WM_LBUTTONDOWN: u32 = 0x0201;
 
 const WS_OVERLAPPED: u32 = 0x0000_0000;
 const WS_CAPTION: u32 = 0x00C0_0000;
@@ -98,52 +122,7 @@ const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWCP_ROUND: u32 = 2;
 const SPI_GETWORKAREA: u32 = 0x0030;
 const GWLP_USERDATA: i32 = -21;
-
-const DC_BRUSH: i32 = 18;
-const DC_PEN: i32 = 19;
 const NULL_BRUSH: i32 = 5;
-const TRANSPARENT: i32 = 1;
-const SRCCOPY: u32 = 0x00CC_0020;
-const CLEARTYPE_QUALITY: u32 = 5;
-const DT_LEFT: u32 = 0x0000;
-const DT_CENTER: u32 = 0x0001;
-const DT_VCENTER: u32 = 0x0004;
-const DT_SINGLELINE: u32 = 0x0020;
-const DT_END_ELLIPSIS: u32 = 0x8000;
-const DT_NOPREFIX: u32 = 0x0800;
-
-const fn rgb(r: u8, g: u8, b: u8) -> u32 {
-    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-
-impl Rect {
-    fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
-        Self {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
-        }
-    }
-    fn width(self) -> i32 {
-        (self.right - self.left).max(0)
-    }
-    fn height(self) -> i32 {
-        (self.bottom - self.top).max(0)
-    }
-    fn contains(self, x: i32, y: i32) -> bool {
-        x >= self.left && x < self.right && y >= self.top && y < self.bottom
-    }
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -241,6 +220,12 @@ const FOLDERID_PROGRAM_FILES: Guid = Guid {
     data3: 0x494E,
     data4: [0xB2, 0x9C, 0x65, 0xB7, 0x32, 0xD3, 0xD2, 0x1A],
 };
+const FOLDERID_PROGRAM_DATA: Guid = Guid {
+    data1: 0x62AB_5D82,
+    data2: 0xFDC1,
+    data3: 0x4DC3,
+    data4: [0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97],
+};
 const FOLDERID_PROGRAMS: Guid = Guid {
     data1: 0xA77F_5D77,
     data2: 0x2E2B,
@@ -259,6 +244,8 @@ const FOLDERID_STARTUP: Guid = Guid {
     data3: 0x4C97,
     data4: [0xBA, 0x10, 0x5E, 0x36, 0x08, 0x43, 0x08, 0x54],
 };
+
+type EnumWindowsProc = unsafe extern "system" fn(hwnd: isize, lparam: isize) -> i32;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -306,11 +293,20 @@ unsafe extern "system" {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(ctx: isize) -> i32;
+    fn GetDpiForSystem() -> u32;
     fn GetDpiForWindow(hwnd: isize) -> u32;
+    fn AdjustWindowRectExForDpi(
+        lp_rect: *mut Rect,
+        dw_style: u32,
+        b_menu: i32,
+        dw_ex_style: u32,
+        dpi: u32,
+    ) -> i32;
     fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, winini: u32) -> i32;
     fn LoadCursorW(hinst: isize, name: *const u16) -> isize;
     fn LoadImageW(hinst: isize, name: *const u16, ty: u32, cx: i32, cy: i32, fl: u32) -> isize;
     fn SendMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+    fn PostMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i32;
     fn SendMessageTimeoutW(
         hwnd: isize,
         msg: u32,
@@ -320,12 +316,24 @@ unsafe extern "system" {
         timeout: u32,
         res: *mut usize,
     ) -> isize;
+    fn EnumWindows(cb: EnumWindowsProc, lparam: isize) -> i32;
+    fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn DestroyWindow(hwnd: isize) -> i32;
     fn RegisterClassExW(wc: *const WndClassExW) -> u16;
     fn CreateWindowExW(
-        ex: u32, cls: *const u16, title: *const u16, style: u32,
-        x: i32, y: i32, w: i32, h: i32, parent: isize, menu: isize, hinst: isize, param: *const c_void,
+        ex: u32,
+        cls: *const u16,
+        title: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: isize,
+        menu: isize,
+        hinst: isize,
+        param: *const c_void,
     ) -> isize;
     fn DefWindowProcW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
     fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
@@ -338,28 +346,11 @@ unsafe extern "system" {
     fn GetClientRect(hwnd: isize, rc: *mut Rect) -> i32;
     fn SetWindowLongPtrW(hwnd: isize, idx: i32, val: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: isize, idx: i32) -> isize;
-    fn DrawTextW(hdc: isize, text: *const u16, len: i32, rc: *mut Rect, fmt: u32) -> i32;
-    fn FillRect(hdc: isize, rc: *const Rect, brush: isize) -> i32;
 }
 
 #[link(name = "gdi32")]
 unsafe extern "system" {
-    fn CreateCompatibleDC(hdc: isize) -> isize;
-    fn CreateCompatibleBitmap(hdc: isize, w: i32, h: i32) -> isize;
-    fn SelectObject(hdc: isize, obj: isize) -> isize;
-    fn DeleteObject(obj: isize) -> i32;
-    fn DeleteDC(hdc: isize) -> i32;
-    fn BitBlt(dst: isize, x: i32, y: i32, w: i32, h: i32, src: isize, sx: i32, sy: i32, rop: u32) -> i32;
     fn GetStockObject(idx: i32) -> isize;
-    fn SetDCBrushColor(hdc: isize, color: u32) -> u32;
-    fn SetDCPenColor(hdc: isize, color: u32) -> u32;
-    fn RoundRect(hdc: isize, l: i32, t: i32, r: i32, b: i32, rw: i32, rh: i32) -> i32;
-    fn SetBkMode(hdc: isize, mode: i32) -> i32;
-    fn SetTextColor(hdc: isize, color: u32) -> u32;
-    fn CreateFontW(
-        h: i32, w: i32, esc: i32, ori: i32, wt: i32, it: u32, un: u32, st: u32,
-        cs: u32, op: u32, cp: u32, q: u32, pf: u32, face: *const u16,
-    ) -> isize;
 }
 
 #[link(name = "dwmapi")]
@@ -370,8 +361,15 @@ unsafe extern "system" {
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn RegCreateKeyExW(
-        h_key: isize, sub: *const u16, res: u32, cls: *const u16, opts: u32, sam: u32,
-        sec: *const c_void, out: *mut isize, disp: *mut u32,
+        h_key: isize,
+        sub: *const u16,
+        res: u32,
+        cls: *const u16,
+        opts: u32,
+        sam: u32,
+        sec: *const c_void,
+        out: *mut isize,
+        disp: *mut u32,
     ) -> u32;
     fn RegOpenKeyExW(h_key: isize, sub: *const u16, opts: u32, sam: u32, out: *mut isize) -> u32;
     fn RegQueryValueExW(
@@ -382,7 +380,14 @@ unsafe extern "system" {
         data: *mut u8,
         cb: *mut u32,
     ) -> u32;
-    fn RegSetValueExW(h_key: isize, name: *const u16, res: u32, ty: u32, data: *const u8, cb: u32) -> u32;
+    fn RegSetValueExW(
+        h_key: isize,
+        name: *const u16,
+        res: u32,
+        ty: u32,
+        data: *const u8,
+        cb: u32,
+    ) -> u32;
     fn RegDeleteValueW(h_key: isize, name: *const u16) -> u32;
     fn RegDeleteTreeW(h_key: isize, sub: *const u16) -> u32;
     fn RegCloseKey(h_key: isize) -> u32;
@@ -393,9 +398,34 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InstallScope {
+pub(crate) enum InstallScope {
     User,
     Machine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetupLook {
+    Classic,
+    Full,
+}
+
+impl SetupLook {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "classic" | "windows" | "native" => Ok(Self::Classic),
+            "full" | "rustwin" | "cosmic" => Ok(Self::Full),
+            other => Err(format!(
+                "invalid --look '{other}' (expected 'classic' or 'full')"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Full => "full",
+        }
+    }
 }
 
 fn known_folder_path(folder_id: &Guid) -> Option<PathBuf> {
@@ -422,6 +452,17 @@ fn known_folder_path(folder_id: &Guid) -> Option<PathBuf> {
         None
     };
     path.filter(|p| p.is_absolute())
+}
+
+fn program_data_rustwin_dir() -> PathBuf {
+    known_folder_path(&FOLDERID_PROGRAM_DATA)
+        .unwrap_or_else(|| {
+            PathBuf::from(format!(
+                "{}:\\ProgramData",
+                rustwin_vram::paths::system_drive_letter()
+            ))
+        })
+        .join("RustWin")
 }
 
 fn system32_dir() -> PathBuf {
@@ -511,7 +552,6 @@ impl InstallScope {
 pub fn is_safe_non_reparse_path(path: &Path) -> bool {
     let mut cur = Some(path);
     while let Some(p) = cur {
-        // Stop at drive root (e.g. `C:\`)
         if p.parent().is_none() {
             break;
         }
@@ -560,13 +600,114 @@ fn find_source_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
     )
 }
 
-fn stop_target_processes(target: &Path) {
-    let mut prefix = target.to_string_lossy().to_lowercase();
-    if !prefix.ends_with('\\') {
-        prefix.push('\\');
+// ---------------- Graceful Process Shutdown (`WM_CLOSE` before `TerminateProcess`) ----------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopPolicy {
+    /// `rustwin-pad.exe` — NEVER call `TerminateProcess`; user may have unsaved documents open!
+    GracefulOnlyRefuseKill,
+    /// Background daemons/helpers — try `WM_CLOSE` first, fall back to `TerminateProcess`.
+    GracefulThenTerminate,
+}
+
+fn is_rustwin_target_bin(exe_name_lower: &str) -> bool {
+    matches!(
+        exe_name_lower,
+        "rustwin.exe"
+            | "rustwind.exe"
+            | "rustwin-bar.exe"
+            | "rustwin-hub.exe"
+            | "rustwin-palette.exe"
+            | "rustwin-pad.exe"
+            | "rustwin-mcp.exe"
+            | "rustwin-setup.exe"
+            | "rustyfiles.exe"
+            | "rustyfiles-shellguard.exe"
+    )
+}
+
+fn process_stop_policy(exe_name_lower: &str) -> StopPolicy {
+    if exe_name_lower == "rustwin-pad.exe" {
+        StopPolicy::GracefulOnlyRefuseKill
+    } else {
+        StopPolicy::GracefulThenTerminate
     }
+}
+
+/// Evaluates processes still alive after the `2500 ms` `WM_CLOSE` grace window.
+/// Returns `Err` if `rustwin-pad.exe` is still running (refuses terminating user editor data!);
+/// otherwise returns the indices of background processes allowed to be terminated.
+fn evaluate_post_graceful_survivors(survivors: &[(usize, &str)], ru: bool) -> Result<Vec<usize>, String> {
+    if survivors
+        .iter()
+        .any(|(_, name)| process_stop_policy(name) == StopPolicy::GracefulOnlyRefuseKill)
+    {
+        return Err(if ru {
+            "Пожалуйста, сохраните и закройте RustWin Pad перед установкой или удалением, чтобы не потерять несохранённые данные."
+                .into()
+        } else {
+            "Please save and close RustWin Pad before installing or uninstalling so unsaved data is not lost."
+                .into()
+        });
+    }
+    Ok(survivors.iter().map(|(idx, _)| *idx).collect())
+}
+
+struct TargetProc {
+    pid: u32,
+    exe_name: String,
+    handle: isize,
+    policy: StopPolicy,
+}
+
+impl Drop for TargetProc {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = 0;
+        }
+    }
+}
+
+unsafe extern "system" fn enum_close_windows_cb(hwnd: isize, lparam: isize) -> i32 {
+    if lparam == 0 {
+        return 0;
+    }
+    // SAFETY: `lparam` points to a live `Vec<u32>` on the caller's stack for the duration of `EnumWindows`.
+    let pids = unsafe { &*(lparam as *const Vec<u32>) };
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid != 0 && pids.contains(&pid) {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    1
+}
+
+fn normalized_dir_prefix(p: &Path) -> String {
+    let mut s = p
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_lowercase();
+    if !s.ends_with('\\') {
+        s.push('\\');
+    }
+    s
+}
+
+fn stop_target_processes(target: &Path, ru: bool) -> Result<(), String> {
+    let prefix_raw = normalized_dir_prefix(target);
+    let prefix_can = fs::canonicalize(target)
+        .map(|c| normalized_dir_prefix(&c))
+        .unwrap_or_else(|_| prefix_raw.clone());
     let self_pid = std::process::id();
-    let mut handles: Vec<isize> = Vec::new();
+    let mut procs: Vec<TargetProc> = Vec::new();
+
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap != INVALID_HANDLE_VALUE && snap != 0 {
@@ -575,43 +716,47 @@ fn stop_target_processes(target: &Path) {
             if Process32FirstW(snap, &mut pe) != 0 {
                 loop {
                     let pid = pe.th32_process_id;
-                    let nul = pe.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(pe.sz_exe_file.len());
+                    let nul = pe
+                        .sz_exe_file
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(pe.sz_exe_file.len());
                     let exe_name = String::from_utf16_lossy(&pe.sz_exe_file[..nul]).to_ascii_lowercase();
                     // Security (Fable P1-6): filter strictly by RustWin executable name BEFORE calling
-                    // OpenProcess so setup NEVER opens PROCESS_TERMINATE on games, anti-cheats, or user apps!
-                    let is_rustwin_bin = matches!(
-                        exe_name.as_str(),
-                        "rustwin.exe"
-                            | "rustwind.exe"
-                            | "rustwin-bar.exe"
-                            | "rustwin-hub.exe"
-                            | "rustwin-palette.exe"
-                            | "rustwin-pad.exe"
-                            | "rustwin-mcp.exe"
-                            | "rustwin-setup.exe"
-                            | "rustyfiles.exe"
-                            | "rustyfiles-shellguard.exe"
-                    );
-                    if pid > 4 && pid != self_pid && is_rustwin_bin {
-                        // Single handle closes the PID-reuse race between path query and termination.
-                        let h = OpenProcess(
-                            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
-                            0,
-                            pid,
-                        );
+                    // OpenProcess so setup NEVER opens handles on games, anti-cheats, or user apps.
+                    if pid > 4 && pid != self_pid && is_rustwin_target_bin(&exe_name) {
+                        let policy = process_stop_policy(&exe_name);
+                        let access = match policy {
+                            // Never even request PROCESS_TERMINATE on `rustwin-pad.exe`.
+                            StopPolicy::GracefulOnlyRefuseKill => {
+                                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+                            }
+                            StopPolicy::GracefulThenTerminate => {
+                                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE
+                            }
+                        };
+                        let h = OpenProcess(access, 0, pid);
                         if h != 0 {
                             let mut buf = [0u16; 512];
                             let mut len = buf.len() as u32;
-                            let mut keep = false;
-                            if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 && len > 0 {
-                                let full = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
-                                if full.starts_with(&prefix) {
-                                    let _ = TerminateProcess(h, 0);
-                                    handles.push(h);
-                                    keep = true;
+                            let mut matched = false;
+                            if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0
+                                && len > 0
+                            {
+                                let full = String::from_utf16_lossy(&buf[..len as usize])
+                                    .trim_start_matches(r"\\?\")
+                                    .to_lowercase();
+                                if full.starts_with(&prefix_raw) || full.starts_with(&prefix_can) {
+                                    procs.push(TargetProc {
+                                        pid,
+                                        exe_name,
+                                        handle: h,
+                                        policy,
+                                    });
+                                    matched = true;
                                 }
                             }
-                            if !keep {
+                            if !matched {
                                 let _ = CloseHandle(h);
                             }
                         }
@@ -623,12 +768,434 @@ fn stop_target_processes(target: &Path) {
             }
             let _ = CloseHandle(snap);
         }
-        for h in handles {
-            let _ = WaitForSingleObject(h, 500);
-            let _ = CloseHandle(h);
+    }
+
+    if procs.is_empty() {
+        return Ok(());
+    }
+
+    // 1. Send graceful WM_CLOSE to all top-level windows belonging to matching PIDs.
+    let pids: Vec<u32> = procs.iter().map(|p| p.pid).collect();
+    unsafe {
+        let _ = EnumWindows(enum_close_windows_cb, (&raw const pids) as isize);
+    }
+
+    // 2. Wait up to 2500 ms total for clean exit.
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    for p in &procs {
+        let rem = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+        unsafe {
+            let _ = WaitForSingleObject(p.handle, rem);
         }
     }
+
+    // 3. Identify survivors; refuse to terminate `rustwin-pad.exe`!
+    let mut survivors: Vec<(usize, &str)> = Vec::new();
+    for (idx, p) in procs.iter().enumerate() {
+        let alive = unsafe { WaitForSingleObject(p.handle, 0) } != WAIT_OBJECT_0;
+        if alive {
+            survivors.push((idx, p.exe_name.as_str()));
+        }
+    }
+    let kill_indices = evaluate_post_graceful_survivors(&survivors, ru)?;
+
+    // 4. Fall back to TerminateProcess only for background daemons/helpers that didn't exit.
+    for idx in kill_indices {
+        let p = &procs[idx];
+        if p.policy == StopPolicy::GracefulThenTerminate {
+            unsafe {
+                let _ = TerminateProcess(p.handle, 0);
+                let _ = WaitForSingleObject(p.handle, 500);
+            }
+        }
+    }
+    Ok(())
 }
+
+// ---------------- Owned File Manifest & Safe 0-Diff Cleanup ----------------
+
+fn normalize_manifest_rel(rel: &str) -> String {
+    rel.trim().replace('/', "\\")
+}
+
+/// Validates and writes a sorted, case-insensitively deduplicated `installed-manifest.txt`.
+fn write_installed_manifest(target: &Path, rel_paths: &[String]) -> Result<usize, String> {
+    if !is_safe_non_reparse_path(target) {
+        return Err(format!("Refusing reparse target dir: {}", target.display()));
+    }
+    let mut seen: HashSet<String> = HashSet::with_capacity(rel_paths.len());
+    let mut clean: Vec<String> = Vec::with_capacity(rel_paths.len());
+    for raw in rel_paths {
+        let norm = normalize_manifest_rel(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        if !bundle::is_safe_bundle_rel_path(&norm) {
+            return Err(format!("Refusing unsafe manifest relative path: {norm}"));
+        }
+        if seen.insert(norm.to_ascii_lowercase()) {
+            clean.push(norm);
+        }
+    }
+    clean.sort_by_key(|a| a.to_ascii_lowercase());
+
+    let mut body = String::from("# RustWin OS Owned Files Manifest (auto-generated by rustwin-setup)\n");
+    for rel in &clean {
+        body.push_str(rel);
+        body.push('\n');
+    }
+
+    let manifest_path = target.join(MANIFEST_FILE);
+    let tmp_path = target.join(format!("{MANIFEST_FILE}.{}.tmp", std::process::id()));
+    if !is_safe_non_reparse_path(&manifest_path) || !is_safe_non_reparse_path(&tmp_path) {
+        return Err(format!(
+            "Refusing reparse manifest path: {}",
+            manifest_path.display()
+        ));
+    }
+    fs::write(&tmp_path, body.as_bytes()).map_err(|e| format!("write manifest tmp: {e}"))?;
+    if fs::rename(&tmp_path, &manifest_path).is_err() {
+        let _ = fs::remove_file(&manifest_path);
+        if let Err(e) = fs::rename(&tmp_path, &manifest_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("replace {MANIFEST_FILE}: {e}"));
+        }
+    }
+    Ok(clean.len())
+}
+
+/// Parses `installed-manifest.txt` fail-closed: rejects traversal, absolute paths, ADS, or DOS names.
+fn parse_installed_manifest(raw: &str) -> Result<Vec<String>, String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let norm = normalize_manifest_rel(trimmed);
+        if !bundle::is_safe_bundle_rel_path(&norm) {
+            return Err(format!("Rejected unsafe path in {MANIFEST_FILE}: {trimmed}"));
+        }
+        if seen.insert(norm.to_ascii_lowercase()) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+fn is_known_rustwin_data_file(name_lower: &str) -> bool {
+    name_lower.starts_with("rustwin-")
+        || name_lower.starts_with("rustwind")
+        || matches!(
+            name_lower,
+            "display-comfort.toml"
+                | "pending-packs.txt"
+                | "settings.toml"
+                | "hub-lang.txt"
+                | "hotkey-status.tsv"
+                | "governed-pids.tsv"
+                | "notify-policy.tsv"
+                | "notifications.tsv"
+                | "osd-trigger.tsv"
+                | "persistence-baseline.tsv"
+                | "workspace-profile.txt"
+                | "vdesk-state.tsv"
+                | "wpn-cursor.txt"
+                | "last-clean.tsv"
+                | "trim-transactions.tsv"
+                | "winlogon-shell-backup.txt"
+                | "benchmark-card.md"
+                | "nvme-smart-report.txt"
+                | "settings-catalogue.tsv"
+                | "folder_history.json"
+                | "semantic-cache.bin"
+                | "semantic-embed.pid"
+                | "intent-embed-cache.bin"
+                | "micro-ai-cpu.pid"
+                | "voice-worker.pid"
+                | "ishenbe-daemon.token.json"
+                | "onboarding-done.txt"
+                | "onboarding-done"
+                | "onboarding.done"
+        )
+}
+
+fn is_dir_not_empty(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::DirectoryNotEmpty || err.raw_os_error() == Some(ERROR_DIR_NOT_EMPTY)
+}
+
+fn remove_empty_dir_safe(dir: &Path) -> Result<(), String> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    if !is_safe_non_reparse_path(dir) {
+        return Err(format!("Refusing reparse dir during cleanup: {}", dir.display()));
+    }
+    match fs::remove_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound || is_dir_not_empty(&e) => Ok(()),
+        Err(e) => Err(format!("remove empty dir {}: {e}", dir.display())),
+    }
+}
+
+/// Removes ONLY RustWin-owned files inside `target` (never blanket `remove_dir_all` over unknown user files).
+/// Returns `(self_inside_target, preserved_unknown_entries)`.
+fn remove_owned_target_contents(target: &Path, self_exe: Option<&Path>) -> Result<(bool, usize), String> {
+    if !target.exists() {
+        return Ok((false, 0));
+    }
+    if !is_safe_non_reparse_path(target) {
+        return Err(format!("Refusing reparse target dir: {}", target.display()));
+    }
+
+    let mut owned: Vec<String> = Vec::new();
+    let manifest_path = target.join(MANIFEST_FILE);
+    if manifest_path.exists() {
+        if !is_safe_non_reparse_path(&manifest_path) {
+            return Err(format!(
+                "Refusing reparse manifest file: {}",
+                manifest_path.display()
+            ));
+        }
+        let raw = fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("read {MANIFEST_FILE}: {e}"))?;
+        owned.extend(parse_installed_manifest(&raw)?);
+    } else {
+        // Legacy fallback when uninstalling an older installation without `installed-manifest.txt`
+        for bin in CORE_BINS {
+            owned.push((*bin).to_string());
+        }
+        owned.push("LICENSE".into());
+        owned.push("THIRD_PARTY_LICENSES.md".into());
+        for asset in [
+            r"themes\cosmic-carbon\rustwin-os.ico",
+            r"themes\cosmic-carbon\hero.jpg",
+            r"themes\cosmic-carbon\theme.toml",
+            r"themes\cosmic-carbon\rustwin-os-icon.png",
+        ] {
+            owned.push(asset.into());
+        }
+        let fonts_dir = target.join("themes").join("cosmic-carbon").join("fonts");
+        if fonts_dir.is_dir() {
+            if !is_safe_non_reparse_path(&fonts_dir) {
+                return Err(format!("Refusing reparse fonts dir: {}", fonts_dir.display()));
+            }
+            if let Ok(rd) = fs::read_dir(&fonts_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    {
+                        let lower = name.to_ascii_lowercase();
+                        if lower.ends_with(".ttf")
+                            || lower.ends_with(".otf")
+                            || lower == "ofl_notice.txt"
+                        {
+                            owned.push(format!(r"themes\cosmic-carbon\fonts\{name}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Always include setup stub, manifest itself, and atomic `.prev` rollback backups of CORE_BINS
+    owned.push(MANIFEST_FILE.into());
+    owned.push("rustwin-setup.exe".into());
+    for bin in CORE_BINS {
+        owned.push(format!("{bin}.prev"));
+    }
+
+    // Add known RustWin runtime state files inside `target\data` (never deletes arbitrary user files)
+    let data_dir = target.join("data");
+    if data_dir.is_dir() {
+        if !is_safe_non_reparse_path(&data_dir) {
+            return Err(format!("Refusing reparse data dir: {}", data_dir.display()));
+        }
+        if let Ok(rd) = fs::read_dir(&data_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && is_known_rustwin_data_file(&name.to_ascii_lowercase())
+                {
+                    owned.push(format!(r"data\{name}"));
+                }
+            }
+        }
+        let crashes_dir = data_dir.join("crashes");
+        if crashes_dir.is_dir() {
+            if !is_safe_non_reparse_path(&crashes_dir) {
+                return Err(format!(
+                    "Refusing reparse crashes dir: {}",
+                    crashes_dir.display()
+                ));
+            }
+            if let Ok(rd) = fs::read_dir(&crashes_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    {
+                        let lower = name.to_ascii_lowercase();
+                        if lower.ends_with(".log") || lower.ends_with(".dmp") {
+                            owned.push(format!(r"data\crashes\{name}"));
+                        }
+                    }
+                }
+            }
+        }
+        let data_theme = data_dir.join("themes").join("cosmic-carbon");
+        if data_theme.is_dir() {
+            if !is_safe_non_reparse_path(&data_theme) {
+                return Err(format!(
+                    "Refusing reparse data theme dir: {}",
+                    data_theme.display()
+                ));
+            }
+            for f in ["theme.toml", "hero.jpg", "rustwin-os.ico"] {
+                owned.push(format!(r"data\themes\cosmic-carbon\{f}"));
+            }
+        }
+    }
+
+    let mut seen: HashSet<String> = HashSet::with_capacity(owned.len());
+    let mut self_inside_target = false;
+    for raw_rel in owned {
+        let rel = normalize_manifest_rel(&raw_rel);
+        if !seen.insert(rel.to_ascii_lowercase()) {
+            continue;
+        }
+        if !bundle::is_safe_bundle_rel_path(&rel) {
+            return Err(format!("Refusing unsafe uninstall path: {rel}"));
+        }
+        let full = target.join(&rel);
+        if !is_safe_non_reparse_path(&full) {
+            return Err(format!("Refusing reparse point file: {}", full.display()));
+        }
+        if self_exe.is_some_and(|s| same_file_path(s, &full)) {
+            self_inside_target = true;
+            continue;
+        }
+        if full.exists() {
+            if full.is_dir() {
+                remove_empty_dir_safe(&full)?;
+            } else {
+                fs::remove_file(&full).map_err(|e| format!("remove {}: {e}", full.display()))?;
+            }
+        }
+    }
+
+    // Remove empty RustWin directories bottom-up (NEVER blanket `remove_dir_all`!).
+    for rel_dir in [
+        r"data\themes\cosmic-carbon\fonts",
+        r"data\themes\cosmic-carbon",
+        r"data\themes",
+        r"data\crashes",
+        r"data\startup-disabled",
+        "data",
+        r"themes\cosmic-carbon\fonts",
+        r"themes\cosmic-carbon",
+        "themes",
+    ] {
+        remove_empty_dir_safe(&target.join(rel_dir))?;
+    }
+
+    // Count remaining non-owned entries (excluding `self_exe` if running from inside target).
+    let mut preserved = 0usize;
+    if let Ok(rd) = fs::read_dir(target) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if self_exe.is_some_and(|s| same_file_path(s, &p)) {
+                self_inside_target = true;
+                continue;
+            }
+            preserved += 1;
+        }
+    }
+    if !self_inside_target && preserved == 0 {
+        remove_empty_dir_safe(target)?;
+    }
+
+    Ok((self_inside_target, preserved))
+}
+
+/// Cleans ONLY known RustWin state files + empty directories inside `%ProgramData%\RustWin`
+/// (guarded by `is_safe_non_reparse_path`; never calls `remove_dir_all`).
+fn clean_program_data_rustwin(pd_root: &Path) -> Result<(), String> {
+    if !pd_root.exists() {
+        return Ok(());
+    }
+    if !is_safe_non_reparse_path(pd_root) {
+        return Err(format!(
+            "Refusing reparse ProgramData path: {}",
+            pd_root.display()
+        ));
+    }
+
+    let elev_dir = pd_root.join("elevated");
+    if elev_dir.is_dir() {
+        if !is_safe_non_reparse_path(&elev_dir) {
+            return Err(format!("Refusing reparse dir: {}", elev_dir.display()));
+        }
+        if let Ok(rd) = fs::read_dir(&elev_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && is_safe_non_reparse_path(&p)
+                    && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && is_known_rustwin_data_file(&name.to_ascii_lowercase())
+                {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+        remove_empty_dir_safe(&elev_dir)?;
+    }
+
+    let crash_dir = pd_root.join("crashes");
+    if crash_dir.is_dir() {
+        if !is_safe_non_reparse_path(&crash_dir) {
+            return Err(format!("Refusing reparse dir: {}", crash_dir.display()));
+        }
+        if let Ok(rd) = fs::read_dir(&crash_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && is_safe_non_reparse_path(&p)
+                    && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                {
+                    let lower = name.to_ascii_lowercase();
+                    if lower.ends_with(".log") || lower.ends_with(".dmp") {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+        remove_empty_dir_safe(&crash_dir)?;
+    }
+
+    remove_empty_dir_safe(&pd_root.join("recovery"))?;
+
+    if let Ok(rd) = fs::read_dir(pd_root) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && is_safe_non_reparse_path(&p)
+                && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && is_known_rustwin_data_file(&name.to_ascii_lowercase())
+            {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+
+    remove_empty_dir_safe(pd_root)?;
+    Ok(())
+}
+
+// ---------------- Registry, Shortcuts, PATH & Hub Launch Args ----------------
 
 fn reg_set_sz(hkey: isize, name: &str, val: &str) -> Result<(), String> {
     let wn = to_wide_nul(name);
@@ -728,6 +1295,9 @@ fn set_autostart(scope: InstallScope, target_dir: &Path, enable: bool) -> Result
             &mut hkey,
         )
     };
+    if rc == ERROR_FILE_NOT_FOUND && !enable {
+        return Ok(());
+    }
     if rc != 0 || hkey == 0 {
         return Err(format!("RegOpenKeyExW(Run) failed: {rc}"));
     }
@@ -790,12 +1360,12 @@ fn create_start_menu_shortcut(scope: InstallScope, target_dir: &Path) -> Result<
     type SaveFn = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32;
 
     unsafe {
-        let hr_co = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        let hr_co = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
         let need_uninit = hr_co == 0 || hr_co == 1;
-        let mut sl_ptr: *mut c_void = std::ptr::null_mut();
+        let mut sl_ptr: *mut c_void = null_mut();
         let hr = CoCreateInstance(
             &CLSID_SHELL_LINK,
-            std::ptr::null_mut(),
+            null_mut(),
             CLSCTX_INPROC_SERVER,
             &IID_I_SHELL_LINK_W,
             &mut sl_ptr,
@@ -824,7 +1394,7 @@ fn create_start_menu_shortcut(scope: InstallScope, target_dir: &Path) -> Result<
             if let Some(ref iw) = ico_w {
                 let _ = set_icon(sl_ptr, iw.as_ptr(), 0);
             }
-            let mut pf_ptr: *mut c_void = std::ptr::null_mut();
+            let mut pf_ptr: *mut c_void = null_mut();
             let hr_pf = qi(sl_ptr, &IID_I_PERSIST_FILE, &mut pf_ptr);
             if hr_pf >= 0 && !pf_ptr.is_null() {
                 let pf_vtbl = *(pf_ptr as *const *const *const c_void);
@@ -911,7 +1481,7 @@ fn sync_env_path(scope: InstallScope, target_dir: &Path, add: bool) -> Result<()
             val_name.as_ptr(),
             null(),
             &mut ty,
-            std::ptr::null_mut(),
+            null_mut(),
             &mut cb,
         )
     };
@@ -957,7 +1527,11 @@ fn sync_env_path(scope: InstallScope, target_dir: &Path, add: bool) -> Result<()
     let mut res = Ok(());
     if changed {
         let wval = to_wide_nul(&next);
-        let save_ty = if ty == REG_SZ || ty == REG_EXPAND_SZ { ty } else { REG_EXPAND_SZ };
+        let save_ty = if ty == REG_SZ || ty == REG_EXPAND_SZ {
+            ty
+        } else {
+            REG_EXPAND_SZ
+        };
         let wrc = unsafe {
             RegSetValueExW(
                 hkey,
@@ -992,9 +1566,60 @@ fn sync_env_path(scope: InstallScope, target_dir: &Path, add: bool) -> Result<()
     res
 }
 
-/// Restores any legacy `.lnk` files previously parked in `data\startup-disabled\` before deleting `data\`.
-/// Security: strictly User-scope / confirmed unprivileged only, resolving Startup via `SHGetKnownFolderPath`
-/// (never trusts `%APPDATA%` or writes into Medium-IL user directories from an elevated High-IL process).
+/// Builds validated launch arguments for `rustwin-hub.exe`:
+/// - Non-empty allowlisted `selected_apps` -> `["--apply-packs", "--packs", "id1,id2,..."]`
+/// - Empty `selected_apps` & `launch_onboarding` -> `["--onboarding"]`
+/// - Otherwise `[]`.
+pub fn build_hub_launch_args(selected_apps: &[String], launch_onboarding: bool) -> Vec<String> {
+    let mut dedup: Vec<&'static str> = Vec::with_capacity(selected_apps.len());
+    for raw in selected_apps {
+        if let Some(app) = suite_catalog::find_app_by_id(raw.trim())
+            && !dedup.contains(&app.id)
+        {
+            dedup.push(app.id);
+        }
+    }
+    if !dedup.is_empty() {
+        vec![
+            "--apply-packs".to_string(),
+            "--packs".to_string(),
+            dedup.join(","),
+        ]
+    } else if launch_onboarding {
+        vec!["--onboarding".to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Parses `--packs id1,id2` supporting both `SuitePack` slugs and individual `SuiteApp::id` slugs.
+/// Fails closed on unknown tokens.
+fn parse_packs_csv(csv: &str) -> Result<HashSet<&'static str>, String> {
+    let mut sel: HashSet<&'static str> = HashSet::new();
+    for tok in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(pack) = SuitePack::parse(tok) {
+            suite_catalog::toggle_pack_defaults(&mut sel, pack, true);
+        } else if let Some(app) = suite_catalog::find_app_by_id(tok) {
+            if !sel.contains(app.id) {
+                suite_catalog::toggle_selection_with_radio(&mut sel, app.id);
+            }
+        } else {
+            return Err(format!("unknown --packs entry '{tok}'"));
+        }
+    }
+    Ok(sel)
+}
+
+fn ordered_selected_app_ids(selected: &HashSet<&'static str>) -> Vec<String> {
+    suite_catalog::SUITE_CATALOG
+        .iter()
+        .filter(|app| selected.contains(app.id))
+        .map(|app| app.id.to_string())
+        .collect()
+}
+
+/// Restores any legacy `.lnk` files previously parked in `data\startup-disabled\` before cleanup.
+/// Security: strictly User-scope / confirmed unprivileged only, resolving Startup via `SHGetKnownFolderPath`.
 fn restore_legacy_disabled_startup(scope: InstallScope, target_data: &Path) {
     if scope != InstallScope::User || !rustwin_vram::nt_basis::is_confirmed_unprivileged() {
         return;
@@ -1017,7 +1642,10 @@ fn restore_legacy_disabled_startup(scope: InstallScope, target_data: &Path) {
                 && let Some(name) = src.file_name()
             {
                 let dst = startup_dir.join(name);
-                if !dst.exists() && is_safe_non_reparse_path(&dst) && fs::rename(&src, &dst).is_err() {
+                if !dst.exists()
+                    && is_safe_non_reparse_path(&dst)
+                    && fs::rename(&src, &dst).is_err()
+                {
                     let _ = fs::copy(&src, &dst);
                 }
             }
@@ -1025,29 +1653,34 @@ fn restore_legacy_disabled_startup(scope: InstallScope, target_data: &Path) {
     }
 }
 
-fn copy_dir_safe(src: &Path, dst: &Path) -> Result<(), String> {
+fn copy_dir_safe(src: &Path, dst: &Path, rel_prefix: &str) -> Result<(Vec<String>, u64), String> {
+    let mut copied = Vec::new();
+    let mut bytes = 0u64;
     if !src.is_dir() {
-        return Ok(());
+        return Ok((copied, bytes));
     }
     if !is_safe_non_reparse_path(dst) {
         return Err(format!("Refusing reparse point dir: {}", dst.display()));
     }
     fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
     let rd = fs::read_dir(src).map_err(|e| format!("read_dir {}: {e}", src.display()))?;
-    for entry in rd.flatten() {
-        let p = entry.path();
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
         if p.is_file()
             && !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("woff2"))
-            && let Some(name) = p.file_name()
+            && let Some(name) = p.file_name().and_then(|n| n.to_str())
         {
             let out = dst.join(name);
             if !is_safe_non_reparse_path(&out) {
                 return Err(format!("Refusing reparse point file: {}", out.display()));
             }
             fs::copy(&p, &out).map_err(|e| format!("copy {}: {e}", out.display()))?;
+            bytes += fs::metadata(&out).map_or(0, |m| m.len());
+            copied.push(format!(r"{rel_prefix}\{name}"));
         }
     }
-    Ok(())
+    Ok((copied, bytes))
 }
 
 fn pack_standalone_bundle(src_dir: &Path, out_exe: &Path) -> Result<String, String> {
@@ -1105,13 +1738,15 @@ fn pack_standalone_bundle(src_dir: &Path, out_exe: &Path) -> Result<String, Stri
                         }
                     }
                 }
-                let ico = theme_root.join("rustwin-os.ico");
-                if ico.is_file() {
-                    let bytes = fs::read(&ico).map_err(|err| format!("read ico: {err}"))?;
-                    files.push(bundle::BundleFile {
-                        rel_path: r"themes\cosmic-carbon\rustwin-os.ico".into(),
-                        bytes,
-                    });
+                for asset in ["rustwin-os.ico", "hero.jpg", "theme.toml"] {
+                    let p = theme_root.join(asset);
+                    if p.is_file() {
+                        let bytes = fs::read(&p).map_err(|err| format!("read {asset}: {err}"))?;
+                        files.push(bundle::BundleFile {
+                            rel_path: format!(r"themes\cosmic-carbon\{asset}"),
+                            bytes,
+                        });
+                    }
                 }
             }
         }
@@ -1131,7 +1766,8 @@ fn pack_standalone_bundle(src_dir: &Path, out_exe: &Path) -> Result<String, Stri
                 found_tpl = true;
                 files.push(bundle::BundleFile {
                     rel_path: "THIRD_PARTY_LICENSES.md".into(),
-                    bytes: fs::read(&p).map_err(|err| format!("read THIRD_PARTY_LICENSES.md: {err}"))?,
+                    bytes: fs::read(&p)
+                        .map_err(|err| format!("read THIRD_PARTY_LICENSES.md: {err}"))?,
                 });
             }
         }
@@ -1174,19 +1810,55 @@ fn rollback_core_backups(target: &Path, backed_up: &[String]) {
     }
 }
 
-fn run_install(
-    scope: InstallScope,
-    explicit_src: Option<&Path>,
-    autostart: bool,
-    launch_onboarding: bool,
-) -> Result<String, String> {
-    let elevated = rustwin_vram::nt_basis::is_process_elevated();
-    validate_scope_elevation(scope, elevated)?;
+fn run_cli_user_isolated(cli: &Path, target: &Path, data_dir: &Path, args: &[&str]) {
+    let _ = Command::new(cli)
+        .args(args)
+        .env("RUSTWIN_HOME", target)
+        .env("RUSTWIN_DATA_DIR", data_dir)
+        .env_remove("RUSTYFILES_CONFIG_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
 
-    let target = scope.target_dir();
+#[derive(Clone, Debug)]
+pub(crate) struct InstallReport {
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub target_dir: PathBuf,
+    pub look: SetupLook,
+    pub scope: InstallScope,
+    pub selected_apps: Vec<String>,
+    pub selected_est_mb: u32,
+}
+
+#[derive(Clone)]
+struct InstallRequest {
+    scope: InstallScope,
+    explicit_src: Option<PathBuf>,
+    autostart: bool,
+    look: SetupLook,
+    selected_apps: Vec<String>,
+    start_daemon: bool,
+    launch_hub_immediately: bool,
+    launch_onboarding: bool,
+    ru: bool,
+}
+
+fn run_install<F>(req: &InstallRequest, mut on_progress: F) -> Result<InstallReport, String>
+where
+    F: FnMut(u8, &str, &str),
+{
+    on_progress(5, "Проверка прав и целостности путей...", "Checking permissions and path safety...");
+    let elevated = rustwin_vram::nt_basis::is_process_elevated();
+    validate_scope_elevation(req.scope, elevated)?;
+
+    let target = req.scope.target_dir();
     validate_target_dir(&target)?;
     let self_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let embedded = if explicit_src.is_none() {
+    let embedded = if req.explicit_src.is_none() {
         bundle::read_embedded_bundle(&self_exe)?
     } else {
         None
@@ -1201,7 +1873,7 @@ fn run_install(
     }
 
     let src_dir_opt = if embedded.is_none() {
-        let src = find_source_dir(explicit_src)?;
+        let src = find_source_dir(req.explicit_src.as_deref())?;
         for bin in CORE_BINS {
             if !src.join(bin).is_file() {
                 return Err(format!("Missing binary in source folder: {bin}"));
@@ -1212,19 +1884,27 @@ fn run_install(
         None
     };
 
-    stop_target_processes(&target);
+    on_progress(
+        18,
+        "Мягкое закрытие запущенных процессов RustWin...",
+        "Gracefully closing running RustWin processes...",
+    );
+    stop_target_processes(&target, req.ru)?;
+
     let data_dir = target.join("data");
     if !is_safe_non_reparse_path(&data_dir) {
         return Err(format!("Refusing reparse point data dir: {}", data_dir.display()));
     }
     fs::create_dir_all(&data_dir).map_err(|e| format!("mkdir data failed: {e}"))?;
 
+    on_progress(36, "Копирование бинарников и ресурсов темы...", "Copying binaries and theme assets...");
     let mut total_bytes = 0u64;
     let mut backed_up_bins: Vec<String> = Vec::new();
+    let mut installed_rel_paths: Vec<String> = Vec::new();
     let mut embedded_stub_copy: Option<(usize, bool)> = None;
+
     if let Some(bundle_data) = embedded {
         embedded_stub_copy = Some((bundle_data.stub_len, bundle_data.is_signed));
-        // 1-file self-extracting payload path (already SHA-256 verified before decompression)
         for entry in &bundle_data.files {
             if !bundle::is_safe_bundle_rel_path(&entry.rel_path) {
                 rollback_core_backups(&target, &backed_up_bins);
@@ -1263,14 +1943,15 @@ fn run_install(
                 return Err(format!("write {} failed: {e}", entry.rel_path));
             }
             total_bytes += entry.bytes.len() as u64;
+            installed_rel_paths.push(entry.rel_path.clone());
         }
     } else if let Some(src) = src_dir_opt {
-        // Atomic .prev backup + copy all core binaries
         for bin in CORE_BINS {
             let s = src.join(bin);
             let d = target.join(bin);
             if same_file_path(&s, &d) {
                 total_bytes += fs::metadata(&d).map_or(0, |m| m.len());
+                installed_rel_paths.push((*bin).to_string());
                 continue;
             }
             let prev = target.join(format!("{bin}.prev"));
@@ -1291,9 +1972,10 @@ fn run_install(
                 return Err(format!("copy {bin} failed: {e}"));
             }
             total_bytes += fs::metadata(&d).map_or(0, |m| m.len());
+            installed_rel_paths.push((*bin).to_string());
         }
 
-        // Copy bundled fonts + OFL_NOTICE.txt, icon, LICENSE & THIRD_PARTY_LICENSES.md (first match wins)
+        // Copy bundled fonts + OFL_NOTICE.txt, icon, hero.jpg, theme.toml, LICENSE & THIRD_PARTY_LICENSES.md
         let mut found_theme = false;
         let mut found_lic = false;
         let mut found_tpl = false;
@@ -1310,13 +1992,25 @@ fn run_install(
                 if theme_root.is_dir() {
                     found_theme = true;
                     let dst_theme = target.join("themes").join("cosmic-carbon");
-                    copy_dir_safe(&theme_root.join("fonts"), &dst_theme.join("fonts"))?;
-                    let ico = theme_root.join("rustwin-os.ico");
-                    if ico.is_file() {
-                        let dst_ico = dst_theme.join("rustwin-os.ico");
-                        if is_safe_non_reparse_path(&dst_ico) {
-                            let _ = fs::create_dir_all(&dst_theme);
-                            let _ = fs::copy(&ico, &dst_ico);
+                    let (font_rels, font_bytes) = copy_dir_safe(
+                        &theme_root.join("fonts"),
+                        &dst_theme.join("fonts"),
+                        r"themes\cosmic-carbon\fonts",
+                    )?;
+                    installed_rel_paths.extend(font_rels);
+                    total_bytes += font_bytes;
+
+                    for asset in ["rustwin-os.ico", "hero.jpg", "theme.toml"] {
+                        let src_a = theme_root.join(asset);
+                        if src_a.is_file() {
+                            let dst_a = dst_theme.join(asset);
+                            if is_safe_non_reparse_path(&dst_a) {
+                                let _ = fs::create_dir_all(&dst_theme);
+                                if fs::copy(&src_a, &dst_a).is_ok() {
+                                    total_bytes += fs::metadata(&dst_a).map_or(0, |m| m.len());
+                                    installed_rel_paths.push(format!(r"themes\cosmic-carbon\{asset}"));
+                                }
+                            }
                         }
                     }
                 }
@@ -1326,8 +2020,9 @@ fn run_install(
                 if src_doc.is_file() {
                     found_lic = true;
                     let dst_doc = target.join("LICENSE");
-                    if is_safe_non_reparse_path(&dst_doc) {
-                        let _ = fs::copy(&src_doc, &dst_doc);
+                    if is_safe_non_reparse_path(&dst_doc) && fs::copy(&src_doc, &dst_doc).is_ok() {
+                        total_bytes += fs::metadata(&dst_doc).map_or(0, |m| m.len());
+                        installed_rel_paths.push("LICENSE".into());
                     }
                 }
             }
@@ -1336,8 +2031,9 @@ fn run_install(
                 if src_doc.is_file() {
                     found_tpl = true;
                     let dst_doc = target.join("THIRD_PARTY_LICENSES.md");
-                    if is_safe_non_reparse_path(&dst_doc) {
-                        let _ = fs::copy(&src_doc, &dst_doc);
+                    if is_safe_non_reparse_path(&dst_doc) && fs::copy(&src_doc, &dst_doc).is_ok() {
+                        total_bytes += fs::metadata(&dst_doc).map_or(0, |m| m.len());
+                        installed_rel_paths.push("THIRD_PARTY_LICENSES.md".into());
                     }
                 }
             }
@@ -1349,8 +2045,6 @@ fn run_install(
         return Err(format!("Refusing reparse point: {}", dst_setup.display()));
     }
     if !same_file_path(&self_exe, &dst_setup) {
-        // Unsigned 1-file bundles strip the 3 MiB payload when installing the uninstaller stub;
-        // Authenticode-signed bundles preserve full bytes so the digital signature remains intact.
         match embedded_stub_copy {
             Some((stub_len, false)) => {
                 let full = fs::read(&self_exe).map_err(|e| format!("read self stub failed: {e}"))?;
@@ -1369,363 +2063,470 @@ fn run_install(
         }
     }
     total_bytes += fs::metadata(&dst_setup).map_or(0, |m| m.len());
+    installed_rel_paths.push("rustwin-setup.exe".into());
 
-    register_arp(scope, &target, total_bytes)?;
-    let _ = create_start_menu_shortcut(scope, &target);
-    let _ = sync_env_path(scope, &target, true);
-    if autostart {
-        set_autostart(scope, &target, true)?;
+    on_progress(58, "Запись манифеста установленных файлов...", "Writing owned file manifest...");
+    let file_count = write_installed_manifest(&target, &installed_rel_paths)?;
+
+    on_progress(70, "Регистрация в Windows (ярлык, PATH, автозапуск)...", "Registering in Windows (shortcut, PATH, autostart)...");
+    register_arp(req.scope, &target, total_bytes)?;
+    let _ = create_start_menu_shortcut(req.scope, &target);
+    let _ = sync_env_path(req.scope, &target, true);
+    set_autostart(req.scope, &target, req.autostart)?;
+
+    on_progress(
+        82,
+        match req.look {
+            SetupLook::Classic => "Применение вида: Привычный Windows (classic)...",
+            SetupLook::Full => "Применение вида: Полный RustWin OS (full)...",
+        },
+        match req.look {
+            SetupLook::Classic => "Applying look: Familiar Windows (classic)...",
+            SetupLook::Full => "Applying look: Full RustWin OS (full)...",
+        },
+    );
+    let cli = target.join("rustwin.exe");
+    let look_args: &[&str] = match req.look {
+        SetupLook::Classic => &["look", "classic", "--no-theme"],
+        SetupLook::Full => &["look", "full"],
+    };
+    if cli.is_file() && is_safe_non_reparse_path(&cli) {
+        if req.scope == InstallScope::Machine {
+            let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
+                &cli,
+                look_args,
+                true,
+                8000,
+            );
+        } else {
+            run_cli_user_isolated(&cli, &target, &data_dir, look_args);
+        }
     }
 
-    if launch_onboarding {
+    if !req.selected_apps.is_empty()
+        && req.scope == InstallScope::User
+        && rustwin_vram::nt_basis::is_confirmed_unprivileged()
+    {
+        let _ = suite_catalog::write_pending_packs_to(
+            &data_dir.join("pending-packs.txt"),
+            &req.selected_apps,
+        );
+    }
+
+    on_progress(92, "Запуск фонового движка rustwind (Medium-IL)...", "Starting rustwind engine (Medium-IL)...");
+    if req.start_daemon {
         let daemon = target.join("rustwind.exe");
         if daemon.is_file() && is_safe_non_reparse_path(&daemon) {
             let _ = rustwin_vram::nt_basis::spawn_medium_integrity(&daemon, &[], true);
         }
+    }
+    if req.launch_hub_immediately {
         let hub = target.join("rustwin-hub.exe");
         if hub.is_file() && is_safe_non_reparse_path(&hub) {
-            let _ = rustwin_vram::nt_basis::spawn_medium_integrity(&hub, &["--onboarding"], false);
+            let hub_args_owned = build_hub_launch_args(&req.selected_apps, req.launch_onboarding);
+            let hub_args_ref: Vec<&str> = hub_args_owned.iter().map(String::as_str).collect();
+            let _ = rustwin_vram::nt_basis::spawn_medium_integrity(&hub, &hub_args_ref, false);
         }
     }
 
-    Ok(format!(
-        "Installed v{VERSION} ({:.2} MB) -> {}",
-        total_bytes as f64 / (1024.0 * 1024.0),
-        target.display()
-    ))
+    let sel_refs: Vec<&str> = req.selected_apps.iter().map(String::as_str).collect();
+    let selected_est_mb = suite_catalog::estimate_total_mb(&sel_refs);
+    on_progress(100, "Готово!", "Complete!");
+    Ok(InstallReport {
+        file_count,
+        total_bytes,
+        target_dir: target,
+        look: req.look,
+        scope: req.scope,
+        selected_apps: req.selected_apps.clone(),
+        selected_est_mb,
+    })
 }
 
-fn run_uninstall(scope: InstallScope) -> Result<(String, bool), String> {
+fn run_uninstall<F>(scope: InstallScope, ru: bool, mut on_progress: F) -> Result<(String, bool), String>
+where
+    F: FnMut(u8, &str, &str),
+{
+    on_progress(8, "Проверка области установки...", "Validating uninstall scope...");
     let elevated = rustwin_vram::nt_basis::is_process_elevated();
     validate_scope_elevation(scope, elevated)?;
 
     let target = scope.target_dir();
     validate_target_dir(&target)?;
 
-    // Isolate target env strictly so uninstalling one copy NEVER mutates another RustWin install!
+    // Stop target processes FIRST so if `rustwin-pad.exe` has unsaved work we abort cleanly
+    // before mutating mode/look/registry/files!
+    on_progress(
+        22,
+        "Мягкое закрытие процессов RustWin...",
+        "Gracefully closing RustWin processes...",
+    );
+    stop_target_processes(&target, ru)?;
+
+    on_progress(
+        44,
+        "Откат режима, вида и MCP в Medium-IL...",
+        "Rolling back mode, visual look & MCP in Medium-IL...",
+    );
     let cli = target.join("rustwin.exe");
     let target_data = target.join("data");
-    if cli.is_file()
-        && target_data.join("rustwin-os.toml").is_file()
-        && is_safe_non_reparse_path(&cli)
-    {
-        let _ = Command::new(&cli)
-            .args(["mode", "stock"])
-            .env("RUSTWIN_HOME", &target)
-            .env("RUSTWIN_DATA_DIR", &target_data)
-            .env_remove("RUSTYFILES_CONFIG_DIR")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+    match scope {
+        InstallScope::Machine => {
+            // Security: NEVER call Medium-IL user-profile mutations directly from elevated High-IL!
+            if cli.is_file() && is_safe_non_reparse_path(&cli) {
+                let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
+                    &cli,
+                    &["mode", "stock"],
+                    true,
+                    8000,
+                );
+                let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
+                    &cli,
+                    &["look", "classic"],
+                    true,
+                    5000,
+                );
+                let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
+                    &cli,
+                    &["mcp-setup", "--uninstall"],
+                    true,
+                    5000,
+                );
+            }
+            let _ = clean_program_data_rustwin(&program_data_rustwin_dir());
+        }
+        InstallScope::User => {
+            if cli.is_file() && is_safe_non_reparse_path(&cli) {
+                run_cli_user_isolated(&cli, &target, &target_data, &["mode", "stock"]);
+                run_cli_user_isolated(&cli, &target, &target_data, &["look", "classic"]);
+            }
+            if rustwin_vram::nt_basis::is_confirmed_unprivileged() {
+                let _ = rustwin_vram::mcp_setup::unregister_rustwin_mcp(false);
+            }
+        }
     }
 
-    stop_target_processes(&target);
-    let _ = rustwin_vram::mcp_setup::unregister_rustwin_mcp(false);
+    // Re-check process shutdown cleanly before deleting files
+    stop_target_processes(&target, ru)?;
+
+    on_progress(
+        68,
+        "Очистка автозапуска, ярлыков, PATH и ARP...",
+        "Removing autostart, Start Menu shortcut, PATH & ARP...",
+    );
     restore_legacy_disabled_startup(scope, &target_data);
     set_autostart(scope, &target, false)?;
     remove_start_menu_shortcut(scope);
     let _ = sync_env_path(scope, &target, false);
     unregister_arp(scope)?;
 
+    on_progress(
+        86,
+        "Удаление файлов RustWin по манифесту (0-diff)...",
+        "Removing owned RustWin files from manifest (0-diff)...",
+    );
     let self_exe = std::env::current_exe().ok();
-    let mut self_inside_target = false;
-    if target.is_dir() {
-        let rd = fs::read_dir(&target).map_err(|e| format!("read_dir failed: {e}"))?;
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if self_exe.as_ref().is_some_and(|s| same_file_path(s, &p)) {
-                self_inside_target = true;
-                continue;
-            }
-            if !is_safe_non_reparse_path(&p) {
-                return Err(format!("Refusing to traverse reparse point: {}", p.display()));
-            }
-            if p.is_dir() {
-                fs::remove_dir_all(&p).map_err(|e| format!("remove dir {}: {e}", p.display()))?;
-            } else {
-                fs::remove_file(&p).map_err(|e| format!("remove file {}: {e}", p.display()))?;
-            }
-        }
-        if self_inside_target {
-            // Schedule delayed self-cleanup via full System32\cmd.exe + full System32\ping.exe,
-            // with CWD pinned to System32 so target dir is not locked and no CWD/PATH binary hijack is possible.
-            if let Some(ref s) = self_exe {
-                let sys32 = system32_dir();
-                let cmd_exe = sys32.join("cmd.exe");
-                let ping_exe = sys32.join("ping.exe");
-                let p_str = ping_exe.to_string_lossy();
-                let s_str = s.to_string_lossy();
-                let t_str = target.to_string_lossy();
-                let safe_cmd_arg = |v: &str| {
-                    !v.is_empty()
-                        && !v
-                            .chars()
-                            .any(|c| matches!(c, '"' | '%' | '!' | '^' | '\r' | '\n'))
-                };
-                if safe_cmd_arg(&p_str) && safe_cmd_arg(&s_str) && safe_cmd_arg(&t_str) {
-                    // Security: `/D /V:OFF` disables HKCU `Command Processor\AutoRun` (prevents Medium->High IL LPE)
-                    // and disables delayed `!var!` expansion during elevated Machine-scope ARP self-cleanup.
-                    let raw_args = format!(
-                        "/D /V:OFF /C \"\"{p_str}\" 127.0.0.1 -n 3 >NUL & del /F /Q \"{s_str}\" >NUL 2>&1 & rmdir \"{t_str}\" >NUL 2>&1\""
-                    );
-                    let _ = Command::new(&cmd_exe)
-                        .current_dir(&sys32)
-                        .raw_arg(&raw_args)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .spawn();
-                }
-            }
-        } else {
-            fs::remove_dir(&target).map_err(|e| format!("remove {}: {e}", target.display()))?;
+    let (self_inside_target, preserved) = remove_owned_target_contents(&target, self_exe.as_deref())?;
+
+    if self_inside_target
+        && let Some(ref s) = self_exe
+    {
+        let sys32 = system32_dir();
+        let cmd_exe = sys32.join("cmd.exe");
+        let ping_exe = sys32.join("ping.exe");
+        let p_str = ping_exe.to_string_lossy();
+        let s_str = s.to_string_lossy();
+        let t_str = target.to_string_lossy();
+        let safe_cmd_arg = |v: &str| {
+            !v.is_empty()
+                && !v
+                    .chars()
+                    .any(|c| matches!(c, '"' | '%' | '!' | '^' | '\r' | '\n'))
+        };
+        if safe_cmd_arg(&p_str) && safe_cmd_arg(&s_str) && safe_cmd_arg(&t_str) {
+            // Security: `/D /V:OFF` disables HKCU `Command Processor\AutoRun` (prevents Medium->High IL LPE)
+            // and disables delayed `!var!` expansion during elevated Machine-scope ARP self-cleanup.
+            let raw_args = format!(
+                "/D /V:OFF /C \"\"{p_str}\" 127.0.0.1 -n 3 >NUL & del /F /Q \"{s_str}\" >NUL 2>&1 & rmdir \"{t_str}\" >NUL 2>&1\""
+            );
+            let _ = Command::new(&cmd_exe)
+                .current_dir(&sys32)
+                .raw_arg(&raw_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
         }
     }
 
-    Ok((
-        format!("Uninstalled ({}) cleanly -> 0-diff Stock state", scope.as_str()),
-        self_inside_target,
-    ))
+    on_progress(100, "Удаление завершено!", "Uninstall complete!");
+    let msg = if preserved > 0 {
+        if ru {
+            format!(
+                "RustWin OS ({}) удалён (0-diff Stock). Сохранено сторонних пользовательских файлов в папке: {preserved}.",
+                scope.as_str()
+            )
+        } else {
+            format!(
+                "Uninstalled ({}) cleanly -> 0-diff Stock state ({preserved} non-RustWin user file(s) preserved).",
+                scope.as_str()
+            )
+        }
+    } else if ru {
+        format!(
+            "RustWin OS ({}) полностью удалён -> чистое 0-diff состояние Stock Windows.",
+            scope.as_str()
+        )
+    } else {
+        format!("Uninstalled ({}) cleanly -> 0-diff Stock state", scope.as_str())
+    };
+    Ok((msg, self_inside_target))
 }
 
-// ---------------- Native Zero-VRAM Win32 GUI ----------------
+fn run_restore_windows<F>(
+    scope: InstallScope,
+    source_dir: Option<&Path>,
+    ru: bool,
+    mut on_progress: F,
+) -> Result<String, String>
+where
+    F: FnMut(u8, &str, &str),
+{
+    on_progress(15, "Поиск установленного rustwin.exe...", "Locating rustwin.exe...");
+    let elevated = rustwin_vram::nt_basis::is_process_elevated();
+    validate_scope_elevation(scope, elevated)?;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BtnAction {
+    let target = scope.target_dir();
+    let target_cli = target.join("rustwin.exe");
+    let cli = if target_cli.is_file() && is_safe_non_reparse_path(&target_cli) {
+        target_cli
+    } else if !elevated {
+        let src = find_source_dir(source_dir)?;
+        let cand = src.join("rustwin.exe");
+        if cand.is_file() && is_safe_non_reparse_path(&cand) {
+            cand
+        } else {
+            return Err(if ru {
+                "Не найден rustwin.exe для восстановления Windows.".into()
+            } else {
+                "rustwin.exe not found to restore Windows state.".into()
+            });
+        }
+    } else {
+        return Err(if ru {
+            "В %ProgramFiles%\\RustWin не найден rustwin.exe.".into()
+        } else {
+            "rustwin.exe not found in %ProgramFiles%\\RustWin.".into()
+        });
+    };
+
+    on_progress(45, "Выполнение rustwin mode stock...", "Running rustwin mode stock...");
+    if scope == InstallScope::Machine {
+        let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
+            &cli,
+            &["mode", "stock"],
+            true,
+            8000,
+        );
+        on_progress(75, "Выполнение rustwin look classic...", "Running rustwin look classic...");
+        let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
+            &cli,
+            &["look", "classic"],
+            true,
+            5000,
+        );
+    } else {
+        let target_data = target.join("data");
+        run_cli_user_isolated(&cli, &target, &target_data, &["mode", "stock"]);
+        on_progress(75, "Выполнение rustwin look classic...", "Running rustwin look classic...");
+        run_cli_user_isolated(&cli, &target, &target_data, &["look", "classic"]);
+    }
+
+    on_progress(100, "Готово!", "Complete!");
+    Ok(if ru {
+        "Стандартный режим и внешний вид Windows восстановлены (rustwin mode stock + rustwin look classic). RustWin OS остаётся установленным."
+            .into()
+    } else {
+        "Standard Windows mode and visual look restored (rustwin mode stock + rustwin look classic). RustWin OS remains installed."
+            .into()
+    })
+}
+
+// ---------------- Native Zero-VRAM 3-Screen Wizard State & Event Loop ----------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SetupScreen {
+    Main,
+    Packs,
+    Progress,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AsyncJobKind {
+    Install,
+    Uninstall,
+    RestoreWindows,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum JobOutcome {
+    Installed(InstallReport),
+    Uninstalled { msg: String, self_inside: bool },
+    Restored(String),
+    Failed(String),
+}
+
+struct SharedProgress {
+    percent: u8,
+    step_ru: String,
+    step_en: String,
+    done: Option<JobOutcome>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BtnAction {
     ToggleLang,
+    SelectLook(SetupLook),
     ScopeUser,
     ScopeMachine,
     ToggleAutoStart,
-    ToggleLaunchOnboarding,
+    OpenPacks,
+    BackToMain,
+    TogglePack(SuitePack),
+    ExpandPack(SuitePack),
+    ToggleApp(&'static str),
+    ClearPacks,
+    ScrollTrackClick,
     DoInstall,
+    DoRestoreWindows,
     DoUninstall,
+    LaunchHubAndClose,
+    CloseSetup,
 }
 
-struct Hit {
-    rc: Rect,
-    act: BtnAction,
+pub(crate) struct Hit {
+    pub rc: Rect,
+    pub act: BtnAction,
 }
 
-struct SetupApp {
-    dpi: u32,
-    w: i32,
-    h: i32,
-    ru: bool,
-    scope: InstallScope,
-    autostart: bool,
-    launch_onboarding: bool,
-    elevated: bool,
-    source_dir: Option<PathBuf>,
-    status: String,
-    status_err: bool,
-    hover: (i32, i32),
-    hits: Vec<Hit>,
+pub(crate) struct SetupApp {
+    pub dpi: u32,
+    pub w: i32,
+    pub h: i32,
+    pub ru: bool,
+    pub screen: SetupScreen,
+    pub look: SetupLook,
+    pub scope: InstallScope,
+    pub autostart: bool,
+    pub launch_onboarding: bool,
+    pub elevated: bool,
+    pub source_dir: Option<PathBuf>,
+    pub selected_apps: HashSet<&'static str>,
+    pub expanded_packs: HashSet<SuitePack>,
+    pub pack_scroll_y: i32,
+    pub pack_max_scroll: i32,
+    pub busy: bool,
+    pub active_job: AsyncJobKind,
+    pub progress_pct: u8,
+    pub progress_step_ru: String,
+    pub progress_step_en: String,
+    pub job_outcome: Option<JobOutcome>,
+    pub shared_progress: Arc<Mutex<SharedProgress>>,
+    pub status: String,
+    pub status_err: bool,
+    pub hover: (i32, i32),
+    pub hits: Vec<Hit>,
 }
 
 enum ClickEffect {
     None,
-    ElevateMachine(Option<PathBuf>),
+    ElevateMachine {
+        source_dir: Option<PathBuf>,
+        look: SetupLook,
+        autostart: bool,
+        ru: bool,
+        selected_apps: Vec<String>,
+    },
+    StartInstall(InstallRequest),
+    StartUninstall {
+        scope: InstallScope,
+        ru: bool,
+    },
+    StartRestore {
+        scope: InstallScope,
+        source_dir: Option<PathBuf>,
+        ru: bool,
+    },
+    LaunchHubAndClose {
+        target_dir: PathBuf,
+        selected_apps: Vec<String>,
+        launch_onboarding: bool,
+    },
     CloseWindow,
 }
 
 impl SetupApp {
-    fn dip(&self, v: i32) -> i32 {
-        (v as i64 * self.dpi as i64 / 96) as i32
-    }
-
-    fn t<'a>(&self, ru: &'a str, en: &'a str) -> &'a str {
-        if self.ru { ru } else { en }
-    }
-
-    fn paint(&mut self, screen_hdc: isize) {
-        let w = self.w.max(1);
-        let h = self.h.max(1);
-        self.hits.clear();
-
-        let bg = rgb(10, 13, 18);
-        let surface = rgb(18, 23, 31);
-        let pill = rgb(26, 33, 44);
-        let hover = rgb(33, 42, 56);
-        let sel = rgb(42, 34, 20);
-        let border = rgb(44, 54, 72);
-        let text = rgb(244, 247, 250);
-        let muted = rgb(156, 170, 190);
-        let accent = rgb(245, 166, 35);
-        let ink = rgb(11, 14, 20);
-        let green = rgb(56, 224, 140);
-        let coral = rgb(244, 93, 76);
-
-        unsafe {
-            let dc = CreateCompatibleDC(screen_hdc);
-            let bmp = CreateCompatibleBitmap(screen_hdc, w, h);
-            let old = SelectObject(dc, bmp);
-            SetBkMode(dc, TRANSPARENT);
-            let _ = SelectObject(dc, GetStockObject(DC_BRUSH));
-            let _ = SelectObject(dc, GetStockObject(DC_PEN));
-
-            let f_title = make_font("Segoe UI", self.dip(20), 700);
-            let f_sub = make_font("Segoe UI", self.dip(14), 600);
-            let f_body = make_font("Segoe UI", self.dip(13), 400);
-            let f_mono = make_font("Consolas", self.dip(12), 500);
-
-            fill_solid(dc, Rect::new(0, 0, w, h), bg);
-
-            let pad = self.dip(20);
-            let hdr_h = self.dip(62);
-            fill_solid(dc, Rect::new(0, 0, w, hdr_h), surface);
-            fill_solid(dc, Rect::new(0, hdr_h - 1, w, 1), border);
-            draw_round(dc, Rect::new(pad, self.dip(25), self.dip(11), self.dip(11)), accent, accent, self.dip(10));
-            draw_txt(
-                dc,
-                f_title,
-                text,
-                &format!("RUSTWIN OS · SETUP v{VERSION}"),
-                Rect::new(pad + self.dip(18), 0, w - self.dip(120), hdr_h),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-            let lang_rc = Rect::new(w - pad - self.dip(46), self.dip(16), self.dip(46), self.dip(30));
-            self.btn(dc, f_mono, lang_rc, if self.ru { "RU" } else { "EN" }, pill, hover, border, accent, accent, BtnAction::ToggleLang);
-
-            let mut y = hdr_h + self.dip(16);
-            draw_txt(
-                dc,
-                f_sub,
-                muted,
-                self.t(
-                    "Stage A Core (~5 МБ, 0.0 MiB VRAM, 0 телеметрии, Explorer не затрагивается)",
-                    "Stage A Core (~5 MB, 0.0 MiB VRAM, 0 telemetry, Explorer stays untouched)",
-                ),
-                Rect::new(pad, y, w - pad * 2, self.dip(20)),
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-            y += self.dip(30);
-
-            let gap = self.dip(12);
-            let cw = (w - pad * 2 - gap) / 2;
-            let ch = self.dip(84);
-            let u_rc = Rect::new(pad, y, cw, ch);
-            let m_rc = Rect::new(pad + cw + gap, y, cw, ch);
-
-            for (rc, sc, title, desc, act) in [
-                (
-                    u_rc,
-                    InstallScope::User,
-                    self.t("Текущий пользователь (Рекомендуется)", "Current User (Recommended)"),
-                    "%LOCALAPPDATA%\\RustWin · Medium IL",
-                    BtnAction::ScopeUser,
-                ),
-                (
-                    m_rc,
-                    InstallScope::Machine,
-                    self.t("Весь компьютер (Admin ACL)", "All Users (Admin ACL)"),
-                    "%ProgramFiles%\\RustWin · Elevated",
-                    BtnAction::ScopeMachine,
-                ),
-            ] {
-                let active = self.scope == sc;
-                let hov = rc.contains(self.hover.0, self.hover.1);
-                draw_round(
-                    dc,
-                    rc,
-                    if active { sel } else if hov { hover } else { surface },
-                    if active { accent } else { border },
-                    self.dip(10),
-                );
-                draw_txt(dc, f_sub, if active { accent } else { text }, title, Rect::new(rc.left + self.dip(14), rc.top + self.dip(14), rc.width() - self.dip(24), self.dip(22)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-                draw_txt(dc, f_mono, muted, desc, Rect::new(rc.left + self.dip(14), rc.top + self.dip(44), rc.width() - self.dip(24), self.dip(20)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-                self.hits.push(Hit { rc, act });
-            }
-            y += ch + self.dip(16);
-
-            for (checked, label, act) in [
-                (
-                    self.autostart,
-                    self.t("Запускать фоновый движок rustwind при входе в Windows", "Start rustwind background governor at Windows logon"),
-                    BtnAction::ToggleAutoStart,
-                ),
-                (
-                    self.launch_onboarding,
-                    self.t("Открыть мастер первого запуска после установки", "Open First-Run Setup Wizard after installation"),
-                    BtnAction::ToggleLaunchOnboarding,
-                ),
-            ] {
-                let rrc = Rect::new(pad, y, w - pad * 2, self.dip(36));
-                let hov = rrc.contains(self.hover.0, self.hover.1);
-                draw_round(dc, rrc, if hov { hover } else { surface }, border, self.dip(8));
-                let box_rc = Rect::new(rrc.left + self.dip(12), rrc.top + self.dip(10), self.dip(16), self.dip(16));
-                draw_round(dc, box_rc, if checked { accent } else { bg }, if checked { accent } else { border }, self.dip(4));
-                if checked {
-                    draw_txt(dc, f_mono, ink, "x", box_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                }
-                draw_txt(dc, f_body, text, label, Rect::new(box_rc.right + self.dip(10), rrc.top, rrc.width() - self.dip(44), rrc.height()), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                self.hits.push(Hit { rc: rrc, act });
-                y += self.dip(44);
-            }
-
-            y += self.dip(6);
-            let path_rc = Rect::new(pad, y, w - pad * 2, self.dip(34));
-            draw_round(dc, path_rc, surface, border, self.dip(8));
-            let target_s = format!("{}: {}", self.t("Папка", "Target"), self.scope.target_dir().display());
-            draw_txt(dc, f_mono, muted, &target_s, Rect::new(path_rc.left + self.dip(12), path_rc.top, path_rc.width() - self.dip(24), path_rc.height()), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-            let st_y = h - self.dip(98);
-            if !self.status.is_empty() {
-                draw_txt(
-                    dc,
-                    f_body,
-                    if self.status_err { coral } else { green },
-                    &self.status,
-                    Rect::new(pad, st_y, w - pad * 2, self.dip(24)),
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-            }
-
-            let btn_y = h - self.dip(64);
-            let btn_h = self.dip(44);
-            let inst_w = (w - pad * 2 - gap) * 62 / 100;
-            let unin_w = (w - pad * 2 - gap) - inst_w;
-            let inst_rc = Rect::new(pad, btn_y, inst_w, btn_h);
-            let unin_rc = Rect::new(inst_rc.right + gap, btn_y, unin_w, btn_h);
-            self.btn(dc, f_sub, inst_rc, self.t("Установить / Обновить RustWin OS", "Install / Update RustWin OS"), accent, accent, accent, text, ink, BtnAction::DoInstall);
-            self.btn(dc, f_sub, unin_rc, self.t("Удалить (0-diff)", "Uninstall (0-diff)"), pill, hover, border, coral, coral, BtnAction::DoUninstall);
-
-            let _ = BitBlt(screen_hdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
-            let _ = DeleteObject(f_title);
-            let _ = DeleteObject(f_sub);
-            let _ = DeleteObject(f_body);
-            let _ = DeleteObject(f_mono);
-            let _ = SelectObject(dc, old);
-            let _ = DeleteObject(bmp);
-            let _ = DeleteDC(dc);
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        dpi: u32,
+        w: i32,
+        h: i32,
+        ru: bool,
+        scope: InstallScope,
+        look: SetupLook,
+        autostart: bool,
+        elevated: bool,
+        source_dir: Option<PathBuf>,
+        selected_apps: HashSet<&'static str>,
+    ) -> Self {
+        Self {
+            dpi: dpi.max(96),
+            w: w.max(1),
+            h: h.max(1),
+            ru,
+            screen: SetupScreen::Main,
+            look,
+            scope,
+            autostart,
+            launch_onboarding: true,
+            elevated,
+            source_dir,
+            selected_apps,
+            expanded_packs: HashSet::new(),
+            pack_scroll_y: 0,
+            pack_max_scroll: 0,
+            busy: false,
+            active_job: AsyncJobKind::Install,
+            progress_pct: 0,
+            progress_step_ru: String::new(),
+            progress_step_en: String::new(),
+            job_outcome: None,
+            shared_progress: Arc::new(Mutex::new(SharedProgress {
+                percent: 0,
+                step_ru: String::new(),
+                step_en: String::new(),
+                done: None,
+            })),
+            status: String::new(),
+            status_err: false,
+            hover: (-1, -1),
+            hits: Vec::with_capacity(64),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn btn(
-        &mut self,
-        hdc: isize,
-        font: isize,
-        rc: Rect,
-        label: &str,
-        bg: u32,
-        hov_bg: u32,
-        border: u32,
-        hov_border: u32,
-        fg: u32,
-        act: BtnAction,
-    ) {
-        let h = rc.contains(self.hover.0, self.hover.1);
-        draw_round(hdc, rc, if h { hov_bg } else { bg }, if h { hov_border } else { border }, self.dip(9));
-        draw_txt(hdc, font, fg, label, rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        self.hits.push(Hit { rc, act });
+    pub(crate) fn t<'a>(&self, ru: &'a str, en: &'a str) -> &'a str {
+        if self.ru { ru } else { en }
     }
 
-    fn click(&mut self, act: BtnAction) -> ClickEffect {
+    fn click(&mut self, act: BtnAction, click_y: i32) -> ClickEffect {
         match act {
             BtnAction::ToggleLang => self.ru = !self.ru,
+            BtnAction::SelectLook(l) => {
+                if !self.busy {
+                    self.look = l;
+                }
+            }
             BtnAction::ScopeUser => {
                 if self.elevated {
                     self.status = self
@@ -1742,47 +2543,171 @@ impl SetupApp {
             }
             BtnAction::ScopeMachine => {
                 if !self.elevated {
-                    return ClickEffect::ElevateMachine(self.source_dir.clone());
+                    return ClickEffect::ElevateMachine {
+                        source_dir: self.source_dir.clone(),
+                        look: self.look,
+                        autostart: self.autostart,
+                        ru: self.ru,
+                        selected_apps: ordered_selected_app_ids(&self.selected_apps),
+                    };
                 } else {
                     self.scope = InstallScope::Machine;
                     self.status.clear();
                 }
             }
             BtnAction::ToggleAutoStart => self.autostart = !self.autostart,
-            BtnAction::ToggleLaunchOnboarding => self.launch_onboarding = !self.launch_onboarding,
-            BtnAction::DoInstall => {
-                match run_install(
-                    self.scope,
-                    self.source_dir.as_deref(),
-                    self.autostart,
-                    self.launch_onboarding,
-                ) {
-                    Ok(m) => {
-                        self.status = m;
-                        self.status_err = false;
-                    }
-                    Err(e) => {
-                        self.status = e;
-                        self.status_err = true;
-                    }
+            BtnAction::OpenPacks => {
+                if !self.busy {
+                    self.screen = SetupScreen::Packs;
                 }
             }
-            BtnAction::DoUninstall => match run_uninstall(self.scope) {
-                Ok((m, self_inside)) => {
-                    self.status = m;
-                    self.status_err = false;
-                    if self_inside {
-                        return ClickEffect::CloseWindow;
+            BtnAction::BackToMain => {
+                if !self.busy {
+                    self.screen = SetupScreen::Main;
+                }
+            }
+            BtnAction::TogglePack(pack) => {
+                let any_sel = suite_catalog::apps_in_pack(pack)
+                    .any(|a| self.selected_apps.contains(a.id));
+                suite_catalog::toggle_pack_defaults(&mut self.selected_apps, pack, !any_sel);
+            }
+            BtnAction::ExpandPack(pack) => {
+                if !self.expanded_packs.remove(&pack) {
+                    self.expanded_packs.insert(pack);
+                }
+            }
+            BtnAction::ToggleApp(app_id) => {
+                suite_catalog::toggle_selection_with_radio(&mut self.selected_apps, app_id);
+            }
+            BtnAction::ClearPacks => {
+                self.selected_apps.clear();
+            }
+            BtnAction::ScrollTrackClick => {
+                let (_, sb) = compute_packs_viewport(self.w, self.h, self.dpi);
+                if sb.height() > 0 && self.pack_max_scroll > 0 {
+                    let frac = ((click_y - sb.top) as f64 / sb.height() as f64).clamp(0.0, 1.0);
+                    self.pack_scroll_y = (frac * self.pack_max_scroll as f64).round() as i32;
+                }
+            }
+            BtnAction::DoInstall => {
+                if self.busy {
+                    return ClickEffect::None;
+                }
+                let selected_apps = ordered_selected_app_ids(&self.selected_apps);
+                self.begin_async_job(
+                    AsyncJobKind::Install,
+                    "Подготовка установки...",
+                    "Preparing installation...",
+                );
+                return ClickEffect::StartInstall(InstallRequest {
+                    scope: self.scope,
+                    explicit_src: self.source_dir.clone(),
+                    autostart: self.autostart,
+                    look: self.look,
+                    selected_apps,
+                    start_daemon: true,
+                    launch_hub_immediately: false,
+                    launch_onboarding: self.launch_onboarding,
+                    ru: self.ru,
+                });
+            }
+            BtnAction::DoRestoreWindows => {
+                if self.busy {
+                    return ClickEffect::None;
+                }
+                self.begin_async_job(
+                    AsyncJobKind::RestoreWindows,
+                    "Восстановление Windows...",
+                    "Restoring Windows state...",
+                );
+                return ClickEffect::StartRestore {
+                    scope: self.scope,
+                    source_dir: self.source_dir.clone(),
+                    ru: self.ru,
+                };
+            }
+            BtnAction::DoUninstall => {
+                if self.busy {
+                    return ClickEffect::None;
+                }
+                self.begin_async_job(
+                    AsyncJobKind::Uninstall,
+                    "Подготовка удаления (0-diff)...",
+                    "Preparing 0-diff uninstall...",
+                );
+                return ClickEffect::StartUninstall {
+                    scope: self.scope,
+                    ru: self.ru,
+                };
+            }
+            BtnAction::LaunchHubAndClose => {
+                let (target_dir, selected_apps) = match self.job_outcome {
+                    Some(JobOutcome::Installed(ref rep)) => {
+                        (rep.target_dir.clone(), rep.selected_apps.clone())
                     }
+                    _ => (
+                        self.scope.target_dir(),
+                        ordered_selected_app_ids(&self.selected_apps),
+                    ),
+                };
+                return ClickEffect::LaunchHubAndClose {
+                    target_dir,
+                    selected_apps,
+                    launch_onboarding: self.launch_onboarding,
+                };
+            }
+            BtnAction::CloseSetup => {
+                if !self.busy {
+                    return ClickEffect::CloseWindow;
                 }
-                Err(e) => {
-                    self.status = e;
-                    self.status_err = true;
-                }
-            },
+            }
         }
         ClickEffect::None
     }
+
+    fn begin_async_job(&mut self, kind: AsyncJobKind, ru: &str, en: &str) {
+        self.busy = true;
+        self.active_job = kind;
+        self.screen = SetupScreen::Progress;
+        self.progress_pct = 5;
+        self.progress_step_ru = ru.to_string();
+        self.progress_step_en = en.to_string();
+        self.job_outcome = None;
+        self.status.clear();
+        self.status_err = false;
+        if let Ok(mut guard) = self.shared_progress.lock() {
+            guard.percent = 5;
+            guard.step_ru = ru.to_string();
+            guard.step_en = en.to_string();
+            guard.done = None;
+        }
+    }
+}
+
+fn spawn_worker_thread<F>(hwnd: isize, shared: Arc<Mutex<SharedProgress>>, work: F)
+where
+    F: FnOnce(&mut dyn FnMut(u8, &str, &str)) -> JobOutcome + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let mut report_progress = |pct: u8, ru: &str, en: &str| {
+            if let Ok(mut g) = shared.lock() {
+                g.percent = pct;
+                g.step_ru = ru.to_string();
+                g.step_en = en.to_string();
+            }
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_SETUP_PROGRESS, usize::from(pct), 0);
+            }
+        };
+        let outcome = work(&mut report_progress);
+        if let Ok(mut g) = shared.lock() {
+            g.percent = 100;
+            g.done = Some(outcome);
+        }
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_APP_SETUP_DONE, 0, 0);
+        }
+    });
 }
 
 fn handle_click_effect(hwnd: isize, cell: &RefCell<SetupApp>, eff: ClickEffect) {
@@ -1791,19 +2716,85 @@ fn handle_click_effect(hwnd: isize, cell: &RefCell<SetupApp>, eff: ClickEffect) 
         ClickEffect::CloseWindow => unsafe {
             let _ = DestroyWindow(hwnd);
         },
-        ClickEffect::ElevateMachine(src_opt) => {
+        ClickEffect::LaunchHubAndClose {
+            target_dir,
+            selected_apps,
+            launch_onboarding,
+        } => {
+            let hub = target_dir.join("rustwin-hub.exe");
+            if hub.is_file() && is_safe_non_reparse_path(&hub) {
+                let owned = build_hub_launch_args(&selected_apps, launch_onboarding);
+                let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+                let _ = rustwin_vram::nt_basis::spawn_medium_integrity(&hub, &refs, false);
+            }
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+        ClickEffect::StartInstall(req) => {
+            let shared = cell.borrow().shared_progress.clone();
+            spawn_worker_thread(hwnd, shared, move |prog| match run_install(&req, prog) {
+                Ok(rep) => JobOutcome::Installed(rep),
+                Err(e) => JobOutcome::Failed(e),
+            });
+        }
+        ClickEffect::StartUninstall { scope, ru } => {
+            let shared = cell.borrow().shared_progress.clone();
+            spawn_worker_thread(hwnd, shared, move |prog| match run_uninstall(scope, ru, prog) {
+                Ok((msg, self_inside)) => JobOutcome::Uninstalled { msg, self_inside },
+                Err(e) => JobOutcome::Failed(e),
+            });
+        }
+        ClickEffect::StartRestore {
+            scope,
+            source_dir,
+            ru,
+        } => {
+            let shared = cell.borrow().shared_progress.clone();
+            spawn_worker_thread(hwnd, shared, move |prog| {
+                match run_restore_windows(scope, source_dir.as_deref(), ru, prog) {
+                    Ok(msg) => JobOutcome::Restored(msg),
+                    Err(e) => JobOutcome::Failed(e),
+                }
+            });
+        }
+        ClickEffect::ElevateMachine {
+            source_dir,
+            look,
+            autostart,
+            ru,
+            selected_apps,
+        } => {
             let launched = if let Ok(exe) = std::env::current_exe() {
                 let verb = to_wide_nul("runas");
                 let file = to_wide_nul(&exe.to_string_lossy());
-                let mut params_s = String::from("--scope machine");
-                if let Some(ref src) = src_opt {
+                let mut params_s = format!(
+                    "--scope machine --look {} --lang {}",
+                    look.as_str(),
+                    if ru { "ru" } else { "en" }
+                );
+                if !autostart {
+                    params_s.push_str(" --no-autostart");
+                }
+                if !selected_apps.is_empty() {
+                    params_s.push_str(" --packs ");
+                    params_s.push_str(&selected_apps.join(","));
+                }
+                if let Some(ref src) = source_dir {
                     params_s.push_str(" --source ");
                     params_s.push_str(&rustwin_vram::nt_basis::quote_win32_arg(&src.to_string_lossy()));
                 }
                 let params = to_wide_nul(&params_s);
                 // SAFETY: `RefCell<SetupApp>` is NOT borrowed during modal UAC `ShellExecuteW`.
                 unsafe {
-                    ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), params.as_ptr(), null(), SW_SHOWNORMAL) > 32
+                    ShellExecuteW(
+                        0,
+                        verb.as_ptr(),
+                        file.as_ptr(),
+                        params.as_ptr(),
+                        null(),
+                        SW_SHOWNORMAL,
+                    ) > 32
                 }
             } else {
                 false
@@ -1822,40 +2813,6 @@ fn handle_click_effect(hwnd: isize, cell: &RefCell<SetupApp>, eff: ClickEffect) 
                 app.status_err = true;
             }
         }
-    }
-}
-
-fn fill_solid(hdc: isize, rc: Rect, col: u32) {
-    unsafe {
-        let br = GetStockObject(DC_BRUSH);
-        let _ = SetDCBrushColor(hdc, col);
-        let _ = FillRect(hdc, &rc, br);
-    }
-}
-
-fn draw_round(hdc: isize, rc: Rect, fill: u32, border: u32, r: i32) {
-    unsafe {
-        let _ = SetDCBrushColor(hdc, fill);
-        let _ = SetDCPenColor(hdc, border);
-        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, r, r);
-    }
-}
-
-fn make_font(face: &str, px: i32, wt: i32) -> isize {
-    let w = to_wide_nul(face);
-    unsafe { CreateFontW(-px, 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, w.as_ptr()) }
-}
-
-fn draw_txt(hdc: isize, font: isize, col: u32, text: &str, mut rc: Rect, flags: u32) {
-    if text.is_empty() {
-        return;
-    }
-    let w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        let old = SelectObject(hdc, font);
-        let _ = SetTextColor(hdc, col);
-        let _ = DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut rc, flags | DT_NOPREFIX);
-        let _ = SelectObject(hdc, old);
     }
 }
 
@@ -1888,6 +2845,21 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             }
             0
         }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp >> 16) as u16 as i16) as i32;
+            if let Ok(mut app) = cell.try_borrow_mut()
+                && app.screen == SetupScreen::Packs
+                && app.pack_max_scroll > 0
+            {
+                let step = dip(app.dpi, 54);
+                let next = app.pack_scroll_y - (delta * step / 120);
+                app.pack_scroll_y = next.clamp(0, app.pack_max_scroll);
+            }
+            unsafe {
+                let _ = InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
         WM_LBUTTONDOWN => {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
@@ -1897,7 +2869,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                     .rev()
                     .find(|h| h.rc.contains(x, y))
                     .map(|h| h.act)
-                    .map(|act| app.click(act))
+                    .map(|act| app.click(act, y))
             } else {
                 None
             };
@@ -1909,11 +2881,51 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             }
             0
         }
+        WM_APP_SETUP_PROGRESS => {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                let snap = app
+                    .shared_progress
+                    .lock()
+                    .ok()
+                    .map(|g| (g.percent, g.step_ru.clone(), g.step_en.clone()));
+                if let Some((pct, ru, en)) = snap {
+                    app.progress_pct = pct;
+                    app.progress_step_ru = ru;
+                    app.progress_step_en = en;
+                }
+            }
+            unsafe {
+                let _ = InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_APP_SETUP_DONE => {
+            let mut close_now = false;
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                app.busy = false;
+                let done_opt = app.shared_progress.lock().ok().and_then(|mut g| g.done.take());
+                if let Some(outcome) = done_opt {
+                    if let JobOutcome::Uninstalled { self_inside: true, .. } = outcome {
+                        close_now = true;
+                    }
+                    app.job_outcome = Some(outcome);
+                }
+            }
+            if close_now {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            } else {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            0
+        }
         WM_DPICHANGED => {
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.dpi = ((wp & 0xFFFF) as u32).max(96);
             }
-            // Borrow dropped before `SetWindowPos`, which synchronously dispatches `WM_SIZE`.
             if lp != 0 {
                 let suggested = unsafe { *(lp as *const Rect) };
                 unsafe {
@@ -1941,12 +2953,30 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
         }
         WM_KEYDOWN => {
             if wp == VK_ESCAPE {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
+                let (busy, on_packs) = cell
+                    .try_borrow()
+                    .map_or((false, false), |a| (a.busy, a.screen == SetupScreen::Packs));
+                if !busy {
+                    if on_packs {
+                        if let Ok(mut app) = cell.try_borrow_mut() {
+                            app.screen = SetupScreen::Main;
+                        }
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, null(), 0);
+                        }
+                    } else {
+                        unsafe {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                    }
                 }
             } else if wp == VK_RETURN {
                 let eff = if let Ok(mut app) = cell.try_borrow_mut() {
-                    Some(app.click(BtnAction::DoInstall))
+                    if !app.busy && app.screen == SetupScreen::Main {
+                        Some(app.click(BtnAction::DoInstall, 0))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -1955,6 +2985,32 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                 }
                 unsafe {
                     let _ = InvalidateRect(hwnd, null(), 0);
+                }
+            } else if matches!(wp, VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT) {
+                if let Ok(mut app) = cell.try_borrow_mut()
+                    && app.screen == SetupScreen::Packs
+                    && app.pack_max_scroll > 0
+                {
+                    let delta = match wp {
+                        VK_UP => -dip(app.dpi, 48),
+                        VK_DOWN => dip(app.dpi, 48),
+                        VK_PRIOR => -dip(app.dpi, 220),
+                        VK_NEXT => dip(app.dpi, 220),
+                        _ => 0,
+                    };
+                    app.pack_scroll_y = (app.pack_scroll_y + delta).clamp(0, app.pack_max_scroll);
+                }
+                unsafe {
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            let busy = cell.try_borrow().is_ok_and(|a| a.busy);
+            if !busy {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
                 }
             }
             0
@@ -1965,7 +3021,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             if hdc != 0
                 && let Ok(mut app) = cell.try_borrow_mut()
             {
-                app.paint(hdc);
+                render::paint_app(&mut app, hdc);
             }
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
@@ -1983,6 +3039,63 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
     }
 }
 
+/// Constructs a realistic pre-populated `SetupApp` for headless `--test-render-setup` verification.
+fn build_test_render_app(screen_name: &str, dpi: u32, ru: bool) -> Result<SetupApp, String> {
+    let dpi = dpi.clamp(96, 288);
+    let w = dip(dpi, DEFAULT_W_DIP);
+    let h = dip(dpi, DEFAULT_H_DIP);
+    let mut app = SetupApp::new(
+        dpi,
+        w,
+        h,
+        ru,
+        InstallScope::User,
+        SetupLook::Classic,
+        true,
+        false,
+        None,
+        HashSet::new(),
+    );
+    match screen_name.trim().to_ascii_lowercase().as_str() {
+        "screen1" | "s1" | "main" => {
+            app.screen = SetupScreen::Main;
+        }
+        "screen2" | "s2" | "packs" => {
+            app.screen = SetupScreen::Packs;
+            app.expanded_packs.insert(SuitePack::CodingHeavy);
+            suite_catalog::toggle_selection_with_radio(&mut app.selected_apps, "vs2022_bt");
+            suite_catalog::toggle_selection_with_radio(&mut app.selected_apps, "podman_desktop");
+            suite_catalog::toggle_selection_with_radio(&mut app.selected_apps, "cmake");
+        }
+        "screen3" | "s3" | "diff" | "progress" => {
+            app.screen = SetupScreen::Progress;
+            app.busy = false;
+            let sel = vec![
+                "vs2022_bt".to_string(),
+                "podman_desktop".to_string(),
+                "onlyoffice".to_string(),
+            ];
+            let sel_refs: Vec<&str> = sel.iter().map(String::as_str).collect();
+            let est_mb = suite_catalog::estimate_total_mb(&sel_refs);
+            app.job_outcome = Some(JobOutcome::Installed(InstallReport {
+                file_count: 17,
+                total_bytes: 5_540_000,
+                target_dir: PathBuf::from(r"%LOCALAPPDATA%\RustWin"),
+                look: SetupLook::Classic,
+                scope: InstallScope::User,
+                selected_apps: sel,
+                selected_est_mb: est_mb,
+            }));
+        }
+        other => {
+            return Err(format!(
+                "unknown screen '{other}' (expected screen1, screen2, or screen3)"
+            ));
+        }
+    }
+    Ok(app)
+}
+
 fn cli_usage_err(msg: &str) -> ! {
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
@@ -1991,18 +3104,27 @@ fn cli_usage_err(msg: &str) -> ! {
     std::process::exit(2);
 }
 
+fn default_ui_is_ru() -> bool {
+    let lid = unsafe { GetUserDefaultUILanguage() } & 0x03FF;
+    matches!(lid, 0x19 | 0x22 | 0x23 | 0x3F | 0x40)
+}
+
 fn main() {
     rustwin_vram::crash_guard::install("rustwin-setup");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let elevated = rustwin_vram::nt_basis::is_process_elevated();
     let mut scope_explicit: Option<InstallScope> = None;
     let mut source_dir: Option<PathBuf> = None;
-    let mut autostart = false;
+    let mut autostart = true;
+    let mut look = SetupLook::Classic;
+    let mut selected_apps: HashSet<&'static str> = HashSet::new();
     let mut quiet = false;
     let mut do_install = false;
     let mut do_uninstall = false;
     let mut pack_bundle: Option<(PathBuf, PathBuf)> = None;
+    let mut test_render: Option<(String, PathBuf)> = None;
     let mut lang_override: Option<bool> = None;
+    let mut dpi_override: Option<u32> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -2017,13 +3139,55 @@ fn main() {
                 i += 3;
                 continue;
             }
+            "--test-render-setup" => {
+                let (Some(sc), Some(out)) = (args.get(i + 1), args.get(i + 2)) else {
+                    cli_usage_err("--test-render-setup requires <screen1|screen2|screen3> <out.png>");
+                };
+                test_render = Some((sc.clone(), PathBuf::from(out)));
+                i += 3;
+                continue;
+            }
             "--quiet" | "/S" => quiet = true,
             "--autostart" => autostart = true,
+            "--no-autostart" => autostart = false,
+            "--look" => {
+                let Some(v) = args.get(i + 1) else {
+                    cli_usage_err("--look requires <classic|full>");
+                };
+                match SetupLook::parse(v) {
+                    Ok(l) => look = l,
+                    Err(e) => cli_usage_err(&e),
+                }
+                i += 2;
+                continue;
+            }
+            "--packs" => {
+                let Some(v) = args.get(i + 1) else {
+                    cli_usage_err("--packs requires <id1,id2,...>");
+                };
+                match parse_packs_csv(v) {
+                    Ok(set) => selected_apps = set,
+                    Err(e) => cli_usage_err(&e),
+                }
+                i += 2;
+                continue;
+            }
             "--lang" => {
                 let Some(l) = args.get(i + 1) else {
                     cli_usage_err("--lang requires <ru|en>");
                 };
                 lang_override = Some(l.eq_ignore_ascii_case("ru"));
+                i += 2;
+                continue;
+            }
+            "--dpi" => {
+                let Some(d) = args.get(i + 1) else {
+                    cli_usage_err("--dpi requires <96..288>");
+                };
+                match d.parse::<u32>() {
+                    Ok(v) if (96..=288).contains(&v) => dpi_override = Some(v),
+                    _ => cli_usage_err("--dpi must be an integer between 96 and 288"),
+                }
                 i += 2;
                 continue;
             }
@@ -2049,6 +3213,34 @@ fn main() {
             other => cli_usage_err(&format!("unknown argument '{other}'")),
         }
         i += 1;
+    }
+
+    let ui_ru = lang_override.unwrap_or_else(default_ui_is_ru);
+
+    if let Some((screen_name, out_png)) = test_render {
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            let _ = SetProcessDpiAwarenessContext(-4isize);
+        }
+        let dpi = dpi_override.unwrap_or(96);
+        let code = match build_test_render_app(&screen_name, dpi, lang_override.unwrap_or(true))
+            .and_then(|mut app| render::render_app_to_png(&mut app, &out_png))
+        {
+            Ok(()) => {
+                println!(
+                    "Rendered {screen_name} ({}x{} @ {dpi} DPI) -> {}",
+                    dip(dpi, DEFAULT_W_DIP),
+                    dip(dpi, DEFAULT_H_DIP),
+                    out_png.display()
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("rustwin-setup --test-render-setup error: {e}");
+                1
+            }
+        };
+        std::process::exit(code);
     }
 
     let scope = scope_explicit.unwrap_or(if elevated {
@@ -2078,10 +3270,27 @@ fn main() {
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
-        let code = match run_install(scope, source_dir.as_deref(), autostart, !quiet) {
-            Ok(msg) => {
+        let req = InstallRequest {
+            scope,
+            explicit_src: source_dir,
+            autostart,
+            look,
+            selected_apps: ordered_selected_app_ids(&selected_apps),
+            start_daemon: !quiet,
+            launch_hub_immediately: !quiet,
+            launch_onboarding: !quiet,
+            ru: ui_ru,
+        };
+        let code = match run_install(&req, |_, _, _| {}) {
+            Ok(rep) => {
                 if !quiet {
-                    println!("{msg}");
+                    println!(
+                        "Installed v{VERSION} ({} files, {:.2} MB, look={}) -> {}",
+                        rep.file_count,
+                        rep.total_bytes as f64 / (1024.0 * 1024.0),
+                        rep.look.as_str(),
+                        rep.target_dir.display()
+                    );
                 }
                 0
             }
@@ -2092,11 +3301,12 @@ fn main() {
         };
         std::process::exit(code);
     }
+
     if do_uninstall {
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
-        let code = match run_uninstall(scope) {
+        let code = match run_uninstall(scope, ui_ru, |_, _, _| {}) {
             Ok((msg, _)) => {
                 if !quiet {
                     println!("{msg}");
@@ -2139,8 +3349,16 @@ fn main() {
     unsafe {
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0);
     }
-    let init_w = ((work.width() * 34) / 100).clamp(640, 1180);
-    let init_h = ((work.height() * 44) / 100).clamp(470, 840);
+    let sys_dpi = unsafe { GetDpiForSystem() }.max(96);
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE;
+    let mut win_rc = Rect::new(0, 0, dip(sys_dpi, DEFAULT_W_DIP), dip(sys_dpi, DEFAULT_H_DIP));
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(&mut win_rc, style, 0, 0, sys_dpi);
+    }
+    let max_w = (work.width() * 94 / 100).max(640);
+    let max_h = (work.height() * 94 / 100).max(480);
+    let init_w = win_rc.width().clamp(640, max_w);
+    let init_h = win_rc.height().clamp(480, max_h);
     let init_x = work.left + (work.width() - init_w) / 2;
     let init_y = work.top + (work.height() - init_h) / 2;
 
@@ -2149,7 +3367,7 @@ fn main() {
             0,
             cls_w.as_ptr(),
             title_w.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+            style,
             init_x,
             init_y,
             init_w,
@@ -2166,12 +3384,29 @@ fn main() {
 
     unsafe {
         let dark: i32 = 1;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            4,
+        );
         let corner = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const corner).cast(), 4);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            4,
+        );
         if let Some(ico) = rustwin_vram::window_identity::resolve_os_icon_path() {
             let wico = to_wide_nul(&ico.to_string_lossy());
-            let hico = LoadImageW(0, wico.as_ptr(), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
+            let hico = LoadImageW(
+                0,
+                wico.as_ptr(),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_LOADFROMFILE | LR_DEFAULTSIZE,
+            );
             if hico != 0 {
                 let _ = SendMessageW(hwnd, WM_SETICON, 0, hico);
                 let _ = SendMessageW(hwnd, WM_SETICON, 1, hico);
@@ -2184,24 +3419,19 @@ fn main() {
     unsafe {
         let _ = GetClientRect(hwnd, &mut cr);
     }
-    let lid = unsafe { GetUserDefaultUILanguage() } & 0x03FF;
-    let default_ru = matches!(lid, 0x19 | 0x22 | 0x23 | 0x3F | 0x40);
 
-    let app = Box::new(RefCell::new(SetupApp {
+    let app = Box::new(RefCell::new(SetupApp::new(
         dpi,
-        w: cr.width(),
-        h: cr.height(),
-        ru: lang_override.unwrap_or(default_ru),
+        cr.width(),
+        cr.height(),
+        ui_ru,
         scope,
+        look,
         autostart,
-        launch_onboarding: true,
         elevated,
         source_dir,
-        status: String::new(),
-        status_err: false,
-        hover: (-1, -1),
-        hits: Vec::with_capacity(16),
-    }));
+        selected_apps,
+    )));
 
     let app_ptr: *const RefCell<SetupApp> = &*app;
     unsafe {
@@ -2223,6 +3453,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rustwin-setup-test-{}-{}-{seq}",
+            tag,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
 
     #[test]
     fn setup_win64_structs_elevation_and_reparse_guard_work() {
@@ -2230,16 +3475,22 @@ mod tests {
         assert_eq!(size_of::<Msg>(), 48);
         assert_eq!(size_of::<PaintStruct>(), 72);
         assert_eq!(size_of::<WndClassExW>(), 80);
+        assert_eq!(size_of::<Guid>(), 16);
+
         assert_eq!(InstallScope::parse("user"), Ok(InstallScope::User));
         assert_eq!(InstallScope::parse("machine"), Ok(InstallScope::Machine));
         assert!(InstallScope::parse("bogus").is_err());
+
+        assert_eq!(SetupLook::parse("classic"), Ok(SetupLook::Classic));
+        assert_eq!(SetupLook::parse("full"), Ok(SetupLook::Full));
+        assert!(SetupLook::parse("neon").is_err());
+
         // Strict LPE separation: User requires unelevated, Machine requires elevated
         assert!(validate_scope_elevation(InstallScope::User, false).is_ok());
         assert!(validate_scope_elevation(InstallScope::User, true).is_err());
         assert!(validate_scope_elevation(InstallScope::Machine, true).is_ok());
         assert!(validate_scope_elevation(InstallScope::Machine, false).is_err());
         assert!(is_safe_non_reparse_path(Path::new(r"C:\Windows\System32")));
-        assert_eq!(size_of::<Guid>(), 16);
     }
 
     #[test]
@@ -2255,5 +3506,278 @@ mod tests {
         let (removed, ch3) = update_path_string(&added, target, false);
         assert!(ch3);
         assert_eq!(removed, base);
+    }
+
+    #[test]
+    fn installed_manifest_roundtrip_rejects_traversal_and_preserves_foreign_user_files() {
+        let dir = make_temp_dir("manifest");
+        let target = dir.join("RustWin");
+        fs::create_dir_all(target.join(r"themes\cosmic-carbon\fonts")).unwrap();
+        fs::create_dir_all(target.join("data")).unwrap();
+
+        // Write valid manifest with duplicates & slash normalization
+        let rels = vec![
+            "rustwin.exe".to_string(),
+            "RUSTWIN.EXE".to_string(),
+            "themes/cosmic-carbon/hero.jpg".to_string(),
+            r"themes\cosmic-carbon\fonts\OFL_NOTICE.txt".to_string(),
+            "LICENSE".to_string(),
+        ];
+        let count = write_installed_manifest(&target, &rels).expect("write manifest");
+        assert_eq!(count, 4);
+
+        let raw = fs::read_to_string(target.join(MANIFEST_FILE)).unwrap();
+        let parsed = parse_installed_manifest(&raw).expect("parse manifest");
+        assert_eq!(parsed.len(), 4);
+        assert!(parsed.contains(&r"themes\cosmic-carbon\hero.jpg".to_string()));
+
+        // Fail-closed rejection of traversal, absolute path, ADS, and DOS reserved names
+        assert!(parse_installed_manifest("rustwin.exe\n..\\evil.exe\n").is_err());
+        assert!(parse_installed_manifest("C:\\Windows\\System32\\cmd.exe\n").is_err());
+        assert!(parse_installed_manifest("data\\file.txt:ads\n").is_err());
+        assert!(parse_installed_manifest("data\\NUL.txt\n").is_err());
+        assert!(write_installed_manifest(&target, &["..\\escape.exe".into()]).is_err());
+
+        // Populate owned files + known RustWin data files + a FOREIGN user file!
+        fs::write(target.join("rustwin.exe"), b"bin").unwrap();
+        fs::write(target.join(r"themes\cosmic-carbon\hero.jpg"), b"jpg").unwrap();
+        fs::write(target.join(r"themes\cosmic-carbon\fonts\OFL_NOTICE.txt"), b"ofl").unwrap();
+        fs::write(target.join("LICENSE"), b"Apache-2.0").unwrap();
+        fs::write(target.join("rustwin.exe.prev"), b"prev").unwrap();
+        fs::write(target.join(r"data\rustwin-os.toml"), b"mode = \"stock\"").unwrap();
+        fs::write(target.join(r"data\display-comfort.toml"), b"ui_theme = \"system\"").unwrap();
+        fs::write(target.join("user-precious-notes.txt"), b"DO NOT DELETE").unwrap();
+
+        let (self_in, preserved) =
+            remove_owned_target_contents(&target, None).expect("owned cleanup");
+        assert!(!self_in);
+        assert_eq!(preserved, 1);
+        // Owned files & empty RustWin subdirs MUST be deleted
+        assert!(!target.join("rustwin.exe").exists());
+        assert!(!target.join("rustwin.exe.prev").exists());
+        assert!(!target.join(r"themes\cosmic-carbon\hero.jpg").exists());
+        assert!(!target.join("themes").exists());
+        assert!(!target.join("data").exists());
+        assert!(!target.join(MANIFEST_FILE).exists());
+        // Foreign user file MUST survive untouched!
+        assert!(target.join("user-precious-notes.txt").is_file());
+
+        // Removing the foreign file and running cleanup again removes `target` cleanly (0-diff)
+        fs::remove_file(target.join("user-precious-notes.txt")).unwrap();
+        let (_, preserved2) = remove_owned_target_contents(&target, None).expect("empty cleanup");
+        assert_eq!(preserved2, 0);
+        assert!(!target.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn program_data_cleanup_removes_known_state_and_preserves_unknown() {
+        let dir = make_temp_dir("progdata");
+        let pd = dir.join("RustWin");
+        fs::create_dir_all(pd.join("elevated")).unwrap();
+        fs::create_dir_all(pd.join("crashes")).unwrap();
+        fs::write(pd.join(r"elevated\rustwind.pid"), b"1234").unwrap();
+        fs::write(pd.join(r"elevated\rustwin-journal.jsonl"), b"{}").unwrap();
+        fs::write(pd.join(r"crashes\rustwin-setup.log"), b"ok").unwrap();
+        fs::write(pd.join("persistence-baseline.tsv"), b"x").unwrap();
+
+        clean_program_data_rustwin(&pd).expect("clean program data");
+        assert!(!pd.exists());
+
+        // With unknown file inside, preserves unknown file instead of blanket remove_dir_all
+        fs::create_dir_all(&pd).unwrap();
+        fs::write(pd.join("custom-admin-note.txt"), b"keep").unwrap();
+        fs::write(pd.join("persistence-baseline.tsv"), b"remove").unwrap();
+        clean_program_data_rustwin(&pd).expect("clean with foreign");
+        assert!(pd.join("custom-admin-note.txt").is_file());
+        assert!(!pd.join("persistence-baseline.tsv").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_hub_launch_args_handles_packs_csv_onboarding_and_unknown_ids() {
+        // Packs selected -> --apply-packs --packs <csv> (deduplicated & allowlisted)
+        let args = build_hub_launch_args(
+            &[
+                "git".into(),
+                "vs2022_bt".into(),
+                "git".into(),
+                "evil_injected_pkg && calc".into(),
+            ],
+            true,
+        );
+        assert_eq!(args, vec!["--apply-packs", "--packs", "git,vs2022_bt"]);
+
+        // Empty packs + launch_onboarding = true -> --onboarding
+        let args_ob = build_hub_launch_args(&[], true);
+        assert_eq!(args_ob, vec!["--onboarding"]);
+
+        // Only unknown IDs + launch_onboarding = true -> falls back safely to --onboarding
+        let args_unknown = build_hub_launch_args(&["bogus_pkg".into()], true);
+        assert_eq!(args_unknown, vec!["--onboarding"]);
+
+        // Empty packs + launch_onboarding = false -> empty args
+        let args_none = build_hub_launch_args(&[], false);
+        assert!(args_none.is_empty());
+
+        // CLI --packs parser supports both pack slugs and app IDs, enforcing radio groups
+        let parsed = parse_packs_csv("coding_lite,vs2022_bt,vs2022_community").unwrap();
+        assert!(parsed.contains("git"));
+        assert!(parsed.contains("vs2022_community"));
+        assert!(!parsed.contains("vs2022_bt"));
+        assert!(parse_packs_csv("git,not_in_catalog").is_err());
+    }
+
+    #[test]
+    fn stop_target_processes_policy_refuses_killing_rustwin_pad() {
+        // Strict binary name allowlist before OpenProcess
+        assert!(is_rustwin_target_bin("rustwin-pad.exe"));
+        assert!(is_rustwin_target_bin("rustwind.exe"));
+        assert!(is_rustwin_target_bin("rustwin-hub.exe"));
+        assert!(!is_rustwin_target_bin("notepad.exe"));
+        assert!(!is_rustwin_target_bin("explorer.exe"));
+        assert!(!is_rustwin_target_bin("valorant.exe"));
+
+        // Policy distinction
+        assert_eq!(
+            process_stop_policy("rustwin-pad.exe"),
+            StopPolicy::GracefulOnlyRefuseKill
+        );
+        assert_eq!(
+            process_stop_policy("rustwind.exe"),
+            StopPolicy::GracefulThenTerminate
+        );
+        assert_eq!(
+            process_stop_policy("rustwin-hub.exe"),
+            StopPolicy::GracefulThenTerminate
+        );
+
+        // If rustwin-pad.exe exited cleanly after WM_CLOSE -> empty survivors -> Ok
+        assert_eq!(evaluate_post_graceful_survivors(&[], false), Ok(vec![]));
+
+        // If background helpers remain -> allowed to terminate
+        assert_eq!(
+            evaluate_post_graceful_survivors(&[(0, "rustwind.exe"), (1, "rustwin-bar.exe")], false),
+            Ok(vec![0, 1])
+        );
+
+        // If rustwin-pad.exe is STILL running -> MUST refuse termination (both EN & RU)!
+        let err_en = evaluate_post_graceful_survivors(
+            &[(0, "rustwind.exe"), (1, "rustwin-pad.exe")],
+            false,
+        )
+        .unwrap_err();
+        assert!(err_en.contains("RustWin Pad"));
+
+        let err_ru = evaluate_post_graceful_survivors(&[(0, "rustwin-pad.exe")], true).unwrap_err();
+        assert!(err_ru.contains("RustWin Pad"));
+    }
+
+    #[test]
+    fn all_three_screens_layout_bounds_and_disjoint_hit_rects_at_96_and_216_dpi() {
+        for dpi in [96u32, 216u32] {
+            for ru in [true, false] {
+                for screen_name in ["screen1", "screen2", "screen3"] {
+                    let mut app = build_test_render_app(screen_name, dpi, ru).unwrap();
+                    let dib = render::OffscreenDib::new(0, app.w, app.h).expect("dib");
+                    render::paint_app_into_dc(&mut app, dib.hdc());
+
+                    assert!(
+                        !app.hits.is_empty(),
+                        "expected interactive hit rects on {screen_name} @ {dpi} DPI"
+                    );
+                    let bounds = Rect::new(0, 0, app.w, app.h);
+                    for (i, hit) in app.hits.iter().enumerate() {
+                        assert!(
+                            hit.rc.width() > 0 && hit.rc.height() > 0,
+                            "degenerate hit rect #{i} ({:?}) on {screen_name} @ {dpi} DPI",
+                            hit.act
+                        );
+                        assert!(
+                            hit.rc.left >= bounds.left
+                                && hit.rc.top >= bounds.top
+                                && hit.rc.right <= bounds.right
+                                && hit.rc.bottom <= bounds.bottom,
+                            "hit rect #{i} ({:?}) {:?} escapes viewport {:?} on {screen_name} @ {dpi} DPI",
+                            hit.act,
+                            hit.rc,
+                            bounds
+                        );
+                        for (j, other) in app.hits.iter().enumerate().skip(i + 1) {
+                            assert!(
+                                hit.rc.intersect(other.rc).is_none(),
+                                "overlapping hit rects #{i} ({:?} {:?}) & #{j} ({:?} {:?}) on {screen_name} @ {dpi} DPI",
+                                hit.act,
+                                hit.rc,
+                                other.act,
+                                other.rc
+                            );
+                        }
+                    }
+
+                    // Screen-specific contract assertions
+                    match screen_name {
+                        "screen1" => {
+                            assert!(app.hits.iter().any(|h| h.act == BtnAction::SelectLook(SetupLook::Classic)));
+                            assert!(app.hits.iter().any(|h| h.act == BtnAction::SelectLook(SetupLook::Full)));
+                            assert!(app.hits.iter().any(|h| h.act == BtnAction::OpenPacks));
+                            assert!(app.hits.iter().any(|h| h.act == BtnAction::DoInstall));
+                            assert!(app.hits.iter().any(|h| h.act == BtnAction::DoRestoreWindows));
+                            assert!(app.hits.iter().any(|h| h.act == BtnAction::DoUninstall));
+                            assert!(app.autostart, "GUI autostart must default to true");
+                            assert_eq!(app.look, SetupLook::Classic, "Classic look must be default");
+                        }
+                        "screen2" => {
+                            assert!(app.hits.iter().any(|h| h.act == BtnAction::BackToMain));
+                            assert!(app.hits.iter().any(|h| h.act == BtnAction::ClearPacks));
+                            assert!(app.hits.iter().any(|h| h.act == BtnAction::DoInstall));
+                            assert!(app.hits.iter().any(|h| h.act == BtnAction::ToggleApp("vs2022_bt")));
+                            assert!(app.pack_max_scroll > 0);
+                        }
+                        "screen3" => {
+                            assert!(app.hits.iter().any(|h| h.act == BtnAction::LaunchHubAndClose));
+                            assert!(app.hits.iter().any(|h| h.act == BtnAction::CloseSetup));
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wizard_click_state_machine_and_radio_groups_work_cleanly() {
+        let mut app = build_test_render_app("screen1", 96, true).unwrap();
+        assert_eq!(app.screen, SetupScreen::Main);
+        assert_eq!(app.look, SetupLook::Classic);
+        assert!(app.autostart);
+
+        // Switch look to Full and open Packs screen
+        app.click(BtnAction::SelectLook(SetupLook::Full), 0);
+        assert_eq!(app.look, SetupLook::Full);
+        app.click(BtnAction::OpenPacks, 0);
+        assert_eq!(app.screen, SetupScreen::Packs);
+
+        // Master pack toggle enables CodingHeavy defaults, then toggles off cleanly
+        app.click(BtnAction::TogglePack(SuitePack::CodingHeavy), 0);
+        assert!(app.selected_apps.contains("vs2022_bt"));
+        // Radio exclusion switches vs2022_bt -> vs2022_community cleanly
+        app.click(BtnAction::ToggleApp("vs2022_community"), 0);
+        assert!(app.selected_apps.contains("vs2022_community"));
+        assert!(!app.selected_apps.contains("vs2022_bt"));
+
+        // Clear all and navigate back to Screen 1
+        app.click(BtnAction::ClearPacks, 0);
+        assert!(app.selected_apps.is_empty());
+        app.click(BtnAction::BackToMain, 0);
+        assert_eq!(app.screen, SetupScreen::Main);
+
+        // Busy guard blocks double-click DoInstall / DoUninstall / DoRestoreWindows
+        app.busy = true;
+        assert!(matches!(app.click(BtnAction::DoInstall, 0), ClickEffect::None));
+        assert!(matches!(app.click(BtnAction::DoUninstall, 0), ClickEffect::None));
+        assert!(matches!(app.click(BtnAction::DoRestoreWindows, 0), ClickEffect::None));
     }
 }

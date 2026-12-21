@@ -5,7 +5,8 @@
 //! - 1-click Audio Output Device switcher pill (Headphones / Monitor / VB-Audio via COM IPolicyConfig)
 //! - 3 chunky 46 px tactile pill sliders with visible glowing round thumb knobs, GDI vector icons,
 //!   circular `-` / `+` steppers, drag capture, and mouse-wheel support
-//! - 4-theme live swatch switcher (`Forge`, `Nebula`, `Orbital`, `Studio`) synced with Dashboard
+//! - 5-theme live swatch switcher (`Forge`, `Nebula`, `Orbital`, `Studio`, `Light`) synced with Dashboard
+//! - 3 sculpted utility pills (`Не спать` / Awake RAII guard, `Экран OFF` 1-click display off, `Инструменты` Hub Tools)
 //! - 4 sculpted quick-action footer buttons (`Палитра`, `Задачи`, `Скрин`, `Блок`)
 
 use std::cell::RefCell;
@@ -91,7 +92,7 @@ const FW_BOLD: i32 = 700;
 const PS_SOLID: i32 = 0;
 
 const BASE_W: i32 = 396;
-const BASE_H: i32 = 556;
+const BASE_H: i32 = 598;
 const QS_CLASS: &str = "RustWinQuickSettingsClass";
 
 #[repr(C)]
@@ -342,13 +343,16 @@ enum HitZone {
     SliderPlus(SliderKind),
     SliderMute,
     ThemePick(UiTheme),
+    UtilAwake,
+    UtilScreenOff,
+    UtilTools,
     FootPalette,
     FootTaskMgr,
     FootSnip,
     FootLock,
 }
 
-const FOCUS_ORDER: [HitZone; 20] = [
+const FOCUS_ORDER: [HitZone; 23] = [
     HitZone::TileNight,
     HitZone::TileMode,
     HitZone::TileBorder,
@@ -365,6 +369,9 @@ const FOCUS_ORDER: [HitZone; 20] = [
     HitZone::ThemePick(UiTheme::OrbitalCockpit),
     HitZone::ThemePick(UiTheme::LuminousStudio),
     HitZone::ThemePick(UiTheme::DaylightStudio),
+    HitZone::UtilAwake,
+    HitZone::UtilScreenOff,
+    HitZone::UtilTools,
     HitZone::FootPalette,
     HitZone::FootTaskMgr,
     HitZone::FootSnip,
@@ -419,6 +426,7 @@ struct QsInner {
     hover: Option<HitZone>,
     focused: Option<HitZone>,
     dragging: Option<SliderKind>,
+    awake_guard: Option<rustwin_vram::power_tools::AwakeGuard>,
     pending_toast: Option<(String, String, u32)>,
     zones: Vec<ZoneRect>,
     font_hdr: isize,
@@ -586,8 +594,29 @@ impl QsInner {
             });
         }
 
+        // 3 Sculpted Utility Pills (Awake keep-alive, 1-Click Monitor Off, Hub Tools)
+        let uy = ty + th + self.scale(8);
+        let uh = self.scale(34);
+        let u_gap = self.scale(6);
+        let uw = (inner_w - u_gap * 2) / 3;
+        for (i, zone) in [
+            HitZone::UtilAwake,
+            HitZone::UtilScreenOff,
+            HitZone::UtilTools,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x0 = pad + (i as i32) * (uw + u_gap);
+            let x1 = if i == 2 { pad + inner_w } else { x0 + uw };
+            self.zones.push(ZoneRect {
+                zone,
+                rc: Rect { left: x0, top: uy, right: x1, bottom: uy + uh },
+            });
+        }
+
         // 4 Sculpted Footer Quick-Action Pills
-        let fy = ty + th + self.scale(10);
+        let fy = uy + uh + self.scale(10);
         let fh = self.scale(40);
         let f_gap = self.scale(8);
         let fw = (inner_w - f_gap * 3) / 4;
@@ -601,9 +630,10 @@ impl QsInner {
         .enumerate()
         {
             let x0 = pad + (i as i32) * (fw + f_gap);
+            let x1 = if i == 3 { pad + inner_w } else { x0 + fw };
             self.zones.push(ZoneRect {
                 zone,
-                rc: Rect { left: x0, top: fy, right: x0 + fw, bottom: fy + fh },
+                rc: Rect { left: x0, top: fy, right: x1, bottom: fy + fh },
             });
         }
     }
@@ -1292,6 +1322,111 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             );
         }
 
+        // 3 Sculpted Utility Pills (Awake keep-alive, 1-Click Monitor Off, Hub Tools)
+        let awake_on = st.awake_guard.is_some();
+        if let Some(urc) = st.zone_rect(HitZone::UtilAwake) {
+            let hov = st.hover == Some(HitZone::UtilAwake) || st.focused == Some(HitZone::UtilAwake);
+            let _ = SelectObject(mem_dc, if awake_on || hov { pen_warm } else { pen_b });
+            let _ = SelectObject(
+                mem_dc,
+                if awake_on {
+                    br_warm_t
+                } else if hov {
+                    br_hov
+                } else {
+                    br_tile
+                },
+            );
+            let _ = RoundRect(mem_dc, urc.left, urc.top, urc.right, urc.bottom, st.scale(9), st.scale(9));
+            draw_specular_edge(mem_dc, urc, st.scale(8), if awake_on || hov { pen_warm } else { pen_spec });
+
+            // Glowing status indicator dot (outer warm halo when active + bright core; strictly deselect before DeleteObject)
+            let dot_cx = urc.left + st.scale(13);
+            let dot_cy = (urc.top + urc.bottom) / 2;
+            let dot_r = st.scale(3).max(2);
+            if awake_on {
+                let halo_r = dot_r + st.scale(2).max(2);
+                let prev_p = SelectObject(mem_dc, pen_warm);
+                let prev_b = SelectObject(mem_dc, br_f_warm);
+                let _ = Ellipse(
+                    mem_dc,
+                    dot_cx - halo_r,
+                    dot_cy - halo_r,
+                    dot_cx + halo_r,
+                    dot_cy + halo_r,
+                );
+                let _ = SelectObject(mem_dc, prev_b);
+                let _ = SelectObject(mem_dc, prev_p);
+            }
+            let dot_col = if awake_on {
+                p.warm
+            } else if hov {
+                p.accent
+            } else {
+                p.border
+            };
+            let br_dot = CreateSolidBrush(dot_col);
+            let pen_dot = CreatePen(PS_SOLID, 1, dot_col);
+            let prev_p = SelectObject(mem_dc, pen_dot);
+            let prev_b = SelectObject(mem_dc, br_dot);
+            let _ = Ellipse(
+                mem_dc,
+                dot_cx - dot_r,
+                dot_cy - dot_r,
+                dot_cx + dot_r,
+                dot_cy + dot_r,
+            );
+            let _ = SelectObject(mem_dc, prev_b);
+            let _ = SelectObject(mem_dc, prev_p);
+            let _ = DeleteObject(br_dot);
+            let _ = DeleteObject(pen_dot);
+
+            draw_txt(
+                mem_dc,
+                st.font_foot,
+                if awake_on {
+                    p.val_warm
+                } else if hov {
+                    p.warm
+                } else {
+                    p.text
+                },
+                if ru { "Не спать" } else { "Awake" },
+                Rect {
+                    left: urc.left + st.scale(23),
+                    top: urc.top,
+                    right: urc.right - st.scale(6),
+                    bottom: urc.bottom,
+                },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+
+        for (zone, label, hov_pen, hov_col) in [
+            (HitZone::UtilScreenOff, if ru { "Экран OFF" } else { "Screen Off" }, pen_sec, p.secondary),
+            (HitZone::UtilTools, if ru { "Инструменты" } else { "Tools" }, pen_acc, p.accent),
+        ] {
+            let Some(urc) = st.zone_rect(zone) else { continue };
+            let hov = st.hover == Some(zone) || st.focused == Some(zone);
+            let _ = SelectObject(mem_dc, if hov { hov_pen } else { pen_b });
+            let _ = SelectObject(mem_dc, if hov { br_hov } else { br_tile });
+            let _ = RoundRect(mem_dc, urc.left, urc.top, urc.right, urc.bottom, st.scale(9), st.scale(9));
+            draw_specular_edge(mem_dc, urc, st.scale(8), if hov { hov_pen } else { pen_spec });
+            draw_txt(
+                mem_dc,
+                st.font_foot,
+                if hov { hov_col } else { p.text },
+                label,
+                Rect {
+                    left: urc.left + st.scale(5),
+                    top: urc.top,
+                    right: urc.right - st.scale(5),
+                    bottom: urc.bottom,
+                },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+
         // 4 Sculpted Footer Quick Actions
         for (zone, label) in [
             (HitZone::FootPalette, if ru { "Палитра" } else { "Palette" }),
@@ -1348,6 +1483,7 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
     unsafe {
         let mut hide_after = false;
         let mut lock_after = false;
+        let mut screen_off_after = false;
         let mut new_border_col: Option<u32> = None;
         let mut audio_menu_req = None;
         let mut ms_settings_uri: Option<&'static str> = None;
@@ -1437,6 +1573,52 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
                     st.step_slider(kind, step);
                 }
                 HitZone::SliderTrack(_) => {}
+                HitZone::UtilAwake => {
+                    let ru = rustwin_vram::paths::is_ui_russian();
+                    if st.awake_guard.is_some() {
+                        st.awake_guard = None;
+                        st.pending_toast = Some((
+                            if ru { "АВТОСОН ВОЗОБНОВЛЁН" } else { "Sleep timer restored" }.into(),
+                            if ru { "ВЫКЛ" } else { "OFF" }.into(),
+                            st.pal.secondary,
+                        ));
+                    } else {
+                        match rustwin_vram::power_tools::acquire_awake(
+                            true,
+                            "RustWin Quick Settings Awake",
+                        ) {
+                            Ok(g) => {
+                                st.awake_guard = Some(g);
+                                st.pending_toast = Some((
+                                    if ru {
+                                        "РЕЖИМ «НЕ СПАТЬ» ВКЛ"
+                                    } else {
+                                        "Awake mode ON (screen stays on)"
+                                    }
+                                    .into(),
+                                    if ru { "АКТИВЕН" } else { "ON" }.into(),
+                                    st.pal.warm,
+                                ));
+                            }
+                            Err(e) => {
+                                st.pending_toast = Some((
+                                    if ru { "ОШИБКА «НЕ СПАТЬ»" } else { "Awake mode error" }
+                                        .into(),
+                                    e,
+                                    st.pal.coral,
+                                ));
+                            }
+                        }
+                    }
+                }
+                HitZone::UtilScreenOff => {
+                    hide_after = true;
+                    screen_off_after = true;
+                }
+                HitZone::UtilTools => {
+                    spawn_helper("rustwin-hub.exe", &["--tools"], false);
+                    hide_after = true;
+                }
                 HitZone::FootPalette => {
                     spawn_helper("rustwin-palette.exe", &[], false);
                     hide_after = true;
@@ -1515,6 +1697,13 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
                 let _ = ReleaseCapture();
             }
             let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        if screen_off_after {
+            let _ = std::thread::Builder::new()
+                .name("rustwin-screen-off".into())
+                .spawn(|| {
+                    let _ = rustwin_vram::power_tools::turn_monitors_off(350);
+                });
         }
         if lock_after {
             let _ = LockWorkStation();
@@ -1873,6 +2062,7 @@ impl QuickSettingsFlyout {
                 hover: None,
                 focused: None,
                 dragging: None,
+                awake_guard: None,
                 pending_toast: None,
                 zones: Vec::with_capacity(32),
                 font_hdr: 0,
@@ -2120,5 +2310,21 @@ mod tests {
         assert_eq!(step_focus(None, -1), FOCUS_ORDER[FOCUS_ORDER.len() - 1]);
         assert_eq!(step_focus(Some(FOCUS_ORDER[0]), -1), FOCUS_ORDER[FOCUS_ORDER.len() - 1]);
         assert_eq!(step_focus(Some(FOCUS_ORDER[FOCUS_ORDER.len() - 1]), 1), FOCUS_ORDER[0]);
+    }
+
+    #[test]
+    fn utility_row_zones_are_in_focus_order() {
+        let awake_idx = FOCUS_ORDER.iter().position(|&z| z == HitZone::UtilAwake);
+        let screen_off_idx = FOCUS_ORDER.iter().position(|&z| z == HitZone::UtilScreenOff);
+        let tools_idx = FOCUS_ORDER.iter().position(|&z| z == HitZone::UtilTools);
+        let theme_last_idx = FOCUS_ORDER
+            .iter()
+            .position(|&z| z == HitZone::ThemePick(UiTheme::DaylightStudio));
+        let foot_first_idx = FOCUS_ORDER.iter().position(|&z| z == HitZone::FootPalette);
+
+        assert_eq!(awake_idx, theme_last_idx.map(|i| i + 1));
+        assert_eq!(screen_off_idx, awake_idx.map(|i| i + 1));
+        assert_eq!(tools_idx, screen_off_idx.map(|i| i + 1));
+        assert_eq!(foot_first_idx, tools_idx.map(|i| i + 1));
     }
 }

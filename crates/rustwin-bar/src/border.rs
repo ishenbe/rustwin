@@ -702,7 +702,7 @@ pub struct ActiveWindowBorder {
 }
 
 impl ActiveWindowBorder {
-    pub fn create() -> Option<Self> {
+    pub fn create(initial_enabled: bool) -> Option<Self> {
         unsafe {
             let hinst = GetModuleHandleW(null());
             let cls_w = to_wide_nul(BORDER_CLASS);
@@ -747,7 +747,7 @@ impl ActiveWindowBorder {
                 height: 100,
                 dpi: 96,
                 accent: COL_AMBER,
-                enabled: true,
+                enabled: initial_enabled,
                 dragging: false,
                 visible: false,
                 last_rc: Rect { left: 0, top: 0, right: 0, bottom: 0 },

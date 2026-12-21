@@ -20,8 +20,10 @@ mod icons;
 mod net_disk;
 mod notifs;
 mod onboarding;
+mod privacy_panel;
 mod subsystems;
 mod theme;
+mod tools_panel;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -58,6 +60,9 @@ use theme::{
 
 const HUB_CLASS_NAME: &str = "RustWinHubWndClass";
 const HUB_COPYDATA_MAGIC: usize = 0x5257_4855; // "RWHU"
+const HUB_COPYDATA_APPLY_PACKS_MAGIC: usize = 0x5257_4850; // "RWHP"
+const LOOK_REVERT_TIMER_ID: usize = 2;
+const LOOK_REVERT_COUNTDOWN_SECS: u8 = 15;
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
@@ -68,6 +73,7 @@ const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_SETCURSOR: u32 = 0x0020;
 const WM_GETMINMAXINFO: u32 = 0x0024;
 const SIZE_MINIMIZED: usize = 1;
+const WM_COPYGLOBALDATA: u32 = 0x0049;
 const WM_COPYDATA: u32 = 0x004A;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_SETICON: u32 = 0x0080;
@@ -81,6 +87,7 @@ const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_POWERBROADCAST: u32 = 0x0218;
+const WM_DROPFILES: u32 = 0x0233;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
@@ -92,6 +99,7 @@ const WM_APP_NOTIFS_DONE: u32 = 0x8005;
 const WM_APP_DISPLAY_CLI_DONE: u32 = 0x8006;
 const WM_APP_SUBSYSTEM_DONE: u32 = 0x8007;
 const WM_APP_SUBSYSTEM_MUTATION_DONE: u32 = 0x8008;
+const WM_APP_PACK_QUEUE_UPDATE: u32 = 0x8009;
 const SMTO_BLOCK: u32 = 0x0001;
 const SMTO_ABORTIFHUNG: u32 = 0x0002;
 const WAIT_OBJECT_0: u32 = 0;
@@ -167,6 +175,7 @@ const VK_8: usize = 0x38;
 const VK_C: usize = 0x43;
 const VK_F: usize = 0x46;
 const VK_R: usize = 0x52;
+const VK_V: usize = 0x56;
 const VK_F1: usize = 0x70;
 const VK_F5: usize = 0x74;
 
@@ -358,6 +367,13 @@ unsafe extern "system" {
     fn DwmSetWindowAttribute(hwnd: isize, attr: u32, val: *const c_void, cb: u32) -> i32;
 }
 
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn DragAcceptFiles(hwnd: isize, f_accept: i32);
+    fn DragQueryFileW(h_drop: isize, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
+    fn DragFinish(h_drop: isize);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum HubTab {
@@ -447,6 +463,7 @@ pub(crate) enum SystemSubTab {
     NetDisk,
     Crashes,
     Doctor,
+    Tools,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,6 +496,83 @@ enum ConfirmAction {
     DreamSuiteAction { id: &'static str, name: &'static str, install: bool },
     RemediateHkcuDrift { count: usize },
     PruneDrivers { infs: Vec<String> },
+    PosixDeleteFile { path: String },
+    RebootFirmware { uefi: bool },
+    KillPortOwner { pid: u32, port: u16, name: String },
+    ShredFile { path: String },
+    CleanFsTraces,
+    ToggleUsbWriteProtect { read_only: bool },
+    SanitizeUsbVolume { letter: char },
+}
+
+fn is_inspectable_container_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "pdf" | "docx" | "xlsx" | "pptx" | "mp4" | "mkv" | "mov"
+            )
+        })
+}
+
+fn format_fs_file_sanitize_message(
+    rep: &rustwin_vram::fs_privacy::MetadataStripReport,
+    inspection: Option<&rustwin_vram::fs_privacy::FilePrivacyInspection>,
+    lang: Lang,
+) -> String {
+    if let Some(insp) = inspection {
+        let warn = match lang {
+            Lang::Ru => insp.container_warning_ru.as_str(),
+            Lang::En => insp.container_warning_en.as_str(),
+        };
+        if !warn.is_empty() {
+            return format!(
+                "{} [{}]: ADS: {} · {} — {warn}",
+                tr(lang, "Потоки ADS очищены", "ADS stripped"),
+                insp.format,
+                rep.ads_removed,
+                format_size_bilingual(rep.bytes_after, lang),
+            );
+        }
+    }
+    format!(
+        "{} [{}]: {} {}, ADS: {} · {} -> {}",
+        tr(lang, "Метаданные очищены", "Metadata stripped"),
+        rep.format,
+        tr(lang, "сегментов", "segments"),
+        rep.stripped_segments,
+        rep.ads_removed,
+        format_size_bilingual(rep.bytes_before, lang),
+        format_size_bilingual(rep.bytes_after, lang),
+    )
+}
+
+fn format_volume_sanitize_message(
+    rep: &rustwin_vram::fs_privacy::VolumePurgeReport,
+    lang: Lang,
+) -> String {
+    let usn_lbl = if rep.usn_deleted {
+        tr(lang, "удалён", "deleted")
+    } else {
+        tr(lang, "без изм.", "unchanged")
+    };
+    let trim_lbl = if rep.trim_executed {
+        tr(lang, "да", "yes")
+    } else {
+        tr(lang, "нет", "no")
+    };
+    let note = match lang {
+        Lang::Ru => rep.honest_note_ru.as_str(),
+        Lang::En => rep.honest_note_en.as_str(),
+    };
+    format!(
+        "{} {}: MFT {}, USN: {usn_lbl}, TRIM: {trim_lbl}, ADS/clutter: {} — {note}",
+        tr(lang, "Санитация NTFS", "NTFS scrub"),
+        rep.drive,
+        rep.mft_slots_scrubbed,
+        rep.removed_items,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -507,6 +601,9 @@ pub(crate) enum HitAction {
     SelectAudioDevice(usize),
     ToggleAppMute(u32),
     SetMode(&'static str),
+    SetLookMode(&'static str),
+    KeepFullLook,
+    RevertLookNow,
     SetTheme(UiTheme),
     SetHotkeyProfile(&'static str),
     OpenOnboarding,
@@ -560,7 +657,10 @@ pub(crate) enum HitAction {
     SetPowerPlan(subsystems::PowerPlan),
     SetDnsPreset(subsystems::DnsPreset),
     AppsSubTab(AppsSubTab),
-    SuiteCategory(Option<dream_suite::SuiteCategory>),
+    SuitePack(Option<dream_suite::SuitePack>),
+    InstallPackDefaults(dream_suite::SuitePack),
+    RetryFailedPacks,
+    DismissPackQueue,
     RequestSuiteAction(&'static str, bool),
     SelectNetProc(u32),
     SelectDrive(String),
@@ -579,6 +679,10 @@ pub(crate) enum HitAction {
     ApplyWin7Clarity,
     CleanUserPath,
     LaunchClassicApplet(ClassicApplet),
+    Tools(tools_panel::ToolsAction),
+    ToggleNetPortsMode(bool),
+    SelectListeningPort(usize),
+    RequestKillPortOwner,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -838,9 +942,12 @@ struct SharedWorkerData {
 struct LaunchOptions {
     tab: HubTab,
     system_subtab: Option<SystemSubTab>,
+    tools_section: Option<tools_panel::ToolsSection>,
     lang_override: Option<Lang>,
     theme_override: Option<UiTheme>,
     force_onboarding: bool,
+    apply_packs: bool,
+    pack_ids: Vec<String>,
 }
 
 struct HubApp {
@@ -905,6 +1012,8 @@ struct HubApp {
     pending_hz_op: Option<PendingHzOp>,
     pending_hz_confirm: Option<PendingHzConfirm>,
     hz_seq: u64,
+    look_revert_secs_left: Option<u8>,
+    look_switch_until: Option<Instant>,
     apps: Vec<apps::InstalledApp>,
     apps_loading: bool,
     apps_loaded: bool,
@@ -916,11 +1025,12 @@ struct HubApp {
     last_apps_vis_rows: usize,
     apps_bg: Arc<Mutex<Option<Vec<apps::InstalledApp>>>>,
     apps_subtab: AppsSubTab,
-    suite_cat: Option<dream_suite::SuiteCategory>,
+    suite_pack: Option<dream_suite::SuitePack>,
     suite_search: String,
     suite_scroll: usize,
     last_suite_vis_rows: usize,
     suite_busy_id: Option<&'static str>,
+    pack_queue: Arc<Mutex<dream_suite::PackQueueState>>,
     notifs: notifs::NotifState,
     notifs_loading: bool,
     notifs_loaded: bool,
@@ -957,12 +1067,16 @@ struct HubApp {
     events_bg: Arc<Mutex<Option<Vec<subsystems::EventEntry>>>>,
     handle_anomalies: Vec<net_disk::HandleAnomaly>,
     handle_anomalies_bg: Arc<Mutex<Option<Vec<net_disk::HandleAnomaly>>>>,
+    minidumps: Vec<rustwin_vram::minidump_ram::MinidumpReport>,
+    minidumps_bg: Arc<Mutex<Option<Vec<rustwin_vram::minidump_ram::MinidumpReport>>>>,
     net_disk: net_disk::NetDiskSnapshot,
     net_disk_loading: bool,
     net_disk_loaded: bool,
     disk_optimizing: bool,
     net_disk_search: String,
+    net_ports_mode: bool,
     selected_net_pid: Option<u32>,
+    selected_port_idx: Option<usize>,
     net_disk_scroll: usize,
     last_net_disk_vis_rows: usize,
     net_disk_bg: Arc<Mutex<Option<net_disk::NetDiskSnapshot>>>,
@@ -986,6 +1100,7 @@ struct HubApp {
     doctor_monitors_bg: Arc<Mutex<Option<Vec<rustwin_vram::display::PhysicalMonitorInfo>>>>,
     doctor_scroll: i32,
     doctor_max_scroll: i32,
+    tools_state: tools_panel::ToolsState,
     subsystem_mutation_result: Arc<Mutex<VecDeque<(String, bool, u8)>>>,
 }
 
@@ -1092,6 +1207,9 @@ impl HubApp {
                     SystemSubTab::Crashes if !self.events_loading => self.start_events_scan_bg(),
                     SystemSubTab::Doctor if !self.doctor_v2_loading => {
                         self.start_doctor_v2_scan_bg();
+                    }
+                    SystemSubTab::Tools => {
+                        self.start_active_tools_section_scan_bg(true);
                     }
                     _ => {}
                 }
@@ -1275,17 +1393,22 @@ impl HubApp {
         self.events_loading = true;
         let slot = Arc::clone(&self.events_bg);
         let handles_slot = Arc::clone(&self.handle_anomalies_bg);
+        let dumps_slot = Arc::clone(&self.minidumps_bg);
         let hwnd = self.hwnd;
         let _ = std::thread::Builder::new()
             .name("rustwin-hub-events-scan".into())
             .spawn(move || {
                 let list = subsystems::collect_crash_events();
                 let anomalies = net_disk::scan_handle_anomalies(3000);
+                let dumps = rustwin_vram::minidump_ram::scan_system_minidumps(5);
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(list);
                 }
                 if let Ok(mut g) = handles_slot.lock() {
                     *g = Some(anomalies);
+                }
+                if let Ok(mut g) = dumps_slot.lock() {
+                    *g = Some(dumps);
                 }
                 unsafe {
                     let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 3, 0);
@@ -1333,23 +1456,20 @@ impl HubApp {
             .collect()
     }
 
-    fn filtered_suite_indices(&self) -> Vec<usize> {
-        let q = self.suite_search.trim().to_ascii_lowercase();
-        dream_suite::DREAM_SUITE_CATALOG
+    fn filtered_listening_ports_indices(&self) -> Vec<usize> {
+        let q = self.net_disk_search.trim().to_ascii_lowercase();
+        self.net_disk
+            .listening_ports
             .iter()
             .enumerate()
-            .filter_map(|(i, app)| {
-                if let Some(cat) = self.suite_cat
-                    && app.category != cat
-                {
-                    return None;
-                }
+            .filter_map(|(i, ep)| {
                 if q.is_empty()
-                    || app.name.to_ascii_lowercase().contains(&q)
-                    || app.replaces.to_ascii_lowercase().contains(&q)
-                    || app.id.to_ascii_lowercase().contains(&q)
-                    || app.desc_ru.to_ascii_lowercase().contains(&q)
-                    || app.desc_en.to_ascii_lowercase().contains(&q)
+                    || ep.proto.to_ascii_lowercase().contains(&q)
+                    || ep.local_addr.to_ascii_lowercase().contains(&q)
+                    || ep.local_port.to_string().contains(&q)
+                    || ep.process_name.to_ascii_lowercase().contains(&q)
+                    || ep.pid.to_string().contains(&q)
+                    || ep.state.to_ascii_lowercase().contains(&q)
                 {
                     Some(i)
                 } else {
@@ -1357,6 +1477,981 @@ impl HubApp {
                 }
             })
             .collect()
+    }
+
+    fn start_tools_scan_bg(&mut self) {
+        if self.tools_state.loading || self.hwnd == 0 {
+            return;
+        }
+        self.tools_state.loading = true;
+        let slot = Arc::clone(&self.tools_state.bg_snapshot);
+        let hwnd = self.hwnd;
+        if std::thread::Builder::new()
+            .name("rustwin-hub-tools-scan".into())
+            .spawn(move || {
+                let snap = tools_panel::collect_tools_snapshot();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(snap);
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 11, 0);
+                }
+            })
+            .is_err()
+        {
+            self.tools_state.loading = false;
+        }
+    }
+
+    fn start_fs_privacy_scan_bg(&mut self) {
+        if self.tools_state.fs_loading || self.hwnd == 0 {
+            return;
+        }
+        self.tools_state.fs_loading = true;
+        let slot = Arc::clone(&self.tools_state.fs_bg);
+        let hwnd = self.hwnd;
+        if std::thread::Builder::new()
+            .name("rustwin-hub-fs-privacy".into())
+            .spawn(move || {
+                let snap = tools_panel::collect_fs_privacy_snapshot();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(snap);
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 13, 0);
+                }
+            })
+            .is_err()
+        {
+            self.tools_state.fs_loading = false;
+        }
+    }
+
+    fn start_diagnostics_scan_bg(&mut self, include_pulse: bool) {
+        if self.tools_state.diag_loading || self.hwnd == 0 {
+            return;
+        }
+        self.tools_state.diag_loading = true;
+        let slot = Arc::clone(&self.tools_state.diag_bg);
+        let hwnd = self.hwnd;
+        if std::thread::Builder::new()
+            .name("rustwin-hub-diag-scan".into())
+            .spawn(move || {
+                let snap = tools_panel::collect_diagnostics_snapshot(include_pulse);
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(snap);
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 14, 0);
+                }
+            })
+            .is_err()
+        {
+            self.tools_state.diag_loading = false;
+        }
+    }
+
+    fn start_net_pulse_bg(&mut self) {
+        if self.tools_state.net_pinging || self.hwnd == 0 {
+            return;
+        }
+        self.tools_state.net_pinging = true;
+        let slot = Arc::clone(&self.tools_state.net_pulse_bg);
+        let hwnd = self.hwnd;
+        if std::thread::Builder::new()
+            .name("rustwin-hub-net-pulse".into())
+            .spawn(move || {
+                let pulse = rustwin_vram::net_diag::quick_network_pulse();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(pulse);
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 16, 0);
+                }
+            })
+            .is_err()
+        {
+            self.tools_state.net_pinging = false;
+        }
+    }
+
+    fn start_active_tools_section_scan_bg(&mut self, force: bool) {
+        match self.tools_state.section {
+            tools_panel::ToolsSection::System => {
+                if force || (!self.tools_state.loaded && !self.tools_state.loading) {
+                    self.start_tools_scan_bg();
+                }
+            }
+            tools_panel::ToolsSection::FsPrivacy => {
+                if force || (!self.tools_state.fs_loaded && !self.tools_state.fs_loading) {
+                    self.start_fs_privacy_scan_bg();
+                }
+            }
+            tools_panel::ToolsSection::Diagnostics => {
+                if force || (!self.tools_state.diag_loaded && !self.tools_state.diag_loading) {
+                    let need_pulse = force || self.tools_state.diag_snapshot.net_pulse.is_none();
+                    self.start_diagnostics_scan_bg(need_pulse);
+                }
+            }
+        }
+    }
+
+    fn start_locksmith_check_bg(&mut self) {
+        let raw = self.tools_state.locksmith_path.trim().to_string();
+        if raw.is_empty() {
+            self.set_toast(
+                tr(
+                    self.lang,
+                    "Укажите или вставьте путь к файлу для проверки блокировок",
+                    "Enter or paste a file path to inspect locks",
+                ),
+                true,
+            );
+            return;
+        }
+        if self.tools_state.locksmith_scanning || self.hwnd == 0 {
+            return;
+        }
+        self.tools_state.locksmith_scanning = true;
+        self.tools_state.locksmith_error = None;
+        let slot = Arc::clone(&self.tools_state.locksmith_bg);
+        let hwnd = self.hwnd;
+        if std::thread::Builder::new()
+            .name("rustwin-hub-locksmith".into())
+            .spawn(move || {
+                let res = rustwin_vram::locksmith::find_file_locks(std::path::Path::new(&raw));
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(res);
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 12, 0);
+                }
+            })
+            .is_err()
+        {
+            self.tools_state.locksmith_scanning = false;
+        }
+    }
+
+    fn handle_tools_action(&mut self, action: tools_panel::ToolsAction) {
+        let lang = self.lang;
+        match action {
+            tools_panel::ToolsAction::SetSection(sec) => {
+                self.tools_state.section = sec;
+                self.tools_state.scroll = 0;
+                self.tools_state.max_scroll = 0;
+                self.confirm = None;
+                self.start_active_tools_section_scan_bg(false);
+            }
+            tools_panel::ToolsAction::Refresh => {
+                self.start_active_tools_section_scan_bg(true);
+                self.set_toast(
+                    tr(lang, "Обновление нативных инструментов...", "Refreshing native tools..."),
+                    false,
+                );
+            }
+            tools_panel::ToolsAction::LaunchColorPicker => {
+                let exe = rustwin_vram::paths::sibling_exe("rustwin-palette.exe");
+                match Command::new(&exe)
+                    .arg("--color")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(_) => self.set_toast(
+                        tr(
+                            lang,
+                            "Запущена пипетка цвета (rustwin-palette --color)",
+                            "Launched Color Picker (rustwin-palette --color)",
+                        ),
+                        false,
+                    ),
+                    Err(e) => self.set_toast(format!("{}: {e}", exe.display()), true),
+                }
+            }
+            tools_panel::ToolsAction::PastePath => {
+                if let Some(pasted) = self.tools_state.paste_from_clipboard(self.hwnd) {
+                    self.set_toast(
+                        format!(
+                            "{}: {pasted}",
+                            tr(lang, "Путь вставлен из буфера", "Path pasted from clipboard")
+                        ),
+                        false,
+                    );
+                } else {
+                    self.set_toast(
+                        tr(lang, "Буфер обмена не содержит текста", "Clipboard has no text"),
+                        true,
+                    );
+                }
+            }
+            tools_panel::ToolsAction::CheckLocks => {
+                self.start_locksmith_check_bg();
+            }
+            tools_panel::ToolsAction::RequestPosixDelete => {
+                let path = self.tools_state.locksmith_path.trim().to_string();
+                if path.is_empty() {
+                    self.set_toast(
+                        tr(lang, "Сначала укажите путь к файлу", "Enter a file path first"),
+                        true,
+                    );
+                    return;
+                }
+                self.confirm = Some(ConfirmAction::PosixDeleteFile { path });
+            }
+            tools_panel::ToolsAction::KillLockHolder { pid, name } => {
+                if is_protected_process(pid, std::process::id(), &name) {
+                    self.set_toast(
+                        format!(
+                            "{}: {name} (PID {pid})",
+                            tr(lang, "Защищённый системный процесс", "Protected system process")
+                        ),
+                        true,
+                    );
+                    return;
+                }
+                self.confirm = Some(ConfirmAction::KillProc {
+                    pid,
+                    name,
+                    tree: false,
+                });
+            }
+            tools_panel::ToolsAction::ToggleGlobalPrivacy { device, allow } => {
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-priv-glob".into())
+                    .spawn(move || {
+                        let (msg, is_err) = match rustwin_vram::privacy_ports::set_global_privacy_consent(device, allow) {
+                            Ok(m) => (m, false),
+                            Err(e) => (e, true),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 9));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+            }
+            tools_panel::ToolsAction::ToggleAppPrivacy {
+                device,
+                app_key,
+                allow,
+            } => {
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-priv-app".into())
+                    .spawn(move || {
+                        let (msg, is_err) = match rustwin_vram::privacy_ports::set_app_privacy_consent(
+                            device, &app_key, allow,
+                        ) {
+                            Ok(m) => (m, false),
+                            Err(e) => (e, true),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 9));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+            }
+            tools_panel::ToolsAction::ToggleAwake => match self.tools_state.toggle_awake() {
+                Ok(true) => self.set_toast(
+                    tr(
+                        lang,
+                        "Режим «Не спать» (Awake) включён — экран и ПК не уснут",
+                        "Keep Awake ON — display and PC sleep inhibited",
+                    ),
+                    false,
+                ),
+                Ok(false) => self.set_toast(
+                    tr(
+                        lang,
+                        "Режим «Не спать» выключен — восстановлена обычная политика сна",
+                        "Keep Awake OFF — normal sleep policy restored",
+                    ),
+                    false,
+                ),
+                Err(e) => self.set_toast(e, true),
+            },
+            tools_panel::ToolsAction::TurnMonitorsOff => {
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-mon-off".into())
+                    .spawn(move || {
+                        if let Err(e) = rustwin_vram::power_tools::turn_monitors_off(350) {
+                            if let Ok(mut g) = slot.lock() {
+                                g.push_back((e, true, 0));
+                            }
+                            if hwnd != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                                }
+                            }
+                        }
+                    });
+                self.set_toast(
+                    tr(lang, "Отключение экранов...", "Turning monitors off..."),
+                    false,
+                );
+            }
+            tools_panel::ToolsAction::RequestRebootFirmware { uefi } => {
+                if uefi && !self.tools_state.snapshot.is_uefi {
+                    self.set_toast(
+                        tr(
+                            lang,
+                            "Система загружена не в режиме UEFI — вход в UEFI BIOS недоступен",
+                            "System is not booted in UEFI mode — UEFI BIOS reboot unavailable",
+                        ),
+                        true,
+                    );
+                    return;
+                }
+                self.confirm = Some(ConfirmAction::RebootFirmware { uefi });
+            }
+            tools_panel::ToolsAction::CloseHungWindow {
+                hwnd: target_hwnd,
+                process_name,
+                pid,
+            } => {
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-wm-close".into())
+                    .spawn(move || {
+                        let ok = rustwin_vram::radar::request_graceful_close(target_hwnd);
+                        let (msg, is_err) = if ok {
+                            (
+                                format!(
+                                    "{}: {process_name} (PID {pid})",
+                                    tr(lang, "Отправлен WM_CLOSE окну", "Sent WM_CLOSE to window")
+                                ),
+                                false,
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "{}: {process_name} (PID {pid})",
+                                    tr(
+                                        lang,
+                                        "Не удалось отправить WM_CLOSE (окно защищено или закрыто)",
+                                        "Failed to send WM_CLOSE (protected or already closed)"
+                                    )
+                                ),
+                                true,
+                            )
+                        };
+                        std::thread::sleep(Duration::from_millis(120));
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 9));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+            }
+            tools_panel::ToolsAction::FsPastePath => {
+                if let Some(pasted) = self.tools_state.paste_fs_path_from_clipboard(self.hwnd) {
+                    self.set_toast(
+                        format!(
+                            "{}: {pasted}",
+                            tr(lang, "Путь вставлен из буфера", "Path pasted from clipboard")
+                        ),
+                        false,
+                    );
+                } else {
+                    self.set_toast(
+                        tr(lang, "Буфер обмена не содержит текста", "Clipboard has no text"),
+                        true,
+                    );
+                }
+            }
+            tools_panel::ToolsAction::FsSanitizePath => {
+                let raw = self.tools_state.fs_target_path.trim().to_string();
+                if raw.is_empty() {
+                    self.set_toast(
+                        tr(
+                            lang,
+                            "Укажите или перетащите файл, фото или папку/USB",
+                            "Enter or drop a file, photo, or folder/USB path",
+                        ),
+                        true,
+                    );
+                    return;
+                }
+                if self.tools_state.fs_busy || self.hwnd == 0 {
+                    return;
+                }
+                self.tools_state.fs_busy = true;
+                let slot = Arc::clone(&self.tools_state.fs_op_bg);
+                let hwnd = self.hwnd;
+                if std::thread::Builder::new()
+                    .name("rustwin-hub-fs-sanitize".into())
+                    .spawn(move || {
+                        let p = std::path::Path::new(&raw);
+                        let (msg, is_err) = if std::fs::symlink_metadata(p)
+                            .is_ok_and(|m| m.is_dir())
+                        {
+                            match rustwin_vram::fs_privacy::sanitize_folder_tracking(
+                                p, 10_000, false,
+                            ) {
+                                Ok((zone_cnt, clutter_cnt)) => (
+                                    format!(
+                                        "{}: Zone.Id {zone_cnt} · Thumbs.db/.DS_Store {clutter_cnt} ({raw})",
+                                        tr(lang, "Папка/USB очищена", "Folder/USB sanitized"),
+                                    ),
+                                    false,
+                                ),
+                                Err(e) => (e, true),
+                            }
+                        } else {
+                            match rustwin_vram::fs_privacy::sanitize_file_metadata(p) {
+                                Ok(rep) => {
+                                    let inspection = if is_inspectable_container_path(p) {
+                                        rustwin_vram::fs_privacy::inspect_file_privacy(p).ok()
+                                    } else {
+                                        None
+                                    };
+                                    (
+                                        format_fs_file_sanitize_message(
+                                            &rep,
+                                            inspection.as_ref(),
+                                            lang,
+                                        ),
+                                        false,
+                                    )
+                                }
+                                Err(e) => {
+                                    if is_inspectable_container_path(p)
+                                        && let Ok(insp) =
+                                            rustwin_vram::fs_privacy::inspect_file_privacy(p)
+                                    {
+                                        let warn = match lang {
+                                            Lang::Ru => insp.container_warning_ru,
+                                            Lang::En => insp.container_warning_en,
+                                        };
+                                        if !warn.is_empty() {
+                                            (format!("{e} — {warn}"), true)
+                                        } else {
+                                            (e, true)
+                                        }
+                                    } else {
+                                        (e, true)
+                                    }
+                                }
+                            }
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some((msg, is_err, false));
+                        }
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 15, 0);
+                        }
+                    })
+                    .is_err()
+                {
+                    self.tools_state.fs_busy = false;
+                }
+            }
+            tools_panel::ToolsAction::RequestShredFile => {
+                let path = self.tools_state.fs_target_path.trim().to_string();
+                if path.is_empty() {
+                    self.set_toast(
+                        tr(lang, "Сначала укажите путь к файлу", "Enter a file path first"),
+                        true,
+                    );
+                    return;
+                }
+                self.confirm = Some(ConfirmAction::ShredFile { path });
+            }
+            tools_panel::ToolsAction::RequestCleanFsTraces => {
+                self.confirm = Some(ConfirmAction::CleanFsTraces);
+            }
+            tools_panel::ToolsAction::ToggleUsbAutorun => {
+                let currently_blocked = self
+                    .tools_state
+                    .fs_snapshot
+                    .usb_posture
+                    .as_ref()
+                    .is_some_and(|u| u.autorun_blocked_hkcu);
+                let next_block = !currently_blocked;
+                let slot = Arc::clone(&self.tools_state.fs_op_bg);
+                let hwnd = self.hwnd;
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-usb-ar".into())
+                    .spawn(move || {
+                        let (msg, is_err) =
+                            match rustwin_vram::fs_privacy::set_usb_autorun_guard(next_block) {
+                                Ok(m) => (m, false),
+                                Err(e) => (e, true),
+                            };
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some((msg, is_err, false));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 15, 0);
+                            }
+                        }
+                    });
+            }
+            tools_panel::ToolsAction::RequestToggleUsbWriteProtect => {
+                let cur_wp = self
+                    .tools_state
+                    .fs_snapshot
+                    .usb_posture
+                    .as_ref()
+                    .is_some_and(|u| u.usb_write_protect);
+                self.confirm = Some(ConfirmAction::ToggleUsbWriteProtect { read_only: !cur_wp });
+            }
+            tools_panel::ToolsAction::CleanRemovableDrive(letter) => {
+                if self.tools_state.fs_busy || self.hwnd == 0 {
+                    return;
+                }
+                self.tools_state.fs_busy = true;
+                let slot = Arc::clone(&self.tools_state.fs_op_bg);
+                let hwnd = self.hwnd;
+                if std::thread::Builder::new()
+                    .name("rustwin-hub-usb-clean".into())
+                    .spawn(move || {
+                        let root = std::path::PathBuf::from(format!("{letter}:\\"));
+                        let (msg, is_err) =
+                            match rustwin_vram::fs_privacy::sanitize_folder_tracking(
+                                &root, 10_000, false,
+                            ) {
+                                Ok((zone_cnt, clutter_cnt)) => (
+                                    format!(
+                                        "USB {letter}: — Zone.Id: {zone_cnt} · Thumbs.db/.DS_Store: {clutter_cnt}"
+                                    ),
+                                    false,
+                                ),
+                                Err(e) => (e, true),
+                            };
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some((msg, is_err, false));
+                        }
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 15, 0);
+                        }
+                    })
+                    .is_err()
+                {
+                    self.tools_state.fs_busy = false;
+                }
+            }
+            tools_panel::ToolsAction::RequestSanitizeVolume(letter) => {
+                if self.tools_state.fs_busy {
+                    return;
+                }
+                self.confirm = Some(ConfirmAction::SanitizeUsbVolume { letter });
+            }
+            tools_panel::ToolsAction::EjectRemovableDrive(letter) => {
+                let slot = Arc::clone(&self.tools_state.fs_op_bg);
+                let hwnd = self.hwnd;
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-usb-eject".into())
+                    .spawn(move || {
+                        let (msg, is_err) =
+                            match rustwin_vram::fs_privacy::safe_eject_removable_drive(letter) {
+                                Ok(m) => (m, false),
+                                Err(e) => (e, true),
+                            };
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some((msg, is_err, false));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 15, 0);
+                            }
+                        }
+                    });
+            }
+            tools_panel::ToolsAction::TrimWorkingSets => {
+                if self.tools_state.ram_trimming || self.hwnd == 0 {
+                    return;
+                }
+                self.tools_state.ram_trimming = true;
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                if std::thread::Builder::new()
+                    .name("rustwin-hub-ram-trim".into())
+                    .spawn(move || {
+                        let (msg, is_err) =
+                            match rustwin_vram::minidump_ram::trim_background_working_sets(40.0) {
+                                Ok(sum) => (
+                                    format!(
+                                        "{}: {} {} · +{:.0} MiB ({}: {})",
+                                        tr(lang, "Рабочие наборы сжаты", "Working sets trimmed"),
+                                        sum.trimmed_processes,
+                                        tr(lang, "проц.", "procs"),
+                                        sum.reclaimed_mib,
+                                        tr(lang, "защищено", "protected"),
+                                        sum.skipped_protected,
+                                    ),
+                                    false,
+                                ),
+                                Err(e) => (e, true),
+                            };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 12));
+                        }
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                        }
+                    })
+                    .is_err()
+                {
+                    self.tools_state.ram_trimming = false;
+                }
+            }
+            tools_panel::ToolsAction::RunNetPulse => {
+                self.start_net_pulse_bg();
+            }
+            tools_panel::ToolsAction::FlushDns => {
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-dns-flush".into())
+                    .spawn(move || {
+                        let (msg, is_err) = match rustwin_vram::net_diag::flush_dns_cache() {
+                            Ok(_) => (
+                                tr(
+                                    lang,
+                                    "Кэш DNS-резолвера Windows очищен (dnsapi.dll)",
+                                    "Windows DNS resolver cache flushed (dnsapi.dll)",
+                                )
+                                .to_string(),
+                                false,
+                            ),
+                            Err(e) => (e, true),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 0));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+            }
+            tools_panel::ToolsAction::ToggleHostsLine { line_no, enable } => {
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-hosts-toggle".into())
+                    .spawn(move || {
+                        let (msg, is_err) =
+                            match rustwin_vram::net_diag::set_hosts_entry_enabled(line_no, enable) {
+                                Ok(m) => (m, false),
+                                Err(e) => (e, true),
+                            };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 13));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+            }
+        }
+    }
+
+    fn filtered_suite_indices(&self) -> Vec<usize> {
+        let q = self.suite_search.trim().to_ascii_lowercase();
+        dream_suite::SUITE_CATALOG
+            .iter()
+            .enumerate()
+            .filter_map(|(i, app)| {
+                if let Some(pack) = self.suite_pack
+                    && app.pack != pack
+                {
+                    return None;
+                }
+                if q.is_empty()
+                    || app.name.to_ascii_lowercase().contains(&q)
+                    || app.replaces.to_ascii_lowercase().contains(&q)
+                    || app.id.to_ascii_lowercase().contains(&q)
+                    || app.winget_id.to_ascii_lowercase().contains(&q)
+                    || app.license.to_ascii_lowercase().contains(&q)
+                    || app.desc_ru.to_ascii_lowercase().contains(&q)
+                    || app.desc_en.to_ascii_lowercase().contains(&q)
+                    || app.pack.title_ru().to_ascii_lowercase().contains(&q)
+                    || app.pack.title_en().to_ascii_lowercase().contains(&q)
+                {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn is_pack_queue_running(&self) -> bool {
+        self.pack_queue.lock().is_ok_and(|g| g.running)
+    }
+
+    fn cancel_look_revert_timer(&mut self) {
+        self.look_revert_secs_left = None;
+        if self.hwnd != 0 {
+            unsafe {
+                let _ = KillTimer(self.hwnd, LOOK_REVERT_TIMER_ID);
+            }
+        }
+    }
+
+    fn run_look_cli_async(&self, mode: &'static str) {
+        let hwnd = self.hwnd;
+        let shared = Arc::clone(&self.shared);
+        run_cli_bg_checked(vec!["look".into(), mode.into()], move |ok| {
+            if let Ok(g) = shared.lock() {
+                g.force_refresh.store(true, Ordering::Release);
+            }
+            if hwnd != 0 {
+                unsafe {
+                    if !ok {
+                        let _ = PostMessageW(hwnd, WM_APP_CLI_ERR, 0, 0);
+                    }
+                    let _ = PostMessageW(hwnd, WM_APP_DATA, 0, 0);
+                }
+            }
+        });
+    }
+
+    fn switch_look_mode(&mut self, mode: &'static str) {
+        let lang = self.lang;
+        if mode.eq_ignore_ascii_case("full") {
+            if self.settings.look_mode.eq_ignore_ascii_case("full")
+                && self.look_revert_secs_left.is_none()
+            {
+                self.set_toast(
+                    tr(
+                        lang,
+                        "Режим уже «Полный RustWin OS»",
+                        "Already using Full RustWin OS look",
+                    ),
+                    false,
+                );
+                return;
+            }
+            self.settings.look_mode = "full".into();
+            self.look_switch_until = Some(Instant::now() + Duration::from_secs(4));
+            self.look_revert_secs_left = Some(LOOK_REVERT_COUNTDOWN_SECS);
+            if self.hwnd != 0 {
+                unsafe {
+                    let _ = SetTimer(self.hwnd, LOOK_REVERT_TIMER_ID, 1000, null());
+                }
+            }
+            self.run_look_cli_async("full");
+            self.set_toast(
+                tr(
+                    lang,
+                    "Применяется «Полный RustWin OS» — подтвердите в течение 15с",
+                    "Applying Full RustWin OS — confirm within 15s",
+                ),
+                false,
+            );
+        } else {
+            self.cancel_look_revert_timer();
+            self.settings.look_mode = "classic".into();
+            self.look_switch_until = Some(Instant::now() + Duration::from_secs(4));
+            self.run_look_cli_async("classic");
+            self.set_toast(
+                tr(
+                    lang,
+                    "Внешний вид → Привычный Windows",
+                    "Desktop Look → Familiar Windows",
+                ),
+                false,
+            );
+        }
+    }
+
+    fn revert_look_to_classic(&mut self, auto_timeout: bool) {
+        self.cancel_look_revert_timer();
+        self.settings.look_mode = "classic".into();
+        self.look_switch_until = Some(Instant::now() + Duration::from_secs(4));
+        self.run_look_cli_async("classic");
+        let lang = self.lang;
+        self.set_toast(
+            if auto_timeout {
+                tr(
+                    lang,
+                    "Авто-возврат: Привычный Windows восстановлен",
+                    "Auto-revert: Familiar Windows restored",
+                )
+            } else {
+                tr(
+                    lang,
+                    "Возврат: Привычный Windows восстановлен",
+                    "Reverted: Familiar Windows restored",
+                )
+            },
+            false,
+        );
+    }
+
+    /// Starts (or extends) the single sequential Medium-IL background WinGet pack install queue.
+    /// Guarded against concurrent duplicate worker threads: if already running, newly queued IDs
+    /// are picked up automatically by the active worker loop.
+    fn start_pack_install_queue(&mut self, ids: &[&'static str]) {
+        if ids.is_empty() {
+            return;
+        }
+        let should_spawn = {
+            let Ok(mut g) = self.pack_queue.lock() else {
+                return;
+            };
+            let added = g.enqueue_ids(ids);
+            if added == 0 && g.next_pending_index().is_none() {
+                return;
+            }
+            if g.running {
+                false
+            } else if g.next_pending_index().is_some() {
+                g.running = true;
+                true
+            } else {
+                false
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let queue = Arc::clone(&self.pack_queue);
+        let hwnd = self.hwnd;
+        let spawn_res = std::thread::Builder::new()
+            .name("rustwin-hub-pack-queue".into())
+            .spawn(move || {
+                if dream_suite::find_safe_winget_exe().is_none() {
+                    if let Ok(mut g) = queue.lock() {
+                        g.winget_unavailable = true;
+                        g.running = false;
+                        g.visible = true;
+                    }
+                    if hwnd != 0 {
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_APP_PACK_QUEUE_UPDATE, 1, 0);
+                        }
+                    }
+                    return;
+                }
+                loop {
+                    let next_job = {
+                        let Ok(mut g) = queue.lock() else {
+                            return;
+                        };
+                        if let Some(idx) = g.next_pending_index() {
+                            g.items[idx].status = dream_suite::PackItemStatus::Installing;
+                            Some((idx, g.items[idx].app))
+                        } else {
+                            g.running = false;
+                            None
+                        }
+                    };
+                    let Some((idx, app)) = next_job else {
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_PACK_QUEUE_UPDATE, 1, 0);
+                            }
+                        }
+                        break;
+                    };
+                    if hwnd != 0 {
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_APP_PACK_QUEUE_UPDATE, 0, 0);
+                        }
+                    }
+                    let outcome = dream_suite::install_suite_app_winget(app);
+                    let mut stop_now = false;
+                    if let Ok(mut g) = queue.lock()
+                        && let Some(item) = g.items.get_mut(idx)
+                    {
+                        match outcome {
+                            dream_suite::WingetInstallOutcome::Installed => {
+                                item.status = dream_suite::PackItemStatus::Done;
+                            }
+                            dream_suite::WingetInstallOutcome::AlreadyInstalled => {
+                                item.status = dream_suite::PackItemStatus::Skipped;
+                            }
+                            dream_suite::WingetInstallOutcome::WingetUnavailable => {
+                                item.status = dream_suite::PackItemStatus::Failed(
+                                    "WinGet (App Installer) unavailable".into(),
+                                );
+                                g.winget_unavailable = true;
+                                g.running = false;
+                                stop_now = true;
+                            }
+                            dream_suite::WingetInstallOutcome::Failed(err) => {
+                                item.status = dream_suite::PackItemStatus::Failed(err);
+                            }
+                        }
+                    }
+                    if hwnd != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                hwnd,
+                                WM_APP_PACK_QUEUE_UPDATE,
+                                usize::from(stop_now),
+                                0,
+                            );
+                        }
+                    }
+                    if stop_now {
+                        break;
+                    }
+                }
+            });
+        if let Err(e) = spawn_res {
+            if let Ok(mut g) = self.pack_queue.lock() {
+                g.running = false;
+            }
+            self.set_toast(format!("Pack queue thread error: {e}"), true);
+        }
+    }
+
+    /// Switches immediately to `Apps -> Dream Suite` (exiting onboarding if active) and
+    /// queues all strictly allowlisted merged IDs from CLI `--packs` + `pending-packs.txt`.
+    fn apply_pack_request(&mut self, cli_ids: &[String], pending_ids: &[String]) {
+        let merged = dream_suite::merge_allowlisted_pack_ids(cli_ids, pending_ids);
+        self.onboarding_active = false;
+        self.tab = HubTab::Apps;
+        self.apps_subtab = AppsSubTab::DreamSuite;
+        self.confirm = None;
+        if let Ok(g) = self.shared.lock() {
+            g.active_tab.store(HubTab::Apps as u8, Ordering::Release);
+        }
+        if !self.apps_loaded && !self.apps_loading {
+            self.start_apps_scan_bg();
+        }
+        if !merged.is_empty() {
+            let count = merged.len();
+            self.start_pack_install_queue(&merged);
+            self.set_toast(
+                format!(
+                    "{}: {count}",
+                    tr(
+                        self.lang,
+                        "Запущена очередь установки пакетов",
+                        "Started pack install queue",
+                    )
+                ),
+                false,
+            );
+        }
     }
 
     fn start_hw_controls_scan_bg(&mut self) {
@@ -1905,7 +3000,13 @@ impl HubApp {
                 let prev_night_on = self.settings.night_on;
                 let prev_night_str = self.settings.night_strength;
                 let prev_br = self.settings.brightness_pct;
+                let prev_look = self.settings.look_mode.clone();
+                let preserve_look = self.look_revert_secs_left.is_some()
+                    || self.look_switch_until.is_some_and(|u| Instant::now() < u);
                 self.settings = g.settings.clone();
+                if preserve_look {
+                    self.settings.look_mode = prev_look;
+                }
                 if self.notif_queue.is_busy() {
                     self.settings.dnd_on = prev_dnd;
                 } else {
@@ -2263,6 +3364,12 @@ impl HubApp {
                         if let Ok(g) = self.shared.lock() {
                             g.force_refresh.store(true, Ordering::Release);
                         }
+                        if self.tab == HubTab::System
+                            && self.system_subtab == SystemSubTab::Tools
+                            && !self.tools_state.locksmith_path.trim().is_empty()
+                        {
+                            self.start_locksmith_check_bg();
+                        }
                     }
                     Err(e) => self.set_toast(e, true),
                 }
@@ -2375,6 +3482,17 @@ impl HubApp {
                 );
             }
             ConfirmAction::DreamSuiteAction { id, name, install } => {
+                if install {
+                    self.start_pack_install_queue(&[id]);
+                    self.set_toast(
+                        format!(
+                            "{}: {name} (WinGet)...",
+                            tr(self.lang, "Добавлено в очередь установки", "Queued for install")
+                        ),
+                        false,
+                    );
+                    return;
+                }
                 let lang = self.lang;
                 let hwnd = self.hwnd;
                 let slot = Arc::clone(&self.subsystem_mutation_result);
@@ -2382,7 +3500,7 @@ impl HubApp {
                 let spawn_res = std::thread::Builder::new()
                     .name("rustwin-hub-winget".into())
                     .spawn(move || {
-                        let (msg, is_err) = match dream_suite::run_winget_action(id, install, lang) {
+                        let (msg, is_err) = match dream_suite::run_winget_single_action(id, false, lang) {
                             Ok(m) => (m, false),
                             Err(e) => (e, true),
                         };
@@ -2403,11 +3521,7 @@ impl HubApp {
                 self.set_toast(
                     format!(
                         "{}: {name} (WinGet)...",
-                        if install {
-                            tr(self.lang, "Установка", "Installing")
-                        } else {
-                            tr(self.lang, "Удаление", "Uninstalling")
-                        }
+                        tr(self.lang, "Удаление", "Uninstalling")
                     ),
                     false,
                 );
@@ -2471,6 +3585,277 @@ impl HubApp {
                     false,
                 );
             }
+            ConfirmAction::PosixDeleteFile { path } => {
+                let lang = self.lang;
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-posix-del".into())
+                    .spawn(move || {
+                        let (msg, is_err, rk) = match rustwin_vram::locksmith::delete_file_posix(
+                            std::path::Path::new(&path),
+                        ) {
+                            Ok(()) => (
+                                format!(
+                                    "{}: {path}",
+                                    tr(lang, "Файл удалён (POSIX)", "File deleted (POSIX)")
+                                ),
+                                false,
+                                10,
+                            ),
+                            Err(e) => (e, true, 0),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, rk));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+                self.set_toast(
+                    tr(lang, "Удаление файла (POSIX unlink)...", "Deleting file (POSIX unlink)..."),
+                    false,
+                );
+            }
+            ConfirmAction::RebootFirmware { uefi } => {
+                let lang = self.lang;
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-reboot-fw".into())
+                    .spawn(move || {
+                        let res = if uefi {
+                            rustwin_vram::power_tools::reboot_to_uefi_bios(true)
+                        } else {
+                            rustwin_vram::power_tools::reboot_to_winre(true)
+                        };
+                        let (msg, is_err) = match res {
+                            Ok(m) => (m, false),
+                            Err(e) => (e, true),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 0));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+                self.set_toast(
+                    if uefi {
+                        tr(lang, "Запрос перезагрузки в UEFI BIOS...", "Initiating UEFI BIOS reboot...")
+                    } else {
+                        tr(lang, "Запрос перезагрузки в WinRE...", "Initiating WinRE reboot...")
+                    },
+                    false,
+                );
+            }
+            ConfirmAction::KillPortOwner { pid, port, name } => {
+                let lang = self.lang;
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let toast_name = name.clone();
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-kill-port".into())
+                    .spawn(move || {
+                        let (msg, is_err) =
+                            match rustwin_vram::privacy_ports::kill_port_owner_pid(pid, Some(port)) {
+                                Ok(m) => (m, false),
+                                Err(e) => (format!("{name} (PID {pid}): {e}"), true),
+                            };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 5));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+                self.set_toast(
+                    format!(
+                        "{} {port} ({toast_name})...",
+                        tr(lang, "Освобождение порта", "Freeing port")
+                    ),
+                    false,
+                );
+            }
+            ConfirmAction::ShredFile { path } => {
+                let lang = self.lang;
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.tools_state.fs_op_bg);
+                self.tools_state.fs_busy = true;
+                if std::thread::Builder::new()
+                    .name("rustwin-hub-shred".into())
+                    .spawn(move || {
+                        let (msg, is_err, clear_target) =
+                            match rustwin_vram::fs_privacy::shred_file_honest(
+                                std::path::Path::new(&path),
+                                true,
+                            ) {
+                                Ok(rep) => {
+                                    let note = match lang {
+                                        Lang::Ru => rep.honest_note_ru,
+                                        Lang::En => rep.honest_note_en,
+                                    };
+                                    (
+                                        format!(
+                                            "{} ({}): {note}",
+                                            tr(lang, "Шредер выполнен", "Shred completed"),
+                                            format_size_bilingual(rep.bytes_overwritten, lang),
+                                        ),
+                                        false,
+                                        true,
+                                    )
+                                }
+                                Err(e) => (e, true, false),
+                            };
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some((msg, is_err, clear_target));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 15, 0);
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    self.tools_state.fs_busy = false;
+                }
+                self.set_toast(
+                    tr(
+                        lang,
+                        "Перезапись CSPRNG и удаление файла (Шредер)...",
+                        "Overwriting with CSPRNG and unlinking file (Shred)...",
+                    ),
+                    false,
+                );
+            }
+            ConfirmAction::CleanFsTraces => {
+                let lang = self.lang;
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.tools_state.fs_op_bg);
+                self.tools_state.fs_busy = true;
+                if std::thread::Builder::new()
+                    .name("rustwin-hub-fs-traces".into())
+                    .spawn(move || {
+                        let cats = [
+                            "recent_links",
+                            "jump_lists",
+                            "thumb_cache",
+                            "explorer_mru",
+                            "downloads_motw",
+                            "shellbags",
+                            "mount_points",
+                            "recent_docs_mru",
+                        ];
+                        let (msg, is_err) =
+                            match rustwin_vram::fs_privacy::clean_windows_fs_traces(&cats, false) {
+                                Ok(res) => (
+                                    format!(
+                                        "{}: {} {} ({}) · {}: {}",
+                                        tr(lang, "Следы Windows очищены", "Windows traces cleaned"),
+                                        res.cleaned_items,
+                                        tr(lang, "эл.", "items"),
+                                        format_size_bilingual(res.reclaimed_bytes, lang),
+                                        tr(lang, "занято/пропущено", "locked skipped"),
+                                        res.skipped_locked,
+                                    ),
+                                    false,
+                                ),
+                                Err(e) => (e, true),
+                            };
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some((msg, is_err, false));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 15, 0);
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    self.tools_state.fs_busy = false;
+                }
+                self.set_toast(
+                    tr(lang, "Очистка следов Windows (HKCU)...", "Cleaning Windows traces (HKCU)..."),
+                    false,
+                );
+            }
+            ConfirmAction::ToggleUsbWriteProtect { read_only } => {
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.tools_state.fs_op_bg);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-usb-wp".into())
+                    .spawn(move || {
+                        let (msg, is_err) =
+                            match rustwin_vram::fs_privacy::set_usb_write_protect(read_only) {
+                                Ok(m) => (m, false),
+                                Err(e) => (e, true),
+                            };
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some((msg, is_err, false));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 15, 0);
+                            }
+                        }
+                    });
+            }
+            ConfirmAction::SanitizeUsbVolume { letter } => {
+                if self.tools_state.fs_busy {
+                    return;
+                }
+                let lang = self.lang;
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.tools_state.fs_op_bg);
+                self.tools_state.fs_busy = true;
+                if std::thread::Builder::new()
+                    .name("rustwin-hub-usb-ntfs-scrub".into())
+                    .spawn(move || {
+                        let opts = rustwin_vram::fs_privacy::VolumePurgeOptions {
+                            delete_usn: true,
+                            scrub_mft_slots: 4096,
+                            run_trim: true,
+                            wipe_free_space: false,
+                        };
+                        let (msg, is_err) = match rustwin_vram::fs_privacy::sanitize_volume_privacy(
+                            letter, opts, true,
+                        ) {
+                            Ok(rep) => (format_volume_sanitize_message(&rep, lang), false),
+                            Err(e) => (e, true),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some((msg, is_err, false));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 15, 0);
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    self.tools_state.fs_busy = false;
+                }
+                self.set_toast(
+                    format!(
+                        "{} {letter}: ($UsnJrnl, 4096 MFT, TRIM)...",
+                        tr(
+                            lang,
+                            "Санитация NTFS тома",
+                            "Scrubbing NTFS privacy traces on",
+                        ),
+                    ),
+                    false,
+                );
+            }
         }
     }
 
@@ -2523,11 +3908,17 @@ impl HubApp {
                         SystemSubTab::Tasks if !self.tasks_loaded && !self.tasks_loading => {
                             self.start_tasks_scan_bg();
                         }
+                        SystemSubTab::NetDisk if !self.net_disk_loaded && !self.net_disk_loading => {
+                            self.start_net_disk_scan_bg(None);
+                        }
                         SystemSubTab::Crashes if !self.events_loaded && !self.events_loading => {
                             self.start_events_scan_bg();
                         }
                         SystemSubTab::Doctor if !self.doctor_v2_loaded && !self.doctor_v2_loading => {
                             self.start_doctor_v2_scan_bg();
+                        }
+                        SystemSubTab::Tools => {
+                            self.start_active_tools_section_scan_bg(false);
                         }
                         _ => {}
                     }
@@ -2823,6 +4214,23 @@ impl HubApp {
                     false,
                 );
             }
+            HitAction::SetLookMode(mode) => {
+                self.switch_look_mode(mode);
+            }
+            HitAction::KeepFullLook => {
+                self.cancel_look_revert_timer();
+                self.set_toast(
+                    tr(
+                        self.lang,
+                        "Вид «Полный RustWin OS» сохранён · Экстренный сброс: Ctrl+Win+Esc",
+                        "Full RustWin OS look kept · Emergency reset: Ctrl+Win+Esc",
+                    ),
+                    false,
+                );
+            }
+            HitAction::RevertLookNow => {
+                self.revert_look_to_classic(false);
+            }
             HitAction::SetTheme(t) => {
                 self.theme = t;
                 self.theme_locked = false;
@@ -2898,6 +4306,12 @@ impl HubApp {
                             ),
                             false,
                         );
+                        if self.tab == HubTab::System
+                            && self.system_subtab == SystemSubTab::Tools
+                            && self.tools_state.section == tools_panel::ToolsSection::Diagnostics
+                        {
+                            self.start_diagnostics_scan_bg(false);
+                        }
                     }
                     Ok(j) => {
                         let err = rustwin_vram::ipc::ipc_get_str(&j, "error").unwrap_or_else(|| {
@@ -3281,6 +4695,7 @@ impl HubApp {
                         }
                         SystemSubTab::Crashes => self.start_events_scan_bg(),
                         SystemSubTab::Doctor => self.start_doctor_v2_scan_bg(),
+                        SystemSubTab::Tools => self.start_active_tools_section_scan_bg(true),
                     }
                 }
                 if let Ok(g) = self.shared.lock() {
@@ -3309,6 +4724,9 @@ impl HubApp {
                     }
                     SystemSubTab::Doctor if !self.doctor_v2_loaded && !self.doctor_v2_loading => {
                         self.start_doctor_v2_scan_bg();
+                    }
+                    SystemSubTab::Tools => {
+                        self.start_active_tools_section_scan_bg(false);
                     }
                     _ => {}
                 }
@@ -3467,19 +4885,71 @@ impl HubApp {
                 self.apps_subtab = sub;
                 self.confirm = None;
             }
-            HitAction::SuiteCategory(cat) => {
-                self.suite_cat = cat;
+            HitAction::SuitePack(pack) => {
+                self.suite_pack = pack;
                 self.suite_scroll = 0;
             }
-            HitAction::RequestSuiteAction(id, install) => {
-                if self.suite_busy_id.is_some() {
+            HitAction::InstallPackDefaults(pack) => {
+                let (ids, mb) = dream_suite::remaining_pack_defaults(pack, &self.apps);
+                if ids.is_empty() {
                     self.set_toast(
-                        tr(self.lang, "Дождитесь завершения текущей операции WinGet", "Wait for active WinGet operation to finish"),
+                        tr(
+                            self.lang,
+                            "Все рекомендованные программы этого пака уже установлены",
+                            "All recommended apps in this pack are already installed",
+                        ),
+                        false,
+                    );
+                } else {
+                    let n = ids.len();
+                    let sz = dream_suite::format_est_size(mb, self.lang == Lang::Ru);
+                    self.start_pack_install_queue(&ids);
+                    self.set_toast(
+                        format!(
+                            "{}: {} ({n}, {sz})",
+                            tr(self.lang, "Добавлено в очередь пака", "Queued pack defaults"),
+                            dream_suite::pack_pill_label(Some(pack), self.lang)
+                        ),
+                        false,
+                    );
+                }
+            }
+            HitAction::RetryFailedPacks => {
+                let failed = self
+                    .pack_queue
+                    .lock()
+                    .map(|g| g.failed_ids())
+                    .unwrap_or_default();
+                if !failed.is_empty() {
+                    let n = failed.len();
+                    self.start_pack_install_queue(&failed);
+                    self.set_toast(
+                        format!(
+                            "{}: {n}",
+                            tr(self.lang, "Повторная установка ошибок", "Retrying failed installs")
+                        ),
+                        false,
+                    );
+                }
+            }
+            HitAction::DismissPackQueue => {
+                if let Ok(mut g) = self.pack_queue.lock() {
+                    g.dismiss();
+                }
+            }
+            HitAction::RequestSuiteAction(id, install) => {
+                if !install && (self.suite_busy_id.is_some() || self.is_pack_queue_running()) {
+                    self.set_toast(
+                        tr(
+                            self.lang,
+                            "Дождитесь завершения текущей операции WinGet",
+                            "Wait for active WinGet operation to finish",
+                        ),
                         true,
                     );
                     return;
                 }
-                if let Some(app) = dream_suite::validate_catalog_id(id) {
+                if let Some(app) = dream_suite::lookup_catalog_app(id) {
                     self.confirm = Some(ConfirmAction::DreamSuiteAction {
                         id: app.id,
                         name: app.name,
@@ -3675,6 +5145,57 @@ impl HubApp {
             HitAction::LaunchClassicApplet(applet) => {
                 self.launch_classic_applet_bg(applet);
             }
+            HitAction::Tools(act) => {
+                self.handle_tools_action(act);
+            }
+            HitAction::ToggleNetPortsMode(ports_mode) => {
+                self.net_ports_mode = ports_mode;
+                self.net_disk_scroll = 0;
+                self.confirm = None;
+                if ports_mode
+                    && self.selected_port_idx.is_none()
+                    && !self.net_disk.listening_ports.is_empty()
+                {
+                    self.selected_port_idx = Some(0);
+                }
+            }
+            HitAction::SelectListeningPort(idx) => {
+                self.selected_port_idx = Some(idx);
+                self.confirm = None;
+            }
+            HitAction::RequestKillPortOwner => {
+                let Some(idx) = self.selected_port_idx else {
+                    self.set_toast(
+                        tr(self.lang, "Выберите порт в списке", "Select a listening port first"),
+                        true,
+                    );
+                    return;
+                };
+                let Some(ep) = self.net_disk.listening_ports.get(idx).cloned() else {
+                    return;
+                };
+                if ep.protected {
+                    self.set_toast(
+                        format!(
+                            "{}: {} (PID {})",
+                            tr(
+                                self.lang,
+                                "Защищённый системный процесс — завершение запрещено",
+                                "Protected core process — termination is disallowed"
+                            ),
+                            ep.process_name,
+                            ep.pid
+                        ),
+                        true,
+                    );
+                    return;
+                }
+                self.confirm = Some(ConfirmAction::KillPortOwner {
+                    pid: ep.pid,
+                    port: ep.local_port,
+                    name: ep.process_name,
+                });
+            }
         }
     }
 
@@ -3861,13 +5382,77 @@ impl HubApp {
             );
         }
 
-        // Content area
+        // Content area (with optional high-contrast 15-second Dual-Look revert safety banner at top)
         let footer_h = self.dip(28);
+        let mut content_top = hdr_h + self.dip(12);
+        if let Some(secs) = self.look_revert_secs_left {
+            let banner_h = self.dip(44);
+            let b_rc = Rect::new(pad, content_top, (w - pad * 2).max(200), banner_h);
+            draw_round_box(mem_dc, b_rc, p.selected, p.warm, self.dip(10));
+            draw_round_box(
+                mem_dc,
+                Rect::new(b_rc.left + self.dip(4), b_rc.top + self.dip(6), self.dip(4), banner_h - self.dip(12)),
+                p.warm,
+                p.warm,
+                self.dip(2),
+            );
+            let keep_lbl = tr(self.lang, "Оставить", "Keep Full Look");
+            let rev_lbl = tr(self.lang, "Вернуть Windows", "Revert Now");
+            let rev_w = (measure_text_width(mem_dc, f_small, rev_lbl) + self.dip(22)).max(self.dip(110));
+            let keep_w = (measure_text_width(mem_dc, f_small, keep_lbl) + self.dip(22)).max(self.dip(96));
+            let btn_h = self.dip(30);
+            let btn_y = b_rc.top + (banner_h - btn_h) / 2;
+            let rev_rc = Rect::new(b_rc.right - self.dip(8) - rev_w, btn_y, rev_w, btn_h);
+            let keep_rc = Rect::new(rev_rc.left - self.dip(8) - keep_w, btn_y, keep_w, btn_h);
+            let msg = if self.lang == Lang::Ru {
+                format!(
+                    "Оставить вид «Полный RustWin OS»? Авто-возврат в «Привычный Windows» через {secs}с · Экстренный сброс: Ctrl+Win+Esc"
+                )
+            } else {
+                format!(
+                    "Keep Full RustWin OS look? Auto-reverting to Familiar Windows in {secs}s · Emergency reset: Ctrl+Win+Esc"
+                )
+            };
+            draw_text(
+                mem_dc,
+                f_sub,
+                p.text,
+                &msg,
+                Rect::new(
+                    b_rc.left + self.dip(16),
+                    b_rc.top,
+                    (keep_rc.left - b_rc.left - self.dip(24)).max(120),
+                    banner_h,
+                ),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            self.draw_btn(
+                mem_dc,
+                f_small,
+                &p,
+                keep_rc,
+                keep_lbl,
+                p.green,
+                contrasting_ink(p.green),
+                HitAction::KeepFullLook,
+            );
+            self.draw_btn(
+                mem_dc,
+                f_small,
+                &p,
+                rev_rc,
+                rev_lbl,
+                p.coral,
+                contrasting_ink(p.coral),
+                HitAction::RevertLookNow,
+            );
+            content_top = b_rc.bottom + self.dip(8);
+        }
         let content = Rect::new(
             pad,
-            hdr_h + self.dip(12),
+            content_top,
             (w - pad * 2).max(200),
-            (h - hdr_h - footer_h - self.dip(20)).max(200),
+            (h - content_top - footer_h - self.dip(8)).max(200),
         );
 
         if self.onboarding_active {
@@ -5037,7 +6622,10 @@ impl HubApp {
 
         let sub_tabs = [
             (AppsSubTab::Installed, tr(lang, "Установленные", "Installed")),
-            (AppsSubTab::DreamSuite, "Dream Suite (FOSS)"),
+            (
+                AppsSubTab::DreamSuite,
+                tr(lang, "Dream Suite · Каталог (6 паков)", "Dream Suite · App Packs (6)"),
+            ),
         ];
         let pad = self.dip(5);
         let seg_gap = self.dip(6);
@@ -5447,34 +7035,31 @@ impl HubApp {
         f_mono_s: isize,
     ) {
         let lang = self.lang;
+        let is_ru = lang == Lang::Ru;
         let gap = self.dip(8);
 
-        // 1. Category Filter Pills + Search Row
-        let cat_h = self.dip(32);
-        let cats: [(Option<dream_suite::SuiteCategory>, &str); 5] = [
-            (None, tr(lang, "Все", "All")),
-            (
-                Some(dream_suite::SuiteCategory::Creative),
-                dream_suite::SuiteCategory::Creative.label(lang),
-            ),
-            (
-                Some(dream_suite::SuiteCategory::Office),
-                dream_suite::SuiteCategory::Office.label(lang),
-            ),
-            (
-                Some(dream_suite::SuiteCategory::Essentials),
-                dream_suite::SuiteCategory::Essentials.label(lang),
-            ),
-            (
-                Some(dream_suite::SuiteCategory::System),
-                dream_suite::SuiteCategory::System.label(lang),
-            ),
+        // 1. 6-Pack Filter Bar (All + 6 SuitePack categories, wraps gracefully on narrow windows)
+        let cat_h = self.dip(30);
+        let pack_filters: [Option<dream_suite::SuitePack>; 7] = [
+            None,
+            Some(dream_suite::SuitePack::CodingLite),
+            Some(dream_suite::SuitePack::CodingHeavy),
+            Some(dream_suite::SuitePack::Office),
+            Some(dream_suite::SuitePack::Creative),
+            Some(dream_suite::SuitePack::GamingHw),
+            Some(dream_suite::SuitePack::PrivacyBase),
         ];
         let mut cx = area.left;
-        for (cat, lbl) in cats {
-            let active = self.suite_cat == cat;
-            let pw = (measure_text_width(hdc, f_small, lbl) + self.dip(22)).max(self.dip(72));
-            let rc = Rect::new(cx, area.top, pw, cat_h);
+        let mut cy = area.top;
+        for pack in pack_filters {
+            let lbl = dream_suite::pack_pill_label(pack, lang);
+            let active = self.suite_pack == pack;
+            let pw = (measure_text_width(hdc, f_small, lbl) + self.dip(20)).max(self.dip(54));
+            if cx > area.left && cx + pw > area.right {
+                cx = area.left;
+                cy += cat_h + self.dip(5);
+            }
+            let rc = Rect::new(cx, cy, pw.min(area.width()), cat_h);
             self.draw_btn(
                 hdc,
                 f_small,
@@ -5483,35 +7068,84 @@ impl HubApp {
                 lbl,
                 if active { p.selected } else { p.pill_bg },
                 if active { p.accent } else { p.text },
-                HitAction::SuiteCategory(cat),
+                HitAction::SuitePack(pack),
             );
             cx += pw + self.dip(6);
         }
 
-        let badge_w = (area.right - cx - self.dip(8)).max(120);
-        draw_text(
-            hdc,
-            f_mono_s,
-            p.muted,
-            tr(
-                lang,
-                "Официальный WinGet · 0 телеметрии · 0 бандлов",
-                "Official WinGet · 0 Telemetry · 0 Bundling",
-            ),
-            Rect::new(cx + self.dip(8), area.top, badge_w, cat_h),
-            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
+        if cy == area.top && area.right - cx >= self.dip(200) {
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.muted,
+                tr(
+                    lang,
+                    "Официальный WinGet · 6 паков · 0 бандлов",
+                    "Official WinGet · 6 Packs · 0 Bundling",
+                ),
+                Rect::new(cx + self.dip(8), cy, area.right - cx - self.dip(8), cat_h),
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
 
-        let tb_y = area.top + cat_h + self.dip(6);
+        // 2. Search Bar + Pack Defaults CTA / Catalog Summary
+        let tb_y = cy + cat_h + self.dip(6);
         let tb_h = self.dip(32);
-        let search_w = self.dip(380).min((area.width() * 55) / 100);
+        let filtered = self.filtered_suite_indices();
+        let installed_cnt = dream_suite::SUITE_CATALOG
+            .iter()
+            .filter(|a| dream_suite::is_suite_app_installed(a, &self.apps))
+            .count();
+
+        let pack_btn_w = if let Some(pack) = self.suite_pack {
+            let (rem_ids, rem_mb) = dream_suite::remaining_pack_defaults(pack, &self.apps);
+            let btn_lbl = if rem_ids.is_empty() {
+                tr(
+                    lang,
+                    "Рекомендованные пака установлены ✓",
+                    "Pack Defaults Installed ✓",
+                )
+                .to_string()
+            } else {
+                let sz = dream_suite::format_est_size(rem_mb, is_ru);
+                if is_ru {
+                    format!("Установить рекомендованные пака ({} · {sz})", rem_ids.len())
+                } else {
+                    format!("Install Pack Defaults ({} · {sz})", rem_ids.len())
+                }
+            };
+            let bw = (measure_text_width(hdc, f_small, &btn_lbl) + self.dip(22))
+                .clamp(self.dip(180), (area.width() * 48) / 100);
+            let brc = Rect::new(area.right - bw, tb_y, bw, tb_h);
+            let (bg, fg) = if rem_ids.is_empty() {
+                (p.pill_bg, p.green)
+            } else {
+                (p.accent, contrasting_ink(p.accent))
+            };
+            self.draw_btn(
+                hdc,
+                f_small,
+                p,
+                brc,
+                &btn_lbl,
+                bg,
+                fg,
+                HitAction::InstallPackDefaults(pack),
+            );
+            bw + self.dip(10)
+        } else {
+            0
+        };
+
+        let search_max_w = (area.width() - pack_btn_w - self.dip(140)).max(self.dip(200));
+        let search_w = self.dip(380).min(search_max_w);
         let search_rc = Rect::new(area.left, tb_y, search_w, tb_h);
         draw_round_box(hdc, search_rc, p.track, p.accent, self.dip(8));
         let placeholder = if self.suite_search.is_empty() {
             tr(
                 lang,
-                "Поиск FOSS-приложений (Photoshop, Office, WinRAR, PDF)...",
-                "Filter FOSS apps (Photoshop, Office, WinRAR, PDF)...",
+                "Поиск программ (VS Code, Office, Blender, Docker)...",
+                "Filter apps (VS Code, Office, Blender, Docker)...",
             )
             .to_string()
         } else {
@@ -5535,39 +7169,241 @@ impl HubApp {
             action: HitAction::FocusSearch,
         });
 
-        let filtered = self.filtered_suite_indices();
-        let installed_cnt = dream_suite::DREAM_SUITE_CATALOG
-            .iter()
-            .filter(|a| dream_suite::is_suite_app_installed(a, &self.apps))
-            .count();
-        let shown_lbl = format!(
-            "{}: {} / {} · {}: {}",
-            tr(lang, "Каталог", "Catalog"),
-            filtered.len(),
-            dream_suite::DREAM_SUITE_CATALOG.len(),
-            tr(lang, "Установлено", "Installed"),
-            installed_cnt
-        );
-        draw_text(
-            hdc,
-            f_small,
-            p.muted,
-            &shown_lbl,
-            Rect::new(
-                search_rc.right + self.dip(12),
-                tb_y,
-                (area.right - search_rc.right - self.dip(12)).max(100),
-                tb_h,
-            ),
-            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
+        let summary_left = search_rc.right + self.dip(10);
+        let summary_right = area.right - pack_btn_w;
+        if summary_right - summary_left >= self.dip(100) {
+            let shown_lbl = if let Some(pack) = self.suite_pack {
+                let pack_inst = dream_suite::apps_in_pack(pack)
+                    .filter(|a| dream_suite::is_suite_app_installed(a, &self.apps))
+                    .count();
+                format!(
+                    "{} {} · {}: {}",
+                    filtered.len(),
+                    tr(lang, "в паке", "in pack"),
+                    tr(lang, "Уст.", "Inst."),
+                    pack_inst
+                )
+            } else {
+                format!(
+                    "{}: {} / {} · {}: {}",
+                    tr(lang, "Каталог", "Catalog"),
+                    filtered.len(),
+                    dream_suite::SUITE_CATALOG.len(),
+                    tr(lang, "Установлено", "Installed"),
+                    installed_cnt
+                )
+            };
+            draw_text(
+                hdc,
+                f_small,
+                p.muted,
+                &shown_lbl,
+                Rect::new(summary_left, tb_y, summary_right - summary_left, tb_h),
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
 
-        // 2. Scrollable Dream Suite Table
+        // 3. Optional Pack Queue Progress Card (live background queue / completion / failures / WinGet missing)
+        let queue_snap = self
+            .pack_queue
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut list_top = tb_y + tb_h + gap;
+        let show_queue = queue_snap.visible
+            && (!queue_snap.items.is_empty() || queue_snap.winget_unavailable);
+        if show_queue {
+            let counts = queue_snap.counts();
+            let q_h = if queue_snap.winget_unavailable && counts.total == 0 {
+                self.dip(48)
+            } else {
+                self.dip(76)
+            };
+            let q_rc = Rect::new(area.left, list_top, area.width(), q_h);
+            let q_border = if queue_snap.winget_unavailable {
+                p.coral
+            } else if counts.failed > 0 && !queue_snap.running {
+                p.warm
+            } else if queue_snap.running {
+                p.accent
+            } else {
+                p.green
+            };
+            draw_round_box(hdc, q_rc, p.surface_alt, q_border, self.dip(10));
+
+            let qip = self.dip(12);
+            let mut right_edge = q_rc.right - qip;
+            let btn_h = self.dip(24);
+            let btn_y = q_rc.top + self.dip(7);
+
+            if !queue_snap.running {
+                let dis_lbl = tr(lang, "Скрыть", "Dismiss");
+                let dis_w = (measure_text_width(hdc, f_small, dis_lbl) + self.dip(18))
+                    .max(self.dip(72));
+                let dis_rc = Rect::new(right_edge - dis_w, btn_y, dis_w, btn_h);
+                self.draw_btn(
+                    hdc,
+                    f_small,
+                    p,
+                    dis_rc,
+                    dis_lbl,
+                    p.pill_bg,
+                    p.muted,
+                    HitAction::DismissPackQueue,
+                );
+                right_edge = dis_rc.left - self.dip(6);
+
+                if counts.failed > 0 && !queue_snap.winget_unavailable {
+                    let retry_lbl = tr(lang, "Повторить ошибки", "Retry Failed");
+                    let retry_w = (measure_text_width(hdc, f_small, retry_lbl) + self.dip(20))
+                        .max(self.dip(108));
+                    let retry_rc = Rect::new(right_edge - retry_w, btn_y, retry_w, btn_h);
+                    self.draw_btn(
+                        hdc,
+                        f_small,
+                        p,
+                        retry_rc,
+                        retry_lbl,
+                        p.warm,
+                        contrasting_ink(p.warm),
+                        HitAction::RetryFailedPacks,
+                    );
+                    right_edge = retry_rc.left - self.dip(8);
+                }
+            }
+
+            let (hdr_txt, hdr_col) = if queue_snap.winget_unavailable {
+                (
+                    format!("⚠ {}", dream_suite::winget_unavailable_banner(lang)),
+                    p.coral,
+                )
+            } else if let Some(cur) = queue_snap.current_installing() {
+                (
+                    format!(
+                        "{} {}...",
+                        tr(lang, "Установка", "Installing"),
+                        cur.name
+                    ),
+                    p.accent,
+                )
+            } else if queue_snap.running {
+                (
+                    tr(
+                        lang,
+                        "Подготовка очереди установки WinGet...",
+                        "Preparing WinGet install queue...",
+                    )
+                    .to_string(),
+                    p.accent,
+                )
+            } else if counts.failed > 0 {
+                (
+                    tr(
+                        lang,
+                        "Очередь пакетов завершена с ошибками",
+                        "Pack install queue finished with errors",
+                    )
+                    .to_string(),
+                    p.warm,
+                )
+            } else {
+                (
+                    tr(
+                        lang,
+                        "Очередь пакетов успешно завершена",
+                        "Pack install queue completed",
+                    )
+                    .to_string(),
+                    p.green,
+                )
+            };
+            draw_text(
+                hdc,
+                f_sub,
+                hdr_col,
+                &hdr_txt,
+                Rect::new(
+                    q_rc.left + qip,
+                    q_rc.top + self.dip(7),
+                    (right_edge - q_rc.left - qip - self.dip(6)).max(120),
+                    self.dip(24),
+                ),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+
+            if counts.total > 0 {
+                let bar_y = q_rc.top + self.dip(36);
+                let bar_h = self.dip(9).max(6);
+                let bar_w = (q_rc.width() - qip * 2).max(80);
+                let bar_rc = Rect::new(q_rc.left + qip, bar_y, bar_w, bar_h);
+                draw_round_box(hdc, bar_rc, p.track, p.border, bar_h);
+
+                let ok_frac = counts.resolved_ok() as f32 / counts.total as f32;
+                let ok_w = ((bar_w as f32 * ok_frac).round() as i32).clamp(0, bar_w);
+                if ok_w >= 4 {
+                    let fill_col = if queue_snap.running { p.accent } else { p.green };
+                    draw_round_box(
+                        hdc,
+                        Rect::new(bar_rc.left, bar_rc.top, ok_w, bar_h),
+                        fill_col,
+                        fill_col,
+                        bar_h,
+                    );
+                }
+                if counts.failed > 0 {
+                    let fail_frac = counts.failed as f32 / counts.total as f32;
+                    let fail_w = ((bar_w as f32 * fail_frac).round() as i32)
+                        .clamp(4, (bar_w - ok_w).max(0));
+                    if fail_w >= 4 && ok_w + fail_w <= bar_w {
+                        draw_round_box(
+                            hdc,
+                            Rect::new(bar_rc.left + ok_w, bar_rc.top, fail_w, bar_h),
+                            p.coral,
+                            p.coral,
+                            bar_h,
+                        );
+                    }
+                }
+
+                let mut sub_line = if is_ru {
+                    format!(
+                        "Установлено: {} · Уже было: {} · Ошибок: {}  ({}/{})",
+                        counts.done,
+                        counts.skipped,
+                        counts.failed,
+                        counts.resolved_ok(),
+                        counts.total
+                    )
+                } else {
+                    format!(
+                        "Installed: {} · Already installed: {} · Failed: {}  ({}/{})",
+                        counts.done,
+                        counts.skipped,
+                        counts.failed,
+                        counts.resolved_ok(),
+                        counts.total
+                    )
+                };
+                if let Some((fname, ferr)) = queue_snap.first_failure_summary() {
+                    sub_line.push_str(&format!("  ·  {fname}: {ferr}"));
+                }
+                draw_text(
+                    hdc,
+                    f_small,
+                    if counts.failed > 0 { p.warm } else { p.muted },
+                    &sub_line,
+                    Rect::new(q_rc.left + qip, q_rc.top + self.dip(50), bar_w, self.dip(20)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+            list_top = q_rc.bottom + gap;
+        }
+
+        // 4. Scrollable Rich Dream Suite App Cards
         let has_confirm = matches!(self.confirm, Some(ConfirmAction::DreamSuiteAction { .. }));
         let foot_h = if has_confirm { self.dip(44) } else { 0 };
-        let tbl_top = tb_y + tb_h + gap;
-        let tbl_h = (area.bottom - tbl_top - foot_h - if has_confirm { gap } else { 0 }).max(140);
-        let tbl_rc = Rect::new(area.left, tbl_top, area.width(), tbl_h);
+        let tbl_h = (area.bottom - list_top - foot_h - if has_confirm { gap } else { 0 }).max(140);
+        let tbl_rc = Rect::new(area.left, list_top, area.width(), tbl_h);
         draw_round_box(hdc, tbl_rc, p.surface, p.border, self.dip(10));
 
         let th_h = self.dip(28);
@@ -5575,58 +7411,49 @@ impl HubApp {
 
         let sb_gutter = self.dip(14);
         let inner_w = tbl_rc.width() - sb_gutter;
-        let w_act = self.dip(114);
-        let w_lic = self.dip(84);
-        let w_mat = self.dip(64);
-        let w_rep = self.dip(156);
-        let x_act = tbl_rc.left + inner_w - w_act - self.dip(6);
-        let x_lic = x_act - w_lic - self.dip(8);
-        let x_mat = x_lic - w_mat - self.dip(8);
-        let x_rep = x_mat - w_rep - self.dip(8);
-        let w_name = (x_rep - tbl_rc.left - self.dip(20)).max(self.dip(160));
-
+        let hdr_right_lbl = tr(
+            lang,
+            "Лицензия · Размер · Действие",
+            "License · Size · Action",
+        );
+        let hdr_right_w = measure_text_width(hdc, f_small, hdr_right_lbl) + self.dip(12);
+        let hdr_left_txt = if let Some(pack) = self.suite_pack {
+            pack.subtitle(is_ru)
+        } else {
+            tr(
+                lang,
+                "Единый каталог RustWin OS · проверенные официальные пакеты WinGet",
+                "Unified RustWin OS Catalog · verified official WinGet packages",
+            )
+        };
         draw_text(
             hdc,
             f_small,
             p.muted,
-            tr(lang, "Приложение и описание", "Application & Description"),
-            Rect::new(tbl_rc.left + self.dip(14), tbl_rc.top, w_name, th_h),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            hdr_left_txt,
+            Rect::new(
+                tbl_rc.left + self.dip(14),
+                tbl_rc.top,
+                (inner_w - hdr_right_w - self.dip(28)).max(120),
+                th_h,
+            ),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         draw_text(
             hdc,
             f_small,
             p.muted,
-            tr(lang, "Заменяет", "Replaces"),
-            Rect::new(x_rep, tbl_rc.top, w_rep, th_h),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-        draw_text(
-            hdc,
-            f_small,
-            p.muted,
-            tr(lang, "Статус", "Stage"),
-            Rect::new(x_mat, tbl_rc.top, w_mat, th_h),
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-        draw_text(
-            hdc,
-            f_small,
-            p.muted,
-            tr(lang, "Лицензия", "License"),
-            Rect::new(x_lic, tbl_rc.top, w_lic, th_h),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-        draw_text(
-            hdc,
-            f_small,
-            p.muted,
-            tr(lang, "Действие", "Action"),
-            Rect::new(x_act, tbl_rc.top, w_act, th_h),
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            hdr_right_lbl,
+            Rect::new(
+                tbl_rc.left + inner_w - hdr_right_w - self.dip(8),
+                tbl_rc.top,
+                hdr_right_w,
+                th_h,
+            ),
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
 
-        let row_h = self.dip(48);
+        let row_h = self.dip(68);
         let vis = ((tbl_h - th_h - self.dip(4)) / row_h).max(1) as usize;
         self.last_suite_vis_rows = vis;
         let max_sc = filtered.len().saturating_sub(vis);
@@ -5639,15 +7466,32 @@ impl HubApp {
                 hdc,
                 f_body,
                 p.muted,
-                tr(lang, "Ничего не найдено в каталоге Dream Suite", "No matching Dream Suite apps"),
-                Rect::new(tbl_rc.left + self.dip(16), tbl_rc.top + th_h + self.dip(16), inner_w, self.dip(24)),
+                tr(
+                    lang,
+                    "Ничего не найдено в каталоге Dream Suite",
+                    "No matching Dream Suite apps",
+                ),
+                Rect::new(
+                    tbl_rc.left + self.dip(16),
+                    tbl_rc.top + th_h + self.dip(16),
+                    inner_w,
+                    self.dip(24),
+                ),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
         } else {
+            let w_act = self.dip(108);
+            let x_act = tbl_rc.left + inner_w - w_act - self.dip(8);
+
             for (vr, &idx) in filtered.iter().skip(self.suite_scroll).take(vis).enumerate() {
-                let app = &dream_suite::DREAM_SUITE_CATALOG[idx];
+                let app = &dream_suite::SUITE_CATALOG[idx];
                 let ry = tbl_rc.top + th_h + self.dip(2) + vr as i32 * row_h;
-                let rrc = Rect::new(tbl_rc.left + self.dip(4), ry, inner_w - self.dip(6), row_h - 1);
+                let rrc = Rect::new(
+                    tbl_rc.left + self.dip(4),
+                    ry,
+                    inner_w - self.dip(6),
+                    row_h - self.dip(2),
+                );
                 let hov = rrc.contains(self.hover_pt.0, self.hover_pt.1);
                 if hov {
                     draw_round_box(hdc, rrc, p.hover, p.hover, self.dip(6));
@@ -5656,87 +7500,167 @@ impl HubApp {
                 }
 
                 let installed = dream_suite::is_suite_app_installed(app, &self.apps);
-                let busy = self.suite_busy_id == Some(app.id);
+                let q_status = queue_snap.item_status(app.id);
+                let is_installing = self.suite_busy_id == Some(app.id)
+                    || matches!(q_status, Some(dream_suite::PackItemStatus::Installing));
+                let is_queued = matches!(q_status, Some(dream_suite::PackItemStatus::Pending));
 
-                // Name + Installed indicator on top line, description on bottom line
-                let title_line = if installed {
-                    format!("{}  ● {}", app.name, tr(lang, "Установлено", "Installed"))
-                } else {
-                    app.name.to_string()
-                };
-                draw_text(
-                    hdc,
-                    f_body,
-                    if installed { p.green } else { p.text },
-                    &title_line,
-                    Rect::new(tbl_rc.left + self.dip(14), ry + self.dip(4), w_name, self.dip(20)),
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-                let desc = if lang == Lang::Ru { app.desc_ru } else { app.desc_en };
-                draw_text(
-                    hdc,
-                    f_small,
-                    p.muted,
-                    desc,
-                    Rect::new(tbl_rc.left + self.dip(14), ry + self.dip(25), w_name, self.dip(18)),
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
+                let content_left = tbl_rc.left + self.dip(14);
+                let content_right = x_act - self.dip(12);
 
-                // Replaces column
-                draw_text(
-                    hdc,
-                    f_small,
-                    p.cyan,
-                    &format!("→ {}", app.replaces),
-                    Rect::new(x_rep, ry, w_rep, row_h),
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-
-                // Maturity badge ([PROD] / [BETA] / [ALPHA])
-                let mat_col = match app.maturity {
-                    dream_suite::Maturity::Prod => p.green,
-                    dream_suite::Maturity::Beta => p.warm,
-                    dream_suite::Maturity::Alpha => p.coral,
-                };
-                let mat_rc = Rect::new(
-                    x_mat + self.dip(4),
-                    ry + (row_h - self.dip(20)) / 2,
-                    w_mat - self.dip(8),
-                    self.dip(20),
-                );
-                draw_round_box(hdc, mat_rc, p.track, mat_col, self.dip(5));
+                // ---- Line 1: Right-anchored Est Size + License badges ----
+                let pill_h = self.dip(20);
+                let line1_y = ry + self.dip(5);
+                let size_str = dream_suite::format_est_size(app.est_mb, is_ru);
+                let size_w = (measure_text_width(hdc, f_mono_s, &size_str) + self.dip(14))
+                    .max(self.dip(58));
+                let size_rc = Rect::new(content_right - size_w, line1_y, size_w, pill_h);
+                draw_round_box(hdc, size_rc, p.track, p.border, self.dip(5));
                 draw_text(
                     hdc,
                     f_mono_s,
-                    mat_col,
-                    app.maturity.badge(),
-                    mat_rc,
+                    p.text,
+                    &size_str,
+                    size_rc,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
 
-                // License
+                let lic_is_proprietary = app.license.starts_with("Proprietary")
+                    || app.license.eq_ignore_ascii_case("Freeware");
+                let lic_col = if lic_is_proprietary { p.warm } else { p.green };
+                let lic_w = (measure_text_width(hdc, f_mono_s, app.license) + self.dip(14))
+                    .clamp(self.dip(48), self.dip(148));
+                let lic_rc = Rect::new(size_rc.left - self.dip(6) - lic_w, line1_y, lic_w, pill_h);
+                draw_round_box(hdc, lic_rc, p.track, lic_col, self.dip(5));
                 draw_text(
                     hdc,
                     f_mono_s,
-                    p.muted,
+                    lic_col,
                     app.license,
-                    Rect::new(x_lic, ry, w_lic, row_h),
+                    Rect::new(lic_rc.left + self.dip(4), lic_rc.top, lic_rc.width() - self.dip(8), pill_h),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+
+                // ---- Line 1: Left-to-right Name + INSTALLED badge + Replaces badge ----
+                let left_limit = lic_rc.left - self.dip(10);
+                let mut lx = content_left;
+
+                let inst_lbl = tr(lang, "УСТАНОВЛЕНО", "INSTALLED");
+                let inst_w = if installed {
+                    measure_text_width(hdc, f_mono_s, inst_lbl) + self.dip(14)
+                } else {
+                    0
+                };
+                let name_nat_w = measure_text_width(hdc, f_sub, app.name) + self.dip(6);
+                let name_max_w = (left_limit - lx - if installed { inst_w + self.dip(8) } else { 0 })
+                    .max(self.dip(90));
+                let name_w = name_nat_w.min(name_max_w);
+                draw_text(
+                    hdc,
+                    f_sub,
+                    if installed { p.green } else { p.text },
+                    app.name,
+                    Rect::new(lx, line1_y, name_w, pill_h),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                lx += name_w + self.dip(6);
+
+                if installed && lx + inst_w <= left_limit {
+                    let inst_rc = Rect::new(lx, line1_y, inst_w, pill_h);
+                    draw_round_box(hdc, inst_rc, p.selected, p.green, self.dip(5));
+                    draw_text(
+                        hdc,
+                        f_mono_s,
+                        p.green,
+                        inst_lbl,
+                        inst_rc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    lx += inst_w + self.dip(6);
+                }
+
+                let rep_rem = left_limit - lx;
+                if rep_rem >= self.dip(84) {
+                    let rep_txt = format!(
+                        "{} {}",
+                        tr(lang, "вместо", "replaces"),
+                        app.replaces
+                    );
+                    let rep_w = (measure_text_width(hdc, f_small, &rep_txt) + self.dip(14))
+                        .min(rep_rem);
+                    let rep_rc = Rect::new(lx, line1_y, rep_w, pill_h);
+                    draw_round_box(hdc, rep_rc, p.track, p.border, self.dip(5));
+                    draw_text(
+                        hdc,
+                        f_small,
+                        p.cyan,
+                        &rep_txt,
+                        Rect::new(rep_rc.left + self.dip(6), rep_rc.top, rep_rc.width() - self.dip(12), pill_h),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
+
+                // ---- Line 2: Plain RU/EN description ----
+                let desc_w = (content_right - content_left).max(self.dip(120));
+                draw_text(
+                    hdc,
+                    f_small,
+                    p.muted,
+                    app.desc(is_ru),
+                    Rect::new(content_left, ry + self.dip(28), desc_w, self.dip(18)),
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
 
-                // 1-Click Install / Uninstall button
+                // ---- Line 3: Amber ⚠ warning note OR quiet WinGet package ID / Pack tag ----
+                if let Some(warn) = app.warn(is_ru) {
+                    let warn_line = format!("⚠ {warn}");
+                    draw_text(
+                        hdc,
+                        f_small,
+                        p.warm,
+                        &warn_line,
+                        Rect::new(content_left, ry + self.dip(47), desc_w, self.dip(17)),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                } else {
+                    let meta_line = if self.suite_pack.is_none() {
+                        format!(
+                            "WinGet: {}  ·  {}",
+                            app.winget_id,
+                            dream_suite::pack_pill_label(Some(app.pack), lang)
+                        )
+                    } else {
+                        format!("WinGet: {}", app.winget_id)
+                    };
+                    draw_text(
+                        hdc,
+                        f_mono_s,
+                        p.muted,
+                        &meta_line,
+                        Rect::new(content_left, ry + self.dip(47), desc_w, self.dip(17)),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
+
+                // ---- Right Column: 1-Click Install / Uninstall Button ----
                 let btn_rc = Rect::new(
                     x_act,
-                    ry + (row_h - self.dip(28)) / 2,
+                    ry + (row_h - self.dip(30)) / 2,
                     w_act,
-                    self.dip(28),
+                    self.dip(30),
                 );
-                let (btn_lbl, btn_bg, btn_fg) = if busy {
-                    ("WinGet...", p.track, p.muted)
+                let (btn_lbl, btn_bg, btn_fg) = if is_installing {
+                    ("WinGet...", p.track, p.accent)
+                } else if is_queued {
+                    (tr(lang, "В очереди", "Queued"), p.track, p.muted)
                 } else if installed {
                     (tr(lang, "Удалить", "Uninstall"), p.pill_bg, p.coral)
                 } else {
-                    (tr(lang, "Установить", "Install"), p.accent, contrasting_ink(p.accent))
+                    (
+                        tr(lang, "Установить", "Install"),
+                        p.accent,
+                        contrasting_ink(p.accent),
+                    )
                 };
                 self.draw_btn(
                     hdc,
@@ -5768,8 +7692,10 @@ impl HubApp {
         );
 
         if let Some(ConfirmAction::DreamSuiteAction { id, name, install }) = self.confirm.clone() {
+            let wg = dream_suite::lookup_catalog_app(id)
+                .map_or(id, |a| a.winget_id);
             let prompt = format!(
-                "{} {name} ({id})?",
+                "{} {name} ({wg})?",
                 if install {
                     tr(lang, "Установить через WinGet:", "Install via WinGet:")
                 } else {
@@ -6245,9 +8171,10 @@ impl HubApp {
         let has_hz_confirm = self.pending_hz_confirm.is_some();
         let has_cli_err = self.display_cli_error.is_some();
         let gpu_card_h = if has_hz_confirm { self.dip(132) } else { self.dip(92) };
+        let look_card_h = self.dip(114);
         let cli_err_h = if has_cli_err { self.dip(30) } else { 0 };
         // Natural content heights of both columns so bottom cards/buttons scroll smoothly at 580 DIP
-        let left_nat_h = self.dip(416) + cli_err_h + gpu_card_h;
+        let left_nat_h = self.dip(422) + cli_err_h + gpu_card_h + look_card_h;
         let right_nat_h = self.dip(664);
         let cols_h = left_nat_h.max(right_nat_h).max(vp_h);
         let max_scroll = cols_h.saturating_sub(vp_h);
@@ -6633,6 +8560,127 @@ impl HubApp {
         }
 
         y += gpu_card_h + self.dip(10);
+
+        // ---- Dual-Look Live Switcher Card (Familiar Windows vs Full RustWin OS) ----
+        let look_rc = Rect::new(left_x + ip, y, col_w - ip * 2, look_card_h);
+        let look_revert_active = self.look_revert_secs_left.is_some();
+        draw_round_box(
+            hdc,
+            look_rc,
+            p.surface_alt,
+            if look_revert_active { p.warm } else { p.border },
+            self.dip(10),
+        );
+        let lip = self.dip(12);
+        let is_full_look = self.settings.look_mode.eq_ignore_ascii_case("full");
+        let look_badge = if is_full_look { "FULL OS" } else { "CLASSIC" };
+        let look_badge_w = measure_text_width(hdc, f_mono_s, look_badge) + self.dip(14);
+        let lb_rc = Rect::new(
+            look_rc.right - lip - look_badge_w,
+            look_rc.top + self.dip(8),
+            look_badge_w,
+            self.dip(20),
+        );
+        draw_round_box(
+            hdc,
+            lb_rc,
+            p.track,
+            if is_full_look { p.accent } else { p.cyan },
+            self.dip(5),
+        );
+        draw_text(
+            hdc,
+            f_mono_s,
+            if is_full_look { p.accent } else { p.cyan },
+            look_badge,
+            lb_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_text(
+            hdc,
+            f_sub,
+            p.text,
+            tr(
+                lang,
+                "Внешний вид Windows (Dual-Look)",
+                "Desktop Look Mode",
+            ),
+            Rect::new(
+                look_rc.left + lip,
+                look_rc.top + self.dip(8),
+                (lb_rc.left - look_rc.left - lip - self.dip(8)).max(120),
+                self.dip(20),
+            ),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let look_gap = self.dip(8);
+        let look_tile_w = (look_rc.width() - lip * 2 - look_gap) / 2;
+        let look_tile_y = look_rc.top + self.dip(32);
+        let look_tile_h = look_card_h - self.dip(40);
+        let look_tiles = [
+            (
+                "classic",
+                tr(lang, "Привычный Windows", "Familiar Windows"),
+                tr(lang, "Стандартная панель задач,", "Standard taskbar,"),
+                tr(lang, "0 виджетов поверх экрана", "0 widgets over screen"),
+                false,
+            ),
+            (
+                "full",
+                tr(lang, "Полный RustWin OS", "Full RustWin OS"),
+                tr(lang, "Виджеты + Solar Forge + рамка", "Floating widgets + Solar Forge"),
+                tr(lang, "Ctrl+Win+Esc = мгновенный откат", "Ctrl+Win+Esc = instant reset"),
+                true,
+            ),
+        ];
+        for (i, (id, title, line1, line2, warn_hint)) in look_tiles.iter().enumerate() {
+            let trc = Rect::new(
+                look_rc.left + lip + i as i32 * (look_tile_w + look_gap),
+                look_tile_y,
+                look_tile_w,
+                look_tile_h,
+            );
+            let active = self.settings.look_mode.eq_ignore_ascii_case(id);
+            let hov = trc.contains(self.hover_pt.0, self.hover_pt.1);
+            draw_round_box(
+                hdc,
+                trc,
+                if active { p.selected } else if hov { p.hover } else { p.pill_bg },
+                if active { p.accent } else { p.border },
+                self.dip(8),
+            );
+            draw_text(
+                hdc,
+                f_sub,
+                if active { p.accent } else { p.text },
+                title,
+                Rect::new(trc.left + self.dip(10), trc.top + self.dip(6), trc.width() - self.dip(16), self.dip(20)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_text(
+                hdc,
+                f_small,
+                p.muted,
+                line1,
+                Rect::new(trc.left + self.dip(10), trc.top + self.dip(28), trc.width() - self.dip(16), self.dip(18)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_text(
+                hdc,
+                f_small,
+                if *warn_hint && active { p.warm } else { p.muted },
+                line2,
+                Rect::new(trc.left + self.dip(10), trc.top + self.dip(47), trc.width() - self.dip(16), self.dip(18)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            self.hits.push(HitZone {
+                rect: trc,
+                action: HitAction::SetLookMode(id),
+            });
+        }
+
+        y += look_card_h + self.dip(8);
 
         // Compact Hotkey Profile selector (AltGr-safe) directly on Left Column bottom (reachable via scroll!)
         let hk_hdr = if self.settings.altgr_detected {
@@ -7791,7 +9839,7 @@ impl HubApp {
         f_mono_s: isize,
     ) {
         let lang = self.lang;
-        // ---- Top 6-button segmented sub-bar ----
+        // ---- Top 7-button segmented sub-bar ----
         let bar_h = self.dip(38);
         let bar_rc = Rect::new(area.left, area.top, area.width(), bar_h);
         draw_round_box(hdc, bar_rc, p.surface, p.border, self.dip(10));
@@ -7803,12 +9851,14 @@ impl HubApp {
             (SystemSubTab::Tasks, tr(lang, "Задачи", "Tasks")),
             (SystemSubTab::NetDisk, tr(lang, "Сеть/Диск", "Net/Disk")),
             (SystemSubTab::Crashes, tr(lang, "Сбои", "Crashes")),
-            (SystemSubTab::Doctor, tr(lang, "Доктор v2", "Doctor v2")),
+            (SystemSubTab::Doctor, tr(lang, "Доктор", "Doctor")),
+            (SystemSubTab::Tools, tr(lang, "Инструменты", "Tools")),
         ];
         let pad = self.dip(5);
         let seg_gap = self.dip(5);
         let seg_count = sub_tabs.len() as i32;
         let seg_w = (bar_rc.width() - pad * 2 - seg_gap * (seg_count - 1)) / seg_count;
+        let seg_font = if seg_w < self.dip(122) { f_small } else { f_sub };
         for (i, (st, lbl)) in sub_tabs.iter().enumerate() {
             let s_rc = Rect::new(
                 bar_rc.left + pad + i as i32 * (seg_w + seg_gap),
@@ -7819,7 +9869,7 @@ impl HubApp {
             let active = self.system_subtab == *st;
             self.draw_btn(
                 hdc,
-                f_sub,
+                seg_font,
                 p,
                 s_rc,
                 lbl,
@@ -7851,6 +9901,120 @@ impl HubApp {
             SystemSubTab::Doctor => {
                 self.paint_system_doctor(hdc, body_area, p, f_sub, f_body, f_small, f_mono_s);
             }
+            SystemSubTab::Tools => {
+                self.paint_system_tools(hdc, body_area, p, f_sub, f_body, f_small, f_mono_s);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_system_tools(
+        &mut self,
+        hdc: isize,
+        area: Rect,
+        p: &Palette,
+        f_sub: isize,
+        f_body: isize,
+        f_small: isize,
+        f_mono_s: isize,
+    ) {
+        let lang = self.lang;
+        let confirm_prompt: Option<String> = match self.confirm.as_ref() {
+            Some(ConfirmAction::PosixDeleteFile { path }) => Some(format!(
+                "{} «{path}»?",
+                tr(lang, "Удалить файл (POSIX unlink)", "POSIX-unlink file")
+            )),
+            Some(ConfirmAction::RebootFirmware { uefi }) => Some(
+                if *uefi {
+                    tr(
+                        lang,
+                        "Перезагрузить ПК прямо сейчас в настройки UEFI BIOS (/r /fw)?",
+                        "Reboot this PC immediately into UEFI BIOS firmware (/r /fw)?",
+                    )
+                } else {
+                    tr(
+                        lang,
+                        "Перезагрузить ПК прямо сейчас в среду восстановления WinRE (/r /o)?",
+                        "Reboot this PC immediately into Windows Recovery Environment (/r /o)?",
+                    )
+                }
+                .to_string(),
+            ),
+            Some(ConfirmAction::KillProc { pid, name, .. }) => Some(format!(
+                "{} «{name}» (PID {pid})?",
+                tr(lang, "Завершить процесс, держащий файл", "Terminate holding process")
+            )),
+            Some(ConfirmAction::ShredFile { path }) => Some(format!(
+                "{} «{path}»?",
+                tr(
+                    lang,
+                    "БЕЗВОЗВРАТНО перезаписать CSPRNG и уничтожить файл",
+                    "PERMANENTLY CSPRNG-overwrite and shred file"
+                )
+            )),
+            Some(ConfirmAction::CleanFsTraces) => Some(
+                tr(
+                    lang,
+                    "Очистить все 8 категорий следов Windows (Recent, Jump Lists, Thumbcache, MRU, MOTW, ShellBags, MountPoints2, RecentDocs)?",
+                    "Clean all 8 Windows trace categories (Recent, Jump Lists, Thumbcache, MRU, MOTW, ShellBags, MountPoints2, RecentDocs)?",
+                )
+                .to_string(),
+            ),
+            Some(ConfirmAction::ToggleUsbWriteProtect { read_only }) => Some(
+                if *read_only {
+                    tr(
+                        lang,
+                        "Включить режим «USB Только чтение» (HKLM StorageDevicePolicies, нужен Админ)?",
+                        "Enable USB Write-Protection (read-only, HKLM StorageDevicePolicies, Admin)?",
+                    )
+                } else {
+                    tr(
+                        lang,
+                        "Отключить режим «USB Только чтение» (разрешить запись на USB, нужен Админ)?",
+                        "Disable USB Write-Protection (allow USB writes, HKLM, Admin)?",
+                    )
+                }
+                .to_string(),
+            ),
+            Some(ConfirmAction::SanitizeUsbVolume { letter }) => Some(format!(
+                "{} {letter}: (ADS/Thumbs, $UsnJrnl, 4096 MFT, SSD TRIM)?",
+                tr(
+                    lang,
+                    "Выполнить санитацию NTFS-следов тома",
+                    "Run NTFS privacy scrub on volume",
+                )
+            )),
+            _ => None,
+        };
+
+        let confirm_h = if confirm_prompt.is_some() {
+            self.dip(48)
+        } else {
+            0
+        };
+        let panel_area = Rect::new(
+            area.left,
+            area.top,
+            area.width(),
+            (area.height() - confirm_h).max(120),
+        );
+        tools_panel::paint(
+            &mut self.tools_state,
+            hdc,
+            panel_area,
+            p,
+            f_sub,
+            f_body,
+            f_small,
+            f_mono_s,
+            self.dpi,
+            self.lang,
+            self.hover_pt,
+            &mut self.hits,
+        );
+        if let Some(prompt) = confirm_prompt {
+            let act_y = area.bottom - confirm_h + self.dip(4);
+            self.paint_confirm_bar(hdc, p, f_sub, f_small, area, act_y, &prompt);
         }
     }
 
@@ -9312,16 +11476,58 @@ impl HubApp {
                     Rect::new(d_rc.left + self.dip(8), d_rc.top + self.dip(4), self.dip(28), self.dip(20)),
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
-                if let Some(is_ssd) = d.is_ssd {
-                    draw_text(
-                        hdc,
-                        f_mono_s,
-                        if is_ssd { p.cyan } else { p.warm },
-                        if is_ssd { "SSD" } else { "HDD" },
-                        Rect::new(d_rc.left + self.dip(34), d_rc.top + self.dip(5), self.dip(36), self.dip(18)),
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                    );
+                let media_lbl = if d.bus_type.eq_ignore_ascii_case("NVMe") {
+                    "NVMe"
+                } else {
+                    match d.is_ssd {
+                        Some(true) => "SSD",
+                        Some(false) => "HDD",
+                        None => "DISK",
+                    }
+                };
+                let mut smart_parts: Vec<String> = vec![media_lbl.to_string()];
+                if d.volume_dirty == Some(true) {
+                    smart_parts.push("!DIRTY".to_string());
                 }
+                if let Some(temp) = d.temp_celsius {
+                    smart_parts.push(format!("{temp}°C"));
+                }
+                if let Some(wear) = d.wear_pct {
+                    smart_parts.push(format!("{wear}%"));
+                } else if d.temp_celsius.is_none()
+                    && let Some(pd) = d.physical_drive
+                {
+                    smart_parts.push(format!("Disk{pd}"));
+                }
+                let smart_lbl = smart_parts.join(" · ");
+                let smart_col = if d.volume_dirty == Some(true)
+                    || d.temp_celsius.is_some_and(|t| t >= 75)
+                    || d.wear_pct.is_some_and(|w| w >= 95)
+                    || d.spare_pct.is_some_and(|sp| sp <= 10)
+                    || d.media_errors.is_some_and(|m| m > 0)
+                {
+                    p.coral
+                } else if d.temp_celsius.is_some_and(|t| t >= 70)
+                    || d.wear_pct.is_some_and(|w| w >= 90)
+                    || d.spare_pct.is_some_and(|sp| sp <= 20)
+                    || d.is_ssd == Some(false)
+                {
+                    p.warm
+                } else if d.is_ssd == Some(true) || d.bus_type.eq_ignore_ascii_case("NVMe") {
+                    p.cyan
+                } else {
+                    p.muted
+                };
+                let smart_x = d_rc.left + self.dip(34);
+                let smart_w = (d_rc.right - self.dip(48) - smart_x).max(self.dip(30));
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    smart_col,
+                    &smart_lbl,
+                    Rect::new(smart_x, d_rc.top + self.dip(5), smart_w, self.dip(18)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
                 draw_text(
                     hdc,
                     f_mono_s,
@@ -9405,16 +11611,61 @@ impl HubApp {
                 retrim_only: true,
             },
         );
-        let opt_lbl_w = (trim_one_rc.left - top_rc.left - ip - self.dip(10)).max(120);
+        let trim_badge_w = self.dip(122);
+        let trim_badge_rc = Rect::new(
+            trim_one_rc.left - self.dip(8) - trim_badge_w,
+            opt_y + self.dip(2),
+            trim_badge_w,
+            opt_h - self.dip(4),
+        );
+        let (trim_pol_lbl, trim_pol_col) = if !self.net_disk_loaded {
+            ("NTFS TRIM: ...", p.muted)
+        } else if self.net_disk.trim_policy_enabled {
+            ("NTFS TRIM: ON", p.green)
+        } else {
+            ("NTFS TRIM: OFF", p.coral)
+        };
+        draw_round_box(hdc, trim_badge_rc, p.track, trim_pol_col, self.dip(5));
         draw_text(
             hdc,
-            f_small,
-            p.text,
+            f_mono_s,
+            trim_pol_col,
+            trim_pol_lbl,
+            trim_badge_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        let sel_info = drives
+            .iter()
+            .find(|d| d.letter.eq_ignore_ascii_case(&sel_drv));
+        let opt_txt = if let Some(d) = sel_info
+            && !d.model.is_empty()
+        {
+            let trim_hw = match d.trim_supported {
+                Some(true) => " · TRIM OK",
+                Some(false) => " · NO TRIM",
+                None => "",
+            };
+            let spare_hw = d
+                .spare_pct
+                .map_or_else(String::new, |sp| format!(" · Spare {sp}%"));
+            format!(
+                "{} {} ({}){trim_hw}{spare_hw}",
+                d.letter, d.model, d.bus_type
+            )
+        } else {
             tr(
                 lang,
                 "Оптимизация дисков и SSD TRIM (defrag /O · /L)",
                 "Disk Optimization & SSD TRIM (defrag /O · /L)",
-            ),
+            )
+            .to_string()
+        };
+        let opt_lbl_w = (trim_badge_rc.left - top_rc.left - ip - self.dip(10)).max(120);
+        draw_text(
+            hdc,
+            f_small,
+            p.text,
+            &opt_txt,
             Rect::new(top_rc.left + ip, opt_y, opt_lbl_w, opt_h),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
@@ -9476,15 +11727,11 @@ impl HubApp {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        // ---- 2. Main Table Card: Live Per-Process Network Connections & 1-Click Firewall ----
+        // ---- 2. Main Table Card: Live Per-Process Network / IPv4+IPv6 Listening Ports ----
         let card_top = top_rc.bottom + gap;
         let card = Rect::new(area.left, card_top, area.width(), (area.bottom - card_top).max(160));
         draw_round_box(hdc, card, p.surface, p.border, self.dip(10));
         draw_top_specular(hdc, card, p.specular, self.dip(10));
-
-        let filtered = self.filtered_net_procs_indices();
-        let total_estab: u32 = self.net_disk.net_procs.iter().map(|n| n.tcp_established).sum();
-        let total_blocked: usize = self.net_disk.net_procs.iter().filter(|n| n.firewall_blocked).count();
 
         let tb_y = card.top + self.dip(8);
         let tb_h = self.dip(30);
@@ -9505,11 +11752,43 @@ impl HubApp {
             HitAction::RefreshNetDisk,
         );
 
-        let search_w = self.dip(240).min((card.width() * 34) / 100);
-        let search_rc = Rect::new(card.left + ip, tb_y, search_w, tb_h);
+        // 2-pill mode toggle: Processes vs Ports (IPv4/IPv6)
+        let p_procs_w = self.dip(100);
+        let p_ports_w = self.dip(148);
+        let p_procs_rc = Rect::new(card.left + ip, tb_y, p_procs_w, tb_h);
+        let p_ports_rc = Rect::new(p_procs_rc.right + self.dip(4), tb_y, p_ports_w, tb_h);
+        let procs_active = !self.net_ports_mode;
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            p_procs_rc,
+            tr(lang, "Процессы", "Processes"),
+            if procs_active { p.accent } else { p.pill_bg },
+            if procs_active { contrasting_ink(p.accent) } else { p.text },
+            HitAction::ToggleNetPortsMode(false),
+        );
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            p_ports_rc,
+            tr(lang, "Порты (IPv4/IPv6)", "Ports (IPv4/IPv6)"),
+            if self.net_ports_mode { p.accent } else { p.pill_bg },
+            if self.net_ports_mode { contrasting_ink(p.accent) } else { p.text },
+            HitAction::ToggleNetPortsMode(true),
+        );
+
+        let search_x = p_ports_rc.right + self.dip(8);
+        let search_w = self.dip(216).min((card.width() * 26) / 100);
+        let search_rc = Rect::new(search_x, tb_y, search_w, tb_h);
         draw_round_box(hdc, search_rc, p.track, p.border, self.dip(7));
         let search_txt = if self.net_disk_search.is_empty() {
-            tr(lang, "Фильтр сети (процесс, IP, PID)...", "Filter network (process, IP, PID)...").to_string()
+            if self.net_ports_mode {
+                tr(lang, "Фильтр портов (порт, IP, PID)...", "Filter ports (port, IP, PID)...").to_string()
+            } else {
+                tr(lang, "Фильтр сети (процесс, IP, PID)...", "Filter network (process, IP, PID)...").to_string()
+            }
         } else {
             format!("{}|", self.net_disk_search)
         };
@@ -9522,8 +11801,300 @@ impl HubApp {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        let stat_x = search_rc.right + self.dip(12);
-        let stat_w = (ref_rc.left - stat_x - self.dip(8)).max(120);
+        let hdr_y = tb_y + tb_h + self.dip(6);
+        let hdr_h = self.dip(24);
+        let list_left = card.left + self.dip(8);
+        let list_w = card.width() - self.dip(24);
+        let foot_h = self.dip(44);
+        let foot_y = card.bottom - foot_h - self.dip(6);
+        let list_top = hdr_y + hdr_h + self.dip(2);
+        let list_h = (foot_y - list_top - self.dip(6)).max(60);
+        let row_h = self.dip(30);
+        let vis_rows = (list_h / row_h).max(1) as usize;
+        self.last_net_disk_vis_rows = vis_rows;
+
+        if self.net_ports_mode {
+            let filtered_ports = self.filtered_listening_ports_indices();
+            let tcp_cnt = self
+                .net_disk
+                .listening_ports
+                .iter()
+                .filter(|e| e.proto == "TCP")
+                .count();
+            let udp_cnt = self.net_disk.listening_ports.len().saturating_sub(tcp_cnt);
+            let stat_x = search_rc.right + self.dip(10);
+            let stat_w = (ref_rc.left - stat_x - self.dip(8)).max(100);
+            let stat_txt = format!(
+                "iphlpapi.dll · {}: {} · TCP: {} · UDP: {}",
+                tr(lang, "Портов", "Ports"),
+                filtered_ports.len(),
+                tcp_cnt,
+                udp_cnt
+            );
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.muted,
+                &stat_txt,
+                Rect::new(stat_x, tb_y, stat_w, tb_h),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+
+            let col_proto_w = self.dip(82);
+            let col_addr_w = self.dip(240).min((list_w * 32) / 100);
+            let col_status_w = self.dip(126);
+            let col_proc_w = (list_w - col_proto_w - col_addr_w - col_status_w - self.dip(24)).max(140);
+
+            fill_solid(hdc, Rect::new(list_left, hdr_y, list_w, hdr_h), p.surface_alt);
+            let x_proto = list_left + self.dip(8);
+            let x_addr = x_proto + col_proto_w + self.dip(6);
+            let x_proc = x_addr + col_addr_w + self.dip(8);
+            let x_st = x_proc + col_proc_w + self.dip(6);
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.muted,
+                tr(lang, "ПРОТО", "PROTO"),
+                Rect::new(x_proto, hdr_y, col_proto_w, hdr_h),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.muted,
+                tr(lang, "АДРЕС : ПОРТ", "ADDRESS : PORT"),
+                Rect::new(x_addr, hdr_y, col_addr_w, hdr_h),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.muted,
+                tr(lang, "ПРОЦЕСС (PID)", "PROCESS (PID)"),
+                Rect::new(x_proc, hdr_y, col_proc_w, hdr_h),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.muted,
+                tr(lang, "СТАТУС", "STATUS"),
+                Rect::new(x_st, hdr_y, col_status_w, hdr_h),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            let max_sc = filtered_ports.len().saturating_sub(vis_rows);
+            if self.net_disk_scroll > max_sc {
+                self.net_disk_scroll = max_sc;
+            }
+
+            if self.net_disk_loading && self.net_disk.listening_ports.is_empty() {
+                draw_text(
+                    hdc,
+                    f_body,
+                    p.muted,
+                    tr(
+                        lang,
+                        "Опрос прослушиваемых портов IPv4/IPv6 (iphlpapi.dll)...",
+                        "Querying IPv4/IPv6 listening ports (iphlpapi.dll)...",
+                    ),
+                    Rect::new(list_left + self.dip(12), list_top + self.dip(14), list_w, self.dip(24)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            } else if filtered_ports.is_empty() {
+                draw_text(
+                    hdc,
+                    f_body,
+                    p.muted,
+                    tr(lang, "Прослушиваемых портов не найдено", "No listening ports found"),
+                    Rect::new(list_left + self.dip(12), list_top + self.dip(14), list_w, self.dip(24)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            } else {
+                for vr in 0..vis_rows {
+                    let Some(&idx) = filtered_ports.get(self.net_disk_scroll + vr) else {
+                        break;
+                    };
+                    let ep = &self.net_disk.listening_ports[idx];
+                    let ry = list_top + vr as i32 * row_h;
+                    let rrc = Rect::new(list_left, ry, list_w, row_h - 1);
+                    let sel = self.selected_port_idx == Some(idx);
+                    let hov = rrc.contains(self.hover_pt.0, self.hover_pt.1);
+                    if sel {
+                        draw_round_box(hdc, rrc, p.selected, p.accent, self.dip(5));
+                    } else if hov {
+                        draw_round_box(hdc, rrc, p.hover, p.hover, self.dip(5));
+                    } else if vr % 2 == 1 {
+                        fill_solid(hdc, rrc, p.surface_alt);
+                    }
+
+                    let proto_lbl = format!("{} v{}", ep.proto, ep.ip_version);
+                    draw_text(
+                        hdc,
+                        f_mono_s,
+                        if ep.proto == "TCP" { p.cyan } else { p.violet },
+                        &proto_lbl,
+                        Rect::new(x_proto, ry, col_proto_w, row_h),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    let addr_lbl = format!("{}:{}", ep.local_addr, ep.local_port);
+                    draw_text(
+                        hdc,
+                        f_mono_s,
+                        p.text,
+                        &addr_lbl,
+                        Rect::new(x_addr, ry, col_addr_w, row_h),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    let proc_lbl = format!("{} ({})", ep.process_name, ep.pid);
+                    draw_text(
+                        hdc,
+                        f_small,
+                        p.text,
+                        &proc_lbl,
+                        Rect::new(x_proc, ry, col_proc_w, row_h),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    let (st_lbl, st_col) = if ep.protected {
+                        (
+                            format!("{} · {}", ep.state, tr(lang, "ЯДРО", "CORE")),
+                            p.muted,
+                        )
+                    } else if ep.state == "LISTEN" {
+                        ("LISTEN".to_string(), p.green)
+                    } else {
+                        (ep.state.to_string(), p.cyan)
+                    };
+                    let st_rc = Rect::new(
+                        x_st + self.dip(4),
+                        ry + (row_h - self.dip(18)) / 2,
+                        col_status_w - self.dip(8),
+                        self.dip(18),
+                    );
+                    draw_round_box(hdc, st_rc, p.track, st_col, self.dip(4));
+                    draw_text(
+                        hdc,
+                        f_mono_s,
+                        st_col,
+                        &st_lbl,
+                        st_rc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    self.hits.push(HitZone {
+                        rect: rrc,
+                        action: HitAction::SelectListeningPort(idx),
+                    });
+                }
+            }
+
+            let sb_rc = Rect::new(card.right - self.dip(12), list_top, self.dip(5), list_h);
+            draw_scrollbar(
+                hdc,
+                sb_rc,
+                self.net_disk_scroll,
+                vis_rows,
+                filtered_ports.len(),
+                p.track,
+                p.border,
+            );
+
+            // Footer: KillPortOwner / PruneDrivers confirm bar OR Free Port action bar
+            if let Some(ConfirmAction::KillPortOwner { pid, port, name }) = self.confirm.clone() {
+                let prompt = format!(
+                    "{} «{name}» (PID {pid}, {} {port})?",
+                    tr(
+                        lang,
+                        "Завершить процесс и освободить порт",
+                        "Terminate process and free port"
+                    ),
+                    tr(lang, "порт", "port")
+                );
+                self.paint_confirm_bar(hdc, p, f_sub, f_small, card, foot_y, &prompt);
+            } else if let Some(ConfirmAction::PruneDrivers { infs }) = self.confirm.clone() {
+                let prompt = format!(
+                    "{} ({})? {}",
+                    tr(
+                        lang,
+                        "Удалить устаревшие OEM-драйверы через pnputil",
+                        "Prune superseded OEM drivers via pnputil"
+                    ),
+                    infs.len(),
+                    tr(lang, "(активные драйверы защищены)", "(active drivers are protected)")
+                );
+                self.paint_confirm_bar(hdc, p, f_sub, f_small, card, foot_y, &prompt);
+            } else {
+                let foot_rc = Rect::new(
+                    list_left,
+                    foot_y + self.dip(4),
+                    list_w + self.dip(8),
+                    foot_h - self.dip(4),
+                );
+                draw_round_box(hdc, foot_rc, p.surface_alt, p.border, self.dip(7));
+                let sel_ep = self
+                    .selected_port_idx
+                    .and_then(|i| self.net_disk.listening_ports.get(i))
+                    .cloned();
+                let can_kill = sel_ep.as_ref().is_some_and(|e| !e.protected);
+                let btn_w = self.dip(178);
+                let btn_rc = Rect::new(
+                    foot_rc.right - self.dip(6) - btn_w,
+                    foot_rc.top + self.dip(5),
+                    btn_w,
+                    foot_rc.height() - self.dip(10),
+                );
+                self.draw_btn(
+                    hdc,
+                    f_small,
+                    p,
+                    btn_rc,
+                    tr(lang, "Освободить порт", "Free Port"),
+                    if can_kill { p.coral } else { p.track },
+                    if can_kill { contrasting_ink(p.coral) } else { p.muted },
+                    HitAction::RequestKillPortOwner,
+                );
+                let detail = sel_ep
+                    .map(|e| {
+                        let prot_tag = if e.protected {
+                            tr(lang, " [защищён]", " [protected]")
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "{}v{} {}:{} — {} (PID {}){prot_tag}",
+                            e.proto, e.ip_version, e.local_addr, e.local_port, e.process_name, e.pid
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        tr(
+                            lang,
+                            "Выберите порт IPv4/IPv6 для безопасного освобождения (завершения владельца)",
+                            "Select an IPv4/IPv6 port to safely terminate its owning process",
+                        )
+                        .to_string()
+                    });
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    p.text,
+                    &detail,
+                    Rect::new(
+                        foot_rc.left + self.dip(10),
+                        foot_rc.top,
+                        (btn_rc.left - foot_rc.left - self.dip(16)).max(120),
+                        foot_rc.height(),
+                    ),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+            return;
+        }
+
+        let filtered = self.filtered_net_procs_indices();
+        let total_estab: u32 = self.net_disk.net_procs.iter().map(|n| n.tcp_established).sum();
+        let total_blocked: usize = self.net_disk.net_procs.iter().filter(|n| n.firewall_blocked).count();
+
+        let stat_x = search_rc.right + self.dip(10);
+        let stat_w = (ref_rc.left - stat_x - self.dip(8)).max(100);
         let stat_txt = format!(
             "iphlpapi.dll · {}: {} · TCP ESTAB: {} · {}: {}",
             tr(lang, "Процессов", "Procs"),
@@ -9541,10 +12112,6 @@ impl HubApp {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        let hdr_y = tb_y + tb_h + self.dip(6);
-        let hdr_h = self.dip(24);
-        let list_left = card.left + self.dip(8);
-        let list_w = card.width() - self.dip(24);
         let col_status_w = self.dip(98);
         let col_remote_w = self.dip(178);
         let col_udp_w = self.dip(62);
@@ -9583,13 +12150,6 @@ impl HubApp {
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
-        let foot_h = self.dip(44);
-        let foot_y = card.bottom - foot_h - self.dip(6);
-        let list_top = hdr_y + hdr_h + self.dip(2);
-        let list_h = (foot_y - list_top - self.dip(6)).max(60);
-        let row_h = self.dip(30);
-        let vis_rows = (list_h / row_h).max(1) as usize;
-        self.last_net_disk_vis_rows = vis_rows;
         let max_sc = filtered.len().saturating_sub(vis_rows);
         if self.net_disk_scroll > max_sc {
             self.net_disk_scroll = max_sc;
@@ -9879,7 +12439,71 @@ impl HubApp {
             );
         }
 
-        let hdr_y = tb_y + tb_h + self.dip(6);
+        // Compact live BSOD Minidump (%SystemRoot%\Minidump) status strip
+        let bsod_y = tb_y + tb_h + self.dip(6);
+        let bsod_h = self.dip(26);
+        let bsod_rc = Rect::new(card.left + ip, bsod_y, card.width() - ip * 2, bsod_h);
+        let (bsod_txt, bsod_col, bsod_bd) = if let Some(latest) = self.minidumps.first() {
+            let fault_mod = latest
+                .faulting_module
+                .as_deref()
+                .unwrap_or(tr(lang, "не определён", "unknown"));
+            let expl = match lang {
+                Lang::Ru => latest.explanation_ru.as_str(),
+                Lang::En => latest.explanation_en.as_str(),
+            };
+            (
+                format!(
+                    "BSOD Minidump ({}): {} · {}: {} · {} (0x{:08X}) — {expl}",
+                    self.minidumps.len(),
+                    latest.bugcheck_name,
+                    tr(lang, "модуль", "module"),
+                    fault_mod,
+                    latest.file_name,
+                    latest.exception_code,
+                ),
+                p.coral,
+                p.coral,
+            )
+        } else if self.events_loading && !self.events_loaded {
+            (
+                tr(
+                    lang,
+                    "BSOD Minidump (%SystemRoot%\\Minidump): сканирование дампов...",
+                    "BSOD Minidump (%SystemRoot%\\Minidump): scanning crash dumps...",
+                )
+                .to_string(),
+                p.muted,
+                p.border,
+            )
+        } else {
+            (
+                tr(
+                    lang,
+                    "BSOD Minidump (%SystemRoot%\\Minidump): дампов не найдено",
+                    "BSOD Minidump (%SystemRoot%\\Minidump): no crash dumps found",
+                )
+                .to_string(),
+                p.green,
+                p.green,
+            )
+        };
+        draw_round_box(hdc, bsod_rc, p.track, bsod_bd, self.dip(6));
+        draw_text(
+            hdc,
+            f_mono_s,
+            bsod_col,
+            &bsod_txt,
+            Rect::new(
+                bsod_rc.left + self.dip(10),
+                bsod_rc.top,
+                (bsod_rc.width() - self.dip(20)).max(80),
+                bsod_h,
+            ),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let hdr_y = bsod_y + bsod_h + self.dip(6);
         let hdr_h = self.dip(24);
         let list_left = card.left + self.dip(8);
         let list_w = card.width() - self.dip(24);
@@ -11259,6 +13883,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
         WM_COPYDATA => {
             let cds = lp as *const CopyDataStruct;
             let mut activate_tab: Option<(u8, Option<u8>)> = None;
+            let mut apply_packs_csv: Option<String> = None;
             if !cds.is_null() {
                 let c = unsafe { &*cds };
                 if c.dw_data == HUB_COPYDATA_MAGIC && c.cb_data >= 1 && !c.lp_data.is_null() {
@@ -11269,19 +13894,61 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         None
                     };
                     activate_tab = Some((t, sub));
+                } else if c.dw_data == HUB_COPYDATA_APPLY_PACKS_MAGIC && c.cb_data <= 65_536 {
+                    let csv = if c.cb_data > 0 && !c.lp_data.is_null() {
+                        let slice = unsafe { std::slice::from_raw_parts(c.lp_data, c.cb_data as usize) };
+                        String::from_utf8_lossy(slice)
+                            .trim_end_matches('\0')
+                            .to_string()
+                    } else {
+                        String::new()
+                    };
+                    apply_packs_csv = Some(csv);
                 }
+            }
+            if let Some(csv) = apply_packs_csv {
+                let pending = dream_suite::take_pending_packs();
+                let cli_ids: Vec<String> = if csv.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![csv]
+                };
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.apply_pack_request(&cli_ids, &pending);
+                }
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+                return 1;
             }
             if let Some((tab_id, sub_id)) = activate_tab {
                 if let Ok(mut app) = cell.try_borrow_mut() {
                     if let Some(s) = sub_id {
-                        app.system_subtab = match s {
-                            1 => SystemSubTab::Services,
-                            2 => SystemSubTab::Tasks,
-                            3 => SystemSubTab::NetDisk,
-                            4 => SystemSubTab::Crashes,
-                            5 => SystemSubTab::Doctor,
-                            _ => SystemSubTab::Overview,
-                        };
+                        match s {
+                            1 => app.system_subtab = SystemSubTab::Services,
+                            2 => app.system_subtab = SystemSubTab::Tasks,
+                            3 => app.system_subtab = SystemSubTab::NetDisk,
+                            4 => app.system_subtab = SystemSubTab::Crashes,
+                            5 => app.system_subtab = SystemSubTab::Doctor,
+                            6 => {
+                                app.system_subtab = SystemSubTab::Tools;
+                                app.tools_state.section = tools_panel::ToolsSection::System;
+                                app.tools_state.scroll = 0;
+                            }
+                            7 => {
+                                app.system_subtab = SystemSubTab::Tools;
+                                app.tools_state.section = tools_panel::ToolsSection::FsPrivacy;
+                                app.tools_state.scroll = 0;
+                            }
+                            8 => {
+                                app.system_subtab = SystemSubTab::Tools;
+                                app.tools_state.section = tools_panel::ToolsSection::Diagnostics;
+                                app.tools_state.scroll = 0;
+                            }
+                            _ => app.system_subtab = SystemSubTab::Overview,
+                        }
                     }
                     app.trigger_action(HitAction::Tab(HubTab::from_u8(tab_id)));
                     app.refresh_active_tab_quiet();
@@ -11391,6 +14058,9 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         if let Some(anoms) = app.handle_anomalies_bg.lock().ok().and_then(|mut g| g.take()) {
                             app.handle_anomalies = anoms;
                         }
+                        if let Some(dumps) = app.minidumps_bg.lock().ok().and_then(|mut g| g.take()) {
+                            app.minidumps = dumps;
+                        }
                         app.events_loading = false;
                     }
                     4 => {
@@ -11403,6 +14073,15 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         if let Some(fresh) = app.net_disk_bg.lock().ok().and_then(|mut g| g.take()) {
                             if app.selected_net_pid.is_none() {
                                 app.selected_net_pid = fresh.net_procs.first().map(|n| n.pid);
+                            }
+                            if app.selected_port_idx.is_none() && !fresh.listening_ports.is_empty() {
+                                app.selected_port_idx = Some(0);
+                            } else if app
+                                .selected_port_idx
+                                .is_some_and(|idx| idx >= fresh.listening_ports.len())
+                            {
+                                app.selected_port_idx =
+                                    (!fresh.listening_ports.is_empty()).then_some(0);
                             }
                             app.net_disk = fresh;
                             app.net_disk_loaded = true;
@@ -11447,6 +14126,99 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             app.doctor_v2.monitors = mons;
                         }
                     }
+                    11 => {
+                        if let Some(fresh) = app
+                            .tools_state
+                            .bg_snapshot
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take())
+                        {
+                            app.tools_state.snapshot = fresh;
+                            app.tools_state.loaded = true;
+                        }
+                        app.tools_state.loading = false;
+                    }
+                    12 => {
+                        if let Some(res) = app
+                            .tools_state
+                            .locksmith_bg
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take())
+                        {
+                            match res {
+                                Ok(holders) => {
+                                    app.tools_state.locksmith_holders = holders;
+                                    app.tools_state.locksmith_error = None;
+                                }
+                                Err(err) => {
+                                    app.tools_state.locksmith_holders.clear();
+                                    app.tools_state.locksmith_error = Some(err);
+                                }
+                            }
+                            app.tools_state.locksmith_checked = true;
+                        }
+                        app.tools_state.locksmith_scanning = false;
+                    }
+                    13 => {
+                        if let Some(fresh) = app
+                            .tools_state
+                            .fs_bg
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take())
+                        {
+                            app.tools_state.fs_snapshot = fresh;
+                            app.tools_state.fs_loaded = true;
+                        }
+                        app.tools_state.fs_loading = false;
+                    }
+                    14 => {
+                        if let Some(mut fresh) = app
+                            .tools_state
+                            .diag_bg
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take())
+                        {
+                            if fresh.net_pulse.is_none() {
+                                fresh.net_pulse = app.tools_state.diag_snapshot.net_pulse.take();
+                            }
+                            app.tools_state.diag_snapshot = fresh;
+                            app.tools_state.diag_loaded = true;
+                        }
+                        app.tools_state.diag_loading = false;
+                    }
+                    15 => {
+                        if let Some((msg, is_err, clear_target)) = app
+                            .tools_state
+                            .fs_op_bg
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take())
+                        {
+                            app.tools_state.fs_last_result = Some((msg.clone(), is_err));
+                            if clear_target {
+                                app.tools_state.fs_target_path.clear();
+                            }
+                            app.set_toast(msg, is_err);
+                            app.start_fs_privacy_scan_bg();
+                        }
+                        app.tools_state.fs_busy = false;
+                    }
+                    16 => {
+                        if let Some(pulse) = app
+                            .tools_state
+                            .net_pulse_bg
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take())
+                        {
+                            app.tools_state.diag_snapshot.net_pulse = Some(pulse);
+                        }
+                        app.tools_state.net_pinging = false;
+                    }
                     _ => {}
                 }
             }
@@ -11484,9 +14256,55 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         }
                         7 => app.start_drift_scan_bg(),
                         8 => app.start_doctor_v2_scan_bg(),
+                        9 => app.start_tools_scan_bg(),
+                        10 => {
+                            app.tools_state.clear_locksmith_results_after_delete();
+                            app.start_tools_scan_bg();
+                        }
+                        11 => app.start_fs_privacy_scan_bg(),
+                        12 => {
+                            app.tools_state.ram_trimming = false;
+                            app.start_diagnostics_scan_bg(false);
+                        }
+                        13 => app.start_diagnostics_scan_bg(false),
                         _ => {}
                     }
                 }
+            }
+            unsafe {
+                let _ = InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_APP_PACK_QUEUE_UPDATE => {
+            if wp == 1
+                && let Ok(mut app) = cell.try_borrow_mut()
+            {
+                let lang = app.lang;
+                let summary = app
+                    .pack_queue
+                    .lock()
+                    .ok()
+                    .map(|g| (g.winget_unavailable, g.counts()));
+                if let Some((unavail, c)) = summary {
+                    if unavail {
+                        app.set_toast(dream_suite::winget_unavailable_banner(lang), true);
+                    } else if c.total > 0 {
+                        let msg = if lang == Lang::Ru {
+                            format!(
+                                "Пакеты: установлено {}, уже было {}, ошибок {}",
+                                c.done, c.skipped, c.failed
+                            )
+                        } else {
+                            format!(
+                                "Packs done: {} installed, {} already installed, {} failed",
+                                c.done, c.skipped, c.failed
+                            )
+                        };
+                        app.set_toast(msg, c.failed > 0);
+                    }
+                }
+                app.start_apps_scan_bg();
             }
             unsafe {
                 let _ = InvalidateRect(hwnd, null(), 0);
@@ -11626,6 +14444,72 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             }
             0
         }
+        WM_DROPFILES => {
+            let h_drop = wp as isize;
+            let len = unsafe { DragQueryFileW(h_drop, 0, null_mut(), 0) };
+            let dropped = if len > 0 && len < 32_768 {
+                let mut buf = vec![0u16; len as usize + 1];
+                let got =
+                    unsafe { DragQueryFileW(h_drop, 0, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+                let s = String::from_utf16_lossy(&buf[..got.min(buf.len())]);
+                (!s.trim().is_empty()).then_some(s)
+            } else {
+                None
+            };
+            unsafe {
+                DragFinish(h_drop);
+            }
+            if let Some(path) = dropped
+                && let Ok(mut app) = cell.try_borrow_mut()
+            {
+                let lang = app.lang;
+                if app.tab == HubTab::System
+                    && app.system_subtab == SystemSubTab::Tools
+                    && app.tools_state.section == tools_panel::ToolsSection::FsPrivacy
+                {
+                    app.confirm = None;
+                    app.tools_state.set_fs_target_path(&path);
+                    let target = app.tools_state.fs_target_path.clone();
+                    app.set_toast(
+                        format!(
+                            "{}: {target}",
+                            tr(
+                                lang,
+                                "Путь загружен для очистки метаданных / шредера",
+                                "Path loaded for metadata strip / shredder"
+                            )
+                        ),
+                        false,
+                    );
+                } else {
+                    app.onboarding_active = false;
+                    app.tab = HubTab::System;
+                    app.system_subtab = SystemSubTab::Tools;
+                    app.tools_state.section = tools_panel::ToolsSection::System;
+                    app.confirm = None;
+                    if let Ok(g) = app.shared.lock() {
+                        g.active_tab.store(HubTab::System as u8, Ordering::Release);
+                    }
+                    if !app.tools_state.loaded && !app.tools_state.loading {
+                        app.start_tools_scan_bg();
+                    }
+                    app.tools_state.set_locksmith_path(&path);
+                    app.start_locksmith_check_bg();
+                    let checked_path = app.tools_state.locksmith_path.clone();
+                    app.set_toast(
+                        format!(
+                            "{}: {checked_path}",
+                            tr(lang, "Проверка блокировок файла", "Checking file locks")
+                        ),
+                        false,
+                    );
+                }
+            }
+            unsafe {
+                let _ = InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
         WM_DISPLAYCHANGE | WM_POWERBROADCAST => {
             if let Ok(app) = cell.try_borrow()
                 && let Ok(g) = app.shared.lock()
@@ -11713,6 +14597,27 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             0
         }
         WM_TIMER => {
+            if wp == LOOK_REVERT_TIMER_ID {
+                let repaint = cell.try_borrow_mut().is_ok_and(|mut app| {
+                    if let Some(secs) = app.look_revert_secs_left {
+                        if secs > 1 {
+                            app.look_revert_secs_left = Some(secs - 1);
+                        } else {
+                            app.revert_look_to_classic(true);
+                        }
+                        true
+                    } else {
+                        app.cancel_look_revert_timer();
+                        false
+                    }
+                });
+                if repaint {
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+                return 0;
+            }
             let (need_repaint, auto_revert) = cell.try_borrow_mut().map_or((false, false), |mut app| {
                 let mut repaint = false;
                 if app.toast_until.is_some_and(|u| Instant::now() >= u) {
@@ -11935,6 +14840,10 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                                 app.doctor_scroll =
                                     (app.doctor_scroll + px_step).clamp(0, app.doctor_max_scroll);
                             }
+                            SystemSubTab::Tools => {
+                                app.tools_state.scroll = (app.tools_state.scroll + px_step)
+                                    .clamp(0, app.tools_state.max_scroll);
+                            }
                         },
                         HubTab::About => {
                             app.about_scroll = app.about_scroll.saturating_add_signed(step);
@@ -11957,6 +14866,8 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         VK_RETURN => app.pending_hz_op = Some(PendingHzOp::Keep),
                         _ => {}
                     }
+                } else if app.look_revert_secs_left.is_some() && wp == VK_ESCAPE {
+                    app.trigger_action(HitAction::RevertLookNow);
                 } else if app.confirm.is_some() {
                     match wp {
                         VK_RETURN => app.execute_confirm(),
@@ -12296,40 +15207,77 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             }
                         }
                         SystemSubTab::NetDisk => {
-                            let ids = app.filtered_net_procs_indices();
                             let vis = app.last_net_disk_vis_rows.max(1);
-                            match wp {
-                                VK_ESCAPE => {
-                                    app.net_disk_search.clear();
-                                    app.net_disk_scroll = 0;
-                                }
-                                VK_BACK => {
-                                    app.net_disk_search.pop();
-                                    app.net_disk_scroll = 0;
-                                }
-                                VK_UP if !ids.is_empty() => {
-                                    let cur = app.selected_net_pid.and_then(|sel| {
-                                        ids.iter().position(|&x| app.net_disk.net_procs[x].pid == sel)
-                                    });
-                                    let next = cur.map_or(0, |p| p.saturating_sub(1));
-                                    app.selected_net_pid = Some(app.net_disk.net_procs[ids[next]].pid);
-                                    if next < app.net_disk_scroll {
-                                        app.net_disk_scroll = next;
+                            if app.net_ports_mode {
+                                let ids = app.filtered_listening_ports_indices();
+                                match wp {
+                                    VK_ESCAPE => {
+                                        app.net_disk_search.clear();
+                                        app.net_disk_scroll = 0;
                                     }
-                                }
-                                VK_DOWN if !ids.is_empty() => {
-                                    let cur = app.selected_net_pid.and_then(|sel| {
-                                        ids.iter().position(|&x| app.net_disk.net_procs[x].pid == sel)
-                                    });
-                                    let next = cur.map_or(0, |p| (p + 1).min(ids.len() - 1));
-                                    app.selected_net_pid = Some(app.net_disk.net_procs[ids[next]].pid);
-                                    if next >= app.net_disk_scroll + vis {
-                                        app.net_disk_scroll = next + 1 - vis;
+                                    VK_BACK => {
+                                        app.net_disk_search.pop();
+                                        app.net_disk_scroll = 0;
                                     }
+                                    VK_UP if !ids.is_empty() => {
+                                        let cur = app
+                                            .selected_port_idx
+                                            .and_then(|sel| ids.iter().position(|&x| x == sel));
+                                        let next = cur.map_or(0, |p| p.saturating_sub(1));
+                                        app.selected_port_idx = Some(ids[next]);
+                                        if next < app.net_disk_scroll {
+                                            app.net_disk_scroll = next;
+                                        }
+                                    }
+                                    VK_DOWN if !ids.is_empty() => {
+                                        let cur = app
+                                            .selected_port_idx
+                                            .and_then(|sel| ids.iter().position(|&x| x == sel));
+                                        let next = cur.map_or(0, |p| (p + 1).min(ids.len() - 1));
+                                        app.selected_port_idx = Some(ids[next]);
+                                        if next >= app.net_disk_scroll + vis {
+                                            app.net_disk_scroll = next + 1 - vis;
+                                        }
+                                    }
+                                    VK_PRIOR => app.net_disk_scroll = app.net_disk_scroll.saturating_sub(10),
+                                    VK_NEXT => app.net_disk_scroll = app.net_disk_scroll.saturating_add(10),
+                                    _ => {}
                                 }
-                                VK_PRIOR => app.net_disk_scroll = app.net_disk_scroll.saturating_sub(10),
-                                VK_NEXT => app.net_disk_scroll = app.net_disk_scroll.saturating_add(10),
-                                _ => {}
+                            } else {
+                                let ids = app.filtered_net_procs_indices();
+                                match wp {
+                                    VK_ESCAPE => {
+                                        app.net_disk_search.clear();
+                                        app.net_disk_scroll = 0;
+                                    }
+                                    VK_BACK => {
+                                        app.net_disk_search.pop();
+                                        app.net_disk_scroll = 0;
+                                    }
+                                    VK_UP if !ids.is_empty() => {
+                                        let cur = app.selected_net_pid.and_then(|sel| {
+                                            ids.iter().position(|&x| app.net_disk.net_procs[x].pid == sel)
+                                        });
+                                        let next = cur.map_or(0, |p| p.saturating_sub(1));
+                                        app.selected_net_pid = Some(app.net_disk.net_procs[ids[next]].pid);
+                                        if next < app.net_disk_scroll {
+                                            app.net_disk_scroll = next;
+                                        }
+                                    }
+                                    VK_DOWN if !ids.is_empty() => {
+                                        let cur = app.selected_net_pid.and_then(|sel| {
+                                            ids.iter().position(|&x| app.net_disk.net_procs[x].pid == sel)
+                                        });
+                                        let next = cur.map_or(0, |p| (p + 1).min(ids.len() - 1));
+                                        app.selected_net_pid = Some(app.net_disk.net_procs[ids[next]].pid);
+                                        if next >= app.net_disk_scroll + vis {
+                                            app.net_disk_scroll = next + 1 - vis;
+                                        }
+                                    }
+                                    VK_PRIOR => app.net_disk_scroll = app.net_disk_scroll.saturating_sub(10),
+                                    VK_NEXT => app.net_disk_scroll = app.net_disk_scroll.saturating_add(10),
+                                    _ => {}
+                                }
                             }
                         }
                         SystemSubTab::Crashes => {
@@ -12367,6 +15315,64 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                                 VK_C if ctrl => app.trigger_action(HitAction::CopySelectedEvent),
                                 VK_PRIOR => app.events_scroll = app.events_scroll.saturating_sub(10),
                                 VK_NEXT => app.events_scroll = app.events_scroll.saturating_add(10),
+                                _ => {}
+                            }
+                        }
+                        SystemSubTab::Tools => {
+                            let page = app.dip(180);
+                            match wp {
+                                VK_V if ctrl => match app.tools_state.section {
+                                    tools_panel::ToolsSection::System => {
+                                        app.trigger_action(HitAction::Tools(
+                                            tools_panel::ToolsAction::PastePath,
+                                        ));
+                                    }
+                                    tools_panel::ToolsSection::FsPrivacy => {
+                                        app.trigger_action(HitAction::Tools(
+                                            tools_panel::ToolsAction::FsPastePath,
+                                        ));
+                                    }
+                                    tools_panel::ToolsSection::Diagnostics => {}
+                                },
+                                VK_BACK => match app.tools_state.section {
+                                    tools_panel::ToolsSection::System => {
+                                        app.tools_state.locksmith_path.pop();
+                                        app.tools_state.locksmith_checked = false;
+                                        app.tools_state.locksmith_error = None;
+                                    }
+                                    tools_panel::ToolsSection::FsPrivacy => {
+                                        app.tools_state.fs_target_path.pop();
+                                    }
+                                    tools_panel::ToolsSection::Diagnostics => {}
+                                },
+                                VK_ESCAPE => match app.tools_state.section {
+                                    tools_panel::ToolsSection::System => {
+                                        app.tools_state.locksmith_path.clear();
+                                        app.tools_state.locksmith_holders.clear();
+                                        app.tools_state.locksmith_checked = false;
+                                        app.tools_state.locksmith_error = None;
+                                    }
+                                    tools_panel::ToolsSection::FsPrivacy => {
+                                        app.tools_state.fs_target_path.clear();
+                                    }
+                                    tools_panel::ToolsSection::Diagnostics => {}
+                                },
+                                VK_RETURN
+                                    if app.tools_state.section
+                                        == tools_panel::ToolsSection::System =>
+                                {
+                                    app.trigger_action(HitAction::Tools(
+                                        tools_panel::ToolsAction::CheckLocks,
+                                    ));
+                                }
+                                VK_PRIOR => {
+                                    app.tools_state.scroll = (app.tools_state.scroll - page)
+                                        .clamp(0, app.tools_state.max_scroll);
+                                }
+                                VK_NEXT => {
+                                    app.tools_state.scroll = (app.tools_state.scroll + page)
+                                        .clamp(0, app.tools_state.max_scroll);
+                                }
                                 _ => {}
                             }
                         }
@@ -12438,6 +15444,23 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                                 app.events_scroll = 0;
                                 return true;
                             }
+                            SystemSubTab::Tools => match app.tools_state.section {
+                                tools_panel::ToolsSection::System
+                                    if app.tools_state.locksmith_path.len() < 320 =>
+                                {
+                                    app.tools_state.locksmith_path.push(ch);
+                                    app.tools_state.locksmith_checked = false;
+                                    app.tools_state.locksmith_error = None;
+                                    return true;
+                                }
+                                tools_panel::ToolsSection::FsPrivacy
+                                    if app.tools_state.fs_target_path.len() < 320 =>
+                                {
+                                    app.tools_state.fs_target_path.push(ch);
+                                    return true;
+                                }
+                                _ => {}
+                            },
                             _ => {}
                         }
                     }
@@ -12465,20 +15488,26 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             0
         }
         WM_DESTROY => {
-            let pending_hz = cell.try_borrow_mut().ok().and_then(|mut app| {
+            let (pending_hz, had_unconfirmed_look) = cell.try_borrow_mut().map_or((None, false), |mut app| {
                 if let Ok(g) = app.shared.lock() {
                     g.stop.store(true, Ordering::Release);
                 }
                 app.display_cli.signal_stop();
-                app.pending_hz_confirm.take()
+                app.tools_state.awake_guard = None;
+                let unconfirmed_look = app.look_revert_secs_left.take().is_some();
+                (app.pending_hz_confirm.take(), unconfirmed_look)
             });
-            // Revert any unconfirmed temporary Hz mode cleanly on window close
+            // Revert any unconfirmed temporary Hz or Full Look mode cleanly on window close
             if let Some(cfm) = pending_hz {
                 let _ = rustwin_vram::display_mode::revert_display_mode_exact(cfm.prev);
                 cancel_watchdog(cfm.event_handle, cfm.watchdog_child);
             }
+            if had_unconfirmed_look {
+                run_cli_bg(vec!["look".into(), "classic".into()]);
+            }
             unsafe {
                 let _ = KillTimer(hwnd, 1);
+                let _ = KillTimer(hwnd, LOOK_REVERT_TIMER_ID);
                 let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
             }
@@ -12488,25 +15517,56 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
     }
 }
 
-fn parse_launch_options() -> LaunchOptions {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+fn parse_launch_target(
+    raw: &str,
+) -> (HubTab, Option<SystemSubTab>, Option<tools_panel::ToolsSection>) {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "netdisk" | "disks" | "disk" | "trim" | "defrag" | "optimize" | "smart" | "ports"
+        | "диски" | "трим" => (HubTab::System, Some(SystemSubTab::NetDisk), None),
+        "crashes" | "bsod" | "minidump" | "сбои" => {
+            (HubTab::System, Some(SystemSubTab::Crashes), None)
+        }
+        "doctor" | "доктор" => (HubTab::System, Some(SystemSubTab::Doctor), None),
+        "tools" | "locksmith" | "privacy" | "awake" | "инструменты" => (
+            HubTab::System,
+            Some(SystemSubTab::Tools),
+            Some(tools_panel::ToolsSection::System),
+        ),
+        "privacy-fs" | "fs-privacy" | "usb" | "metadata" | "shred" | "файлы" => (
+            HubTab::System,
+            Some(SystemSubTab::Tools),
+            Some(tools_panel::ToolsSection::FsPrivacy),
+        ),
+        "diag" | "diagnostics" | "rammap" | "hosts" | "autoruns" | "диагностика" => (
+            HubTab::System,
+            Some(SystemSubTab::Tools),
+            Some(tools_panel::ToolsSection::Diagnostics),
+        ),
+        _ => (HubTab::parse(raw), None, None),
+    }
+}
+
+fn parse_launch_args(args: &[String]) -> LaunchOptions {
     let mut tab = HubTab::Processes;
     let mut system_subtab: Option<SystemSubTab> = None;
+    let mut tools_section: Option<tools_panel::ToolsSection> = None;
     let mut lang_override = None;
     let mut theme_override = None;
     let mut force_onboarding = false;
+    let mut apply_packs = false;
+    let mut pack_ids: Vec<String> = Vec::new();
     let mut i = 0;
-    let parse_target = |raw: &str, tab: &mut HubTab, sub: &mut Option<SystemSubTab>| {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "netdisk" | "disks" | "disk" | "trim" | "defrag" | "optimize" | "диски" | "трим" => {
-                *tab = HubTab::System;
-                *sub = Some(SystemSubTab::NetDisk);
-            }
-            "doctor" | "доктор" => {
-                *tab = HubTab::System;
-                *sub = Some(SystemSubTab::Doctor);
-            }
-            _ => *tab = HubTab::parse(raw),
+    let parse_target = |raw: &str,
+                        tab: &mut HubTab,
+                        sub: &mut Option<SystemSubTab>,
+                        sec: &mut Option<tools_panel::ToolsSection>| {
+        let (t, s, ts) = parse_launch_target(raw);
+        *tab = t;
+        if s.is_some() {
+            *sub = s;
+        }
+        if ts.is_some() {
+            *sec = ts;
         }
     };
     while i < args.len() {
@@ -12514,20 +15574,65 @@ fn parse_launch_options() -> LaunchOptions {
             "--onboarding" | "--wizard" => {
                 force_onboarding = true;
             }
+            "--apply-packs" => {
+                apply_packs = true;
+                tab = HubTab::Apps;
+            }
+            "--packs" => {
+                if let Some(csv) = args.get(i + 1) {
+                    for tok in csv.split(',') {
+                        let t = tok.trim();
+                        if !t.is_empty() {
+                            pack_ids.push(t.to_string());
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            flag if flag.starts_with("--packs=") => {
+                if let Some(csv) = flag.strip_prefix("--packs=") {
+                    for tok in csv.split(',') {
+                        let t = tok.trim();
+                        if !t.is_empty() {
+                            pack_ids.push(t.to_string());
+                        }
+                    }
+                }
+            }
             "--apps" | "--programs" | "--appwiz" => tab = HubTab::Apps,
             "--notifications" | "--notifs" => tab = HubTab::Notifications,
             "--audio" | "--mixer" => tab = HubTab::Audio,
             "--settings" | "--control" => tab = HubTab::Settings,
             "--startup" => tab = HubTab::Startup,
             "--system" => tab = HubTab::System,
-            "--netdisk" | "--disks" | "--trim" | "--defrag" => {
+            "--netdisk" | "--disks" | "--trim" | "--defrag" | "--smart" | "--ports" => {
                 tab = HubTab::System;
                 system_subtab = Some(SystemSubTab::NetDisk);
+            }
+            "--crashes" | "--bsod" | "--minidump" => {
+                tab = HubTab::System;
+                system_subtab = Some(SystemSubTab::Crashes);
+            }
+            "--tools" | "--locksmith" | "--privacy" | "--awake" => {
+                tab = HubTab::System;
+                system_subtab = Some(SystemSubTab::Tools);
+                tools_section = Some(tools_panel::ToolsSection::System);
+            }
+            "--privacy-fs" | "--usb" | "--metadata" | "--shred" => {
+                tab = HubTab::System;
+                system_subtab = Some(SystemSubTab::Tools);
+                tools_section = Some(tools_panel::ToolsSection::FsPrivacy);
+            }
+            "--diag" | "--rammap" | "--hosts" | "--autoruns" => {
+                tab = HubTab::System;
+                system_subtab = Some(SystemSubTab::Tools);
+                tools_section = Some(tools_panel::ToolsSection::Diagnostics);
             }
             "--about" | "--help" | "--hotkeys" => tab = HubTab::About,
             "--tab" => {
                 if let Some(t) = args.get(i + 1) {
-                    parse_target(t, &mut tab, &mut system_subtab);
+                    parse_target(t, &mut tab, &mut system_subtab, &mut tools_section);
                     i += 2;
                     continue;
                 }
@@ -12551,7 +15656,7 @@ fn parse_launch_options() -> LaunchOptions {
                 }
             }
             other if !other.starts_with('-') && i == 0 => {
-                parse_target(other, &mut tab, &mut system_subtab);
+                parse_target(other, &mut tab, &mut system_subtab, &mut tools_section);
             }
             _ => {}
         }
@@ -12560,29 +15665,69 @@ fn parse_launch_options() -> LaunchOptions {
     LaunchOptions {
         tab,
         system_subtab,
+        tools_section,
         lang_override,
         theme_override,
         force_onboarding,
+        apply_packs,
+        pack_ids,
     }
 }
 
-fn try_focus_existing_hub(tab: HubTab, system_subtab: Option<SystemSubTab>) -> bool {
+fn parse_launch_options() -> LaunchOptions {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_launch_args(&args)
+}
+
+fn try_focus_existing_hub(
+    tab: HubTab,
+    system_subtab: Option<SystemSubTab>,
+    tools_section: Option<tools_panel::ToolsSection>,
+    apply_packs: bool,
+    pack_ids: &[String],
+) -> bool {
     let cls = to_wide_nul(HUB_CLASS_NAME);
     let existing = unsafe { FindWindowW(cls.as_ptr(), null()) };
     if existing == 0 {
         return false;
     }
-    let bytes = [
-        tab as u8,
-        match system_subtab.unwrap_or(SystemSubTab::Overview) {
-            SystemSubTab::Overview => 0,
-            SystemSubTab::Services => 1,
-            SystemSubTab::Tasks => 2,
-            SystemSubTab::NetDisk => 3,
-            SystemSubTab::Crashes => 4,
-            SystemSubTab::Doctor => 5,
+    if apply_packs {
+        let validated = dream_suite::merge_allowlisted_pack_ids(pack_ids, &[]);
+        let mut payload = validated.join(",").into_bytes();
+        payload.push(0);
+        let cds = CopyDataStruct {
+            dw_data: HUB_COPYDATA_APPLY_PACKS_MAGIC,
+            cb_data: payload.len() as u32,
+            lp_data: payload.as_ptr(),
+        };
+        let mut result = 0usize;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                existing,
+                WM_COPYDATA,
+                0,
+                (&raw const cds) as isize,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                800,
+                &mut result,
+            )
+        };
+        return sent != 0;
+    }
+    let sub_byte = match system_subtab.unwrap_or(SystemSubTab::Overview) {
+        SystemSubTab::Overview => 0,
+        SystemSubTab::Services => 1,
+        SystemSubTab::Tasks => 2,
+        SystemSubTab::NetDisk => 3,
+        SystemSubTab::Crashes => 4,
+        SystemSubTab::Doctor => 5,
+        SystemSubTab::Tools => match tools_section.unwrap_or(tools_panel::ToolsSection::System) {
+            tools_panel::ToolsSection::System => 6,
+            tools_panel::ToolsSection::FsPrivacy => 7,
+            tools_panel::ToolsSection::Diagnostics => 8,
         },
-    ];
+    };
+    let bytes = [tab as u8, sub_byte];
     let cb = if system_subtab.is_some() { 2 } else { 1 };
     let cds = CopyDataStruct {
         dw_data: HUB_COPYDATA_MAGIC,
@@ -12648,19 +15793,35 @@ fn maybe_run_diagnostic_cli() -> bool {
         "--test-render" => {
             attach_parent_console_if_needed();
             if args.len() < 3 {
-                eprintln!("Usage: rustwin-hub --test-render <apps|apps-suite|notifications|settings|processes|system|system-overview|system-services|system-tasks|system-netdisk|system-crashes|onboarding|about|audio|startup> <out.png> [--dpi <96|216>] [--lang <ru|en>] [--theme <name>] [--width <dip>] [--height <dip>]");
+                eprintln!("Usage: rustwin-hub --test-render <apps|apps-suite|notifications|settings|processes|system|system-overview|system-services|system-tasks|system-netdisk|system-crashes|system-doctor|system-tools|system-tools-privacy|system-tools-diag|onboarding|about|audio|startup> <out.png> [--dpi <96|216>] [--lang <ru|en>] [--theme <name>] [--width <dip>] [--height <dip>]");
                 std::process::exit(2);
             }
             let tab_arg = args[1].trim().to_ascii_lowercase();
             let onboarding_active = matches!(tab_arg.as_str(), "onboarding" | "wizard");
+            let net_ports_mode = tab_arg == "system-netdisk-ports";
+            let tools_render_section = match tab_arg.as_str() {
+                "system-tools-privacy" => tools_panel::ToolsSection::FsPrivacy,
+                "system-tools-diag" => tools_panel::ToolsSection::Diagnostics,
+                _ => tools_panel::ToolsSection::System,
+            };
             let (tab, apps_subtab, system_subtab) = match tab_arg.as_str() {
-                "apps-suite" => (HubTab::Apps, AppsSubTab::DreamSuite, SystemSubTab::Overview),
+                "apps-suite" | "apps-suite-heavy" | "apps-suite-queue" => {
+                    (HubTab::Apps, AppsSubTab::DreamSuite, SystemSubTab::Overview)
+                }
+                "settings-look-revert" => {
+                    (HubTab::Settings, AppsSubTab::Installed, SystemSubTab::Overview)
+                }
                 "system-overview" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::Overview),
                 "system-services" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::Services),
                 "system-tasks" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::Tasks),
-                "system-netdisk" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::NetDisk),
+                "system-netdisk" | "system-netdisk-ports" => {
+                    (HubTab::System, AppsSubTab::Installed, SystemSubTab::NetDisk)
+                }
                 "system-crashes" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::Crashes),
                 "system-doctor" => (HubTab::System, AppsSubTab::Installed, SystemSubTab::Doctor),
+                "system-tools" | "system-tools-privacy" | "system-tools-diag" => {
+                    (HubTab::System, AppsSubTab::Installed, SystemSubTab::Tools)
+                }
                 _ => (HubTab::parse(&args[1]), AppsSubTab::Installed, SystemSubTab::Overview),
             };
             let out_path = std::path::PathBuf::from(&args[2]);
@@ -12781,6 +15942,11 @@ fn maybe_run_diagnostic_cli() -> bool {
             } else {
                 Vec::new()
             };
+            let live_minidumps = if tab == HubTab::System && system_subtab == SystemSubTab::Crashes {
+                rustwin_vram::minidump_ram::scan_system_minidumps(5)
+            } else {
+                Vec::new()
+            };
             let live_net_disk = if tab == HubTab::System && system_subtab == SystemSubTab::NetDisk {
                 net_disk::collect_net_disk_snapshot(None)
             } else {
@@ -12815,6 +15981,23 @@ fn maybe_run_diagnostic_cli() -> bool {
             } else {
                 DoctorV2Snapshot::default()
             };
+            let live_tools_state = if tab == HubTab::System && system_subtab == SystemSubTab::Tools {
+                match tools_render_section {
+                    tools_panel::ToolsSection::System => {
+                        tools_panel::ToolsState::with_snapshot(tools_panel::collect_tools_snapshot())
+                    }
+                    tools_panel::ToolsSection::FsPrivacy => tools_panel::ToolsState::with_fs_privacy(
+                        tools_panel::collect_fs_privacy_snapshot(),
+                    ),
+                    tools_panel::ToolsSection::Diagnostics => {
+                        tools_panel::ToolsState::with_diagnostics(
+                            tools_panel::collect_diagnostics_snapshot(true),
+                        )
+                    }
+                }
+            } else {
+                tools_panel::ToolsState::default()
+            };
 
             let shared = Arc::new(Mutex::new(SharedWorkerData {
                 snapshot: Some(live_snap.clone()),
@@ -12830,6 +16013,30 @@ fn maybe_run_diagnostic_cli() -> bool {
                 entered_settings: AtomicBool::new(false),
             }));
 
+            let test_suite_pack = if tab_arg == "apps-suite-heavy" {
+                Some(dream_suite::SuitePack::CodingHeavy)
+            } else {
+                None
+            };
+            let test_pack_queue = {
+                let mut q = dream_suite::PackQueueState::default();
+                if tab_arg == "apps-suite-queue" {
+                    q.enqueue_ids(&["git", "vscode", "vs2022_bt", "onlyoffice"]);
+                    q.running = true;
+                    if q.items.len() >= 4 {
+                        q.items[0].status = dream_suite::PackItemStatus::Done;
+                        q.items[1].status = dream_suite::PackItemStatus::Skipped;
+                        q.items[2].status = dream_suite::PackItemStatus::Installing;
+                    }
+                }
+                Arc::new(Mutex::new(q))
+            };
+            let test_look_revert = if tab_arg == "settings-look-revert" {
+                live_settings.look_mode = "full".into();
+                Some(14u8)
+            } else {
+                None
+            };
             let selected_app_id = live_apps.first().map(apps::InstalledApp::stable_id);
             let mut app = HubApp {
                 hwnd: 0,
@@ -12893,6 +16100,8 @@ fn maybe_run_diagnostic_cli() -> bool {
                 pending_hz_op: None,
                 pending_hz_confirm: None,
                 hz_seq: 0,
+                look_revert_secs_left: test_look_revert,
+                look_switch_until: None,
                 apps: live_apps,
                 apps_loading: false,
                 apps_loaded: true,
@@ -12904,11 +16113,12 @@ fn maybe_run_diagnostic_cli() -> bool {
                 last_apps_vis_rows: 12,
                 apps_bg: Arc::new(Mutex::new(None)),
                 apps_subtab,
-                suite_cat: None,
+                suite_pack: test_suite_pack,
                 suite_search: String::new(),
                 suite_scroll: 0,
                 last_suite_vis_rows: 10,
                 suite_busy_id: None,
+                pack_queue: test_pack_queue,
                 notifs: live_notifs,
                 notifs_loading: false,
                 notifs_loaded: true,
@@ -12945,12 +16155,16 @@ fn maybe_run_diagnostic_cli() -> bool {
                 events_bg: Arc::new(Mutex::new(None)),
                 handle_anomalies: live_handle_anomalies,
                 handle_anomalies_bg: Arc::new(Mutex::new(None)),
+                minidumps: live_minidumps,
+                minidumps_bg: Arc::new(Mutex::new(None)),
                 selected_net_pid: live_net_disk.net_procs.first().map(|n| n.pid),
+                selected_port_idx: (!live_net_disk.listening_ports.is_empty()).then_some(0),
                 net_disk_loaded: !live_net_disk.drives.is_empty() || !live_net_disk.net_procs.is_empty(),
                 disk_optimizing: false,
                 net_disk: live_net_disk,
                 net_disk_loading: false,
                 net_disk_search: String::new(),
+                net_ports_mode,
                 net_disk_scroll: 0,
                 last_net_disk_vis_rows: 10,
                 net_disk_bg: Arc::new(Mutex::new(None)),
@@ -12974,6 +16188,7 @@ fn maybe_run_diagnostic_cli() -> bool {
                 doctor_monitors_bg: Arc::new(Mutex::new(None)),
                 doctor_scroll: 0,
                 doctor_max_scroll: 0,
+                tools_state: live_tools_state,
                 subsystem_mutation_result: Arc::new(Mutex::new(VecDeque::new())),
             };
 
@@ -13022,10 +16237,33 @@ fn main() {
     if opts.lang_override.is_none()
         && opts.theme_override.is_none()
         && !opts.force_onboarding
-        && try_focus_existing_hub(opts.tab, opts.system_subtab)
+        && try_focus_existing_hub(
+            opts.tab,
+            opts.system_subtab,
+            opts.tools_section,
+            opts.apply_packs,
+            &opts.pack_ids,
+        )
     {
         return;
     }
+
+    let pending_packs_on_disk = dream_suite::take_pending_packs();
+    let startup_pack_cli_ids: &[String] = if opts.apply_packs { &opts.pack_ids } else { &[] };
+    let startup_merged_packs =
+        dream_suite::merge_allowlisted_pack_ids(startup_pack_cli_ids, &pending_packs_on_disk);
+    let launch_into_suite = opts.apply_packs || !startup_merged_packs.is_empty();
+    let initial_tab = if launch_into_suite { HubTab::Apps } else { opts.tab };
+    let initial_apps_subtab = if launch_into_suite {
+        AppsSubTab::DreamSuite
+    } else {
+        AppsSubTab::Installed
+    };
+    let initial_onboarding = if launch_into_suite {
+        false
+    } else {
+        opts.force_onboarding || is_onboarding_needed()
+    };
 
     let fonts_pair = load_private_fonts();
     let initial_lang = opts.lang_override.unwrap_or_else(Lang::load);
@@ -13044,9 +16282,9 @@ fn main() {
         paused: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         force_refresh: AtomicBool::new(true),
-        active_tab: AtomicU8::new(opts.tab as u8),
+        active_tab: AtomicU8::new(initial_tab as u8),
         minimized: AtomicBool::new(false),
-        entered_settings: AtomicBool::new(opts.tab == HubTab::Settings),
+        entered_settings: AtomicBool::new(initial_tab == HubTab::Settings),
     }));
 
     let _com_guard = icons::ComStaGuard::init();
@@ -13105,9 +16343,13 @@ fn main() {
         return;
     }
 
-    // Allow unelevated callers (rustwin-bar / CLI) to send WM_COPYDATA tab switches if elevated
+    // Allow unelevated callers (rustwin-bar / CLI) to send WM_COPYDATA tab switches if elevated,
+    // and accept Explorer Drag & Drop files for File Locksmith (WM_DROPFILES).
     unsafe {
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, null_mut());
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, null_mut());
+        DragAcceptFiles(hwnd, 1);
         let dark: i32 = i32::from(initial_theme.is_dark());
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -13149,8 +16391,8 @@ fn main() {
         lang: initial_lang,
         theme: initial_theme,
         theme_locked,
-        onboarding_active: opts.force_onboarding || is_onboarding_needed(),
-        tab: opts.tab,
+        onboarding_active: initial_onboarding,
+        tab: initial_tab,
         sort_col: SortCol::Cpu,
         sort_asc: false,
         tree_view: false,
@@ -13200,6 +16442,8 @@ fn main() {
         pending_hz_op: None,
         pending_hz_confirm: None,
         hz_seq: 0,
+        look_revert_secs_left: None,
+        look_switch_until: None,
         apps: Vec::new(),
         apps_loading: false,
         apps_loaded: false,
@@ -13210,12 +16454,13 @@ fn main() {
         apps_scroll: 0,
         last_apps_vis_rows: 12,
         apps_bg: Arc::new(Mutex::new(None)),
-        apps_subtab: AppsSubTab::Installed,
-        suite_cat: None,
+        apps_subtab: initial_apps_subtab,
+        suite_pack: None,
         suite_search: String::new(),
         suite_scroll: 0,
         last_suite_vis_rows: 10,
         suite_busy_id: None,
+        pack_queue: Arc::new(Mutex::new(dream_suite::PackQueueState::default())),
         notifs: notifs::NotifState::default(),
         notifs_loading: false,
         notifs_loaded: false,
@@ -13254,12 +16499,16 @@ fn main() {
         events_bg: Arc::new(Mutex::new(None)),
         handle_anomalies: Vec::new(),
         handle_anomalies_bg: Arc::new(Mutex::new(None)),
+        minidumps: Vec::new(),
+        minidumps_bg: Arc::new(Mutex::new(None)),
         net_disk: net_disk::NetDiskSnapshot::default(),
         net_disk_loading: false,
         net_disk_loaded: false,
         disk_optimizing: false,
         net_disk_search: String::new(),
+        net_ports_mode: false,
         selected_net_pid: None,
+        selected_port_idx: None,
         net_disk_scroll: 0,
         last_net_disk_vis_rows: 10,
         net_disk_bg: Arc::new(Mutex::new(None)),
@@ -13283,25 +16532,36 @@ fn main() {
         doctor_monitors_bg: Arc::new(Mutex::new(None)),
         doctor_scroll: 0,
         doctor_max_scroll: 0,
+        tools_state: tools_panel::ToolsState {
+            section: opts.tools_section.unwrap_or_default(),
+            ..tools_panel::ToolsState::default()
+        },
         subsystem_mutation_result: Arc::new(Mutex::new(VecDeque::new())),
     }));
     app.borrow_mut().apply_dwm_chrome();
-    if opts.tab == HubTab::System {
+    if initial_tab == HubTab::System {
         app.borrow().start_cache_scan_bg();
         if opts.system_subtab == Some(SystemSubTab::NetDisk) {
             app.borrow_mut().start_net_disk_scan_bg(None);
+        } else if opts.system_subtab == Some(SystemSubTab::Crashes) {
+            app.borrow_mut().start_events_scan_bg();
         } else if opts.system_subtab == Some(SystemSubTab::Doctor) {
             app.borrow_mut().start_doctor_v2_scan_bg();
+        } else if opts.system_subtab == Some(SystemSubTab::Tools) {
+            app.borrow_mut().start_active_tools_section_scan_bg(true);
         } else {
             app.borrow_mut().start_drift_scan_bg();
         }
-    } else if opts.tab == HubTab::Apps {
+    } else if initial_tab == HubTab::Apps {
         app.borrow_mut().start_apps_scan_bg();
-    } else if opts.tab == HubTab::Notifications {
+    } else if initial_tab == HubTab::Notifications {
         app.borrow_mut().start_notifs_scan_bg();
-    } else if opts.tab == HubTab::Settings {
+    } else if initial_tab == HubTab::Settings {
         app.borrow_mut().start_hw_controls_scan_bg();
         app.borrow_mut().start_autopilot_scan_bg();
+    }
+    if !startup_merged_packs.is_empty() {
+        app.borrow_mut().start_pack_install_queue(&startup_merged_packs);
     }
 
     let app_ptr: *const RefCell<HubApp> = &*app;
@@ -13551,5 +16811,179 @@ mod tests {
         let (mmc, args) = classic_applet_command_spec(ClassicApplet::DevMgmt);
         assert!(mmc.to_string_lossy().to_ascii_lowercase().ends_with(r"\system32\mmc.exe"));
         assert!(args[0].to_ascii_lowercase().ends_with(r"\system32\devmgmt.msc"));
+    }
+
+    #[test]
+    fn wave1_launch_targets_resolve_to_tools_and_netdisk() {
+        for tok in ["tools", "locksmith", "privacy", "awake", "инструменты"] {
+            assert_eq!(
+                parse_launch_target(tok),
+                (
+                    HubTab::System,
+                    Some(SystemSubTab::Tools),
+                    Some(tools_panel::ToolsSection::System)
+                ),
+                "target {tok} should open System -> Tools (System)"
+            );
+        }
+        for tok in ["smart", "ports", "netdisk", "trim"] {
+            assert_eq!(
+                parse_launch_target(tok),
+                (HubTab::System, Some(SystemSubTab::NetDisk), None),
+                "target {tok} should open System -> NetDisk"
+            );
+        }
+    }
+
+    #[test]
+    fn wave2_launch_flags_and_targets_resolve_to_privacy_diag_and_crashes() {
+        for flag in ["--privacy-fs", "--usb", "--metadata", "--shred"] {
+            let opts = parse_launch_args(&[flag.to_string()]);
+            assert_eq!(opts.tab, HubTab::System, "flag {flag}");
+            assert_eq!(opts.system_subtab, Some(SystemSubTab::Tools), "flag {flag}");
+            assert_eq!(
+                opts.tools_section,
+                Some(tools_panel::ToolsSection::FsPrivacy),
+                "flag {flag}"
+            );
+        }
+        for flag in ["--diag", "--rammap", "--hosts", "--autoruns"] {
+            let opts = parse_launch_args(&[flag.to_string()]);
+            assert_eq!(opts.tab, HubTab::System, "flag {flag}");
+            assert_eq!(opts.system_subtab, Some(SystemSubTab::Tools), "flag {flag}");
+            assert_eq!(
+                opts.tools_section,
+                Some(tools_panel::ToolsSection::Diagnostics),
+                "flag {flag}"
+            );
+        }
+        for flag in ["--crashes", "--bsod", "--minidump"] {
+            let opts = parse_launch_args(&[flag.to_string()]);
+            assert_eq!(opts.tab, HubTab::System, "flag {flag}");
+            assert_eq!(
+                opts.system_subtab,
+                Some(SystemSubTab::Crashes),
+                "flag {flag}"
+            );
+        }
+        for tok in ["crashes", "bsod", "minidump"] {
+            assert_eq!(
+                parse_launch_target(tok),
+                (HubTab::System, Some(SystemSubTab::Crashes), None),
+                "target {tok} should open System -> Crashes"
+            );
+        }
+        for tok in ["privacy-fs", "usb", "metadata", "shred"] {
+            assert_eq!(
+                parse_launch_target(tok),
+                (
+                    HubTab::System,
+                    Some(SystemSubTab::Tools),
+                    Some(tools_panel::ToolsSection::FsPrivacy)
+                ),
+                "target {tok} should open System -> Tools (FsPrivacy)"
+            );
+        }
+        for tok in ["diag", "rammap", "hosts", "autoruns"] {
+            assert_eq!(
+                parse_launch_target(tok),
+                (
+                    HubTab::System,
+                    Some(SystemSubTab::Tools),
+                    Some(tools_panel::ToolsSection::Diagnostics)
+                ),
+                "target {tok} should open System -> Tools (Diagnostics)"
+            );
+        }
+    }
+
+    #[test]
+    fn wave25_container_inspection_and_volume_scrub_formatting_work() {
+        for ext in ["pdf", "PDF", "docx", "xlsx", "pptx", "mp4", "mkv", "MOV"] {
+            let p = std::path::PathBuf::from(format!("sample.{ext}"));
+            assert!(
+                is_inspectable_container_path(&p),
+                "extension .{ext} should trigger inspect_file_privacy"
+            );
+        }
+        for ext in ["jpg", "jpeg", "png", "txt", "bin"] {
+            let p = std::path::PathBuf::from(format!("sample.{ext}"));
+            assert!(
+                !is_inspectable_container_path(&p),
+                "extension .{ext} should not trigger container warning path"
+            );
+        }
+
+        let rep = rustwin_vram::fs_privacy::MetadataStripReport {
+            file_path: "sample.pdf".into(),
+            format: "other",
+            stripped_segments: 0,
+            ads_removed: 2,
+            bytes_before: 4096,
+            bytes_after: 4096,
+        };
+        let insp = rustwin_vram::fs_privacy::FilePrivacyInspection {
+            path: "sample.pdf".into(),
+            format: "pdf",
+            ads_streams: Vec::new(),
+            strippable_segments: 0,
+            container_warning_ru: "PDF-контейнер хранит XMP.".into(),
+            container_warning_en: "PDF container retains XMP.".into(),
+        };
+        let ru = format_fs_file_sanitize_message(&rep, Some(&insp), Lang::Ru);
+        let en = format_fs_file_sanitize_message(&rep, Some(&insp), Lang::En);
+        assert!(ru.contains("[pdf]") && ru.contains("ADS: 2") && ru.contains("PDF-контейнер"));
+        assert!(en.contains("[pdf]") && en.contains("ADS: 2") && en.contains("PDF container"));
+
+        let vrep = rustwin_vram::fs_privacy::VolumePurgeReport {
+            drive: "F:".into(),
+            cutoff_ymd: String::new(),
+            removed_items: 3,
+            removed_recycle_entries: 0,
+            bytes_removed: 0,
+            usn_deleted: true,
+            mft_slots_scrubbed: 4096,
+            trim_executed: true,
+            free_space_wiped: false,
+            honest_note_ru: "Честное ограничение SSD FTL.".into(),
+            honest_note_en: "Honest SSD FTL limitation.".into(),
+        };
+        let vru = format_volume_sanitize_message(&vrep, Lang::Ru);
+        let ven = format_volume_sanitize_message(&vrep, Lang::En);
+        assert!(
+            vru.contains("F:")
+                && vru.contains("MFT 4096")
+                && vru.contains("USN: удалён")
+                && vru.contains("TRIM: да")
+                && vru.contains("SSD FTL")
+        );
+        assert!(
+            ven.contains("F:")
+                && ven.contains("MFT 4096")
+                && ven.contains("USN: deleted")
+                && ven.contains("TRIM: yes")
+                && ven.contains("SSD FTL")
+        );
+    }
+
+    #[test]
+    fn apply_packs_cli_parsing_and_allowlist_filtering_work() {
+        let opts = parse_launch_args(&[
+            "--apply-packs".into(),
+            "--packs".into(),
+            "git,vs2022_bt,Evil.Pkg,git".into(),
+        ]);
+        assert!(opts.apply_packs);
+        assert_eq!(opts.tab, HubTab::Apps);
+        let merged = dream_suite::merge_allowlisted_pack_ids(&opts.pack_ids, &["onlyoffice".into()]);
+        assert_eq!(merged, vec!["git", "vs2022_bt", "onlyoffice"]);
+
+        let opts_eq = parse_launch_args(&[
+            "--apply-packs".into(),
+            "--packs=uv,zed".into(),
+        ]);
+        assert!(opts_eq.apply_packs);
+        let merged_eq = dream_suite::merge_allowlisted_pack_ids(&opts_eq.pack_ids, &[]);
+        assert_eq!(merged_eq, vec!["uv", "zed"]);
     }
 }

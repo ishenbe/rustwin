@@ -26,6 +26,7 @@ const MOD_SHIFT: u32 = 0x0004;
 const MOD_WIN: u32 = 0x0008;
 const MOD_NOREPEAT: u32 = 0x4000;
 
+const VK_ESCAPE: u32 = 0x1B;
 const VK_SPACE: u32 = 0x20;
 const VK_END: u32 = 0x23;
 const VK_LEFT: u32 = 0x25;
@@ -110,6 +111,9 @@ const HOTKEY_SCRATCHPAD: i32 = 39;
 const HOTKEY_SNIP_PRIMARY: i32 = 40;
 const HOTKEY_SNIP_FALLBACK: i32 = 41;
 const HOTKEY_SNIP_PRTSC: i32 = 42;
+pub(crate) const HK_PANIC_CLASSIC: i32 = 43;
+pub(crate) const PANIC_CLASSIC_MODS: u32 = MOD_CONTROL | MOD_WIN | MOD_NOREPEAT;
+pub(crate) const PANIC_CLASSIC_VK: u32 = VK_ESCAPE;
 
 const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
 
@@ -498,9 +502,9 @@ unsafe fn apply_profile_bindings(
             }
         })
         .collect();
-    let mut status_lines = Vec::with_capacity(bindings.len() + 1);
+    let mut status_lines = Vec::with_capacity(bindings.len() + 2);
     let mut optional_notes = Vec::new();
-    let mut entries = Vec::with_capacity(bindings.len() + 1);
+    let mut entries = Vec::with_capacity(bindings.len() + 2);
     let mut failed_labels: Vec<String> = Vec::new();
 
     for (id, label, mods, vk) in bindings {
@@ -545,6 +549,26 @@ unsafe fn apply_profile_bindings(
                 "# optional_skipped={HOTKEY_SNIP_PRTSC}\tPrintScreen (Snip Editor)\terr={err}"
             ));
         }
+
+        // Best-effort Panic Rescue hotkey (`Ctrl+Win+Esc`): instantly restores stock Windows 11 look
+        // (`look_mode = "classic"`). Silently skipped if the OS refuses registration — never fails startup.
+        if unsafe { RegisterHotKey(0, HK_PANIC_CLASSIC, PANIC_CLASSIC_MODS, PANIC_CLASSIC_VK) } != 0
+        {
+            prev_registered.push(HK_PANIC_CLASSIC);
+            let lbl = "Ctrl+Win+Esc (Classic Rescue)";
+            status_lines.push(format!("{HK_PANIC_CLASSIC}\t{lbl}\t1\t0"));
+            entries.push(HotkeyEntry {
+                id: HK_PANIC_CLASSIC,
+                label: lbl,
+                ok: true,
+                err: 0,
+            });
+        } else {
+            let err = unsafe { GetLastError() };
+            optional_notes.push(format!(
+                "# optional_skipped={HK_PANIC_CLASSIC}\tCtrl+Win+Esc (Classic Rescue)\terr={err}"
+            ));
+        }
     }
 
     if let Ok(mut g) = rt.snap.lock() {
@@ -580,6 +604,7 @@ impl HotkeyGuard {
         win_ops: Arc<crate::win_ops::WinOpsState>,
         anticheat_flag: &'static AtomicBool,
         on_pins_changed: Arc<dyn Fn(u32) + Send + Sync>,
+        on_panic_classic: Arc<dyn Fn() + Send + Sync>,
     ) -> Arc<Self> {
         let (tx, rx) = mpsc::sync_channel::<Option<u32>>(1);
         let state = Arc::new(HotkeyRuntimeState::default());
@@ -698,6 +723,9 @@ impl HotkeyGuard {
                             }
                             HOTKEY_SNIP_PRIMARY | HOTKEY_SNIP_FALLBACK | HOTKEY_SNIP_PRTSC => {
                                 spawn_helper("rustwin-palette.exe", &["--snip"], false);
+                            }
+                            HK_PANIC_CLASSIC => {
+                                on_panic_classic();
                             }
                             #[cfg(feature = "ai-ecosystem")]
                             HOTKEY_VOICE_PTT => spawn_helper("rustwin.exe", &["voice", "listen", "5"], true),
@@ -915,5 +943,28 @@ mod tests {
         assert_eq!(err, 0);
         assert_eq!(bound_label, "Win+Alt+T (Pin Topmost)");
         assert_eq!(attempts, vec![(win_ctrl, VK_T), (win_alt, VK_T)]);
+    }
+
+    #[test]
+    fn panic_classic_hotkey_id_and_chord_are_unique_and_non_colliding() {
+        assert_eq!(PANIC_CLASSIC_MODS, MOD_CONTROL | MOD_WIN | MOD_NOREPEAT);
+        assert_eq!(PANIC_CLASSIC_VK, 0x1B);
+        assert_ne!(HK_PANIC_CLASSIC, HOTKEY_SNIP_PRTSC);
+
+        for profile in [HotkeyProfile::Safe, HotkeyProfile::Classic] {
+            let binds = build_bindings(profile);
+            assert!(
+                binds.iter().all(|&(id, _, _, _)| id != HK_PANIC_CLASSIC),
+                "HK_PANIC_CLASSIC id must not collide with {:?} bindings",
+                profile
+            );
+            assert!(
+                binds
+                    .iter()
+                    .all(|&(_, _, mods, vk)| !(mods == PANIC_CLASSIC_MODS && vk == PANIC_CLASSIC_VK)),
+                "Ctrl+Win+Esc must not collide with {:?} chords",
+                profile
+            );
+        }
     }
 }

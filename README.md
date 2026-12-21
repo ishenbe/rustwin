@@ -2,7 +2,7 @@
 
 # ⚡ RustWin OS (`v2.0.0`)
 
-### **One GPU. Games, Local AI, and Autonomous Agents on Windows 11 — Without the Fight.**
+### **One GPU. Games, Local AI, and Autonomous Agents on Windows 10 & 11 — Without the Fight.**
 
 **Zero-VRAM (`0.0 MiB`) · Zero External Crates (`0`) · Pure Win32/Rust · `Apache-2.0` · 15-Tool Local MCP Server · Native AppContainer Sandbox · OS-Level AI `Undo` · 8 Amazon Kani Proofs**
 
@@ -78,7 +78,7 @@ It is a **zero-dependency, pure-Win32 Rust control plane** (`0` external crates 
 
 ---
 
-## Quick Start (Windows 11 x64)
+## Quick Start (Windows 10 22H2+ & Windows 11 x64)
 
 ```powershell
 # Option 1: 1-File Standalone Installer (no ZIP, no Admin required, 0-diff uninstall)
@@ -91,6 +91,11 @@ cargo build --release --workspace --locked
 # Wire all 15 RustWin MCP tools into Claude Code / Codex / Cursor / Antigravity in 1 command:
 rustwin mcp-setup --apply
 ```
+
+### Windows 10 x64 Compatibility
+- **Core Compatibility (~95%):** All 8 pure-Win32 binaries (`rustwin-hub`, `rustwind`, `rustwin-mcp`, `rustwin-palette`, `rustwin-bar`, `rustwin-pad`, `rustwin`, `rustwin-setup`) use standard Win10-compatible Win32 APIs (`DXGI`, `PDH`, `WASAPI`, `Dxva2` DDC/CI, `rstrtmgr.dll`, `cfgmgr32.dll`, `userenv.dll` AppContainer, `Job Objects`, `Named Pipes`).
+- **Graceful Degradation:** Win11-only cosmetics (`DWMWA_BORDER_COLOR` Build 22000+) and full Win11 `EcoQoS` degrade cleanly on Windows 10 without crashes.
+- **Honest Note:** Automated CI runs on `windows-latest` (Windows Server / Win11); Windows 10 22H2+ is best-effort community-tested.
 
 > **Code Signing Note:** Community builds are currently unsigned while open-source Authenticode signing is being provisioned ([CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)). Verify every binary against `SHA256SUMS.txt` (`rustwin update --verify <file> <sha256>`) or compile directly from source with **0 external crates**.
 

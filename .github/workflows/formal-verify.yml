@@ -32,11 +32,11 @@ jobs:
           cargo install --locked kani-verifier
           cargo kani setup
 
-      - name: Proof Suite 1 — MCP Constitutional Firewalls (Taint-Barrier, Read-Only, Control-Plane Guard)
-        run: RUSTFLAGS="--edition=2024" kani crates/rustwin-mcp/kani_verify.rs --output-format=terse
+      - name: Proof Suite 1 — DDC/CI Brightness Scaling (u32->u64 Overflow-Freedom & Bounds)
+        run: RUSTFLAGS="--edition=2024" kani crates/rustwin-vram/src/display.rs --output-format=terse
 
       - name: Proof Suite 2 — Broker Capability Leases cap-lease/1 (TTL, Revocation, Voice/Web Taint, Irreversible Gate)
         run: RUSTFLAGS="--edition=2024" kani crates/rustwin-vram/src/lease.rs --output-format=terse
 
-      - name: Proof Suite 3 — DDC/CI Brightness Scaling (u32->u64 Overflow-Freedom & Bounds)
-        run: RUSTFLAGS="--edition=2024" kani crates/rustwin-vram/src/display.rs --output-format=terse
+      - name: Proof Suite 3 — MCP Constitutional Firewalls (Taint-Barrier, Read-Only, Control-Plane Guard)
+        run: RUSTFLAGS="--edition=2024" kani crates/rustwin-mcp/kani_verify.rs --output-format=terse

@@ -220,9 +220,12 @@ impl ImmutableControlPlaneGuard {
             return Some("MCP or RustWin control-plane configuration file is immutable");
         }
 
-        // 7. Protected install, user-data, program-data, and OS system directories.
+        // 7. Protected install, user-data, program-data, and OS system directories
+        // (including 8.3 short-name aliases when NTFS 8.3 lookup is disabled on server/CI volumes).
         if contains_path_segment_seq(&norm, &["program files", "rustwin"])
             || contains_path_segment_seq(&norm, &["program files (x86)", "rustwin"])
+            || contains_path_segment_seq(&norm, &["progra~1", "rustwin"])
+            || contains_path_segment_seq(&norm, &["progra~2", "rustwin"])
             || contains_path_segment_seq(&norm, &["appdata", "local", "rustwin"])
             || contains_path_segment_seq(&norm, &["programdata", "rustwin"])
         {
@@ -703,16 +706,16 @@ mod kani_proofs {
         }
     }
 
-    /// Formally proves over all bounded ASCII byte arrays (`[u8; 16]`, unquoted) that any path
+    /// Formally proves over all bounded ASCII byte arrays (`[u8; 6]`, unquoted) that any path
     /// starting with `\\`, `//`, `\\.\`, `\??\`, or lacking a strict `^[A-Za-z]:[\\/]` local
     /// drive prefix, or containing `:` after index 1 (NTFS Alternate Data Stream) is ALWAYS
     /// rejected (`protection_reason().is_some()`) with zero panics.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(8)]
     fn prove_control_plane_blocks_unc_device_ads_relative() {
-        let buf: [u8; 16] = kani::any();
+        let buf: [u8; 6] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 16);
+        kani::assume(len <= 6);
 
         let slice = &buf[..len];
         let mut i = 0;

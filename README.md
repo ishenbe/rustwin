@@ -1,17 +1,20 @@
 <div align="center">
 
-# RustWin OS (`v2.3.1`)
+# RustWin OS (`v2.4.0-beta.1` · Public Beta)
 
-Lightweight Windows 10 & 11 control plane — choose **Familiar Windows**, **Windows Look + All RustWin Tools** (native Windows icons, colors & wallpaper with every RustWin feature ON), or **Full RustWin OS**, with `0.0 MiB` process-dedicated UI VRAM, zero external dependencies, and 1-click rollback.
+Lightweight Windows 10 & 11 control plane — choose **Familiar Windows**, **Windows Look + All RustWin Tools** (native Windows icons, colors & wallpaper with every RustWin feature ON), or **Full RustWin OS**, with `0.0 MiB` process-dedicated UI VRAM, zero external dependencies, built-in native Rust tools (`build`, `hash`, `du`, `find`, `dev`), and 1-click rollback.
 
-[![Download Latest Installer](https://img.shields.io/badge/Download-RustWin--Setup--v2.3.1--win64.exe_(~6_MB)-F6AD35?style=for-the-badge)](https://github.com/ishenbe/rustwin/releases/latest)
+[![Download Latest Beta Installer](https://img.shields.io/badge/Download-RustWin--Setup--v2.4.0--beta.1--win64.exe_(~6_MB)-F6AD35?style=for-the-badge)](https://github.com/ishenbe/rustwin/releases/latest)
 
-Windows 10 (22H2+) & Windows 11 · No Admin required (User scope) · Apache-2.0 · 0 telemetry
+Windows 10 (22H2+) & Windows 11 · **Public Beta** · No Admin required (User scope) · Apache-2.0 · 0 telemetry
 
+[![Status: Public Beta](https://img.shields.io/badge/Status-Public%20Beta-blue.svg)](https://github.com/ishenbe/rustwin/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-orange.svg)](LICENSE)
 [![External Crates: 0](https://img.shields.io/badge/External%20Crates-0-brightgreen.svg)](Cargo.lock)
 [![CI & 0-Diff Gate](https://github.com/ishenbe/rustwin/actions/workflows/ci.yml/badge.svg)](https://github.com/ishenbe/rustwin/actions/workflows/ci.yml)
 [![Amazon Kani Proofs](https://github.com/ishenbe/rustwin/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/ishenbe/rustwin/actions/workflows/formal-verify.yml)
+
+> **Public Beta Notice:** RustWin OS is actively developed in **Public Beta** (`v2.4.0-beta.1`) while everyday UX, built-in native Rust utilities, and deeper AI integrations are finalized ahead of the full stable release. Every build passes strict CI, `0-diff` uninstall, and `15/15` Amazon Kani proofs.
 
 <br/>
 
@@ -44,18 +47,18 @@ Modern Windows 10 & 11 workstations juggle **games, IDEs/compilers, local LLMs, 
 
 ### 1. Download & Verify Before Installing
 
-1. Download **`RustWin-Setup-v2.3.1-win64.exe`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/ishenbe/rustwin/releases/latest) (no ZIP extraction, no VC++ Redistributable, no Admin required for User scope).
+1. Download **`RustWin-Setup-v2.4.0-beta.1-win64.exe`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/ishenbe/rustwin/releases/latest) (no ZIP extraction, no VC++ Redistributable, no Admin required for User scope).
 2. Verify the installer SHA-256 hash using built-in Windows PowerShell **before** running it:
 
 ```powershell
-Get-FileHash .\RustWin-Setup-v2.3.1-win64.exe -Algorithm SHA256
+Get-FileHash .\RustWin-Setup-v2.4.0-beta.1-win64.exe -Algorithm SHA256
 ```
 
-Compare the printed hash against the `RustWin-Setup-v2.3.1-win64.exe` line in `SHA256SUMS.txt`.
+Compare the printed hash against the `RustWin-Setup-v2.4.0-beta.1-win64.exe` line in `SHA256SUMS.txt`.
 
-> **Windows SmartScreen Notice:** Community release binaries are currently unsigned while free open-source Authenticode signing via the **SignPath Foundation** is pending onboarding ([CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)). After verifying the SHA-256 hash above, if SmartScreen shows *"Windows protected your PC"*, click **More info → Run anyway** — or compile directly from source with **0 external crates**.
+> **Windows SmartScreen Notice:** Community beta binaries are currently unsigned while free open-source Authenticode signing via the **SignPath Foundation** is pending onboarding ([CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)). After verifying the SHA-256 hash above, if SmartScreen shows *"Windows protected your PC"*, click **More info → Run anyway** — or compile directly from source with **0 external crates**.
 
-3. Double-click `RustWin-Setup-v2.3.1-win64.exe` and pick one of the 3 visual modes: **Familiar Windows** (default), **Windows + All RustWin**, or **Full RustWin OS**.
+3. Double-click `RustWin-Setup-v2.4.0-beta.1-win64.exe` and pick one of the 3 visual modes: **Familiar Windows** (default), **Windows + All RustWin**, or **Full RustWin OS**.
 
 ### 2. Everyday CLI Shortcuts
 
@@ -91,7 +94,7 @@ Or click the **`↻ Updates`** pill in the RustWin Hub header (`Hub → About �
 
 ## How RustWin Compares (By Mechanism)
 
-| Capability | Stock Windows 10/11 | Microsoft PowerToys | Third-Party Debloat Scripts | **RustWin OS `v2.3.1`** |
+| Capability | Stock Windows 10/11 | Microsoft PowerToys | Third-Party Debloat Scripts | **RustWin OS `v2.4.0-beta.1`** |
 |---|---|---|---|---|
 | **UI rendering & GPU VRAM** | WebView2 / WinUI / XAML surfaces | .NET / WinUI 3 / XAML | CLI / PowerShell scripts | **`0.0 MiB` process-dedicated UI VRAM** (Pure Win32 GDI + 32bpp DIBs; DWM still composites windows) |
 | **Runtime & dependency chain** | Proprietary OS stack | .NET runtime, WinAppSDK & NuGet packages | External scripts / registry files | **`0` external Rust crates** (`Cargo.lock`), `+crt-static` (`0` `VCRUNTIME140.dll`), `DependentLoadFlags = 0x0800` |
@@ -103,14 +106,18 @@ Or click the **`↻ Updates`** pill in the RustWin Hub header (`Hub → About �
 
 ---
 
-## What's New & Highlights in `v2.3.1`
+## What's New & Highlights in `v2.4.0-beta.1` (Public Beta)
 
-- **Authentic Windows Native Visual Mode & 3-Card Setup Picker (`win_visual.rs`, `LookMode::Hybrid`):**
-  - Added **Windows + All RustWin (`hybrid`)** as a 3rd side-by-side visual option right on Screen 1 of `rustwin-setup.exe`, in `Hub → Control`, and via `rustwin look hybrid`: keeps Windows taskbar, wallpaper, desktop icons, Light/Dark mode, and accent color **100% untouched** while turning **ALL RustWin features, widgets, and Windows-accent active border ON**.
-  - Rebuilt `UiTheme::System` (`Windows`) across **all 5 GUI binaries** (`rustwin-hub`, `rustwin-bar` wings/Quick Settings/OSD/border, `rustwin-palette`/Snip/Scratchpad, `rustwin-pad`) to genuinely track live Windows `AppsUseLightTheme`/`SystemUsesLightTheme` (Fluent Dark `#202020` / Fluent Light `#F3F3F3`), live DWM `AccentColor` with WCAG `>= 4.6:1` auto-contrast, native `Segoe UI`, `WM_SETTINGCHANGE`/`WM_DWMCOLORIZATIONCOLORCHANGED` live sync, and official Windows Shell Stock Icons (`SHGetStockIconInfo` `SIID_DESKTOPPC`).
-- **Fixed `Hub → Startup` Task Scheduler / Autorun Snap-Back Bug (`rustwin-hub`):**
-  - Converted `SharedWorkerData.startup` to `Option<Vec<StartupRow>>` consumed via `.take()` so 1-second telemetry ticks never clobber freshly toggled/deleted Startup entries with stale cached lists; added monotonic `generation` protection to `ScheduledTaskCache`, live post-toggle Task Scheduler XML verification, and real `schtasks.exe` stderr reporting.
-- **Everything from `v2.3.0` Included:** 15 Amazon Kani CBMC proofs, zero-freeze async Hub icons, Show-First Command Palette with file search & countdown timers, upgraded Snip Editor (`S/M/L` fonts, UTF-16 text, select/delete), push-driven OSD (`Local\RustWinOsdEvent`), physical NIC `↓ / ↑` throughput, multi-adapter/UMA GPU & anti-cheat tray-helper separation, EXE SHA-256-pinned plugins, 9-client `mcp-setup`, and full Windows 10 (22H2+) & Windows 11 support.
+- **Built-In Native Pure-Rust Everyday Tools (`rustwin build`, `hash`, `du`, `find`, `dev` — 0 External Crates):**
+  - **`rustwin build` (Zero-CMake `.exe` Builder):** auto-discovers MSVC (`cl.exe` + exact `INCLUDE`/`LIB` + Windows SDK without `vcvars64.bat`), `clang++`, `g++`, and `rustc`/`cargo` — compiles `.c`/`.cpp`/`.rs` files or simple `rustbuild.toml` projects straight into standalone `.exe` binaries with zero CMake needed (`--doctor`, `--init`, `--release`, `--run`). `Kitware.CMake` in the optional catalog is downgraded to `2/5 Situational` (only for external C++ repos with `CMakeLists.txt`).
+  - **`rustwin hash`, `du`, `find`, `dev`:** built-in streaming FIPS 180-4 SHA-256 verifier, bounded non-reparse disk-usage analyzer (`WinDirStat` CLI), fast file & text search (`fd`/`rg` fallback), and offline UUID v4 (`BCryptGenRandom`), Base64, hex & RFC 8259 JSON formatter.
+- **1-Click Instant `Windows ↔ RustWin` Theme Toggle & Unmissable Updates Everywhere:**
+  - Dedicated 1-click **`Windows UI` / `RustWin UI`** pill directly in the **Hub top header**, **System Tray**, and **Command Palette (`>theme`)** — flips live in `< 10 ms` between authentic Windows Light/Dark + DWM Accent and your last RustWin theme (Solar Forge / Nebula / etc.).
+  - Upgraded **`↻ Updates`** in Hub header (clear accent border, bold **`Update → vX.Y.Z`** pill when available, ALWAYS re-checks GitHub on click even from `UpToDate`), plus **`>update`** & **`>build`** in Command Palette (`Win+Alt+Space`) and **`↻ Update`** in Quick Settings (`Win+Alt+Q`).
+- **Upgraded Plugins Hub (`14` Built-In Modules, `1/5..5/5` Ratings & Smart MS Office / Adobe / WinRAR Detection):**
+  - Expanded **`Built-in RustWin Modules`** from 8 → **14** real built-in tools (adding Zero-CMake Builder, Native CLI Tools, Doctor v2, NVMe SMART/TRIM, AppContainer Sandbox & AI Undo, and Anomaly Radar/Locksmith/BSOD), pinned all 8 core RustWin tools at the top of **`Custom Plugins`** and **`Installed`**.
+  - Added honest **`5/5 Essential` .. `1/5 Niche`** recommendation scores and plain-language *"What it's for"* descriptions across all **91** catalog apps, plus smart commercial-incumbent detection (`detect_paid_incumbents`) in both Hub and Setup Screen 2: if Microsoft Office / Adobe / WinRAR is already installed, RustWin politely marks free alternatives as *"optional switch"* instead of pre-checking them; if missing, recommends our free default in 1 click!
+- **Includes Everything from `v2.3.1`:** Authentic Windows Fluent Dark/Light + live DWM Accent + native `SHGetStockIconInfo` icons across all 5 GUI binaries, 3-Card Setup Wizard (`Familiar Windows` · `Windows + All RustWin` · `Full RustWin OS`), `Hub → Startup` snap-back fix, 15 Amazon Kani proofs, and full Windows 10 (22H2+) & Windows 11 support.
 
 <details>
 <summary><strong>The 8 Zero-VRAM Native Binaries (Apache-2.0 · +crt-static · 0 external crates)</strong></summary>

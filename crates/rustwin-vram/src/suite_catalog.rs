@@ -26,7 +26,7 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
 use crate::journal::{self, VALUE_ABSENT};
@@ -73,6 +73,22 @@ const FOLDERID_PROGRAM_FILES: Guid = Guid {
     data4: [0xB2, 0x9C, 0x65, 0xB7, 0x32, 0xD3, 0xD2, 0x1A],
 };
 
+/// `{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}` — `FOLDERID_ProgramFilesX86`.
+const FOLDERID_PROGRAM_FILES_X86: Guid = Guid {
+    data1: 0x7C5A_40EF,
+    data2: 0xA0FB,
+    data3: 0x4BFC,
+    data4: [0x87, 0x4A, 0xC0, 0xF2, 0xE0, 0xB9, 0xFA, 0x8E],
+};
+
+const HKEY_LOCAL_MACHINE: isize = -2147483646i32 as isize;
+const KEY_READ: u32 = 0x0002_0019;
+const KEY_WOW64_64KEY: u32 = 0x0100;
+const KEY_WOW64_32KEY: u32 = 0x0200;
+const ERROR_SUCCESS: u32 = 0;
+const REG_SZ: u32 = 1;
+const REG_EXPAND_SZ: u32 = 2;
+
 #[repr(C)]
 struct Win32FindDataW {
     dw_file_attributes: u32,
@@ -106,6 +122,39 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn FindFirstFileW(file_name: *const u16, find_data: *mut Win32FindDataW) -> isize;
     fn FindClose(find_file: isize) -> i32;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegOpenKeyExW(
+        h_key: isize,
+        lp_sub_key: *const u16,
+        ul_options: u32,
+        sam_desired: u32,
+        phk_result: *mut isize,
+    ) -> u32;
+    fn RegQueryValueExW(
+        h_key: isize,
+        lp_value_name: *const u16,
+        lp_reserved: *mut u32,
+        lp_type: *mut u32,
+        lp_data: *mut u8,
+        lpcb_data: *mut u32,
+    ) -> u32;
+    fn RegCloseKey(h_key: isize) -> u32;
+}
+
+struct HKeyGuard(isize);
+
+impl Drop for HKeyGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: Valid HKEY opened via `RegOpenKeyExW` and owned exclusively by this guard.
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
 }
 
 struct FindHandleGuard(isize);
@@ -250,6 +299,29 @@ impl SuitePack {
     }
 }
 
+/// Commercial / incumbent software detected on the machine via fast read-only
+/// Registry App Paths and standard Program Files checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PaidIncumbents {
+    pub has_ms_office: bool,
+    pub has_adobe_photoshop: bool,
+    pub has_adobe_acrobat: bool,
+    pub has_winrar_or_7zip: bool,
+    pub has_visual_studio: bool,
+}
+
+/// Contextual recommendation badge for a curated app relative to detected commercial incumbents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncumbentAdvice {
+    /// The user already has a paid/commercial incumbent installed; offer this app only as an
+    /// optional migration rather than auto-checking it in pack defaults.
+    OptionalMigration { incumbent: &'static str },
+    /// No incumbent was found; highlight this single clean replacement as the recommended default.
+    RecommendedDefault { missing: &'static str },
+    /// No special incumbent advice applies.
+    None,
+}
+
 /// Curated software entry backed by an exact verified WinGet package ID.
 #[derive(Debug, Clone, Copy)]
 pub struct SuiteApp {
@@ -279,6 +351,8 @@ pub struct SuiteApp {
     pub warn_ru: Option<&'static str>,
     /// Optional honest English warning badge.
     pub warn_en: Option<&'static str>,
+    /// Honest usefulness/recommendation rating (`1..=5`: 5=Essential, 4=Recommended, 3=Useful, 2=Situational, 1=Niche).
+    pub recommendation: u8,
     /// Whether this app is pre-checked when the user selects its parent `SuitePack`.
     pub default_in_pack: bool,
 }
@@ -289,9 +363,93 @@ impl SuiteApp {
         if russian { self.desc_ru } else { self.desc_en }
     }
 
+    /// Returns honest localized recommendation tier badge (`1..=5`).
+    pub const fn recommendation_label(&self, russian: bool) -> &'static str {
+        match (self.recommendation, russian) {
+            (5, true) => "5/5 База",
+            (5, false) => "5/5 Essential",
+            (4, true) => "4/5 Советуем",
+            (4, false) => "4/5 Recommended",
+            (3, true) => "3/5 Полезно",
+            (3, false) => "3/5 Useful",
+            (2, true) => "2/5 По задаче",
+            (2, false) => "2/5 Situational",
+            (_, true) => "1/5 Профи",
+            (_, false) => "1/5 Niche",
+        }
+    }
+
     /// Returns optional localized honest warning badge text.
     pub const fn warn(&self, russian: bool) -> Option<&'static str> {
         if russian { self.warn_ru } else { self.warn_en }
+    }
+
+    /// Returns contextual incumbent migration/default advice for this app based on detected
+    /// commercial software on the workstation.
+    pub const fn incumbent_advice(&self, inc: &PaidIncumbents) -> IncumbentAdvice {
+        let bytes = self.id.as_bytes();
+        if eq_bytes(bytes, b"onlyoffice") || eq_bytes(bytes, b"libreoffice") {
+            if inc.has_ms_office {
+                IncumbentAdvice::OptionalMigration {
+                    incumbent: "Microsoft Office",
+                }
+            } else if eq_bytes(bytes, b"onlyoffice") {
+                IncumbentAdvice::RecommendedDefault {
+                    missing: "Microsoft Office",
+                }
+            } else {
+                IncumbentAdvice::None
+            }
+        } else if eq_bytes(bytes, b"gimp")
+            || eq_bytes(bytes, b"gimp3")
+            || eq_bytes(bytes, b"krita")
+            || eq_bytes(bytes, b"paintdotnet")
+            || eq_bytes(bytes, b"photocraft")
+        {
+            if inc.has_adobe_photoshop {
+                IncumbentAdvice::OptionalMigration {
+                    incumbent: "Adobe Photoshop",
+                }
+            } else if eq_bytes(bytes, b"gimp") || eq_bytes(bytes, b"gimp3") {
+                IncumbentAdvice::RecommendedDefault {
+                    missing: "Adobe Photoshop",
+                }
+            } else {
+                IncumbentAdvice::None
+            }
+        } else if eq_bytes(bytes, b"sumatrapdf") || eq_bytes(bytes, b"pdf24") {
+            if inc.has_adobe_acrobat {
+                IncumbentAdvice::OptionalMigration {
+                    incumbent: "Adobe Acrobat",
+                }
+            } else if eq_bytes(bytes, b"sumatrapdf") {
+                IncumbentAdvice::RecommendedDefault {
+                    missing: "Adobe Acrobat",
+                }
+            } else {
+                IncumbentAdvice::None
+            }
+        } else if eq_bytes(bytes, b"nanazip") {
+            if inc.has_winrar_or_7zip {
+                IncumbentAdvice::OptionalMigration {
+                    incumbent: "WinRAR / 7-Zip",
+                }
+            } else {
+                IncumbentAdvice::RecommendedDefault {
+                    missing: "WinRAR / 7-Zip",
+                }
+            }
+        } else if eq_bytes(bytes, b"vs2022_community") || eq_bytes(bytes, b"vs2026_community") {
+            if inc.has_visual_studio {
+                IncumbentAdvice::OptionalMigration {
+                    incumbent: "Visual Studio",
+                }
+            } else {
+                IncumbentAdvice::None
+            }
+        } else {
+            IncumbentAdvice::None
+        }
     }
 
     /// Returns localized `"replaces"` label (`ru == true` produces natural Russian without
@@ -348,6 +506,20 @@ impl SuiteApp {
     }
 }
 
+const fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Official unattended MSVC C++ + Windows SDK workload override for VS 2022 Build Tools.
 const VS2022_BUILDTOOLS_VCTOOLS_OVERRIDE: &str =
     "--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended";
@@ -367,10 +539,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 350,
         exclusive_group: None,
         replaces: "Manual backups / SVN",
-        desc_ru: "Стандартная система контроля версий с Git Bash и инструментами CLI",
-        desc_en: "Standard distributed version control system with Git Bash and CLI tools",
+        desc_ru: "Хранение истории кода, ветки и синхронизация проектов (стандарт разработки + Git Bash)",
+        desc_en: "Track code history, branches, and repositories everywhere (standard Git + Git Bash)",
         warn_ru: None,
         warn_en: None,
+        recommendation: 5,
         default_in_pack: true,
     },
     SuiteApp {
@@ -383,10 +556,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 45,
         exclusive_group: None,
         replaces: "Browser PR & release workflow",
-        desc_ru: "Официальный CLI для pull request, issues, Actions и релизов GitHub",
-        desc_en: "Official CLI for GitHub pull requests, issues, Actions, and releases",
+        desc_ru: "Работа с GitHub прямо из терминала: pull request, задачи, релизы и Actions без браузера",
+        desc_en: "Manage GitHub pull requests, issues, releases, and Actions straight from your terminal",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: true,
     },
     SuiteApp {
@@ -399,10 +573,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 50,
         exclusive_group: None,
         replaces: "Legacy conhost / cmd",
-        desc_ru: "Быстрый терминал с вкладками, панелями, UTF-8 и профилями PowerShell/WSL",
-        desc_en: "Fast tabbed terminal with split panes, UTF-8, and PowerShell/WSL profiles",
+        desc_ru: "Удобный терминал Windows с вкладками, делением окна и полной поддержкой UTF-8 для PowerShell и WSL",
+        desc_en: "Fast tabbed Windows terminal with split panes and clean UTF-8 for PowerShell, cmd, and WSL",
         warn_ru: None,
         warn_en: None,
+        recommendation: 5,
         default_in_pack: true,
     },
     SuiteApp {
@@ -415,10 +590,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 300,
         exclusive_group: None,
         replaces: "Windows PowerShell 5.1",
-        desc_ru: "Современная кроссплатформенная оболочка PowerShell 7 с UTF-8 и &&/||",
-        desc_en: "Modern cross-platform PowerShell 7 shell with UTF-8 defaults and &&/||",
+        desc_ru: "Новая быстрая консоль PowerShell 7 с UTF-8 и поддержкой &&/|| вместо устаревшей версии 5.1",
+        desc_en: "Modern fast PowerShell 7 shell with UTF-8 defaults and &&/|| chaining instead of legacy 5.1",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: true,
     },
     SuiteApp {
@@ -431,10 +607,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 300,
         exclusive_group: Some("code_editor"),
         replaces: "Paid IDEs / Sublime Text",
-        desc_ru: "Популярный расширяемый редактор кода с полным каталогом расширений Microsoft",
-        desc_en: "Widely used extensible code editor with full Microsoft Marketplace support",
+        desc_ru: "Универсальный редактор кода с тысячами плагинов, отладчиком и терминалом для любых языков",
+        desc_en: "All-purpose code editor with rich debugging, terminal, and the full Microsoft extension marketplace",
         warn_ru: Some("Закрытая сборка Microsoft с телеметрией (открытая альтернатива — VSCodium)"),
         warn_en: Some("Proprietary Microsoft build with telemetry (FOSS alternative: VSCodium)"),
+        recommendation: 4,
         default_in_pack: true,
     },
     SuiteApp {
@@ -447,10 +624,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 280,
         exclusive_group: Some("code_editor"),
         replaces: "VS Code (Microsoft build)",
-        desc_ru: "Чистая сборка исходников VS Code под лицензией MIT без телеметрии Microsoft",
-        desc_en: "Telemetry-free MIT-licensed binary build of VS Code using Open VSX",
+        desc_ru: "Тот же редактор VS Code, но полностью открытый и без телеметрии Microsoft (плагины Open VSX)",
+        desc_en: "Same VS Code editor compiled cleanly under MIT with zero Microsoft telemetry (Open VSX plugins)",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: false,
     },
     SuiteApp {
@@ -463,10 +641,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 280,
         exclusive_group: None,
         replaces: "Heavy Electron editors",
-        desc_ru: "Сверхбыстрый редактор кода на Rust с аппаратным рендерингом и LSP",
-        desc_en: "High-performance GPU-accelerated code editor written in Rust with native LSP",
+        desc_ru: "Мгновенный редактор кода на Rust с GPU-отрисовкой и умной подсветкой для больших проектов",
+        desc_en: "Ultra-fast Rust code editor with GPU rendering and built-in LSP for snappy editing on big repos",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: true,
     },
     SuiteApp {
@@ -479,10 +658,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 35,
         exclusive_group: None,
         replaces: "pip / poetry / pyenv",
-        desc_ru: "Мгновенный менеджер пакетов, виртуальных окружений и версий Python на Rust",
-        desc_en: "Blazing-fast Python package, virtualenv, and runtime manager written in Rust",
+        desc_ru: "Мгновенная установка Python, библиотек и виртуальных окружений (быстрая замена pip и poetry)",
+        desc_en: "Install Python versions, packages, and virtualenvs in seconds (fast Rust replacement for pip/poetry)",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: true,
     },
     SuiteApp {
@@ -495,10 +675,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 1500,
         exclusive_group: None,
         replaces: "Manual Rust toolchain setup",
-        desc_ru: "Официальный установщик компилятора rustc, cargo, clippy и rustfmt",
-        desc_en: "Official toolchain installer for rustc, cargo, clippy, and rustfmt",
+        desc_ru: "Установка компилятора Rust (rustc, cargo, clippy) для сборки быстрых программ и системных утилит",
+        desc_en: "Official installer for Rust (rustc, cargo, clippy) to build fast native apps and system tools",
         warn_ru: Some("Загрузка ~1.5 ГБ; для MSVC-сборки нужны VS 2022 Build Tools (C++)"),
         warn_en: Some("~1.5 GB footprint; MSVC targets require VS 2022 Build Tools (C++)"),
+        recommendation: 4,
         default_in_pack: false,
     },
     SuiteApp {
@@ -511,10 +692,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 80,
         exclusive_group: Some("node"),
         replaces: "Manual JS runtime install",
-        desc_ru: "Стабильная LTS-ветка среды выполнения JavaScript/TypeScript и npm",
-        desc_en: "Long-term support JavaScript/TypeScript runtime bundled with npm",
+        desc_ru: "Запуск JavaScript/TypeScript-приложений, веб-сборок и пакетов npm (стабильная LTS-версия)",
+        desc_en: "Run JavaScript/TypeScript apps, web toolchains, and npm packages on the stable LTS branch",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -527,10 +709,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 15,
         exclusive_group: Some("node"),
         replaces: "nvm-windows",
-        desc_ru: "Быстрый менеджер нескольких версий Node.js на Rust с автопереключением",
-        desc_en: "Fast Rust-based Node.js version manager with automatic per-project switching",
+        desc_ru: "Переключение между разными версиями Node.js под каждый веб-проект на лету (замена nvm)",
+        desc_en: "Switch between multiple Node.js versions per web project automatically (fast nvm replacement)",
         warn_ru: None,
         warn_en: None,
+        recommendation: 2,
         default_in_pack: false,
     },
     SuiteApp {
@@ -543,10 +726,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 150,
         exclusive_group: None,
         replaces: "Online JSON / JWT / Base64 sites",
-        desc_ru: "Офлайн-комбайн разработчика: JSON, Base64, JWT, regex, хеши и diff",
-        desc_en: "Offline developer Swiss Army knife for JSON, Base64, JWT, regex, hashes & diff",
+        desc_ru: "Офлайн-набор мелочей для кода: форматтер JSON, Base64, JWT, регулярки, хеши и сравнение текста",
+        desc_en: "Offline developer toolbox for formatting JSON, decoding Base64/JWT, testing regex, hashes, and diffs",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -559,10 +743,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 10,
         exclusive_group: None,
         replaces: "findstr / grep",
-        desc_ru: "Молниеносный рекурсивный поиск текста по коду с учётом .gitignore",
-        desc_en: "Ultra-fast recursive regex code search respecting .gitignore rules",
+        desc_ru: "Мгновенный поиск нужной строки по тысячам файлов кода с автоматическим пропуском мусора (.gitignore)",
+        desc_en: "Search text and regex across thousands of code files in milliseconds while respecting .gitignore",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: true,
     },
     SuiteApp {
@@ -575,10 +760,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 8,
         exclusive_group: None,
         replaces: "find / dir /s",
-        desc_ru: "Быстрая и удобная замена find для поиска файлов в консоли на Rust",
-        desc_en: "Simple, fast Rust alternative to find for CLI file discovery",
+        desc_ru: "Быстрый поиск файлов по имени из консоли — проще и в разы быстрее стандартных find и dir",
+        desc_en: "Find files by name fast from the terminal — simpler and much quicker than find or dir /s",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: false,
     },
     SuiteApp {
@@ -591,10 +777,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 25,
         exclusive_group: None,
         replaces: "Windows Notepad",
-        desc_ru: "Классический лёгкий текстовый редактор с подсветкой синтаксиса и макросами",
-        desc_en: "Classic lightweight source and log editor with syntax highlighting and macros",
+        desc_ru: "Лёгкий текстовый редактор для логов, конфигов и кода с подсветкой и быстрым поиском/заменой",
+        desc_en: "Fast lightweight editor for logs, configs, and source code with syntax highlighting and macros",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     // =========================================================================
@@ -610,10 +797,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 4500,
         exclusive_group: Some("vs_suite"),
         replaces: "Full Visual Studio IDE (for CLI builds)",
-        desc_ru: "Компилятор MSVC C++, линкер и Windows SDK для сборки Rust/C++/Python без тяжёлой IDE",
-        desc_en: "MSVC C++ compiler, linker, and Windows SDK for Rust/C++/Python builds without the IDE",
+        desc_ru: "Только компилятор MSVC C++ и Windows SDK без тяжёлой IDE — для сборки Rust, C/C++ и rustwin build",
+        desc_en: "MSVC C++ compiler, linker, and Windows SDK without the heavy IDE — powers Rust, C/C++, and rustwin build",
         warn_ru: Some("Крупная загрузка ~4-10 ГБ (MSVC C++ и Windows SDK)"),
         warn_en: Some("Large download ~4-10 GB (MSVC C++ & Windows SDK)"),
+        recommendation: 2,
         default_in_pack: true,
     },
     SuiteApp {
@@ -626,10 +814,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 25000,
         exclusive_group: Some("vs_suite"),
         replaces: "Visual Studio Professional",
-        desc_ru: "Полноценная IDE Microsoft для C++, C#, .NET, игр и отладки ядра",
-        desc_en: "Full Microsoft IDE for C++, C#, .NET, game engines, and native debugging",
+        desc_ru: "Полная тяжёлая среда разработки Microsoft для крупных проектов C++, C#, .NET и движков вроде UE5",
+        desc_en: "Full heavy Microsoft IDE for large C++, C#, .NET, and game-engine solutions with visual debugging",
         warn_ru: Some("Очень крупная IDE ~20-50 ГБ (бесплатно для физлиц и команд <5 чел.)"),
         warn_en: Some("Very large IDE ~20-50 GB (free for individuals and small teams <5)"),
+        recommendation: 2,
         default_in_pack: false,
     },
     SuiteApp {
@@ -642,10 +831,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 25000,
         exclusive_group: Some("vs_suite"),
         replaces: "Visual Studio Professional",
-        desc_ru: "Новейшее поколение IDE Visual Studio 2026 Community для C++, .NET и AI-разработки",
-        desc_en: "Latest-generation Visual Studio 2026 Community IDE for C++, .NET, and native apps",
+        desc_ru: "Новейшая полная IDE Visual Studio 2026 для крупных проектов C++, .NET и нативной отладки",
+        desc_en: "Latest full Visual Studio 2026 IDE for large C++, .NET, and native Windows desktop engineering",
         warn_ru: Some("Очень крупная IDE ~20-50 ГБ (VS 2026; Win10 22H2 19045+ / Win11; бесплатно для физлиц и команд <5 чел.)"),
         warn_en: Some("Very large IDE ~20-50 GB (VS 2026; Win10 22H2 19045+ / Win11; free for individuals and teams <5)"),
+        recommendation: 2,
         default_in_pack: false,
     },
     SuiteApp {
@@ -658,10 +848,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 300,
         exclusive_group: None,
         replaces: "Manual JetBrains IDE installs",
-        desc_ru: "Единый установщик и автообновление RustRover, CLion, PyCharm, Rider и IDEA",
-        desc_en: "Unified installer and updater for RustRover, CLion, PyCharm, Rider, and IDEA",
+        desc_ru: "Установщик и автообновление профессиональных IDE JetBrains (PyCharm, CLion, Rider, RustRover, IDEA)",
+        desc_en: "Single manager to install and auto-update JetBrains IDEs (PyCharm, CLion, Rider, RustRover, IDEA)",
         warn_ru: Some("Менеджер IDE JetBrains (часть IDE платные)"),
         warn_en: Some("JetBrains IDE manager (several IDEs require a paid license)"),
+        recommendation: 2,
         default_in_pack: false,
     },
     SuiteApp {
@@ -674,11 +865,12 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 80,
         exclusive_group: None,
         replaces: "Hand-maintained solution files",
-        desc_ru: "Кроссплатформенный генератор систем сборки для проектов на C и C++",
-        desc_en: "Cross-platform build system generator for C and C++ codebases",
+        desc_ru: "Только для чужих C/C++ проектов с готовым CMakeLists.txt — для сборки своих .exe без CMake в RustWin уже встроен rustwin build",
+        desc_en: "Only needed for external C/C++ repos with CMakeLists.txt — RustWin already includes native zero-CMake rustwin build for your own .exe",
         warn_ru: None,
         warn_en: None,
-        default_in_pack: true,
+        recommendation: 2,
+        default_in_pack: false,
     },
     SuiteApp {
         id: "ninja",
@@ -690,10 +882,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 2,
         exclusive_group: None,
         replaces: "Slow Make / MSBuild passes",
-        desc_ru: "Сверхбыстрая низкоуровневая система сборки для CMake и LLVM",
-        desc_en: "Minimal high-speed build runner widely paired with CMake and LLVM",
+        desc_ru: "Быстрый исполнитель шагов сборки для крупных C/C++ проектов на CMake или LLVM",
+        desc_en: "Ultra-fast low-level build runner used underneath CMake and LLVM on large C/C++ projects",
         warn_ru: None,
         warn_en: None,
+        recommendation: 2,
         default_in_pack: true,
     },
     SuiteApp {
@@ -706,10 +899,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 900,
         exclusive_group: None,
         replaces: "Proprietary C/C++ toolchains",
-        desc_ru: "Компилятор Clang, линкер lld, clang-format и libclang для bindgen/C++",
-        desc_en: "Clang compiler, lld linker, clang-format, and libclang for bindgen/C++",
+        desc_ru: "Открытый компилятор C/C++ Clang, линкер lld, форматтер clang-format и libclang для FFI/bindgen",
+        desc_en: "Open-source Clang C/C++ compiler, lld linker, clang-format, and libclang for Rust bindgen/FFI",
         warn_ru: None,
         warn_en: None,
+        recommendation: 2,
         default_in_pack: false,
     },
     SuiteApp {
@@ -722,10 +916,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 800,
         exclusive_group: None,
         replaces: "Legacy .NET Framework SDK",
-        desc_ru: "Официальный открытый SDK для разработки и сборки приложений C# / F# / .NET 10",
-        desc_en: "Official open-source SDK for building C#, F#, and .NET 10 applications",
+        desc_ru: "Сборка и запуск приложений на C#, F# и .NET 10 — нужен, если пишете под платформу .NET",
+        desc_en: "Build and run C#, F#, and .NET 10 apps — install only if you develop for the .NET platform",
         warn_ru: Some("Поддерживается на Windows 10 LTSC и Windows 11"),
         warn_en: Some("Supported on Windows 10 LTSC and Windows 11"),
+        recommendation: 2,
         default_in_pack: false,
     },
     SuiteApp {
@@ -738,10 +933,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 450,
         exclusive_group: Some("containers"),
         replaces: "Docker Desktop",
-        desc_ru: "Открытый менеджер OCI-контейнеров без демона и платной корпоративной подписки",
-        desc_en: "Open-source daemonless OCI container desktop with no paid enterprise subscription",
+        desc_ru: "Запуск Docker-контейнеров и локальных сервисов без платной корпоративной лицензии и фонового демона",
+        desc_en: "Run OCI/Docker containers and local dev stacks without a paid enterprise license or background daemon",
         warn_ru: None,
         warn_en: None,
+        recommendation: 2,
         default_in_pack: true,
     },
     SuiteApp {
@@ -754,10 +950,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 2500,
         exclusive_group: Some("containers"),
         replaces: "Manual VM container setups",
-        desc_ru: "Классическая среда контейнеров Docker и Compose на базе WSL2",
-        desc_en: "Standard Docker Engine, Compose, and GUI container environment over WSL2",
+        desc_ru: "Запуск изолированных контейнеров и Docker Compose поверх WSL2 для бэкендов и баз данных",
+        desc_en: "Run isolated Docker containers and Compose stacks on WSL2 for backend services and databases",
         warn_ru: Some("Win10 22H2 (19045+) / Win11; платная лицензия для крупных компаний; фоновая ВМ потребляет RAM"),
         warn_en: Some("Win10 22H2 (19045+) / Win11; paid license for larger companies; background VM uses RAM"),
+        recommendation: 2,
         default_in_pack: false,
     },
     SuiteApp {
@@ -770,10 +967,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 350,
         exclusive_group: None,
         replaces: "DataGrip / Navicat",
-        desc_ru: "Универсальный SQL-клиент для PostgreSQL, SQLite, MySQL, ClickHouse и других БД",
-        desc_en: "Universal SQL client for PostgreSQL, SQLite, MySQL, ClickHouse, and more",
+        desc_ru: "Удобный просмотр таблиц и выполнение SQL-запросов в PostgreSQL, SQLite, MySQL и других БД",
+        desc_en: "Browse tables, schemas, and run SQL queries across PostgreSQL, SQLite, MySQL, and ClickHouse",
         warn_ru: None,
         warn_en: None,
+        recommendation: 2,
         default_in_pack: false,
     },
     SuiteApp {
@@ -786,10 +984,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 200,
         exclusive_group: None,
         replaces: "Postman / Insomnia",
-        desc_ru: "Офлайн API-клиент, хранящий коллекции запросов прямо в Git без облачного аккаунта",
-        desc_en: "Offline-first API client storing collections as plain files in Git with zero cloud login",
+        desc_ru: "Тестирование HTTP/REST API без регистрации и облака — запросы хранятся обычными файлами в Git",
+        desc_en: "Test HTTP/REST APIs offline with no cloud account — collections live as plain files in Git",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -802,10 +1001,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 60,
         exclusive_group: None,
         replaces: "Beyond Compare",
-        desc_ru: "Визуальное сравнение и слияние файлов, папок и трёхсторонних diff",
-        desc_en: "Visual file and folder comparison and three-way merge utility",
+        desc_ru: "Наглядное сравнение двух файлов или целых папок по строкам с удобным слиянием правок",
+        desc_en: "Compare two files or entire folders side by side and merge changes cleanly",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     // =========================================================================
@@ -821,10 +1021,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 286,
         exclusive_group: Some("office"),
         replaces: "MS Office 365",
-        desc_ru: "Офисный пакет с нативной точностью вёрстки DOCX, XLSX и PPTX",
-        desc_en: "Desktop office suite with native DOCX, XLSX, and PPTX layout fidelity",
+        desc_ru: "Бесплатная работа с документами Word, таблицами Excel и презентациями с точной вёрсткой DOCX/XLSX",
+        desc_en: "Free desktop editors for Word, Excel, and PowerPoint files with high DOCX/XLSX layout accuracy",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: true,
     },
     SuiteApp {
@@ -837,10 +1038,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 359,
         exclusive_group: Some("office"),
         replaces: "MS Office 365",
-        desc_ru: "Классический открытый офисный пакет Writer, Calc, Impress, Draw и Base",
-        desc_en: "Full-featured open-source office suite (Writer, Calc, Impress, Draw, Base)",
+        desc_ru: "Классический открытый офис (тексты, таблицы, слайды, схемы) для работы с документами офлайн",
+        desc_en: "Classic open-source office suite for documents, spreadsheets, slides, diagrams, and databases offline",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: false,
     },
     SuiteApp {
@@ -853,10 +1055,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 11,
         exclusive_group: None,
         replaces: "Adobe Acrobat Reader",
-        desc_ru: "Мгновенная лёгкая читалка PDF, DJVU, EPUB, FB2 и CBZ (<15 МБ RAM)",
-        desc_en: "Instant lightweight reader for PDF, DJVU, EPUB, FB2, and CBZ (<15 MB RAM)",
+        desc_ru: "Моментальное открытие PDF, книг EPUB/FB2/DJVU и комиксов — запускается за долю секунды и ест <15 МБ RAM",
+        desc_en: "Open PDF, EPUB, FB2, DJVU, and comic files instantly with near-zero memory (<15 MB RAM)",
         warn_ru: None,
         warn_en: None,
+        recommendation: 5,
         default_in_pack: true,
     },
     SuiteApp {
@@ -869,10 +1072,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 494,
         exclusive_group: None,
         replaces: "Adobe Acrobat Pro",
-        desc_ru: "Офлайн-набор инструментов PDF: склейка, сжатие, OCR, подписи и виртуальный принтер",
-        desc_en: "Offline PDF toolbox for merging, compression, OCR, signing, and virtual printing",
+        desc_ru: "Склейка, сжатие, подпись, распознавание текста (OCR) и печать в PDF полностью офлайн без лимитов",
+        desc_en: "Merge, compress, sign, OCR, and print any document to PDF completely offline with no limits",
         warn_ru: Some("Закрытый бесплатный софт (обработка файлов выполняется локально)"),
         warn_en: Some("Closed-source freeware (all PDF processing runs locally)"),
+        recommendation: 4,
         default_in_pack: true,
     },
     SuiteApp {
@@ -885,10 +1089,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 140,
         exclusive_group: None,
         replaces: "Adobe Acrobat Pro",
-        desc_ru: "Бесплатный редактор текста и форм в PDF с конвертацией в Word/Excel",
-        desc_en: "Free PDF text/form editor with Word and Excel conversion",
+        desc_ru: "Бесплатное редактирование текста и форм прямо внутри PDF с конвертацией в Word и Excel",
+        desc_en: "Edit text and fill forms directly inside PDF files and convert them to Word or Excel for free",
         warn_ru: Some("Закрытый код; ИИ-помощник отправляет текст в облако"),
         warn_en: Some("Closed source; built-in AI assistant sends document text to the cloud"),
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -901,10 +1106,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 95,
         exclusive_group: None,
         replaces: "Acrobat Pro (page organizer)",
-        desc_ru: "Лёгкая открытая склейка, разбиение, поворот и обрезка страниц PDF офлайн",
-        desc_en: "Lightweight open-source tool to merge, split, rotate, and crop PDF pages offline",
+        desc_ru: "Быстрая перестановка, удаление, поворот, склейка и обрезка страниц в PDF без лишних функций",
+        desc_en: "Quickly reorder, split, merge, rotate, and crop PDF pages offline in a tiny open-source app",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -917,10 +1123,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 92,
         exclusive_group: None,
         replaces: "OneNote / PDF Markup",
-        desc_ru: "Рукописные заметки, аннотации поверх PDF и поддержка графических планшетов",
-        desc_en: "Handwriting note-taking and PDF annotation app with stylus support",
+        desc_ru: "Рукописные конспекты и пометки стилусом/мышкой прямо поверх PDF-файлов и лекций",
+        desc_en: "Take handwritten notes and annotate PDF documents cleanly using a stylus, tablet, or mouse",
         warn_ru: None,
         warn_en: None,
+        recommendation: 2,
         default_in_pack: false,
     },
     SuiteApp {
@@ -933,10 +1140,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 324,
         exclusive_group: Some("notes"),
         replaces: "Notion / Evernote",
-        desc_ru: "Локальная база знаний в Markdown с графом связей, Canvas и плагинами",
-        desc_en: "Local-first Markdown knowledge base with link graph, Canvas, and plugins",
+        desc_ru: "Личная база знаний и заметки в обычных Markdown-файлах на диске с графом связей и досками",
+        desc_en: "Personal knowledge base and notes stored as local Markdown files with link graphs and visual canvases",
         warn_ru: Some("Закрытый код; заметки хранятся локально, коммерческое использование платное"),
         warn_en: Some("Closed source; local Markdown files (commercial license required for work)"),
+        recommendation: 3,
         default_in_pack: true,
     },
     SuiteApp {
@@ -949,10 +1157,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 352,
         exclusive_group: Some("notes"),
         replaces: "Evernote / OneNote",
-        desc_ru: "Открытые Markdown-заметки и списки задач со сквозным шифрованием E2EE",
-        desc_en: "Open-source Markdown notes and to-dos with end-to-end encrypted sync",
+        desc_ru: "Открытый блокнот для заметок, списков дел и веб-вырезок с шифрованной синхронизацией",
+        desc_en: "Open-source notebook for Markdown notes, to-dos, and web clips with end-to-end encrypted sync",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -965,10 +1174,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 150,
         exclusive_group: Some("notes"),
         replaces: "Roam Research / Notion",
-        desc_ru: "Открытый локальный аутлайнер и граф знаний поверх файлов Markdown/Org",
-        desc_en: "Open-source local-first outliner and knowledge graph over Markdown/Org files",
+        desc_ru: "Специализированный дневник-аутлайнер и граф знаний в Markdown/Org для исследователей и Zettelkasten",
+        desc_en: "Specialized local outliner and knowledge graph over Markdown/Org files for Zettelkasten workflows",
         warn_ru: None,
         warn_en: None,
+        recommendation: 1,
         default_in_pack: false,
     },
     SuiteApp {
@@ -981,10 +1191,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 82,
         exclusive_group: None,
         replaces: "Microsoft Outlook",
-        desc_ru: "Улучшенный открытый почтовый клиент на базе Thunderbird без рекламы",
-        desc_en: "Enhanced open-source Thunderbird soft fork for email, calendar, and RSS",
+        desc_ru: "Надёжная почта, календарь и RSS на ПК — улучшенный Thunderbird без рекламы и лишних подписок",
+        desc_en: "Reliable desktop email, calendar, and RSS client — an enhanced ad-free fork of Thunderbird",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -997,10 +1208,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 3,
         exclusive_group: None,
         replaces: "Windows Search Indexing",
-        desc_ru: "Мгновенный поиск любых файлов по всему NTFS-диску за доли миллисекунды",
-        desc_en: "Instant sub-millisecond NTFS filename search across all local volumes",
+        desc_ru: "Мгновенный поиск любого файла на всех дисках ПК по имени за миллисекунду вместо медленного поиска Windows",
+        desc_en: "Find any file across all your NTFS drives by name in milliseconds instead of slow Windows Search",
         warn_ru: None,
         warn_en: None,
+        recommendation: 5,
         default_in_pack: true,
     },
     SuiteApp {
@@ -1013,10 +1225,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 89,
         exclusive_group: None,
         replaces: "Paid desktop translators",
-        desc_ru: "Лёгкий переводчик выделенного текста и OCR по горячей клавише",
-        desc_en: "Lightweight desktop text and OCR translator triggered by global hotkeys",
+        desc_ru: "Быстрый перевод выделенного текста или фрагмента экрана по горячей клавише (нужен интернет)",
+        desc_en: "Translate selected text or on-screen OCR snippets via global hotkey (online translation engines)",
         warn_ru: None,
         warn_en: None,
+        recommendation: 1,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1029,10 +1242,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 22,
         exclusive_group: None,
         replaces: "LaTeX / Word",
-        desc_ru: "Современная система вёрстки документов и формул на Rust с мгновенным PDF",
-        desc_en: "Modern Rust-based typesetting engine with instant incremental PDF output",
+        desc_ru: "Вёрстка научных статей, отчётов и математических формул в PDF из кода — быстрая замена LaTeX",
+        desc_en: "Typeset scientific papers, reports, and math formulas into PDF from code — modern fast LaTeX alternative",
         warn_ru: None,
         warn_en: None,
+        recommendation: 1,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1045,10 +1259,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 283,
         exclusive_group: None,
         replaces: "Kindle / Adobe Digital Editions",
-        desc_ru: "Менеджер библиотеки электронных книг и конвертер EPUB, FB2, MOBI, PDF",
-        desc_en: "Complete e-book library manager, reader, and EPUB/FB2/MOBI/PDF converter",
+        desc_ru: "Каталог домашней библиотеки электронных книг, отправка на читалку и конвертация EPUB/FB2/MOBI",
+        desc_en: "Organize your e-book library, sync to e-readers, and convert between EPUB, FB2, MOBI, and PDF",
         warn_ru: None,
         warn_en: None,
+        recommendation: 1,
         default_in_pack: false,
     },
     // =========================================================================
@@ -1064,10 +1279,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 1100,
         exclusive_group: None,
         replaces: "Adobe Photoshop",
-        desc_ru: "Растровый редактор с неразрушающими фильтрами, слоями и поддержкой CMYK",
-        desc_en: "Raster image editor with non-destructive filters, layers, and CMYK support",
+        desc_ru: "Полноценная обработка фото, ретушь, слои и графика бесплатно — главная открытая замена Photoshop",
+        desc_en: "Full photo retouching, layers, non-destructive filters, and CMYK graphics — free Photoshop alternative",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: true,
     },
     SuiteApp {
@@ -1080,10 +1296,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 550,
         exclusive_group: None,
         replaces: "Photoshop / Corel Painter",
-        desc_ru: "Профессиональная цифровая живопись, продвинутые кисти и 2D-анимация",
-        desc_en: "Pro digital painting studio with rich brush engines and 2D animation",
+        desc_ru: "Рисование иллюстраций, комиксов и 2D-анимации с богатым набором кистей и поддержкой планшетов",
+        desc_en: "Digital painting, concept art, comics, and 2D animation with natural brushes and pen-tablet support",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: true,
     },
     SuiteApp {
@@ -1096,10 +1313,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 250,
         exclusive_group: None,
         replaces: "MS Paint / Photoshop Lite",
-        desc_ru: "Быстрый и понятный редактор изображений со слоями и эффектами для Windows",
-        desc_en: "Fast, intuitive Windows raster editor with layers, effects, and plugins",
+        desc_ru: "Быстро обрезать скриншот, наложить текст, слои и эффекты — проще GIMP, но мощнее Paint",
+        desc_en: "Quickly crop screenshots, edit layers, and apply effects — simpler than GIMP, far better than Paint",
         warn_ru: Some("Закрытый бесплатный софт (Windows 10 21H2 19044+ / Windows 11)"),
         warn_en: Some("Closed-source freeware (Windows 10 21H2 19044+ / Windows 11)"),
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1112,10 +1330,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 200,
         exclusive_group: None,
         replaces: "Adobe Photoshop",
-        desc_ru: "Нативный GPU-редактор фотографий на Rust + wgpu с открытым исходным кодом",
-        desc_en: "Native open-source GPU photo editor built with Rust and wgpu",
+        desc_ru: "Экспериментальный быстрый фоторедактор на Rust + GPU (ранняя альфа для тех, кто хочет попробовать)",
+        desc_en: "Experimental GPU-accelerated photo editor in Rust + wgpu (early alpha for enthusiasts to try)",
         warn_ru: Some("Alpha-версия на Rust+wgpu"),
         warn_en: Some("Early alpha release built with Rust+wgpu"),
+        recommendation: 2,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1128,10 +1347,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 80,
         exclusive_group: None,
         replaces: "Adobe Lightroom",
-        desc_ru: "Сверхбыстрый просмотр и проявка RAW-фотографий на Rust + wgpu",
-        desc_en: "Ultra-fast GPU-accelerated RAW photo viewer and editor in Rust + wgpu",
+        desc_ru: "Быстрый отбор и проявка RAW-снимков с камеры на видеокарте — лёгкая альтернатива Lightroom",
+        desc_en: "Fast GPU-accelerated culling and RAW photo development — lightweight Rust alternative to Lightroom",
         warn_ru: Some("Beta-версия на Rust+wgpu"),
         warn_en: Some("Beta release built with Rust+wgpu"),
+        recommendation: 2,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1144,10 +1364,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 750,
         exclusive_group: None,
         replaces: "Adobe Lightroom",
-        desc_ru: "Профессиональная проявка RAW-фотографий и неразрушающая цветокоррекция",
-        desc_en: "Virtual lighttable and non-destructive RAW photography workflow",
+        desc_ru: "Профессиональная проявка RAW-файлов с фотоаппаратов и точная цветокоррекция (для фотографов)",
+        desc_en: "Professional RAW camera development, cataloguing, and non-destructive color grading for photographers",
         warn_ru: None,
         warn_en: None,
+        recommendation: 2,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1160,10 +1381,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 550,
         exclusive_group: None,
         replaces: "Adobe Illustrator",
-        desc_ru: "Векторная графика SVG, логотипы, иконки и печатная вёрстка без подписки",
-        desc_en: "Native SVG vector illustration, logos, icons, and print layout",
+        desc_ru: "Создание логотипов, иконок, схем и векторной графики SVG без потери качества при увеличении",
+        desc_en: "Create scalable SVG logos, icons, diagrams, and print layouts without subscriptions",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: true,
     },
     SuiteApp {
@@ -1176,10 +1398,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 1800,
         exclusive_group: None,
         replaces: "Cinema 4D / Maya / 3ds Max",
-        desc_ru: "Полный 3D-пакет: моделирование, скульпт, Cycles GPU, VFX и композитинг",
-        desc_en: "Complete 3D creation suite: modeling, sculpting, Cycles GPU, VFX & compositing",
+        desc_ru: "Бесплатная 3D-студия мирового уровня: моделирование, скульпт, анимация, рендер на GPU и VFX",
+        desc_en: "World-class free 3D studio for modeling, sculpting, animation, GPU Cycles rendering, and VFX",
         warn_ru: Some("Крупная загрузка ~1.8 ГБ (полный 3D-пакет)"),
         warn_en: Some("Large install ~1.8 GB (complete 3D suite)"),
+        recommendation: 4,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1192,10 +1415,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 750,
         exclusive_group: None,
         replaces: "Adobe Premiere Pro",
-        desc_ru: "Многодорожечный видеоредактор с прокси-монтажом и аппаратным NVENC",
-        desc_en: "Multi-track non-linear video editor with proxies and hardware encoding",
+        desc_ru: "Монтаж роликов на нескольких дорожках с эффектами, титрами и быстрым экспортом через NVENC",
+        desc_en: "Multi-track video editing with effects, titles, proxies, and hardware-accelerated export",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: true,
     },
     SuiteApp {
@@ -1208,10 +1432,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 250,
         exclusive_group: None,
         replaces: "Re-encoding video trimmers",
-        desc_ru: "Мгновенная обрезка и склейка видео и аудио без перекодирования и потери качества",
-        desc_en: "Instant lossless trimming and merging of video/audio without re-encoding",
+        desc_ru: "Моментальная вырезка лишних кусков и склейка видео/аудио без перекодирования и потери качества",
+        desc_en: "Trim unwanted segments and merge video or audio files in seconds with zero quality loss",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1224,10 +1449,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 200,
         exclusive_group: None,
         replaces: "Adobe Media Encoder",
-        desc_ru: "Транскодер видео в H.264, H.265 и AV1 с поддержкой аппаратного ускорения",
-        desc_en: "Open-source video transcoder for H.264, H.265, and AV1 with GPU presets",
+        desc_ru: "Сжатие тяжёлых видеофайлов и перекодировка в H.264/H.265/AV1 для телефона, веба или архива",
+        desc_en: "Compress large videos and convert formats to H.264, H.265, or AV1 with fast GPU presets",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1240,10 +1466,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 450,
         exclusive_group: None,
         replaces: "ShadowPlay / Camtasia",
-        desc_ru: "Запись экрана и стриминг с NVENC/AV1 и минимальной нагрузкой на систему",
-        desc_en: "Low-overhead NVENC/AV1 screen recording and live streaming studio",
+        desc_ru: "Запись экрана, игр и вебкамеры, а также прямые трансляции с минимальной нагрузкой через NVENC/AV1",
+        desc_en: "Record your screen, gameplay, or tutorials and livestream with minimal overhead via NVENC/AV1",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: true,
     },
     SuiteApp {
@@ -1256,10 +1483,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 120,
         exclusive_group: None,
         replaces: "Adobe Audition / Audacity",
-        desc_ru: "Многодорожечный аудиоредактор и рекордер без телеметрии",
-        desc_en: "Multi-track audio editor and recorder fork with zero telemetry",
+        desc_ru: "Запись голоса, чистка шума, обрезка и сведение аудиодорожек — чистый форк Audacity без телеметрии",
+        desc_en: "Record voice, reduce noise, cut, and mix multi-track audio — clean Audacity fork with zero telemetry",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1272,10 +1500,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 180,
         exclusive_group: None,
         replaces: "Commercial media CLI converters",
-        desc_ru: "Универсальный консольный комбайн обработки видео, аудио и кодеков",
-        desc_en: "Complete CLI multimedia framework for converting, filtering, and muxing",
+        desc_ru: "Консольный стандарт для конвертации, склейки, извлечения звука и пакетной обработки любого видео/аудио",
+        desc_en: "Essential CLI tool to convert, extract audio, filter, and batch-process any video or audio format",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1288,10 +1517,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 60,
         exclusive_group: Some("media_player"),
         replaces: "Windows Media Player",
-        desc_ru: "Минималистичный видеоплеер с аппаратным декодингом D3D11 и высоким качеством",
-        desc_en: "Minimalist high-quality video player with D3D11 hardware decoding",
+        desc_ru: "Быстрый видеоплеер без лишних окон — открывает любые фильмы и 4K HDR с аппаратным ускорением",
+        desc_en: "Clean, instant video player that plays virtually any codec and 4K HDR with hardware decoding",
         warn_ru: None,
         warn_en: None,
+        recommendation: 5,
         default_in_pack: true,
     },
     SuiteApp {
@@ -1304,10 +1534,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 130,
         exclusive_group: Some("media_player"),
         replaces: "Windows Media Player",
-        desc_ru: "Классический медиаплеер с поддержкой почти всех форматов и потоков",
-        desc_en: "Classic all-in-one media player supporting virtually every codec and stream",
+        desc_ru: "Универсальный видео- и аудиоплеер с привычным меню, субтитрами и сетевыми потоками",
+        desc_en: "Universal media player with familiar controls, subtitles, playlists, and network stream playback",
         warn_ru: None,
         warn_en: None,
+        recommendation: 5,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1320,10 +1551,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 120,
         exclusive_group: None,
         replaces: "Windows Photos",
-        desc_ru: "Быстрый просмотрщик фото с поддержкой WebP, HEIC, SVG, PSD и RAW",
-        desc_en: "Fast modern image viewer supporting WebP, HEIC, SVG, PSD, and RAW",
+        desc_ru: "Быстрый просмотр фото вместо медленных «Фотографий» Windows — открывает WebP, HEIC, SVG, PSD и RAW",
+        desc_en: "Fast photo viewer replacing slow Windows Photos — opens WebP, HEIC, SVG, PSD, and RAW smoothly",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     // =========================================================================
@@ -1339,10 +1571,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 250,
         exclusive_group: None,
         replaces: "Scattered PC game clients",
-        desc_ru: "Основной игровой клиент Valve с библиотекой, мастерской и Remote Play",
-        desc_en: "Valve PC gaming platform with library, Workshop, and Remote Play",
+        desc_ru: "Главный магазин и лаунчер игр на ПК с облачными сохранениями, мастерской модов и Remote Play",
+        desc_en: "Primary PC game store and launcher with cloud saves, mod Workshop, and Remote Play",
         warn_ru: Some("Закрытый клиент Valve"),
         warn_en: Some("Proprietary Valve desktop client"),
+        recommendation: 4,
         default_in_pack: true,
     },
     SuiteApp {
@@ -1355,10 +1588,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 150,
         exclusive_group: None,
         replaces: "Epic Games / GOG Galaxy bloat",
-        desc_ru: "Открытый лаунчер для библиотек Epic Games, GOG и Amazon Games",
-        desc_en: "Open-source launcher for Epic Games, GOG, and Amazon Games libraries",
+        desc_ru: "Лёгкий открытый запуск игр из Epic Games, GOG и Amazon вместо тяжёлых фирменных лаунчеров",
+        desc_en: "Lightweight open-source launcher for Epic Games, GOG, and Amazon libraries without store bloat",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1371,10 +1605,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 150,
         exclusive_group: None,
         replaces: "Multiple store launchers",
-        desc_ru: "Открытый единый каталог всех игр и эмуляторов с поддержкой геймпада",
-        desc_en: "Open-source unified game library manager with fullscreen controller UI",
+        desc_ru: "Единая витрина всех ваших игр из Steam, Epic, GOG и эмуляторов с удобным режимом для геймпада",
+        desc_en: "One clean library for all your Steam, Epic, GOG, and emulator games with fullscreen gamepad mode",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: true,
     },
     SuiteApp {
@@ -1387,10 +1622,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 160,
         exclusive_group: Some("discord"),
         replaces: "TeamSpeak / Skype",
-        desc_ru: "Официальный клиент голосовых каналов, чатов и демонстрации экрана",
-        desc_en: "Official voice, chat, and screen-sharing client for gaming communities",
+        desc_ru: "Голосовая связь, чаты с друзьями и демонстрация экрана в играх и сообществах (официальный клиент)",
+        desc_en: "Voice chat, servers, messaging, and game screen-sharing with friends (official desktop client)",
         warn_ru: Some("Закрытый клиент с телеметрией (открытая альтернатива — Vesktop)"),
         warn_en: Some("Proprietary client with telemetry (open alternative: Vesktop)"),
+        recommendation: 4,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1403,10 +1639,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 227,
         exclusive_group: Some("discord"),
         replaces: "Official Discord client",
-        desc_ru: "Открытый клиент Discord со встроенным Vencord и улучшенным шарингом экрана",
-        desc_en: "Open-source Discord desktop client with bundled Vencord and cleaner screenshare",
+        desc_ru: "Открытый и более лёгкий клиент Discord со встроенным Vencord и стабильным показом экрана",
+        desc_en: "Open-source lighter Discord desktop client with built-in Vencord and cleaner screensharing",
         warn_ru: Some("Неофициальный сторонний клиент Discord"),
         warn_en: Some("Unofficial third-party Discord desktop client"),
+        recommendation: 4,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1419,10 +1656,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 41,
         exclusive_group: Some("gpu_osd"),
         replaces: "Vendor GPU control suites",
-        desc_ru: "Андервольт, кривые вентиляторов GPU, мониторинг и оверлей FPS (RTSS)",
-        desc_en: "GPU undervolting, custom fan curves, telemetry, and in-game FPS OSD",
+        desc_ru: "Андервольт видеокарты для тишины и прохлады, свои кривые кулеров и счётчик FPS в играх",
+        desc_en: "Undervolt your GPU for lower heat and noise, tune fan curves, and show live in-game FPS stats",
         warn_ru: Some("Закрытый freeware; устанавливает драйвер мониторинга и RTSS"),
         warn_en: Some("Closed-source freeware; installs hardware monitoring driver and RTSS"),
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1435,10 +1673,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 18,
         exclusive_group: Some("gpu_osd"),
         replaces: "Driver FPS limiters & overlays",
-        desc_ru: "Точный ограничитель FPS с ровным фреймтаймом и настраиваемым оверлеем",
-        desc_en: "Precision frame-rate limiter with flat frametimes and customizable OSD",
+        desc_ru: "Точный ограничитель FPS для идеально плавной картинки без рывков и настройка оверлея в играх",
+        desc_en: "Precision FPS cap for rock-flat frametimes and customizable hardware overlay inside games",
         warn_ru: Some("Закрытый freeware; OSD-оверлей может конфликтовать со строгими античитами"),
         warn_en: Some("Closed-source freeware; OSD hooking can conflict with strict anti-cheats"),
+        recommendation: 2,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1451,10 +1690,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 22,
         exclusive_group: None,
         replaces: "Armoury Crate / iCUE / Dragon Center",
-        desc_ru: "Гибкое управление корпусными и GPU-вентиляторами по любым датчикам без блоатвара",
-        desc_en: "Flexible multi-sensor fan curve controller without vendor bloatware suites",
+        desc_ru: "Тихая настройка всех вентиляторов ПК по температурам CPU/GPU без тяжёлых утилит от ASUS/MSI",
+        desc_en: "Quietly control all PC and GPU fans from any sensor without bloated vendor software suites",
         warn_ru: Some("Закрытый бесплатный софт (использует драйвер датчиков платы)"),
         warn_en: Some("Closed-source freeware (uses hardware sensor driver)"),
+        recommendation: 4,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1467,10 +1707,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 21,
         exclusive_group: None,
         replaces: "AIDA64 / Vendor diagnostics",
-        desc_ru: "Эталонная диагностика железа, температур, напряжений, VRM и SMART-датчиков",
-        desc_en: "Reference hardware diagnostics for thermals, voltages, VRM, and SMART sensors",
+        desc_ru: "Точный контроль температур CPU/GPU/SSD, напряжений, частот и здоровья всего железа ПК",
+        desc_en: "Accurate real-time monitoring of CPU, GPU, SSD temperatures, voltages, clocks, and hardware health",
         warn_ru: Some("Закрытый freeware (бесплатно для некоммерческого использования)"),
         warn_en: Some("Closed-source freeware (free for non-commercial use)"),
+        recommendation: 5,
         default_in_pack: true,
     },
     SuiteApp {
@@ -1483,10 +1724,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 33,
         exclusive_group: None,
         replaces: "NVIDIA GameStream / Parsec host",
-        desc_ru: "Открытый хост стриминга игр и рабочего стола с ультранизкой задержкой NVENC",
-        desc_en: "Open-source ultra-low-latency game and desktop streaming host for Moonlight",
+        desc_ru: "Стриминг игр и рабочего стола с вашего ПК на телефон, ТВ или ноутбук с минимальной задержкой",
+        desc_en: "Stream games and your desktop from this PC to phones, TVs, or laptops with ultra-low latency",
         warn_ru: None,
         warn_en: None,
+        recommendation: 2,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1499,10 +1741,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 54,
         exclusive_group: None,
         replaces: "Parsec / Steam Link client",
-        desc_ru: "Открытый клиент приёма видеопотока игр и удалённого ПК с хоста Sunshine",
-        desc_en: "Open-source low-latency game streaming client pairing with Sunshine hosts",
+        desc_ru: "Приём игрового видеопотока с домашнего ПК (работает в паре с хостом Sunshine)",
+        desc_en: "Play games streamed from your home PC over LAN or VPN (client paired with a Sunshine host)",
         warn_ru: None,
         warn_en: None,
+        recommendation: 2,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1515,10 +1758,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 2,
         exclusive_group: None,
         replaces: "Windows Media Creation Tool",
-        desc_ru: "Быстрая запись загрузочных USB-флешек Windows/Linux с поддержкой autounattend",
-        desc_en: "Fast bootable Windows/Linux USB creator with clean ISO and UEFI options",
+        desc_ru: "Создание загрузочной USB-флешки с Windows или Linux для переустановки системы за пару кликов",
+        desc_en: "Create bootable Windows or Linux installation USB drives cleanly in a couple of clicks",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1531,10 +1775,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 16,
         exclusive_group: None,
         replaces: "Single-ISO USB formatters",
-        desc_ru: "Мультизагрузочная флешка: просто копируйте ISO-образы без форматирования",
-        desc_en: "Multi-boot USB drive tool: copy ISO files directly without reformatting",
+        desc_ru: "Многозагрузочная флешка: просто скопируйте на неё несколько ISO-образов Windows/Linux без форматирования",
+        desc_en: "Multi-boot USB drive: drop multiple Windows and Linux ISO files directly onto one stick",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1547,10 +1792,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 15,
         exclusive_group: None,
         replaces: "Driver Booster / DriverPack",
-        desc_ru: "Открытая установка WHQL-драйверов без рекламы и навязанных программ",
-        desc_en: "Open-source WHQL hardware driver installer with zero adware or bundles",
+        desc_ru: "Аварийный подбор и установка чистых WHQL-драйверов на старое или редкое железо без рекламы",
+        desc_en: "Emergency offline/online WHQL hardware driver installer for rare or fresh setups with zero adware",
         warn_ru: None,
         warn_en: None,
+        recommendation: 1,
         default_in_pack: false,
     },
     // =========================================================================
@@ -1566,10 +1812,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 12,
         exclusive_group: Some("archiver"),
         replaces: "WinRAR / WinZip",
-        desc_ru: "Современный форк 7-Zip с поддержкой zstd/brotli и меню Windows 10/11",
-        desc_en: "Modern 7-Zip fork with zstd/brotli support and native Windows 10/11 menu",
+        desc_ru: "Открытие и упаковка любых архивов (ZIP, RAR, 7z, zstd) прямо из контекстного меню Windows 10/11",
+        desc_en: "Open and pack ZIP, RAR, 7z, and zstd archives right from the native Windows 10/11 context menu",
         warn_ru: None,
         warn_en: None,
+        recommendation: 5,
         default_in_pack: true,
     },
     SuiteApp {
@@ -1582,10 +1829,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 2,
         exclusive_group: Some("archiver"),
         replaces: "WinRAR / WinZip",
-        desc_ru: "Классический сверхлёгкий архиватор с максимальным сжатием LZMA2",
-        desc_en: "Classic ultra-lightweight file archiver with high-ratio LZMA2 compression",
+        desc_ru: "Классический сверхлёгкий архиватор для распаковки ZIP/RAR/7z и максимального сжатия файлов",
+        desc_en: "Classic ultra-lightweight archiver for extracting ZIP/RAR/7z and maximum LZMA2 compression",
         warn_ru: None,
         warn_en: None,
+        recommendation: 5,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1598,10 +1846,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 19,
         exclusive_group: None,
         replaces: "AirDrop / Cloud file links",
-        desc_ru: "Мгновенная шифрованная передача файлов по Wi-Fi/LAN без облака и интернета",
-        desc_en: "Instant encrypted local Wi-Fi/LAN file sharing with zero cloud servers",
+        desc_ru: "Мгновенная пересылка фото и файлов между телефоном и ПК по Wi-Fi без проводов и облака (как AirDrop)",
+        desc_en: "Send photos and files instantly between phone and PC over local Wi-Fi with zero cloud (AirDrop-like)",
         warn_ru: None,
         warn_en: None,
+        recommendation: 5,
         default_in_pack: true,
     },
     SuiteApp {
@@ -1614,10 +1863,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 66,
         exclusive_group: Some("passwords"),
         replaces: "1Password / LastPass",
-        desc_ru: "Офлайн-менеджер паролей и TOTP с шифрованием AES-256 и Argon2id",
-        desc_en: "Offline password, passkey, and TOTP vault using AES-256 and Argon2id",
+        desc_ru: "Надёжное офлайн-хранилище паролей и 2FA-кодов в зашифрованном файле только на вашем устройстве",
+        desc_en: "Secure offline password, passkey, and 2FA vault stored in an encrypted file you fully own",
         warn_ru: None,
         warn_en: None,
+        recommendation: 5,
         default_in_pack: true,
     },
     SuiteApp {
@@ -1630,10 +1880,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 201,
         exclusive_group: Some("passwords"),
         replaces: "1Password / LastPass",
-        desc_ru: "Открытый менеджер паролей со сквозным шифрованием и облачной синхронизацией",
-        desc_en: "Open-source end-to-end encrypted password manager with cross-device sync",
+        desc_ru: "Открытый менеджер паролей со сквозным шифрованием и удобной синхронизацией между ПК и телефоном",
+        desc_en: "Open-source end-to-end encrypted password manager that syncs safely across PC and phone",
         warn_ru: None,
         warn_en: None,
+        recommendation: 5,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1646,10 +1897,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 54,
         exclusive_group: None,
         replaces: "BitLocker / Cloud-escrowed keys",
-        desc_ru: "Открытое шифрование дисков и файловых контейнеров с полным контролем ключей",
-        desc_en: "Open-source disk and container encryption with user-owned keys",
+        desc_ru: "Надёжное шифрование флешек, дисков и секретных папок-контейнеров с ключами только у вас",
+        desc_en: "Encrypt USB drives, disks, or private file containers with strong open-source cryptography",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1662,10 +1914,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 4,
         exclusive_group: None,
         replaces: "Legacy OpenVPN clients",
-        desc_ru: "Сверхбыстрый современный VPN-туннель в ядре Windows с минимальной кодовой базой",
-        desc_en: "Minimal, high-throughput modern VPN tunnel using native Windows WireGuardNT",
+        desc_ru: "Подключение к своему или рабочему VPN-серверу с максимальной скоростью и минимальной задержкой",
+        desc_en: "Connect to your self-hosted or work VPN tunnel at full line speed using native Windows WireGuardNT",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1678,10 +1931,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 130,
         exclusive_group: None,
         replaces: "Ad-funded VPN clients",
-        desc_ru: "Открытый VPN-клиент с аудитом безопасности и поддержкой WireGuard",
-        desc_en: "Audited open-source VPN desktop client supporting WireGuard and Secure Core",
+        desc_ru: "Готовый открытый VPN-клиент с независимым аудитом и бесплатным базовым тарифом",
+        desc_en: "Ready-to-use audited open-source VPN desktop app with WireGuard and a free tier",
         warn_ru: Some("Требуется аккаунт Proton (есть бесплатный тариф)"),
         warn_en: Some("Requires a Proton account (free tier available)"),
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1694,10 +1948,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 168,
         exclusive_group: Some("browser"),
         replaces: "Google Chrome / Edge",
-        desc_ru: "Chromium-браузер со встроенным блокировщиком рекламы и трекеров Shields",
-        desc_en: "Chromium-based browser with built-in Shields ad and tracker blocking",
+        desc_ru: "Быстрый Chromium-браузер, который сразу блокирует рекламу и трекеры из коробки без расширений",
+        desc_en: "Fast Chromium web browser that blocks ads and trackers out of the box without extra extensions",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1710,10 +1965,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 167,
         exclusive_group: Some("browser"),
         replaces: "Google Chrome / Edge",
-        desc_ru: "Усиленный форк Firefox с вырезанной телеметрией и встроенным uBlock Origin",
-        desc_en: "Privacy-hardened Firefox fork with zero telemetry and uBlock Origin included",
+        desc_ru: "Максимально приватный браузер на базе Firefox без телеметрии и со встроенным uBlock Origin",
+        desc_en: "Privacy-first Firefox build with telemetry stripped out and uBlock Origin pre-installed",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1726,10 +1982,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 93,
         exclusive_group: Some("browser"),
         replaces: "Google Chrome / Edge",
-        desc_ru: "Независимый открытый браузер на движке Gecko с полной поддержкой uBlock",
-        desc_en: "Independent open-source Gecko web browser with full extension support",
+        desc_ru: "Независимый открытый браузер не на движке Google с полной поддержкой блокировщиков рекламы",
+        desc_en: "Independent open-source web browser outside Google's engine with full ad-blocker extension support",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1742,10 +1999,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 48,
         exclusive_group: None,
         replaces: "uTorrent / BitTorrent",
-        desc_ru: "Чистый открытый торрент-клиент без рекламы, майнеров и трекеров",
-        desc_en: "Clean open-source BitTorrent client with zero ads or bundled bloat",
+        desc_ru: "Скачивание торрентов (ISO-образов, больших файлов) без рекламы, майнеров и скрытого мусора",
+        desc_en: "Download torrents (Linux ISOs and large files) cleanly with zero ads, miners, or bundled bloat",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1758,10 +2016,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 120,
         exclusive_group: None,
         replaces: "Microsoft Store",
-        desc_ru: "Единый центр обновлений и пакетов для WinGet, Scoop и Chocolatey",
-        desc_en: "Unified package update center for WinGet, Scoop, and Chocolatey",
+        desc_ru: "Удобный список всех программ ПК с обновлением в один клик через WinGet, Scoop и Chocolatey",
+        desc_en: "One dashboard to keep all your installed apps up to date via WinGet, Scoop, and Chocolatey",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1774,10 +2033,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 5,
         exclusive_group: None,
         replaces: "GlassWire",
-        desc_ru: "Лёгкий интерфейс управления сетевым фильтром Windows Filtering Platform (WFP)",
-        desc_en: "Lightweight desktop firewall controlling Windows Filtering Platform (WFP)",
+        desc_ru: "Контроль выхода программ в интернет: разрешайте или блокируйте сеть любому .exe в один клик",
+        desc_en: "Control which programs may access the internet — allow or block any app in one click via Windows WFP",
         warn_ru: None,
         warn_en: None,
+        recommendation: 4,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1790,10 +2050,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 25,
         exclusive_group: None,
         replaces: "CCleaner Duplicate Finder",
-        desc_ru: "Сверхбыстрый поиск дубликатов файлов и похожих фото на Rust",
-        desc_en: "Blazing-fast duplicate file and similar photo finder written in Rust",
+        desc_ru: "Быстрая чистка диска от одинаковых файлов, дубликатов фото и пустых папок на Rust",
+        desc_en: "Clean up duplicate files, similar photos, and empty folders fast in a native Rust scanner",
         warn_ru: None,
         warn_en: None,
+        recommendation: 1,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1806,10 +2067,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 120,
         exclusive_group: None,
         replaces: "Cloud Dictation",
-        desc_ru: "Офлайн-диктовка речи в текст на базе Whisper без отправки аудио в облако",
-        desc_en: "Offline speech-to-text dictation with zero cloud audio uploads",
+        desc_ru: "Набор текста голосом прямо на ПК через локальный Whisper — запись никуда не отправляется",
+        desc_en: "Dictate speech into text locally using on-device Whisper with zero cloud audio uploads",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
     SuiteApp {
@@ -1822,10 +2084,11 @@ pub const SUITE_CATALOG: &[SuiteApp] = &[
         est_mb: 5,
         exclusive_group: None,
         replaces: "TreeSize",
-        desc_ru: "Визуальная карта занятого места на диске (Treemap) для анализа папок",
-        desc_en: "Classic visual disk usage treemap and directory space analyzer",
+        desc_ru: "Наглядная цветная карта диска, сразу показывающая какие папки и файлы съели больше всего места",
+        desc_en: "Visual color-coded disk map that instantly shows which folders and files eat the most space",
         warn_ru: None,
         warn_en: None,
+        recommendation: 3,
         default_in_pack: false,
     },
 ];
@@ -1856,6 +2119,231 @@ pub fn pack_default_ids(pack: SuitePack) -> Vec<&'static str> {
         .filter(|app| app.pack == pack && app.default_in_pack)
         .map(|app| app.id)
         .collect()
+}
+
+/// Returns incumbent-aware default app IDs for `pack`: includes all apps with
+/// `default_in_pack == true` EXCEPT any app whose `incumbent_advice(inc)` is
+/// `IncumbentAdvice::OptionalMigration { .. }`.
+pub fn smart_pack_defaults(pack: SuitePack, inc: &PaidIncumbents) -> Vec<&'static str> {
+    SUITE_CATALOG
+        .iter()
+        .filter(|app| {
+            app.pack == pack
+                && app.default_in_pack
+                && !matches!(
+                    app.incumbent_advice(inc),
+                    IncumbentAdvice::OptionalMigration { .. }
+                )
+        })
+        .map(|app| app.id)
+        .collect()
+}
+
+/// Alias for [`smart_pack_defaults`] matching `pack_default_ids` naming.
+pub fn smart_default_ids_for_pack(pack: SuitePack, inc: &PaidIncumbents) -> Vec<&'static str> {
+    smart_pack_defaults(pack, inc)
+}
+
+fn app_paths_entry_present(exe_name: &str) -> bool {
+    let subkey = format!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+    );
+    let wide = to_wide_nul(&subkey);
+    for sam in [KEY_READ | KEY_WOW64_64KEY, KEY_READ | KEY_WOW64_32KEY] {
+        let mut hkey: isize = 0;
+        // SAFETY: `wide` is NUL-terminated UTF-16; resulting HKEY is wrapped in `HKeyGuard`.
+        let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide.as_ptr(), 0, sam, &raw mut hkey) };
+        if rc != ERROR_SUCCESS || hkey == 0 {
+            continue;
+        }
+        let guard = HKeyGuard(hkey);
+        let mut reg_type: u32 = 0;
+        let mut buf = [0u16; 520];
+        let mut byte_len = (buf.len() * 2) as u32;
+        // SAFETY: Querying default (`null()`) string value into properly sized UTF-16 buffer.
+        let qrc = unsafe {
+            RegQueryValueExW(
+                guard.0,
+                null(),
+                null_mut(),
+                &raw mut reg_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &raw mut byte_len,
+            )
+        };
+        if qrc == ERROR_SUCCESS && matches!(reg_type, REG_SZ | REG_EXPAND_SZ) && byte_len >= 2 {
+            let units = (byte_len as usize / 2).min(buf.len());
+            let len = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+            let raw = String::from_utf16_lossy(&buf[..len]);
+            let trimmed = raw.trim().trim_matches('"');
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains('%') {
+                return true;
+            }
+            let p = Path::new(trimmed);
+            if p.is_absolute() {
+                if p.is_file() {
+                    return true;
+                }
+                continue;
+            }
+            return true;
+        }
+        return true;
+    }
+    false
+}
+
+fn collect_standard_program_files_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |p: PathBuf| {
+        if !is_local_drive_dir(&p) || !p.is_dir() {
+            return;
+        }
+        let key = p
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        if seen.insert(key) {
+            dirs.push(p);
+        }
+    };
+
+    if let Some(pf) = known_folder_path(&FOLDERID_PROGRAM_FILES) {
+        push(pf);
+    } else if let Some(v) = std::env::var_os("ProgramFiles") {
+        push(PathBuf::from(v));
+    }
+
+    if let Some(pf86) = known_folder_path(&FOLDERID_PROGRAM_FILES_X86) {
+        push(pf86);
+    } else if let Some(v) = std::env::var_os("ProgramFiles(x86)") {
+        push(PathBuf::from(v));
+    }
+
+    dirs
+}
+
+fn has_office_binaries_under(office_dir: &Path) -> bool {
+    if !office_dir.is_dir() {
+        return false;
+    }
+    for bin in ["WINWORD.EXE", "EXCEL.EXE"] {
+        if office_dir.join(bin).is_file() {
+            return true;
+        }
+    }
+    for container in [office_dir.to_path_buf(), office_dir.join("root")] {
+        let Ok(rd) = fs::read_dir(&container) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("office") {
+                let sub = entry.path();
+                if sub.join("WINWORD.EXE").is_file() || sub.join("EXCEL.EXE").is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn detect_paid_incumbents_in_program_dirs(program_dirs: &[PathBuf]) -> PaidIncumbents {
+    let mut inc = PaidIncumbents::default();
+
+    for pf in program_dirs {
+        if !inc.has_ms_office && has_office_binaries_under(&pf.join("Microsoft Office")) {
+            inc.has_ms_office = true;
+        }
+
+        if (!inc.has_adobe_photoshop || !inc.has_adobe_acrobat)
+            && let Ok(rd) = fs::read_dir(pf.join("Adobe"))
+        {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                let path = entry.path();
+                if !inc.has_adobe_photoshop
+                    && name.starts_with("adobe photoshop")
+                    && path.join("Photoshop.exe").is_file()
+                {
+                    inc.has_adobe_photoshop = true;
+                }
+                if !inc.has_adobe_acrobat
+                    && name.starts_with("acrobat")
+                    && (path.join("Acrobat").join("Acrobat.exe").is_file()
+                        || path.join("Acrobat.exe").is_file()
+                        || path.join("Reader").join("AcroRd32.exe").is_file())
+                {
+                    inc.has_adobe_acrobat = true;
+                }
+            }
+        }
+
+        if !inc.has_winrar_or_7zip
+            && (pf.join("WinRAR").join("WinRAR.exe").is_file()
+                || pf.join("7-Zip").join("7zFM.exe").is_file())
+        {
+            inc.has_winrar_or_7zip = true;
+        }
+
+        if !inc.has_visual_studio {
+            let vs_root = pf.join("Microsoft Visual Studio");
+            for year in ["2022", "2026", "18"] {
+                let Ok(rd) = fs::read_dir(vs_root.join(year)) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    if entry
+                        .path()
+                        .join("Common7")
+                        .join("IDE")
+                        .join("devenv.exe")
+                        .is_file()
+                    {
+                        inc.has_visual_studio = true;
+                        break;
+                    }
+                }
+                if inc.has_visual_studio {
+                    break;
+                }
+            }
+        }
+    }
+
+    inc
+}
+
+/// Fast (`< 15 ms`), read-only, non-elevated detector for common commercial/incumbent Windows
+/// applications via `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths` and standard
+/// `%ProgramFiles%` / `%ProgramFiles(x86)%` locations.
+pub fn detect_paid_incumbents() -> PaidIncumbents {
+    let program_dirs = collect_standard_program_files_dirs();
+    let mut inc = detect_paid_incumbents_in_program_dirs(&program_dirs);
+
+    if !inc.has_ms_office
+        && (app_paths_entry_present("WINWORD.EXE") || app_paths_entry_present("EXCEL.EXE"))
+    {
+        inc.has_ms_office = true;
+    }
+    if !inc.has_adobe_photoshop && app_paths_entry_present("Photoshop.exe") {
+        inc.has_adobe_photoshop = true;
+    }
+    if !inc.has_adobe_acrobat && app_paths_entry_present("Acrobat.exe") {
+        inc.has_adobe_acrobat = true;
+    }
+    if !inc.has_winrar_or_7zip
+        && (app_paths_entry_present("WinRAR.exe") || app_paths_entry_present("7zFM.exe"))
+    {
+        inc.has_winrar_or_7zip = true;
+    }
+
+    inc
 }
 
 /// Returns total estimated disk footprint (MiB) of a pack's default selection.
@@ -3015,6 +3503,7 @@ mod tests {
             desc_en: "x",
             warn_ru: None,
             warn_en: None,
+            recommendation: 1,
             default_in_pack: false,
         };
         assert!(matches!(
@@ -3158,5 +3647,289 @@ mod tests {
         // Brand proper names stay clean in both locales.
         let gimp = find_app_by_id("gimp3").unwrap();
         assert_eq!(gimp.replaces_localized(true), "Adobe Photoshop");
+    }
+
+    #[test]
+    fn all_91_apps_have_valid_recommendations_plain_descriptions_and_cmake_is_optional_2_of_5() {
+        assert_eq!(SUITE_CATALOG.len(), 91);
+
+        let mut seen_ratings = [0usize; 6];
+        for app in SUITE_CATALOG {
+            assert!(
+                (1..=5).contains(&app.recommendation),
+                "app '{}' has out-of-range recommendation {}",
+                app.id,
+                app.recommendation
+            );
+            seen_ratings[app.recommendation as usize] += 1;
+            assert!(!app.desc_ru.trim().is_empty(), "empty desc_ru on {}", app.id);
+            assert!(!app.desc_en.trim().is_empty(), "empty desc_en on {}", app.id);
+            assert!(!app.recommendation_label(true).is_empty());
+            assert!(!app.recommendation_label(false).is_empty());
+        }
+
+        // Every rating bucket 1..=5 is used honestly across the catalog.
+        for (score, &count) in seen_ratings.iter().enumerate().skip(1) {
+            assert!(
+                count > 0,
+                "expected at least one app with recommendation {score}/5"
+            );
+        }
+
+        // Verify all 5 localized recommendation labels.
+        let git = find_app_by_id("git").unwrap();
+        assert_eq!(git.recommendation, 5);
+        assert_eq!(git.recommendation_label(true), "5/5 База");
+        assert_eq!(git.recommendation_label(false), "5/5 Essential");
+
+        let vscode = find_app_by_id("vscode").unwrap();
+        assert_eq!(vscode.recommendation, 4);
+        assert_eq!(vscode.recommendation_label(true), "4/5 Советуем");
+        assert_eq!(vscode.recommendation_label(false), "4/5 Recommended");
+
+        let zed = find_app_by_id("zed").unwrap();
+        assert_eq!(zed.recommendation, 3);
+        assert_eq!(zed.recommendation_label(true), "3/5 Полезно");
+        assert_eq!(zed.recommendation_label(false), "3/5 Useful");
+
+        let cmake = find_app_by_id("cmake").unwrap();
+        assert_eq!(cmake.recommendation, 2);
+        assert!(!cmake.default_in_pack);
+        assert_eq!(cmake.recommendation_label(true), "2/5 По задаче");
+        assert_eq!(cmake.recommendation_label(false), "2/5 Situational");
+        assert!(cmake.desc_ru.contains("rustwin build"));
+        assert!(cmake.desc_en.contains("rustwin build"));
+
+        let typst = find_app_by_id("typst").unwrap();
+        assert_eq!(typst.recommendation, 1);
+        assert_eq!(typst.recommendation_label(true), "1/5 Профи");
+        assert_eq!(typst.recommendation_label(false), "1/5 Niche");
+    }
+
+    #[test]
+    fn incumbent_advice_and_smart_pack_defaults_respect_paid_incumbents() {
+        let onlyoffice = find_app_by_id("onlyoffice").unwrap();
+        let libreoffice = find_app_by_id("libreoffice").unwrap();
+        let gimp3 = find_app_by_id("gimp3").unwrap();
+        let krita = find_app_by_id("krita").unwrap();
+        let paintdotnet = find_app_by_id("paintdotnet").unwrap();
+        let photocraft = find_app_by_id("photocraft").unwrap();
+        let sumatrapdf = find_app_by_id("sumatrapdf").unwrap();
+        let pdf24 = find_app_by_id("pdf24").unwrap();
+        let nanazip = find_app_by_id("nanazip").unwrap();
+        let vs2022 = find_app_by_id("vs2022_community").unwrap();
+        let vs2026 = find_app_by_id("vs2026_community").unwrap();
+        let git = find_app_by_id("git").unwrap();
+
+        // 1. Clean machine (no commercial incumbents detected)
+        let clean = PaidIncumbents::default();
+        assert_eq!(
+            onlyoffice.incumbent_advice(&clean),
+            IncumbentAdvice::RecommendedDefault {
+                missing: "Microsoft Office"
+            }
+        );
+        assert_eq!(libreoffice.incumbent_advice(&clean), IncumbentAdvice::None);
+        assert_eq!(
+            gimp3.incumbent_advice(&clean),
+            IncumbentAdvice::RecommendedDefault {
+                missing: "Adobe Photoshop"
+            }
+        );
+        assert_eq!(krita.incumbent_advice(&clean), IncumbentAdvice::None);
+        assert_eq!(paintdotnet.incumbent_advice(&clean), IncumbentAdvice::None);
+        assert_eq!(photocraft.incumbent_advice(&clean), IncumbentAdvice::None);
+        assert_eq!(
+            sumatrapdf.incumbent_advice(&clean),
+            IncumbentAdvice::RecommendedDefault {
+                missing: "Adobe Acrobat"
+            }
+        );
+        assert_eq!(pdf24.incumbent_advice(&clean), IncumbentAdvice::None);
+        assert_eq!(
+            nanazip.incumbent_advice(&clean),
+            IncumbentAdvice::RecommendedDefault {
+                missing: "WinRAR / 7-Zip"
+            }
+        );
+        assert_eq!(vs2022.incumbent_advice(&clean), IncumbentAdvice::None);
+        assert_eq!(vs2026.incumbent_advice(&clean), IncumbentAdvice::None);
+        assert_eq!(git.incumbent_advice(&clean), IncumbentAdvice::None);
+
+        let clean_office = smart_pack_defaults(SuitePack::Office, &clean);
+        assert_eq!(clean_office, smart_default_ids_for_pack(SuitePack::Office, &clean));
+        assert!(
+            clean_office.contains(&"onlyoffice"),
+            "ONLYOFFICE must be auto-selected when MS Office is absent"
+        );
+        assert!(clean_office.contains(&"sumatrapdf"));
+        assert!(clean_office.contains(&"pdf24"));
+
+        let clean_creative = smart_pack_defaults(SuitePack::Creative, &clean);
+        assert!(clean_creative.contains(&"gimp3"));
+        assert!(clean_creative.contains(&"krita"));
+
+        let clean_privacy = smart_pack_defaults(SuitePack::PrivacyBase, &clean);
+        assert!(clean_privacy.contains(&"nanazip"));
+
+        // 2. Machine WITH Microsoft Office -> ONLYOFFICE is NOT auto-selected & shows OptionalMigration
+        let with_office = PaidIncumbents {
+            has_ms_office: true,
+            ..PaidIncumbents::default()
+        };
+        assert_eq!(
+            onlyoffice.incumbent_advice(&with_office),
+            IncumbentAdvice::OptionalMigration {
+                incumbent: "Microsoft Office"
+            }
+        );
+        assert_eq!(
+            libreoffice.incumbent_advice(&with_office),
+            IncumbentAdvice::OptionalMigration {
+                incumbent: "Microsoft Office"
+            }
+        );
+        let office_with_ms = smart_pack_defaults(SuitePack::Office, &with_office);
+        assert!(
+            !office_with_ms.contains(&"onlyoffice"),
+            "ONLYOFFICE must NOT be auto-selected when MS Office is already installed"
+        );
+        assert!(office_with_ms.contains(&"sumatrapdf"));
+        assert!(office_with_ms.contains(&"everything"));
+
+        // 3. Machine WITH all incumbents detected
+        let all_paid = PaidIncumbents {
+            has_ms_office: true,
+            has_adobe_photoshop: true,
+            has_adobe_acrobat: true,
+            has_winrar_or_7zip: true,
+            has_visual_studio: true,
+        };
+        assert_eq!(
+            gimp3.incumbent_advice(&all_paid),
+            IncumbentAdvice::OptionalMigration {
+                incumbent: "Adobe Photoshop"
+            }
+        );
+        assert_eq!(
+            krita.incumbent_advice(&all_paid),
+            IncumbentAdvice::OptionalMigration {
+                incumbent: "Adobe Photoshop"
+            }
+        );
+        assert_eq!(
+            paintdotnet.incumbent_advice(&all_paid),
+            IncumbentAdvice::OptionalMigration {
+                incumbent: "Adobe Photoshop"
+            }
+        );
+        assert_eq!(
+            photocraft.incumbent_advice(&all_paid),
+            IncumbentAdvice::OptionalMigration {
+                incumbent: "Adobe Photoshop"
+            }
+        );
+        assert_eq!(
+            sumatrapdf.incumbent_advice(&all_paid),
+            IncumbentAdvice::OptionalMigration {
+                incumbent: "Adobe Acrobat"
+            }
+        );
+        assert_eq!(
+            pdf24.incumbent_advice(&all_paid),
+            IncumbentAdvice::OptionalMigration {
+                incumbent: "Adobe Acrobat"
+            }
+        );
+        assert_eq!(
+            nanazip.incumbent_advice(&all_paid),
+            IncumbentAdvice::OptionalMigration {
+                incumbent: "WinRAR / 7-Zip"
+            }
+        );
+        assert_eq!(
+            vs2022.incumbent_advice(&all_paid),
+            IncumbentAdvice::OptionalMigration {
+                incumbent: "Visual Studio"
+            }
+        );
+        assert_eq!(
+            vs2026.incumbent_advice(&all_paid),
+            IncumbentAdvice::OptionalMigration {
+                incumbent: "Visual Studio"
+            }
+        );
+
+        let creative_paid = smart_pack_defaults(SuitePack::Creative, &all_paid);
+        assert!(!creative_paid.contains(&"gimp3"));
+        assert!(!creative_paid.contains(&"krita"));
+        assert!(creative_paid.contains(&"mpv"));
+
+        let office_paid = smart_pack_defaults(SuitePack::Office, &all_paid);
+        assert!(!office_paid.contains(&"onlyoffice"));
+        assert!(!office_paid.contains(&"sumatrapdf"));
+        assert!(!office_paid.contains(&"pdf24"));
+        assert!(office_paid.contains(&"everything"));
+
+        let privacy_paid = smart_pack_defaults(SuitePack::PrivacyBase, &all_paid);
+        assert!(!privacy_paid.contains(&"nanazip"));
+        assert!(privacy_paid.contains(&"localsend"));
+    }
+
+    #[test]
+    fn detect_paid_incumbents_filesystem_probe_and_live_smoke() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rustwin-incumbents-test-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let pf = root.join("Program Files");
+        let pf86 = root.join("Program Files (x86)");
+        fs::create_dir_all(&pf).unwrap();
+        fs::create_dir_all(&pf86).unwrap();
+
+        // Empty stub Microsoft Office folder must NOT false-positive
+        fs::create_dir_all(pf.join("Microsoft Office")).unwrap();
+        let empty = detect_paid_incumbents_in_program_dirs(&[pf.clone(), pf86.clone()]);
+        assert_eq!(empty, PaidIncumbents::default());
+
+        // Populate realistic standard paths across PF and PF(x86)
+        let office_bin = pf.join("Microsoft Office").join("root").join("Office16");
+        fs::create_dir_all(&office_bin).unwrap();
+        fs::write(office_bin.join("WINWORD.EXE"), b"MZ").unwrap();
+
+        let ps_dir = pf.join("Adobe").join("Adobe Photoshop 2026");
+        fs::create_dir_all(&ps_dir).unwrap();
+        fs::write(ps_dir.join("Photoshop.exe"), b"MZ").unwrap();
+
+        let acrobat_dir = pf86.join("Adobe").join("Acrobat DC").join("Acrobat");
+        fs::create_dir_all(&acrobat_dir).unwrap();
+        fs::write(acrobat_dir.join("Acrobat.exe"), b"MZ").unwrap();
+
+        let sevenzip_dir = pf.join("7-Zip");
+        fs::create_dir_all(&sevenzip_dir).unwrap();
+        fs::write(sevenzip_dir.join("7zFM.exe"), b"MZ").unwrap();
+
+        let vs_dir = pf
+            .join("Microsoft Visual Studio")
+            .join("2022")
+            .join("Community")
+            .join("Common7")
+            .join("IDE");
+        fs::create_dir_all(&vs_dir).unwrap();
+        fs::write(vs_dir.join("devenv.exe"), b"MZ").unwrap();
+
+        let full = detect_paid_incumbents_in_program_dirs(&[pf, pf86]);
+        assert!(full.has_ms_office);
+        assert!(full.has_adobe_photoshop);
+        assert!(full.has_adobe_acrobat);
+        assert!(full.has_winrar_or_7zip);
+        assert!(full.has_visual_studio);
+
+        // Live host probe smoke check (read-only, non-elevated, never panics)
+        let _live = detect_paid_incumbents();
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

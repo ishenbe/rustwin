@@ -2,6 +2,27 @@
 
 All notable changes to **RustWin** are documented in this file.
 
+## [2.4.0-beta.1] - 2026-12-22 (Public Beta)
+
+> **Status:** **Public Beta (`v2.4.0-beta.1`).** Adds built-in zero-dependency pure-Rust everyday developer & power utilities (`rustwin build` zero-CMake `.exe` compiler, `hash`, `du`, `find`, `dev`), **1-click instant `Windows ↔ RustWin` theme switching** (Hub header, System Tray, Command Palette `>theme`), **unmissable always-recheck Updates** (Hub header, Palette `>update`, Quick Settings `↻ Update`), **14 built-in RustWin modules + core tools in Custom Plugins & Installed**, **`1/5..5/5` necessity ratings & plain-language descriptions across all 91 catalog apps**, and **smart MS Office / Adobe / WinRAR / VS incumbent detection** in Hub & Setup Screen 2.
+
+### Added
+- **Built-In Native Pure-Rust Everyday Tools (`crates/rustwin-vram/src/{builder.rs, native_tools.rs}`, `rustwin-cli`):**
+  - **`rustwin build [file|dir] [-o out.exe] [--release] [--run] [--doctor] [--init] [--json]`:** Zero-CMake native `.exe` builder auto-discovering MSVC `cl.exe` + exact `INCLUDE`/`LIB` + Windows SDK (no `vcvars64.bat`, no CMake!), `clang++`, `g++`, and `rustc`/`cargo`; supports single `.c`/`.cpp`/`.rs` files, `Cargo.toml`, and safe declarative `rustbuild.toml` manifests.
+  - **`rustwin hash <file> [--verify <hex>]`:** Streaming 64 KiB FIPS 180-4 SHA-256 checksum & constant-time verification.
+  - **`rustwin du [dir] [--top N]`:** Bounded non-reparse folder disk-usage breakdown (native CLI `WinDirStat`).
+  - **`rustwin find <pattern> [dir] [--text] [--ext ...]`:** Fast native non-reparse file & UTF-8 text search.
+  - **`rustwin dev <uuid|b64enc|b64dec|hex|json>`:** CSPRNG UUID v4 (`BCryptGenRandom`), RFC 4648 Base64, hex, and RFC 8259 JSON validator/formatter.
+- **1-Click Instant `Windows ↔ RustWin` Theme Toggle & Unmissable In-App Updates:**
+  - Added 1-click **`Windows UI` ↔ `RustWin UI`** toggle pill right in the **Hub top header** (remembers last RustWin theme, syncs `rustwin-bar` via `WM_RELOAD_LOOK`), **System Tray menu**, and **Command Palette (`>theme`)**.
+  - Added **`>update`** and **`>build`** commands in **Command Palette (`Win+Alt+Space`)**, **`↻ Update`** pill in **Quick Settings (`Win+Alt+Q`)**, accent-styled **`↻ Updates`** / **`Update → vX.Y.Z`** CTA in Hub header, and fixed `HeaderUpdates` to ALWAYS trigger a fresh live check even when previously `UpToDate`.
+- **Upgraded Plugins Hub & Smart MS Office / Adobe / WinRAR Detection (`suite_catalog.rs`, `rustwin-hub`, `rustwin-setup`):**
+  - Added `recommendation: 1..=5` (`5/5 Essential` .. `1/5 Niche`) and plain-language *"What it's for"* descriptions across all **91** catalog apps; downgraded `Kitware.CMake` to **`2/5 Situational`** pointing to built-in zero-CMake `rustwin build`.
+  - Added fast read-only **`detect_paid_incumbents()`** & **`smart_pack_defaults()`** in both **Hub Catalog** and **Setup Screen 2**: if Microsoft Office / Adobe Photoshop / Adobe Acrobat / WinRAR / 7-Zip / Visual Studio is already installed, replacements are politely marked *"optional switch"* and NOT auto-checked; if missing, free defaults (`ONLYOFFICE`, `SumatraPDF`, `NanaZip`, `GIMP 3`) are cleanly recommended in 1 click.
+  - Expanded **`Built-in RustWin Modules`** from 8 → **14** modules with `1/5..5/5` necessity pills (57 bilingual tooltips total), added all 8 core RustWin tools at the top of **`Custom Plugins`** (visible even when elevated), and pinned RustWin OS Core components at the top of **`Installed`**.
+
+---
+
 ## [2.3.1] - 2026-12-22
 
 > **Status:** Authentic **Windows Native Visual Mode (`Windows + All RustWin` / `hybrid`)**, **3-Card Setup Wizard**, and **Hub Startup Snap-Back Fix**. Keeps your exact Windows 10/11 Light/Dark theme, live DWM Accent Color, native Windows Shell Stock Icons, taskbar, and wallpaper 100% untouched — while optionally turning ALL RustWin widgets, active border, and tools ON.

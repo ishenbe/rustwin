@@ -7,6 +7,7 @@
 
 pub mod ai_adapters;
 pub mod atlas;
+pub mod builder;
 pub mod clipboard_io;
 pub mod conversion;
 pub mod crash_guard;
@@ -30,6 +31,7 @@ pub mod mcp_setup;
 #[cfg(feature = "ai-ecosystem")]
 pub mod mei_bridge;
 pub mod minidump_ram;
+pub mod native_tools;
 pub mod net_diag;
 pub mod nt_basis;
 pub mod occlusion;

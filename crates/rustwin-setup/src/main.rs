@@ -36,7 +36,7 @@ use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rustwin_vram::suite_catalog::{self, SuitePack};
+use rustwin_vram::suite_catalog::{self, PaidIncumbents, SuitePack};
 
 use crate::render::{DEFAULT_H_DIP, DEFAULT_W_DIP, Rect, compute_packs_viewport, dip};
 
@@ -2413,6 +2413,35 @@ fn ordered_selected_app_ids(selected: &HashSet<&'static str>) -> Vec<String> {
         .collect()
 }
 
+/// Toggles a pack on Screen 2 using incumbent-aware `smart_pack_defaults`:
+/// - If any app in `pack` is currently selected, clears all apps belonging to `pack`.
+/// - Otherwise selects `smart_pack_defaults(pack, incumbents)` while respecting `exclusive_group`.
+fn apply_smart_pack_toggle(
+    selected: &mut HashSet<&'static str>,
+    pack: SuitePack,
+    incumbents: &PaidIncumbents,
+) {
+    let any_sel = suite_catalog::apps_in_pack(pack).any(|a| selected.contains(a.id));
+    if any_sel {
+        for app in suite_catalog::apps_in_pack(pack) {
+            selected.remove(app.id);
+        }
+    } else {
+        for app_id in suite_catalog::smart_pack_defaults(pack, incumbents) {
+            if let Some(app) = suite_catalog::find_app_by_id(app_id) {
+                if let Some(group) = app.exclusive_group {
+                    for peer in suite_catalog::SUITE_CATALOG {
+                        if peer.exclusive_group == Some(group) {
+                            selected.remove(peer.id);
+                        }
+                    }
+                }
+                selected.insert(app.id);
+            }
+        }
+    }
+}
+
 /// Restores any legacy `.lnk` files previously parked in `data\startup-disabled\` before cleanup.
 /// Security: strictly User-scope / confirmed unprivileged only, resolving Startup via `SHGetKnownFolderPath`.
 fn restore_legacy_disabled_startup(scope: InstallScope, target_data: &Path) {
@@ -3340,6 +3369,7 @@ pub(crate) struct SetupApp {
     pub elevated: bool,
     pub source_dir: Option<PathBuf>,
     pub selected_apps: HashSet<&'static str>,
+    pub(crate) paid_incumbents: PaidIncumbents,
     pub expanded_packs: HashSet<SuitePack>,
     pub pack_scroll_y: i32,
     pub pack_max_scroll: i32,
@@ -3407,6 +3437,7 @@ impl SetupApp {
         elevated: bool,
         source_dir: Option<PathBuf>,
         selected_apps: HashSet<&'static str>,
+        paid_incumbents: PaidIncumbents,
         self_image: Arc<SelfImage>,
     ) -> Self {
         Self {
@@ -3422,6 +3453,7 @@ impl SetupApp {
             elevated,
             source_dir,
             selected_apps,
+            paid_incumbents,
             expanded_packs: HashSet::new(),
             pack_scroll_y: 0,
             pack_max_scroll: 0,
@@ -3523,9 +3555,7 @@ impl SetupApp {
                 }
             }
             BtnAction::TogglePack(pack) => {
-                let any_sel = suite_catalog::apps_in_pack(pack)
-                    .any(|a| self.selected_apps.contains(a.id));
-                suite_catalog::toggle_pack_defaults(&mut self.selected_apps, pack, !any_sel);
+                apply_smart_pack_toggle(&mut self.selected_apps, pack, &self.paid_incumbents);
             }
             BtnAction::ExpandPack(pack) => {
                 if !self.expanded_packs.remove(&pack) {
@@ -4194,6 +4224,7 @@ fn build_test_render_app(
         false,
         None,
         HashSet::new(),
+        PaidIncumbents::default(),
         dummy_self,
     );
     match screen_name.trim().to_ascii_lowercase().as_str() {
@@ -4206,6 +4237,29 @@ fn build_test_render_app(
             suite_catalog::toggle_selection_with_radio(&mut app.selected_apps, "vs2022_bt");
             suite_catalog::toggle_selection_with_radio(&mut app.selected_apps, "podman_desktop");
             suite_catalog::toggle_selection_with_radio(&mut app.selected_apps, "cmake");
+        }
+        "screen2-office" => {
+            app.screen = SetupScreen::Packs;
+            app.expanded_packs.insert(SuitePack::Office);
+            apply_smart_pack_toggle(
+                &mut app.selected_apps,
+                SuitePack::Office,
+                &app.paid_incumbents,
+            );
+        }
+        "screen2-incumbent" => {
+            app.screen = SetupScreen::Packs;
+            app.paid_incumbents = PaidIncumbents {
+                has_ms_office: true,
+                has_adobe_acrobat: true,
+                ..PaidIncumbents::default()
+            };
+            app.expanded_packs.insert(SuitePack::Office);
+            apply_smart_pack_toggle(
+                &mut app.selected_apps,
+                SuitePack::Office,
+                &app.paid_incumbents,
+            );
         }
         "screen3" | "s3" | "diff" | "progress" => {
             app.screen = SetupScreen::Progress;
@@ -4645,6 +4699,8 @@ fn main() {
         })
         .unwrap_or(true);
 
+    let paid_incumbents = suite_catalog::detect_paid_incumbents();
+
     let app = Box::new(RefCell::new(SetupApp::new(
         dpi,
         cr.width(),
@@ -4658,6 +4714,7 @@ fn main() {
         elevated,
         source_dir,
         selected_apps,
+        paid_incumbents,
         self_image,
     )));
 
@@ -5277,6 +5334,108 @@ mod tests {
                 let dib3 = render::OffscreenDib::new(0, s3.w, s3.h).expect("dib s3");
                 render::paint_app_into_dc(&mut s3, dib3.hdc());
                 assert!(s3.hits.iter().any(|h| h.act == BtnAction::LaunchHubAndClose));
+            }
+        }
+    }
+
+    #[test]
+    fn toggle_pack_office_respects_ms_office_incumbent_and_allows_manual_override() {
+        // 1. Clean machine (`has_ms_office == false`): TogglePack(Office) includes ONLYOFFICE
+        let mut clean_app = build_test_render_app("screen1", 96, true, SetupLook::Classic).unwrap();
+        assert_eq!(
+            clean_app.paid_incumbents,
+            PaidIncumbents::default(),
+            "build_test_render_app must stay synthetic & privacy-clean"
+        );
+        clean_app.click(BtnAction::OpenPacks, 0);
+        clean_app.click(BtnAction::TogglePack(SuitePack::Office), 0);
+        assert!(
+            clean_app.selected_apps.contains("onlyoffice"),
+            "TogglePack(Office) must include onlyoffice when has_ms_office == false"
+        );
+        assert!(clean_app.selected_apps.contains("sumatrapdf"));
+        assert!(clean_app.selected_apps.contains("everything"));
+
+        // Toggling off clears the pack cleanly
+        clean_app.click(BtnAction::TogglePack(SuitePack::Office), 0);
+        assert!(!clean_app.selected_apps.contains("onlyoffice"));
+        assert!(!clean_app.selected_apps.contains("sumatrapdf"));
+
+        // 2. Machine with MS Office (`has_ms_office == true`): TogglePack(Office) excludes ONLYOFFICE
+        let mut office_app = build_test_render_app("screen1", 96, true, SetupLook::Classic).unwrap();
+        office_app.paid_incumbents = PaidIncumbents {
+            has_ms_office: true,
+            ..PaidIncumbents::default()
+        };
+        office_app.click(BtnAction::OpenPacks, 0);
+        office_app.click(BtnAction::TogglePack(SuitePack::Office), 0);
+        assert!(
+            !office_app.selected_apps.contains("onlyoffice"),
+            "TogglePack(Office) must exclude onlyoffice when has_ms_office == true"
+        );
+        assert!(office_app.selected_apps.contains("sumatrapdf"));
+        assert!(office_app.selected_apps.contains("everything"));
+
+        // User can STILL manually check ONLYOFFICE anytime even when MS Office is detected
+        office_app.click(BtnAction::ToggleApp("onlyoffice"), 0);
+        assert!(office_app.selected_apps.contains("onlyoffice"));
+
+        // Toggling Office pack off removes both auto-selected and manually selected Office apps
+        office_app.click(BtnAction::TogglePack(SuitePack::Office), 0);
+        assert!(!office_app.selected_apps.contains("onlyoffice"));
+        assert!(!office_app.selected_apps.contains("everything"));
+
+        // 3. All commercial incumbents detected -> skips Photoshop/Acrobat/WinRAR replacements too
+        let mut all_inc = build_test_render_app("screen1", 96, false, SetupLook::Classic).unwrap();
+        all_inc.paid_incumbents = PaidIncumbents {
+            has_ms_office: true,
+            has_adobe_photoshop: true,
+            has_adobe_acrobat: true,
+            has_winrar_or_7zip: true,
+            has_visual_studio: true,
+        };
+        all_inc.click(BtnAction::TogglePack(SuitePack::Office), 0);
+        assert!(!all_inc.selected_apps.contains("onlyoffice"));
+        assert!(!all_inc.selected_apps.contains("sumatrapdf"));
+        assert!(!all_inc.selected_apps.contains("pdf24"));
+        assert!(all_inc.selected_apps.contains("everything"));
+
+        all_inc.click(BtnAction::TogglePack(SuitePack::Creative), 0);
+        assert!(!all_inc.selected_apps.contains("gimp3"));
+        assert!(!all_inc.selected_apps.contains("krita"));
+        assert!(all_inc.selected_apps.contains("mpv"));
+
+        all_inc.click(BtnAction::TogglePack(SuitePack::PrivacyBase), 0);
+        assert!(!all_inc.selected_apps.contains("nanazip"));
+        assert!(all_inc.selected_apps.contains("localsend"));
+    }
+
+    #[test]
+    fn screen2_incumbent_variants_render_disjoint_hits_at_all_dpis() {
+        for dpi in [96u32, 144u32, 173u32, 216u32] {
+            for ru in [true, false] {
+                for name in ["screen2-office", "screen2-incumbent"] {
+                    let mut app = build_test_render_app(name, dpi, ru, SetupLook::Classic).unwrap();
+                    let dib = render::OffscreenDib::new(0, app.w, app.h).expect("dib");
+                    render::paint_app_into_dc(&mut app, dib.hdc());
+                    let bounds = Rect::new(0, 0, app.w, app.h);
+                    for (i, hit) in app.hits.iter().enumerate() {
+                        assert!(
+                            hit.rc.left >= bounds.left
+                                && hit.rc.top >= bounds.top
+                                && hit.rc.right <= bounds.right
+                                && hit.rc.bottom <= bounds.bottom,
+                            "hit #{i} out of bounds on {name} @ {dpi} DPI"
+                        );
+                        for (j, other) in app.hits.iter().enumerate().skip(i + 1) {
+                            assert!(
+                                hit.rc.intersect(other.rc).is_none(),
+                                "overlapping hits #{i} & #{j} on {name} @ {dpi} DPI"
+                            );
+                        }
+                    }
+                    assert!(app.hits.iter().any(|h| h.act == BtnAction::ToggleApp("onlyoffice")));
+                }
             }
         }
     }

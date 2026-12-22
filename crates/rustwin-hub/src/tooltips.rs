@@ -98,6 +98,12 @@ pub enum TipKey {
     ModGpuShield,
     ModMcp,
     ModPrivacy,
+    ModBuilder,
+    ModNativeCli,
+    ModDoctor,
+    ModSmartTrim,
+    ModSandboxUndo,
+    ModRadarBsod,
     CustomPlugins,
     DriftMonitor,
     CacheCleaner,
@@ -119,12 +125,13 @@ pub enum TipKey {
     DriverStore,
     EcoQos,
     UpdatesBtn,
+    QuickThemeToggle,
     TempTelemetry,
 }
 
 impl TipKey {
     #[cfg(test)]
-    pub const ALL: [TipKey; 50] = [
+    pub const ALL: [TipKey; 57] = [
         Self::Volume,
         Self::Brightness,
         Self::NightLight,
@@ -153,6 +160,12 @@ impl TipKey {
         Self::ModGpuShield,
         Self::ModMcp,
         Self::ModPrivacy,
+        Self::ModBuilder,
+        Self::ModNativeCli,
+        Self::ModDoctor,
+        Self::ModSmartTrim,
+        Self::ModSandboxUndo,
+        Self::ModRadarBsod,
         Self::CustomPlugins,
         Self::DriftMonitor,
         Self::CacheCleaner,
@@ -174,6 +187,7 @@ impl TipKey {
         Self::DriverStore,
         Self::EcoQos,
         Self::UpdatesBtn,
+        Self::QuickThemeToggle,
         Self::TempTelemetry,
     ];
 }
@@ -466,6 +480,60 @@ pub fn tip_spec(key: TipKey, lang: Lang) -> TipSpec {
             ),
             safety: TipSafety::Info,
         },
+        TipKey::ModBuilder => TipSpec {
+            title: tr(lang, "Сборщик .exe без CMake (rustwin build)", "Zero-CMake .exe Builder (rustwin build)"),
+            body: tr(
+                lang,
+                "Автоматически находит MSVC (cl.exe + Windows SDK), Clang или Rust и собирает .c, .cpp, .rs или rustbuild.toml в нативный .exe без CMake и ручного vcvars64.bat.",
+                "Automatically detects MSVC (cl.exe + Windows SDK), Clang, or Rust and compiles .c, .cpp, .rs, or rustbuild.toml into native .exe binaries without CMake or vcvars64.bat.",
+            ),
+            safety: TipSafety::Info,
+        },
+        TipKey::ModNativeCli => TipSpec {
+            title: tr(lang, "Нативные CLI-утилиты Rust", "Native Rust CLI Tools"),
+            body: tr(
+                lang,
+                "Встроенные команды rustwin hash (SHA-256), du (место на диске), find (быстрый поиск) и dev (UUID, Base64, JSON) работают прямо из rustwin.exe без сторонних установок.",
+                "Built-in rustwin hash (SHA-256), du (disk usage), find (fast file search), and dev (UUID, Base64, JSON) commands run directly from rustwin.exe with zero external installs.",
+            ),
+            safety: TipSafety::Info,
+        },
+        TipKey::ModDoctor => TipSpec {
+            title: tr(lang, "Доктор системы v2", "Self-Healing Doctor v2"),
+            body: tr(
+                lang,
+                "Диагностирует и обратимо чинит Microsoft Store, Windows Update, звук, сеть, WSL2 и игровой стек в 1 клик с журналом и автоматическим откатом.",
+                "Diagnoses and reversibly repairs Microsoft Store, Windows Update, Audio, Network, WSL2, and Gaming stack in one click with journaled rollback.",
+            ),
+            safety: TipSafety::Reversible,
+        },
+        TipKey::ModSmartTrim => TipSpec {
+            title: tr(lang, "NVMe SMART и TRIM", "NVMe SMART & TRIM"),
+            body: tr(
+                lang,
+                "Отслеживает температуру, износ и счётчики здоровья SSD/NVMe и запускает штатную оптимизацию TRIM Windows без сторонних утилит.",
+                "Monitors SSD/NVMe temperature, wear, and health counters and runs native Windows TRIM optimization with zero third-party bloat.",
+            ),
+            safety: TipSafety::Info,
+        },
+        TipKey::ModSandboxUndo => TipSpec {
+            title: tr(lang, "Песочница AppContainer и AI Undo", "AppContainer Sandbox & AI Undo"),
+            body: tr(
+                lang,
+                "Запускает команды в изолированном Win32 AppContainer без лишних прав и хранит побайтные SHA-256 снимки для мгновенного отката файлов.",
+                "Runs tools inside a zero-capability Win32 AppContainer and keeps byte-exact SHA-256 snapshots for instant file rollback.",
+            ),
+            safety: TipSafety::Reversible,
+        },
+        TipKey::ModRadarBsod => TipSpec {
+            title: tr(lang, "Радар, Locksmith и разбор BSOD", "Radar, Locksmith & BSOD Decoder"),
+            body: tr(
+                lang,
+                "Находит и закрывает зависшие окна без OpenProcess, показывает кто блокирует файл, расшифровывает дампы BSOD (PAGEDU64) и освобождает занятые порты.",
+                "Detects hung windows with zero OpenProcess, finds file lock holders, decodes BSOD PAGEDU64 dumps, and releases occupied listening ports.",
+            ),
+            safety: TipSafety::Info,
+        },
         TipKey::CustomPlugins => TipSpec {
             title: tr(lang, "Свои плагины (.toml)", "Custom Plugins (.toml)"),
             body: tr(
@@ -655,6 +723,15 @@ pub fn tip_spec(key: TipKey, lang: Lang) -> TipSpec {
             ),
             safety: TipSafety::Info,
         },
+        TipKey::QuickThemeToggle => TipSpec {
+            title: tr(lang, "Мгновенная смена стиля (Win ↔ RustWin)", "Instant Style Toggle (Win ↔ RustWin)"),
+            body: tr(
+                lang,
+                "В один клик переключает интерфейс Hub и панели между нативной темой Windows (ваш светлый/тёмный режим и акцент DWM) и выбранной темой RustWin без расхода видеопамяти.",
+                "Switches Hub and Bar in one click between native Windows visuals (your live light/dark mode and DWM accent) and your chosen RustWin theme at 0.0 MiB VRAM.",
+            ),
+            safety: TipSafety::Reversible,
+        },
         TipKey::TempTelemetry => TipSpec {
             title: tr(lang, "Температура GPU и память оболочки", "GPU Temp & UI VRAM"),
             body: tr(
@@ -834,6 +911,10 @@ mod tests {
         assert_eq!(tip_spec(TipKey::PosixDelete, Lang::Ru).safety, TipSafety::Irreversible);
         assert_eq!(tip_spec(TipKey::NtfsScrub, Lang::Ru).safety, TipSafety::Irreversible);
         assert_eq!(tip_spec(TipKey::UpdatesBtn, Lang::Ru).safety, TipSafety::Info);
+        assert_eq!(tip_spec(TipKey::QuickThemeToggle, Lang::Ru).safety, TipSafety::Reversible);
+        assert_eq!(tip_spec(TipKey::QuickThemeToggle, Lang::En).safety, TipSafety::Reversible);
+        assert_eq!(tip_spec(TipKey::ModDoctor, Lang::Ru).safety, TipSafety::Reversible);
+        assert_eq!(tip_spec(TipKey::ModBuilder, Lang::Ru).safety, TipSafety::Info);
         assert_eq!(tip_spec(TipKey::NtBasis, Lang::Ru).safety, TipSafety::Info);
         assert_eq!(tip_spec(TipKey::DnsPreset, Lang::Ru).safety, TipSafety::AdminOrBackup);
     }

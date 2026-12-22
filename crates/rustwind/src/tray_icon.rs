@@ -9,12 +9,14 @@
 //!   gamma ramps after Modern Standby / Sleep wakeups.
 
 use std::ffi::{OsStr, c_void};
+use std::fs;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::thread::JoinHandle;
+use std::time::SystemTime;
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
@@ -66,6 +68,7 @@ const CMD_MODE_GAMING: usize = 1012;
 const CMD_MODE_STOCK: usize = 1013;
 const CMD_TOGGLE_AUDIO: usize = 1014;
 const CMD_CHECK_UPDATES: usize = 1015;
+const CMD_TOGGLE_WIN_THEME: usize = 1016;
 const CMD_EXIT: usize = 1099;
 
 const MSGFLT_ALLOW: u32 = 1;
@@ -223,6 +226,63 @@ fn read_night_enabled() -> bool {
     crate::read_comfort_night_state().0
 }
 
+fn parse_comfort_ui_theme(raw: &str) -> String {
+    for line in raw.lines() {
+        let t = line.split('#').next().unwrap_or("").trim();
+        if let Some((k, v)) = t.split_once('=')
+            && k.trim() == "ui_theme"
+        {
+            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return val.to_ascii_lowercase();
+            }
+        }
+    }
+    "solar-forge".into()
+}
+
+fn read_active_ui_theme() -> String {
+    let mut best: Option<(Option<SystemTime>, String)> = None;
+    for p in rustwin_vram::paths::comfort_config_candidates() {
+        if !rustwin_vram::paths::has_no_reparse_in_chain(&p) {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&p) {
+            let mt = fs::metadata(&p).and_then(|m| m.modified()).ok();
+            let take = match &best {
+                None => true,
+                Some((prev_mt, _)) => match (prev_mt, mt) {
+                    (Some(a), Some(b)) => b > *a,
+                    (None, Some(_)) => true,
+                    _ => false,
+                },
+            };
+            if take {
+                best = Some((mt, raw));
+            }
+        }
+    }
+    match best {
+        Some((_, raw)) => parse_comfort_ui_theme(&raw),
+        None => "solar-forge".into(),
+    }
+}
+
+fn is_windows_native_theme(theme: &str) -> bool {
+    matches!(
+        theme.trim().to_ascii_lowercase().as_str(),
+        "system" | "native" | "windows"
+    )
+}
+
+fn next_toggled_ui_theme(current: &str) -> &'static str {
+    if is_windows_native_theme(current) {
+        "solar-forge"
+    } else {
+        "system"
+    }
+}
+
 /// Immediately posts `WM_CLOSE` to the active tray window so `NIM_DELETE` removes the tray icon
 /// without waiting for the main governor loop cleanup.
 pub fn close_active_tray_window() {
@@ -312,6 +372,22 @@ impl TrayState {
             add(
                 CMD_CHECK_UPDATES,
                 tr("Проверить обновления...", "Check for Updates..."),
+                false,
+            );
+            let win_native = is_windows_native_theme(&read_active_ui_theme());
+            add(
+                CMD_TOGGLE_WIN_THEME,
+                if win_native {
+                    tr(
+                        "Переключить тему: RustWin (Solar Forge)",
+                        "Switch Theme: RustWin (Solar Forge)",
+                    )
+                } else {
+                    tr(
+                        "Переключить тему: Нативный Windows",
+                        "Switch Theme: Native Windows",
+                    )
+                },
                 false,
             );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
@@ -419,6 +495,10 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: is
                 CMD_OPEN_ABOUT => spawn_sibling_medium("rustwin-hub.exe", &["--about"], false),
                 CMD_CHECK_UPDATES => {
                     spawn_sibling_medium("rustwin-hub.exe", &["--about", "--check-updates"], false)
+                }
+                CMD_TOGGLE_WIN_THEME => {
+                    let next_theme = next_toggled_ui_theme(&read_active_ui_theme());
+                    spawn_sibling_medium("rustwin.exe", &["style", next_theme], true);
                 }
                 CMD_TOGGLE_NIGHT => spawn_sibling_medium("rustwin.exe", &["night", "toggle"], true),
                 CMD_TOGGLE_MIC => spawn_sibling_medium("rustwin.exe", &["audio", "mic", "toggle"], true),
@@ -740,6 +820,7 @@ mod tests {
             CMD_MODE_STOCK,
             CMD_TOGGLE_AUDIO,
             CMD_CHECK_UPDATES,
+            CMD_TOGGLE_WIN_THEME,
             CMD_EXIT,
         ];
         let unique: std::collections::HashSet<usize> = cmds.into_iter().collect();
@@ -748,5 +829,27 @@ mod tests {
         let tbc_w = to_wide_nul("TaskbarCreated");
         let tbc = unsafe { RegisterWindowMessageW(tbc_w.as_ptr()) };
         assert_ne!(tbc, 0, "RegisterWindowMessageW(\"TaskbarCreated\") must return non-zero");
+    }
+
+    #[test]
+    fn tray_theme_toggle_parses_comfort_toml_and_flips_between_system_and_solar_forge() {
+        assert_eq!(
+            parse_comfort_ui_theme("night_enabled = false\nui_theme = \"system\" # active\n"),
+            "system"
+        );
+        assert_eq!(parse_comfort_ui_theme("ui_theme = 'Windows'\n"), "windows");
+        assert_eq!(parse_comfort_ui_theme("night_enabled = true\n"), "solar-forge");
+
+        assert!(is_windows_native_theme("system"));
+        assert!(is_windows_native_theme("native"));
+        assert!(is_windows_native_theme("WINDOWS"));
+        assert!(!is_windows_native_theme("solar-forge"));
+        assert!(!is_windows_native_theme("nebula-glass"));
+
+        assert_eq!(next_toggled_ui_theme("system"), "solar-forge");
+        assert_eq!(next_toggled_ui_theme("native"), "solar-forge");
+        assert_eq!(next_toggled_ui_theme("windows"), "solar-forge");
+        assert_eq!(next_toggled_ui_theme("solar-forge"), "system");
+        assert_eq!(next_toggled_ui_theme("daylight-studio"), "system");
     }
 }

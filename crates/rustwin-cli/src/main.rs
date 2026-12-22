@@ -148,6 +148,15 @@ USAGE:
                                          Inspect, SHA-256 verify, or atomically rollback ai-receipt/1 undo journal
   rustwin atlas [status|check-family|oracle|audit|record|verify-chain|export] [--json]
                                          Native zero-crate Verification Atlas (atlas/1): cross-vendor guard, Lean 4/Z3/cargo oracles & hash-chained ledger
+  rustwin build [file|dir] [-o out.exe] [--release] [--run] [--doctor] [--init [dir]] [--json]
+                                         Native zero-CMake C/C++/Rust .exe builder (auto MSVC+SDK/Clang/GCC/rustc, no vcvars64/CMake)
+  rustwin hash <file> [--verify <hex>] [--json]
+                                         Streaming 64 KiB FIPS 180-4 SHA-256 file hash & constant-time verify
+  rustwin du [dir] [--top N] [--json]    Bounded pure-Rust recursive folder size analyzer (skips reparse points)
+  rustwin find <pattern> [dir] [--text] [--ext rs,cpp] [--max N] [--json]
+                                         Fast pure-Rust file-name & UTF-8 text search (skips .git/target/node_modules)
+  rustwin dev <uuid|b64enc|b64dec|hex|json> [input] [--json]
+                                         Offline pure-Rust dev tools (CSPRNG UUID v4, Base64, Hex, RFC 8259 JSON)
   rustwin radar [hung [--timeout <ms>]|top [--limit <n>]|close <hwnd>] [--json]
                                          Read-only NT process radar, <500ms hung-window scanner & graceful WM_CLOSE
   rustwin mcp-setup [status|--apply|--uninstall|--print-rules] [--exe <path>] [--json]
@@ -2413,6 +2422,11 @@ fn main() {
         "sandbox" => cmd_sandbox(rest),
         "undo" => cmd_undo(rest),
         "atlas" => atlas_cmd::cmd_atlas(rest),
+        "build" => cmd_build(rest),
+        "hash" => cmd_hash(rest),
+        "du" => cmd_du(rest),
+        "find" => cmd_find(rest),
+        "dev" => cmd_dev(rest),
         "radar" => cmd_radar(rest),
         "mcp-setup" => cmd_mcp_setup(rest),
         "unattend" => cmd_unattend(rest),
@@ -8460,6 +8474,909 @@ fn cmd_usn(args: &[String]) -> i32 {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BuildCliAction {
+    Doctor,
+    Init(PathBuf),
+    Compile {
+        input: PathBuf,
+        output: Option<PathBuf>,
+        release: bool,
+        run: bool,
+        static_crt: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuildCliArgs {
+    action: BuildCliAction,
+    want_json: bool,
+}
+
+fn parse_build_args(args: &[String]) -> Result<BuildCliArgs, String> {
+    let mut want_json = false;
+    let mut doctor = false;
+    let mut init = false;
+    let mut init_dir: Option<PathBuf> = None;
+    let mut release = false;
+    let mut run = false;
+    let mut static_crt = true;
+    let mut output: Option<PathBuf> = None;
+    let mut positional: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--json" => {
+                want_json = true;
+                i += 1;
+            }
+            "--doctor" => {
+                doctor = true;
+                i += 1;
+            }
+            "--release" | "-r" => {
+                release = true;
+                i += 1;
+            }
+            "--run" => {
+                run = true;
+                i += 1;
+            }
+            "--dynamic-crt" => {
+                static_crt = false;
+                i += 1;
+            }
+            "--static-crt" => {
+                static_crt = true;
+                i += 1;
+            }
+            "--init" => {
+                init = true;
+                if let Some(next) = args.get(i + 1)
+                    && !next.starts_with('-')
+                {
+                    if init_dir.is_some() {
+                        return Err("--init accepts at most one directory path".into());
+                    }
+                    init_dir = Some(PathBuf::from(next));
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "-o" | "--out" | "--output" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for -o <out.exe>".into());
+                };
+                if val.trim().is_empty() || val.starts_with('-') {
+                    return Err(format!("invalid output path '{val}' for -o"));
+                }
+                output = Some(PathBuf::from(val));
+                i += 2;
+            }
+            _ => {
+                if let Some(val) = a.strip_prefix("--init=") {
+                    init = true;
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        if init_dir.is_some() {
+                            return Err("--init accepts at most one directory path".into());
+                        }
+                        init_dir = Some(PathBuf::from(trimmed));
+                    }
+                    i += 1;
+                } else if let Some(val) = a
+                    .strip_prefix("-o=")
+                    .or_else(|| a.strip_prefix("--out="))
+                    .or_else(|| a.strip_prefix("--output="))
+                {
+                    let trimmed = val.trim();
+                    if trimmed.is_empty() {
+                        return Err("missing value for -o=<out.exe>".into());
+                    }
+                    output = Some(PathBuf::from(trimmed));
+                    i += 1;
+                } else if a.starts_with('-') {
+                    return Err(format!(
+                        "Usage: rustwin build [file|dir] [-o out.exe] [--release] [--run] [--doctor] [--init [dir]] [--json] (unknown flag: {a})"
+                    ));
+                } else if positional.is_none() {
+                    positional = Some(PathBuf::from(a));
+                    i += 1;
+                } else {
+                    return Err(format!("unexpected extra argument '{a}'"));
+                }
+            }
+        }
+    }
+
+    if doctor && init {
+        return Err("cannot combine --doctor with --init".into());
+    }
+    if doctor {
+        if output.is_some() || release || run || positional.is_some() {
+            return Err("--doctor cannot be combined with build inputs or compile flags".into());
+        }
+        return Ok(BuildCliArgs {
+            action: BuildCliAction::Doctor,
+            want_json,
+        });
+    }
+    if init {
+        if output.is_some() || release || run {
+            return Err("--init cannot be combined with -o, --release, or --run".into());
+        }
+        let dir = match (init_dir, positional) {
+            (Some(_), Some(_)) => return Err("--init accepts at most one directory path".into()),
+            (Some(d), None) | (None, Some(d)) => d,
+            (None, None) => PathBuf::from("."),
+        };
+        return Ok(BuildCliArgs {
+            action: BuildCliAction::Init(dir),
+            want_json,
+        });
+    }
+
+    Ok(BuildCliArgs {
+        action: BuildCliAction::Compile {
+            input: positional.unwrap_or_else(|| PathBuf::from(".")),
+            output,
+            release,
+            run,
+            static_crt,
+        },
+        want_json,
+    })
+}
+
+fn cmd_build(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let parsed = match parse_build_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            emit_cli_error(want_json, &e);
+            return 2;
+        }
+    };
+
+    match parsed.action {
+        BuildCliAction::Doctor => {
+            let report = rustwin_vram::builder::detect_toolchains();
+            if parsed.want_json {
+                println!("{}", report.to_json());
+            } else {
+                println!("=== RustWin Native Zero-CMake Builder Doctor ===");
+                println!("  Status:   {}", report.summary_line(false));
+                if let Some(ref m) = report.msvc {
+                    println!("  MSVC:     {} ({})", m.version, m.cl_exe.display());
+                    println!("  Linker:   {}", m.link_exe.display());
+                    println!(
+                        "  WinSDK:   {} ({} include dirs, {} lib dirs)",
+                        m.windows_sdk_version.as_deref().unwrap_or("MISSING"),
+                        m.include_dirs.len(),
+                        m.lib_dirs.len()
+                    );
+                } else {
+                    println!("  MSVC:     not found");
+                }
+                let fmt_opt = |p: &Option<PathBuf>| {
+                    p.as_ref()
+                        .map_or_else(|| "not found".into(), |pb| pb.display().to_string())
+                };
+                println!("  clang++:  {}", fmt_opt(&report.clang_pp));
+                println!("  clang:    {}", fmt_opt(&report.clang));
+                println!("  g++:      {}", fmt_opt(&report.gpp));
+                println!("  gcc:      {}", fmt_opt(&report.gcc));
+                println!("  rustc:    {}", fmt_opt(&report.rustc));
+                println!("  cargo:    {}", fmt_opt(&report.cargo));
+                println!("  ninja:    {}", fmt_opt(&report.ninja));
+                println!(
+                    "  cmake:    {}",
+                    report.cmake.as_ref().map_or_else(
+                        || "not found (not needed for rustwin build)".into(),
+                        |p| p.display().to_string()
+                    )
+                );
+            }
+            if report.has_c_cpp_compiler() || report.has_rust() {
+                0
+            } else {
+                1
+            }
+        }
+        BuildCliAction::Init(dir) => match rustwin_vram::builder::init_rustbuild_project(&dir) {
+            Ok(manifest) => {
+                if parsed.want_json {
+                    println!(
+                        "{{\"ok\":true,\"manifest\":\"{}\"}}",
+                        rustwin_vram::json_escape(&manifest.to_string_lossy())
+                    );
+                } else {
+                    println!(
+                        "OK: initialized zero-CMake project at {}",
+                        manifest.display()
+                    );
+                    println!(
+                        "    Build & run with: rustwin build \"{}\" --release --run",
+                        dir.display()
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                emit_cli_error(parsed.want_json, &e);
+                1
+            }
+        },
+        BuildCliAction::Compile {
+            input,
+            output,
+            release,
+            run,
+            static_crt,
+        } => {
+            let opts = rustwin_vram::builder::BuildOptions {
+                input,
+                output,
+                release,
+                run,
+                static_crt,
+            };
+            match rustwin_vram::builder::run_build(&opts) {
+                Ok(res) => {
+                    if parsed.want_json {
+                        println!("{}", res.to_json());
+                    } else {
+                        println!(
+                            "OK: built {} ({}, {}, {} ms)",
+                            res.output_exe.display(),
+                            res.compiler_used,
+                            res.language,
+                            res.elapsed_ms
+                        );
+                        if !res.compiler_stderr.is_empty() {
+                            eprintln!("{}", res.compiler_stderr);
+                        }
+                        if let Some(code) = res.run_exit_code {
+                            if let Some(ref so) = res.run_stdout
+                                && !so.is_empty()
+                            {
+                                print!("{so}");
+                            }
+                            if let Some(ref se) = res.run_stderr
+                                && !se.is_empty()
+                            {
+                                eprint!("{se}");
+                            }
+                            println!("--- process exited with code {code} ---");
+                        }
+                    }
+                    res.run_exit_code.unwrap_or(0)
+                }
+                Err(e) => {
+                    emit_cli_error(parsed.want_json, &e);
+                    1
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HashCliArgs {
+    file: PathBuf,
+    verify: Option<String>,
+    want_json: bool,
+}
+
+fn parse_hash_args(args: &[String]) -> Result<HashCliArgs, String> {
+    let mut file: Option<PathBuf> = None;
+    let mut verify: Option<String> = None;
+    let mut want_json = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--json" => {
+                want_json = true;
+                i += 1;
+            }
+            "--verify" | "-v" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --verify <sha256-hex>".into());
+                };
+                if val.trim().is_empty() || val.starts_with('-') {
+                    return Err(format!("invalid SHA-256 value '{val}' for --verify"));
+                }
+                verify = Some(val.trim().to_string());
+                i += 2;
+            }
+            _ => {
+                if let Some(val) = a.strip_prefix("--verify=") {
+                    let trimmed = val.trim();
+                    if trimmed.is_empty() {
+                        return Err("missing value for --verify=<sha256-hex>".into());
+                    }
+                    verify = Some(trimmed.to_string());
+                    i += 1;
+                } else if a.starts_with('-') {
+                    return Err(format!(
+                        "Usage: rustwin hash <file> [--verify <hex>] [--json] (unknown flag: {a})"
+                    ));
+                } else if file.is_none() {
+                    file = Some(PathBuf::from(a));
+                    i += 1;
+                } else {
+                    return Err(format!("unexpected extra argument '{a}'"));
+                }
+            }
+        }
+    }
+
+    let Some(file) = file else {
+        return Err("Usage: rustwin hash <file> [--verify <hex>] [--json]".into());
+    };
+    Ok(HashCliArgs {
+        file,
+        verify,
+        want_json,
+    })
+}
+
+fn cmd_hash(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let parsed = match parse_hash_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            emit_cli_error(want_json, &e);
+            return 2;
+        }
+    };
+
+    let (digest, bytes) = match rustwin_vram::native_tools::sha256_file_streaming(&parsed.file) {
+        Ok(r) => r,
+        Err(e) => {
+            emit_cli_error(parsed.want_json, &e);
+            return 1;
+        }
+    };
+
+    if let Some(ref expected) = parsed.verify {
+        let matched = match rustwin_vram::native_tools::sha256_verify_hex_ct(&digest, expected) {
+            Ok(v) => v,
+            Err(e) => {
+                emit_cli_error(parsed.want_json, &e);
+                return 2;
+            }
+        };
+        if parsed.want_json {
+            println!(
+                "{}",
+                rustwin_vram::native_tools::hash_result_to_json(
+                    &parsed.file,
+                    &digest,
+                    bytes,
+                    Some(expected),
+                    Some(matched)
+                )
+            );
+        } else if matched {
+            println!(
+                "MATCH  {digest}  {} ({})",
+                parsed.file.display(),
+                rustwin_vram::native_tools::format_bytes_human(bytes)
+            );
+        } else {
+            eprintln!(
+                "MISMATCH  {} ({})",
+                parsed.file.display(),
+                rustwin_vram::native_tools::format_bytes_human(bytes)
+            );
+            eprintln!("  actual:   {digest}");
+            eprintln!("  expected: {}", expected.trim().to_ascii_lowercase());
+        }
+        return i32::from(!matched);
+    }
+
+    if parsed.want_json {
+        println!(
+            "{}",
+            rustwin_vram::native_tools::hash_result_to_json(
+                &parsed.file,
+                &digest,
+                bytes,
+                None,
+                None
+            )
+        );
+    } else {
+        println!(
+            "{digest}  {} ({})",
+            parsed.file.display(),
+            rustwin_vram::native_tools::format_bytes_human(bytes)
+        );
+    }
+    0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DuCliArgs {
+    dir: PathBuf,
+    top: usize,
+    want_json: bool,
+}
+
+fn parse_du_top(raw: &str) -> Result<usize, String> {
+    let n = raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("invalid --top value '{raw}' (expected integer 1..=10000)"))?;
+    if !(1..=10_000).contains(&n) {
+        return Err(format!("--top {n} out of range (expected 1..=10000)"));
+    }
+    Ok(n)
+}
+
+fn parse_du_args(args: &[String]) -> Result<DuCliArgs, String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut top = 20usize;
+    let mut want_json = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--json" => {
+                want_json = true;
+                i += 1;
+            }
+            "--top" | "-n" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --top <N>".into());
+                };
+                top = parse_du_top(val)?;
+                i += 2;
+            }
+            _ => {
+                if let Some(val) = a.strip_prefix("--top=") {
+                    top = parse_du_top(val)?;
+                    i += 1;
+                } else if a.starts_with('-') {
+                    return Err(format!(
+                        "Usage: rustwin du [dir] [--top N] [--json] (unknown flag: {a})"
+                    ));
+                } else if dir.is_none() {
+                    dir = Some(PathBuf::from(a));
+                    i += 1;
+                } else {
+                    return Err(format!("unexpected extra argument '{a}'"));
+                }
+            }
+        }
+    }
+
+    Ok(DuCliArgs {
+        dir: dir.unwrap_or_else(|| PathBuf::from(".")),
+        top,
+        want_json,
+    })
+}
+
+fn cmd_du(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let parsed = match parse_du_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            emit_cli_error(want_json, &e);
+            return 2;
+        }
+    };
+
+    match rustwin_vram::native_tools::disk_usage_summary(&parsed.dir, parsed.top) {
+        Ok(report) => {
+            if parsed.want_json {
+                println!("{}", report.to_json());
+            } else {
+                print!("{}", report.format_table());
+            }
+            0
+        }
+        Err(e) => {
+            emit_cli_error(parsed.want_json, &e);
+            1
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FindCliArgs {
+    pattern: String,
+    dir: PathBuf,
+    search_text: bool,
+    exts: Vec<String>,
+    max_results: usize,
+    want_json: bool,
+}
+
+fn parse_find_max(raw: &str) -> Result<usize, String> {
+    let n = raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("invalid --max value '{raw}' (expected integer 1..=100000)"))?;
+    if !(1..=100_000).contains(&n) {
+        return Err(format!("--max {n} out of range (expected 1..=100000)"));
+    }
+    Ok(n)
+}
+
+fn push_find_exts(raw: &str, exts: &mut Vec<String>) -> Result<(), String> {
+    let before = exts.len();
+    for part in raw.split(',') {
+        let cleaned = part.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !cleaned.is_empty() {
+            exts.push(cleaned);
+        }
+    }
+    if exts.len() == before {
+        return Err("empty extension list for --ext (e.g. --ext rs,cpp)".into());
+    }
+    Ok(())
+}
+
+fn parse_find_args(args: &[String]) -> Result<FindCliArgs, String> {
+    let mut pattern: Option<String> = None;
+    let mut dir: Option<PathBuf> = None;
+    let mut search_text = false;
+    let mut exts = Vec::new();
+    let mut max_results = 200usize;
+    let mut want_json = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--json" => {
+                want_json = true;
+                i += 1;
+            }
+            "--text" => {
+                search_text = true;
+                i += 1;
+            }
+            "--ext" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --ext <rs,cpp>".into());
+                };
+                push_find_exts(val, &mut exts)?;
+                i += 2;
+            }
+            "--max" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for --max <N>".into());
+                };
+                max_results = parse_find_max(val)?;
+                i += 2;
+            }
+            _ => {
+                if let Some(val) = a.strip_prefix("--ext=") {
+                    push_find_exts(val, &mut exts)?;
+                    i += 1;
+                } else if let Some(val) = a.strip_prefix("--max=") {
+                    max_results = parse_find_max(val)?;
+                    i += 1;
+                } else if a.starts_with('-') {
+                    return Err(format!(
+                        "Usage: rustwin find <pattern> [dir] [--text] [--ext rs,cpp] [--max N] [--json] (unknown flag: {a})"
+                    ));
+                } else if pattern.is_none() {
+                    if a.is_empty() {
+                        return Err("search pattern must not be empty".into());
+                    }
+                    pattern = Some(a.to_string());
+                    i += 1;
+                } else if dir.is_none() {
+                    dir = Some(PathBuf::from(a));
+                    i += 1;
+                } else {
+                    return Err(format!("unexpected extra argument '{a}'"));
+                }
+            }
+        }
+    }
+
+    let Some(pattern) = pattern else {
+        return Err(
+            "Usage: rustwin find <pattern> [dir] [--text] [--ext rs,cpp] [--max N] [--json]".into(),
+        );
+    };
+    Ok(FindCliArgs {
+        pattern,
+        dir: dir.unwrap_or_else(|| PathBuf::from(".")),
+        search_text,
+        exts,
+        max_results,
+        want_json,
+    })
+}
+
+fn cmd_find(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let parsed = match parse_find_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            emit_cli_error(want_json, &e);
+            return 2;
+        }
+    };
+
+    match rustwin_vram::native_tools::native_find(
+        &parsed.dir,
+        &parsed.pattern,
+        parsed.search_text,
+        &parsed.exts,
+        parsed.max_results,
+    ) {
+        Ok(hits) => {
+            if parsed.want_json {
+                println!(
+                    "{}",
+                    rustwin_vram::native_tools::find_hits_to_json(
+                        &parsed.dir,
+                        &parsed.pattern,
+                        parsed.search_text,
+                        &hits
+                    )
+                );
+            } else {
+                for hit in &hits {
+                    if let (Some(line), Some(preview)) = (hit.line, hit.preview.as_deref()) {
+                        println!("{}:{line}: {preview}", hit.path.display());
+                    } else {
+                        println!("{}", hit.path.display());
+                    }
+                }
+                println!("--- {} match(es) ---", hits.len());
+            }
+            0
+        }
+        Err(e) => {
+            emit_cli_error(parsed.want_json, &e);
+            1
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DevToolKind {
+    Uuid,
+    B64Enc,
+    B64Dec,
+    Hex,
+    Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DevCliArgs {
+    kind: DevToolKind,
+    input: Option<String>,
+    want_json: bool,
+}
+
+fn parse_dev_args(args: &[String]) -> Result<DevCliArgs, String> {
+    let mut kind: Option<DevToolKind> = None;
+    let mut input: Option<String> = None;
+    let mut want_json = false;
+    let mut after_sep = false;
+
+    for a in args {
+        if !after_sep {
+            if a == "--" {
+                after_sep = true;
+                continue;
+            }
+            if a == "--json" {
+                want_json = true;
+                continue;
+            }
+            if a.starts_with("--") {
+                return Err(format!(
+                    "Usage: rustwin dev <uuid|b64enc|b64dec|hex|json> [input] [--json] (unknown flag: {a})"
+                ));
+            }
+        }
+        if kind.is_none() {
+            kind = Some(match a.to_ascii_lowercase().as_str() {
+                "uuid" | "uuid4" | "uuidv4" => DevToolKind::Uuid,
+                "b64enc" | "base64-encode" => DevToolKind::B64Enc,
+                "b64dec" | "base64-decode" => DevToolKind::B64Dec,
+                "hex" | "hexenc" => DevToolKind::Hex,
+                "json" | "json-pretty" => DevToolKind::Json,
+                _ => {
+                    return Err(format!(
+                        "unknown dev tool '{a}' (expected uuid|b64enc|b64dec|hex|json)"
+                    ));
+                }
+            });
+        } else if input.is_none() {
+            input = Some(a.clone());
+        } else {
+            return Err(format!("unexpected extra argument '{a}'"));
+        }
+    }
+
+    let Some(kind) = kind else {
+        return Err("Usage: rustwin dev <uuid|b64enc|b64dec|hex|json> [input] [--json]".into());
+    };
+    match kind {
+        DevToolKind::Uuid => {
+            if input.is_some() {
+                return Err("`rustwin dev uuid` does not accept an input argument".into());
+            }
+        }
+        DevToolKind::B64Enc | DevToolKind::B64Dec | DevToolKind::Hex | DevToolKind::Json => {
+            if input.is_none() {
+                return Err(
+                    "missing <input> argument (pass a string or '-' to read stdin)".into(),
+                );
+            }
+        }
+    }
+
+    Ok(DevCliArgs {
+        kind,
+        input,
+        want_json,
+    })
+}
+
+fn read_dev_input(raw: Option<String>) -> Result<String, String> {
+    let val = raw.ok_or_else(|| "missing input argument".to_string())?;
+    if val == "-" {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read stdin: {e}"))?;
+        Ok(buf)
+    } else {
+        Ok(val)
+    }
+}
+
+fn cmd_dev(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    let parsed = match parse_dev_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            emit_cli_error(want_json, &e);
+            return 2;
+        }
+    };
+
+    match parsed.kind {
+        DevToolKind::Uuid => {
+            let uuid = rustwin_vram::native_tools::dev_tool_uuid_v4();
+            if parsed.want_json {
+                println!(
+                    "{{\"ok\":true,\"tool\":\"uuid\",\"output\":\"{}\"}}",
+                    rustwin_vram::json_escape(&uuid)
+                );
+            } else {
+                println!("{uuid}");
+            }
+            0
+        }
+        DevToolKind::B64Enc => {
+            let input = match read_dev_input(parsed.input) {
+                Ok(v) => v,
+                Err(e) => {
+                    emit_cli_error(parsed.want_json, &e);
+                    return 1;
+                }
+            };
+            let encoded = rustwin_vram::native_tools::dev_base64_encode(input.as_bytes());
+            if parsed.want_json {
+                println!(
+                    "{{\"ok\":true,\"tool\":\"b64enc\",\"output\":\"{}\"}}",
+                    rustwin_vram::json_escape(&encoded)
+                );
+            } else {
+                println!("{encoded}");
+            }
+            0
+        }
+        DevToolKind::B64Dec => {
+            let input = match read_dev_input(parsed.input) {
+                Ok(v) => v,
+                Err(e) => {
+                    emit_cli_error(parsed.want_json, &e);
+                    return 1;
+                }
+            };
+            match rustwin_vram::native_tools::dev_base64_decode(&input) {
+                Ok(bytes) => {
+                    let hex = rustwin_vram::native_tools::dev_hex_encode(&bytes);
+                    match String::from_utf8(bytes) {
+                        Ok(text) => {
+                            if parsed.want_json {
+                                println!(
+                                    "{{\"ok\":true,\"tool\":\"b64dec\",\"utf8\":true,\"output\":\"{}\",\"hex\":\"{hex}\"}}",
+                                    rustwin_vram::json_escape(&text)
+                                );
+                            } else {
+                                println!("{text}");
+                            }
+                        }
+                        Err(err) => {
+                            let raw = err.into_bytes();
+                            if parsed.want_json {
+                                println!(
+                                    "{{\"ok\":true,\"tool\":\"b64dec\",\"utf8\":false,\"bytes\":{},\"hex\":\"{hex}\"}}",
+                                    raw.len()
+                                );
+                            } else {
+                                println!("0x{hex} ({} non-UTF-8 bytes)", raw.len());
+                            }
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    emit_cli_error(parsed.want_json, &e);
+                    1
+                }
+            }
+        }
+        DevToolKind::Hex => {
+            let input = match read_dev_input(parsed.input) {
+                Ok(v) => v,
+                Err(e) => {
+                    emit_cli_error(parsed.want_json, &e);
+                    return 1;
+                }
+            };
+            let hex = rustwin_vram::native_tools::dev_hex_encode(input.as_bytes());
+            if parsed.want_json {
+                println!(
+                    "{{\"ok\":true,\"tool\":\"hex\",\"output\":\"{hex}\"}}"
+                );
+            } else {
+                println!("{hex}");
+            }
+            0
+        }
+        DevToolKind::Json => {
+            let input = match read_dev_input(parsed.input) {
+                Ok(v) => v,
+                Err(e) => {
+                    emit_cli_error(parsed.want_json, &e);
+                    return 1;
+                }
+            };
+            match rustwin_vram::native_tools::dev_json_pretty(&input) {
+                Ok(pretty) => {
+                    if parsed.want_json {
+                        println!(
+                            "{{\"ok\":true,\"tool\":\"json\",\"valid\":true,\"output\":\"{}\"}}",
+                            rustwin_vram::json_escape(&pretty)
+                        );
+                    } else {
+                        println!("{pretty}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    emit_cli_error(parsed.want_json, &e);
+                    1
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9093,5 +10010,186 @@ mod tests {
             multi_out.failed_steps,
             vec!["stop_daemon", "rollback_os_theme", "switch_mode"]
         );
+    }
+
+    #[test]
+    fn build_cli_arg_parser_handles_compile_doctor_init_and_errors() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<String>>();
+
+        // Default build in current dir
+        let def = parse_build_args(&s(&[])).unwrap();
+        assert!(!def.want_json);
+        assert_eq!(
+            def.action,
+            BuildCliAction::Compile {
+                input: PathBuf::from("."),
+                output: None,
+                release: false,
+                run: false,
+                static_crt: true,
+            }
+        );
+
+        // Compile single file with -o, --release, --run, --json
+        let comp = parse_build_args(&s(&[
+            "hello.cpp",
+            "-o",
+            "hello.exe",
+            "--release",
+            "--run",
+            "--json",
+        ]))
+        .unwrap();
+        assert!(comp.want_json);
+        assert_eq!(
+            comp.action,
+            BuildCliAction::Compile {
+                input: PathBuf::from("hello.cpp"),
+                output: Some(PathBuf::from("hello.exe")),
+                release: true,
+                run: true,
+                static_crt: true,
+            }
+        );
+
+        // Equals syntax for output & dynamic CRT
+        let eq = parse_build_args(&s(&["main.rs", "-o=bin/app.exe", "--dynamic-crt"])).unwrap();
+        assert_eq!(
+            eq.action,
+            BuildCliAction::Compile {
+                input: PathBuf::from("main.rs"),
+                output: Some(PathBuf::from("bin/app.exe")),
+                release: false,
+                run: false,
+                static_crt: false,
+            }
+        );
+
+        // Doctor mode
+        let doc = parse_build_args(&s(&["--doctor", "--json"])).unwrap();
+        assert_eq!(doc.action, BuildCliAction::Doctor);
+        assert!(doc.want_json);
+
+        // Init modes (default '.', space arg, equals arg)
+        assert_eq!(
+            parse_build_args(&s(&["--init"])).unwrap().action,
+            BuildCliAction::Init(PathBuf::from("."))
+        );
+        assert_eq!(
+            parse_build_args(&s(&["--init", "my_app"])).unwrap().action,
+            BuildCliAction::Init(PathBuf::from("my_app"))
+        );
+        assert_eq!(
+            parse_build_args(&s(&["--init=demo_proj", "--json"]))
+                .unwrap()
+                .action,
+            BuildCliAction::Init(PathBuf::from("demo_proj"))
+        );
+
+        // Invalid combinations & missing values fail closed
+        assert!(parse_build_args(&s(&["--doctor", "--init"])).is_err());
+        assert!(parse_build_args(&s(&["--doctor", "--release"])).is_err());
+        assert!(parse_build_args(&s(&["--init", "--release"])).is_err());
+        assert!(parse_build_args(&s(&["hello.cpp", "-o"])).is_err());
+        assert!(parse_build_args(&s(&["hello.cpp", "--bogus"])).is_err());
+        assert!(parse_build_args(&s(&["a.cpp", "b.cpp"])).is_err());
+    }
+
+    #[test]
+    fn native_tools_cli_parsers_handle_hash_du_find_and_dev() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<String>>();
+
+        // hash parser
+        let h_basic = parse_hash_args(&s(&["sample.bin"])).unwrap();
+        assert_eq!(h_basic.file, PathBuf::from("sample.bin"));
+        assert_eq!(h_basic.verify, None);
+        assert!(!h_basic.want_json);
+
+        let h_ver = parse_hash_args(&s(&["sample.bin", "--verify", "abcd", "--json"])).unwrap();
+        assert_eq!(h_ver.verify.as_deref(), Some("abcd"));
+        assert!(h_ver.want_json);
+
+        let h_eq = parse_hash_args(&s(&["--verify=deadbeef", "a.txt"])).unwrap();
+        assert_eq!(h_eq.verify.as_deref(), Some("deadbeef"));
+        assert_eq!(h_eq.file, PathBuf::from("a.txt"));
+
+        assert!(parse_hash_args(&s(&[])).is_err());
+        assert!(parse_hash_args(&s(&["a.txt", "--verify"])).is_err());
+        assert!(parse_hash_args(&s(&["a.txt", "b.txt"])).is_err());
+        assert!(parse_hash_args(&s(&["a.txt", "--unknown"])).is_err());
+
+        // du parser
+        let du_def = parse_du_args(&s(&[])).unwrap();
+        assert_eq!(du_def.dir, PathBuf::from("."));
+        assert_eq!(du_def.top, 20);
+        assert!(!du_def.want_json);
+
+        let du_custom = parse_du_args(&s(&["src", "--top", "5", "--json"])).unwrap();
+        assert_eq!(du_custom.dir, PathBuf::from("src"));
+        assert_eq!(du_custom.top, 5);
+        assert!(du_custom.want_json);
+
+        assert_eq!(parse_du_args(&s(&["--top=12"])).unwrap().top, 12);
+        assert!(parse_du_args(&s(&["--top", "0"])).is_err());
+        assert!(parse_du_args(&s(&["--top", "nan"])).is_err());
+        assert!(parse_du_args(&s(&["a", "b"])).is_err());
+
+        // find parser
+        let f_basic = parse_find_args(&s(&["needle"])).unwrap();
+        assert_eq!(f_basic.pattern, "needle");
+        assert_eq!(f_basic.dir, PathBuf::from("."));
+        assert!(!f_basic.search_text);
+        assert!(f_basic.exts.is_empty());
+        assert_eq!(f_basic.max_results, 200);
+
+        let f_full = parse_find_args(&s(&[
+            "needle",
+            "crates",
+            "--text",
+            "--ext",
+            ".rs,CPP",
+            "--max=42",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(f_full.pattern, "needle");
+        assert_eq!(f_full.dir, PathBuf::from("crates"));
+        assert!(f_full.search_text);
+        assert_eq!(f_full.exts, vec!["rs", "cpp"]);
+        assert_eq!(f_full.max_results, 42);
+        assert!(f_full.want_json);
+
+        assert!(parse_find_args(&s(&[])).is_err());
+        assert!(parse_find_args(&s(&["q", "--max", "0"])).is_err());
+        assert!(parse_find_args(&s(&["q", "--ext", " , "])).is_err());
+        assert!(parse_find_args(&s(&["q", "d1", "d2"])).is_err());
+
+        // dev parser
+        let d_uuid = parse_dev_args(&s(&["uuid", "--json"])).unwrap();
+        assert_eq!(d_uuid.kind, DevToolKind::Uuid);
+        assert_eq!(d_uuid.input, None);
+        assert!(d_uuid.want_json);
+
+        let d_b64 = parse_dev_args(&s(&["b64enc", "hello world"])).unwrap();
+        assert_eq!(d_b64.kind, DevToolKind::B64Enc);
+        assert_eq!(d_b64.input.as_deref(), Some("hello world"));
+
+        let d_dec = parse_dev_args(&s(&["b64dec", "aGVsbG8="])).unwrap();
+        assert_eq!(d_dec.kind, DevToolKind::B64Dec);
+
+        let d_hex = parse_dev_args(&s(&["hex", "abc"])).unwrap();
+        assert_eq!(d_hex.kind, DevToolKind::Hex);
+
+        let d_json = parse_dev_args(&s(&["json", r#"{"a":1}"#])).unwrap();
+        assert_eq!(d_json.kind, DevToolKind::Json);
+
+        let d_neg = parse_dev_args(&s(&["json", "--", "-42"])).unwrap();
+        assert_eq!(d_neg.input.as_deref(), Some("-42"));
+
+        assert!(parse_dev_args(&s(&[])).is_err());
+        assert!(parse_dev_args(&s(&["uuid", "extra"])).is_err());
+        assert!(parse_dev_args(&s(&["b64enc"])).is_err());
+        assert!(parse_dev_args(&s(&["unknown", "x"])).is_err());
+        assert!(parse_dev_args(&s(&["hex", "a", "--bogus"])).is_err());
     }
 }

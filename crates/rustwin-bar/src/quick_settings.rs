@@ -7,7 +7,7 @@
 //!   circular `-` / `+` steppers, drag capture, and mouse-wheel support
 //! - 5-theme live swatch switcher (`Forge`, `Nebula`, `Orbital`, `Studio`, `Light`) synced with Dashboard
 //! - 3 sculpted utility pills (`Не спать` / Awake RAII guard, `Экран OFF` 1-click display off, `Инструменты` Hub Tools)
-//! - 4 sculpted quick-action footer buttons (`Палитра`, `Задачи`, `Скрин`, `Блок`)
+//! - 5 sculpted quick-action footer buttons (`Палитра`, `Задачи`, `Скрин`, `Блок`, `↻ Обновить`)
 
 use std::cell::RefCell;
 use std::ffi::{OsStr, c_void};
@@ -510,6 +510,12 @@ fn zone_hint_text(zone: Option<HitZone>, ddc_supported: bool, ru: bool) -> Strin
             "Lock workstation (Win+L)"
         }
         .into(),
+        Some(HitZone::FootUpdate) => if ru {
+            "Проверить и установить обновление RustWin OS"
+        } else {
+            "Check & install RustWin OS update"
+        }
+        .into(),
         None => if ru {
             "Наведите на элемент для подсказки · Tab / Esc"
         } else {
@@ -548,9 +554,10 @@ enum HitZone {
     FootTaskMgr,
     FootSnip,
     FootLock,
+    FootUpdate,
 }
 
-const FOCUS_ORDER: [HitZone; 24] = [
+const FOCUS_ORDER: [HitZone; 25] = [
     HitZone::TileNight,
     HitZone::TileMode,
     HitZone::TileBorder,
@@ -575,6 +582,7 @@ const FOCUS_ORDER: [HitZone; 24] = [
     HitZone::FootTaskMgr,
     HitZone::FootSnip,
     HitZone::FootLock,
+    HitZone::FootUpdate,
 ];
 
 fn step_focus(current: Option<HitZone>, delta: isize) -> HitZone {
@@ -820,26 +828,13 @@ impl QsInner {
             });
         }
 
-        // 4 Sculpted Footer Quick-Action Pills
+        // 5 Sculpted Footer Quick-Action Pills (4 standard + wider `↻ Обновить` / `↻ Update` pill)
         let fy = uy + uh + self.scale(10);
         let fh = self.scale(40);
-        let f_gap = self.scale(8);
-        let fw = (inner_w - f_gap * 3) / 4;
-        for (i, zone) in [
-            HitZone::FootPalette,
-            HitZone::FootTaskMgr,
-            HitZone::FootSnip,
-            HitZone::FootLock,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x0 = pad + (i as i32) * (fw + f_gap);
-            let x1 = if i == 3 { pad + inner_w } else { x0 + fw };
-            self.zones.push(ZoneRect {
-                zone,
-                rc: Rect { left: x0, top: fy, right: x1, bottom: fy + fh },
-            });
+        let f_gap = self.scale(6);
+        let upd_w = self.scale(94);
+        for zr in layout_footer_zones(pad, inner_w, fy, fh, f_gap, upd_w) {
+            self.zones.push(zr);
         }
     }
 
@@ -982,6 +977,69 @@ unsafe fn draw_specular_edge(hdc: isize, rc: Rect, inset: i32, pen: isize) {
         let _ = MoveToEx(hdc, rc.left + inset, rc.top + 1, null_mut());
         let _ = LineTo(hdc, rc.right - inset, rc.top + 1);
         let _ = SelectObject(hdc, old);
+    }
+}
+
+/// Computes non-overlapping, DPI-exact rects for the 5 footer pills (`Palette`, `Tasks`, `Snip`,
+/// `Lock`, and wider `↻ Update`) spanning `[pad, pad + inner_w]` with exact `f_gap` spacing.
+fn layout_footer_zones(pad: i32, inner_w: i32, fy: i32, fh: i32, f_gap: i32, upd_w: i32) -> [ZoneRect; 5] {
+    let std_w = ((inner_w - upd_w - f_gap * 4) / 4).max(1);
+    let zones = [
+        HitZone::FootPalette,
+        HitZone::FootTaskMgr,
+        HitZone::FootSnip,
+        HitZone::FootLock,
+        HitZone::FootUpdate,
+    ];
+    let mut out = [ZoneRect {
+        zone: HitZone::FootPalette,
+        rc: Rect { left: pad, top: fy, right: pad + std_w, bottom: fy + fh },
+    }; 5];
+    let mut x = pad;
+    for (i, zone) in zones.into_iter().enumerate() {
+        let right = if i == 4 { pad + inner_w } else { x + std_w };
+        out[i] = ZoneRect {
+            zone,
+            rc: Rect { left: x, top: fy, right, bottom: fy + fh },
+        };
+        x = right + f_gap;
+    }
+    out
+}
+
+/// Draws a crisp GDI vector clockwise refresh arrow (`↻`) with zero missing-glyph font fallback.
+unsafe fn draw_refresh_icon(hdc: isize, cx: i32, cy: i32, r: i32, color: u32) {
+    unsafe {
+        let r = r.max(4);
+        let pen_w = (r / 3).clamp(1, 2);
+        let pen = CreatePen(PS_SOLID, pen_w, color);
+        let old_p = SelectObject(hdc, pen);
+        let steps = 12i32;
+        let a0 = 0.65_f32;
+        let a1 = 5.55_f32;
+        let rf = r as f32;
+        let mut tip_x = cx;
+        let mut tip_y = cy;
+        for i in 0..=steps {
+            let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
+            let px = cx + (rf * a.cos()).round() as i32;
+            let py = cy + (rf * a.sin()).round() as i32;
+            if i == 0 {
+                let _ = MoveToEx(hdc, px, py, null_mut());
+            } else {
+                let _ = LineTo(hdc, px, py);
+            }
+            if i == steps {
+                tip_x = px;
+                tip_y = py;
+            }
+        }
+        let wing = (r * 3 / 5).max(3);
+        let _ = MoveToEx(hdc, tip_x - wing, tip_y, null_mut());
+        let _ = LineTo(hdc, tip_x, tip_y);
+        let _ = LineTo(hdc, tip_x, tip_y - wing);
+        let _ = SelectObject(hdc, old_p);
+        let _ = DeleteObject(pen);
     }
 }
 
@@ -1775,7 +1833,7 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             );
         }
 
-        // 4 Neutral Footer Quick Actions (GPT neutral/amber restraint)
+        // 5 Neutral Footer Quick Actions (`Palette`, `Tasks`, `Snip`, `Lock`, `↻ Update`)
         let mut footer_bottom = h - st.scale(30);
         for (zone, label) in [
             (HitZone::FootPalette, if ru { "Палитра" } else { "Palette" }),
@@ -1796,12 +1854,40 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 p.text,
                 label,
                 Rect {
-                    left: frc.left + st.scale(4),
+                    left: frc.left + st.scale(3),
                     top: frc.top,
-                    right: frc.right - st.scale(4),
+                    right: frc.right - st.scale(3),
                     bottom: frc.bottom,
                 },
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+        if let Some(frc) = st.zone_rect(HitZone::FootUpdate) {
+            footer_bottom = frc.bottom;
+            let hov = st.hover == Some(HitZone::FootUpdate) || st.focused == Some(HitZone::FootUpdate);
+            let _ = SelectObject(mem_dc, if hov { pen_acc } else { pen_b });
+            let _ = SelectObject(mem_dc, if hov { br_hov } else { br_tile });
+            let _ = RoundRect(mem_dc, frc.left, frc.top, frc.right, frc.bottom, st.scale(9), st.scale(9));
+            draw_specular_edge(mem_dc, frc, st.scale(8), if hov { pen_acc } else { pen_spec });
+            draw_refresh_icon(
+                mem_dc,
+                frc.left + st.scale(14),
+                (frc.top + frc.bottom) / 2,
+                st.scale(5).max(4),
+                if hov { p.accent } else { p.secondary },
+            );
+            draw_txt(
+                mem_dc,
+                st.font_foot,
+                if hov { p.accent } else { p.text },
+                if ru { "Обновить" } else { "Update" },
+                Rect {
+                    left: frc.left + st.scale(23),
+                    top: frc.top,
+                    right: frc.right - st.scale(5),
+                    bottom: frc.bottom,
+                },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         }
 
@@ -2014,6 +2100,10 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
                 HitZone::FootLock => {
                     hide_after = true;
                     lock_after = true;
+                }
+                HitZone::FootUpdate => {
+                    spawn_helper("rustwin-hub.exe", &["--about", "--check-updates"], false);
+                    hide_after = true;
                 }
             }
         }
@@ -2835,5 +2925,44 @@ mod tests {
         assert!(is_os_mode_active("workstation"));
         assert!(is_os_mode_active("compute"));
         assert!(is_os_mode_active("gaming"));
+    }
+
+    #[test]
+    fn footer_update_pill_fits_without_overlap_at_96_144_173_dpi_and_is_focusable() {
+        assert!(FOCUS_ORDER.contains(&HitZone::FootUpdate));
+        assert!(!zone_hint_text(Some(HitZone::FootUpdate), false, true).is_empty());
+        assert!(!zone_hint_text(Some(HitZone::FootUpdate), false, false).is_empty());
+        assert!(is_zone_interactive(HitZone::FootUpdate, false));
+
+        for dpi in [96i32, 144, 173] {
+            let sc = |px: i32| (px * dpi + 48) / 96;
+            let w = sc(BASE_W);
+            let pad = sc(14);
+            let inner_w = w - pad * 2;
+            let fy = sc(564);
+            let fh = sc(40);
+            let f_gap = sc(6);
+            let upd_w = sc(94);
+            let rects = layout_footer_zones(pad, inner_w, fy, fh, f_gap, upd_w);
+            assert_eq!(rects[0].rc.left, pad, "dpi={dpi}: first footer pill starts at pad");
+            assert_eq!(rects[4].zone, HitZone::FootUpdate);
+            assert_eq!(rects[4].rc.right, pad + inner_w, "dpi={dpi}: update pill aligns with right pad");
+            for i in 0..4 {
+                assert!(
+                    rects[i].rc.right - rects[i].rc.left >= sc(60),
+                    "dpi={dpi}: standard footer pill {i} too narrow"
+                );
+                assert_eq!(
+                    rects[i].rc.right + f_gap,
+                    rects[i + 1].rc.left,
+                    "dpi={dpi}: gap mismatch between pill {i} and {}",
+                    i + 1
+                );
+            }
+            assert!(
+                rects[4].rc.right - rects[4].rc.left >= sc(92),
+                "dpi={dpi}: update pill too narrow for ↻ Обновить / ↻ Update"
+            );
+        }
     }
 }

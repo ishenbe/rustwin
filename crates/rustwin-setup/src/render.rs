@@ -12,7 +12,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::null_mut;
 
-use rustwin_vram::suite_catalog::{self, SuiteApp, SuitePack};
+use rustwin_vram::suite_catalog::{self, IncumbentAdvice, PaidIncumbents, SuiteApp, SuitePack};
 
 use crate::{
     AsyncJobKind, BtnAction, Hit, InstallScope, JobOutcome, SetupApp, SetupLook, SetupScreen,
@@ -902,7 +902,21 @@ fn hover_hint_for_action(app: &SetupApp, act: BtnAction) -> String {
             )
             .to_string(),
         BtnAction::TogglePack(pack) => {
-            if app.ru {
+            let smart_n = suite_catalog::smart_pack_defaults(pack, &app.paid_incumbents).len();
+            let raw_n = suite_catalog::pack_default_ids(pack).len();
+            if smart_n < raw_n {
+                if app.ru {
+                    format!(
+                        "Выбрать или снять набор «{}» ({smart_n} программ — уже установленные платные аналоги пропущены)",
+                        pack.title(true)
+                    )
+                } else {
+                    format!(
+                        "Toggle '{}' pack ({smart_n} apps — detected commercial equivalents skipped automatically)",
+                        pack.title(false)
+                    )
+                }
+            } else if app.ru {
                 format!(
                     "Выбрать или снять набор «{}» — рекомендуемые программы категории",
                     pack.title(true)
@@ -926,8 +940,14 @@ fn hover_hint_for_action(app: &SetupApp, act: BtnAction) -> String {
         }
         BtnAction::ToggleApp(id) => {
             if let Some(item) = suite_catalog::find_app_by_id(id) {
-                let sz = suite_catalog::format_est_size(item.est_mb, app.ru);
-                format!("{} ({}, {}) — {}", item.name, item.license, sz, item.desc(app.ru))
+                let rec = item.recommendation_label(app.ru);
+                if let Some(adv) =
+                    format_incumbent_advice(item.incumbent_advice(&app.paid_incumbents), app.ru)
+                {
+                    format!("{} [{} · {}] — {}", item.name, rec, adv, item.desc(app.ru))
+                } else {
+                    format!("{} [{}] — {}", item.name, rec, item.desc(app.ru))
+                }
             } else {
                 app.t("Выбрать или снять программу", "Toggle application").to_string()
             }
@@ -1801,6 +1821,63 @@ fn license_is_oss(lic: &str) -> bool {
         || u.starts_with("BSL")
 }
 
+/// Returns `(fill_bg, border, text_fg)` for the `1..=5` recommendation badge.
+fn recommendation_badge_colors(score: u8) -> (u32, u32, u32) {
+    match score {
+        5 => (PAL.green_bg, PAL.green_dim, PAL.green),
+        4 => (PAL.warn_bg, PAL.accent_dim, PAL.accent),
+        3 => (PAL.blue_win_bg, PAL.blue_win_dim, PAL.blue_win),
+        2 => (PAL.pill, PAL.border, PAL.text_sec),
+        _ => (PAL.bg, PAL.border_soft, PAL.muted),
+    }
+}
+
+/// Formats contextual paid-incumbent advice into a concise localized pill label.
+fn format_incumbent_advice(advice: IncumbentAdvice, ru: bool) -> Option<String> {
+    match advice {
+        IncumbentAdvice::OptionalMigration { incumbent } => Some(if ru {
+            format!("Есть {incumbent} · по желанию")
+        } else {
+            format!("Has {incumbent} · optional")
+        }),
+        IncumbentAdvice::RecommendedDefault { missing } => Some(if ru {
+            format!("Нет {missing} · рекомендуем")
+        } else {
+            format!("No {missing} · recommended")
+        }),
+        IncumbentAdvice::None => None,
+    }
+}
+
+/// Uniform recommendation column width across all 5 rating labels for the active language.
+fn measure_recommendation_col_w(dc: isize, font: isize, ru: bool, dpi: u32) -> i32 {
+    let mut seen = [false; 6];
+    let mut max_w = 0i32;
+    for item in suite_catalog::SUITE_CATALOG {
+        let idx = usize::from(item.recommendation.min(5));
+        if !seen[idx] {
+            seen[idx] = true;
+            let w = measure_txt_w(dc, font, item.recommendation_label(ru));
+            if w > max_w {
+                max_w = w;
+            }
+        }
+    }
+    (max_w + dip(dpi, 18)).max(dip(dpi, 76))
+}
+
+/// Exact vertical height of an optional app row on Screen 2 (kept strictly identical
+/// between virtual scroll-height measurement and painting).
+fn app_row_height(item: &SuiteApp, ru: bool, incumbents: &PaidIncumbents, dpi: u32) -> i32 {
+    let has_inc = !matches!(item.incumbent_advice(incumbents), IncumbentAdvice::None);
+    let has_warn = item.warn(ru).is_some();
+    match (has_inc, has_warn) {
+        (false, false) => dip(dpi, 60),
+        (true, false) | (false, true) => dip(dpi, 86),
+        (true, true) => dip(dpi, 112),
+    }
+}
+
 pub fn compute_packs_viewport(w: i32, h: i32, dpi: u32) -> (Rect, Rect) {
     let d = |v: i32| dip(dpi, v);
     let pad = d(24);
@@ -1883,10 +1960,9 @@ fn paint_screen2(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
     let (vp, sb_track) = compute_packs_viewport(w, h, dpi);
     let pack_h = d(62);
     let pack_gap = d(8);
-    let app_h_plain = d(60);
-    let app_h_warn = d(86);
     let app_gap = d(6);
     let indent = d(18);
+    let rec_col_w = measure_recommendation_col_w(dc, f.badge, app.ru, dpi);
 
     // First compute total virtual height
     let mut total_h = 0i32;
@@ -1894,12 +1970,7 @@ fn paint_screen2(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
         total_h += pack_h + pack_gap;
         if app.expanded_packs.contains(&pack) {
             for item in suite_catalog::apps_in_pack(pack) {
-                let row_h = if item.warn(app.ru).is_some() {
-                    app_h_warn
-                } else {
-                    app_h_plain
-                };
-                total_h += row_h + app_gap;
+                total_h += app_row_height(item, app.ru, &app.paid_incumbents, dpi) + app_gap;
             }
             total_h += d(4);
         }
@@ -1925,13 +1996,13 @@ fn paint_screen2(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
             .filter(|a| app.selected_apps.contains(a.id))
             .collect();
         let sel_count_pack = sel_in_pack.len();
-        let defaults = suite_catalog::pack_default_ids(pack);
+        let defaults = suite_catalog::smart_pack_defaults(pack, &app.paid_incumbents);
         let all_defaults_sel = !defaults.is_empty()
             && defaults.iter().all(|id| app.selected_apps.contains(id));
         let pack_mb = if sel_count_pack > 0 {
             sel_in_pack.iter().fold(0u32, |acc, a| acc.saturating_add(a.est_mb))
         } else {
-            suite_catalog::pack_default_mb(pack)
+            suite_catalog::estimate_total_mb(&defaults)
         };
         let expanded = app.expanded_packs.contains(&pack);
 
@@ -2021,12 +2092,10 @@ fn paint_screen2(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
 
         if expanded {
             for item in apps {
+                let advice = item.incumbent_advice(&app.paid_incumbents);
+                let advice_opt = format_incumbent_advice(advice, app.ru);
                 let warn_opt = item.warn(app.ru);
-                let row_h = if warn_opt.is_some() {
-                    app_h_warn
-                } else {
-                    app_h_plain
-                };
+                let row_h = app_row_height(item, app.ru, &app.paid_incumbents, dpi);
                 let arc = Rect::new(vp.left + indent, cur_y, vp.width() - indent, row_h);
                 if arc.bottom > vp.top && arc.top < vp.bottom {
                     let is_sel = app.selected_apps.contains(item.id);
@@ -2049,32 +2118,47 @@ fn paint_screen2(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
                         draw_checkbox(dc, sel_rc, is_sel, false, dpi);
                     }
 
-                    // Right-aligned fixed non-overlapping Size + License badges on Line 1
-                    let size_w = d(72);
+                    // Right-aligned non-overlapping metadata rail on Line 1:
+                    // [License (dynamic)]  [Recommendation (aligned col)]  [Size (right-aligned)]
+                    let size_txt = suite_catalog::format_est_size(item.est_mb, app.ru);
+                    let size_w = (measure_txt_w(dc, f.mono_xs, &size_txt) + d(4)).max(d(66));
                     let size_rc = Rect::new(arc.right - d(12) - size_w, arc.top + d(9), size_w, d(20));
                     draw_txt(
                         dc,
                         f.mono_xs,
                         PAL.muted,
-                        &suite_catalog::format_est_size(item.est_mb, app.ru),
+                        &size_txt,
                         size_rc,
                         DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
                     );
 
-                    let lic_w = d(134);
-                    let lic_rc = Rect::new(size_rc.left - lic_w - d(8), arc.top + d(9), lic_w, d(20));
+                    let rec_label = item.recommendation_label(app.ru);
+                    let (rec_bg, rec_bdr, rec_fg) = recommendation_badge_colors(item.recommendation);
+                    let rec_rc = Rect::new(size_rc.left - d(8) - rec_col_w, arc.top + d(9), rec_col_w, d(20));
+                    draw_round(dc, rec_rc, rec_bg, rec_bdr, d(5));
+                    draw_txt(
+                        dc,
+                        f.badge,
+                        rec_fg,
+                        rec_label,
+                        Rect::new(rec_rc.left + d(4), rec_rc.top, rec_rc.width() - d(8), rec_rc.height()),
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+
+                    let lic_w = (measure_txt_w(dc, f.mono_xs, item.license) + d(16)).max(d(42));
+                    let lic_rc = Rect::new(rec_rc.left - d(6) - lic_w, arc.top + d(9), lic_w, d(20));
                     let oss = license_is_oss(item.license);
                     draw_round(
                         dc,
                         lic_rc,
-                        if oss { PAL.green_bg } else { PAL.pill },
-                        if oss { PAL.green_dim } else { PAL.border },
+                        PAL.bg,
+                        if oss { rgb(38, 86, 62) } else { PAL.border },
                         d(5),
                     );
                     draw_txt(
                         dc,
                         f.mono_xs,
-                        if oss { PAL.green } else { PAL.text_sec },
+                        if oss { rgb(118, 206, 158) } else { PAL.muted },
                         item.license,
                         Rect::new(lic_rc.left + d(4), lic_rc.top, lic_rc.width() - d(8), lic_rc.height()),
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -2111,18 +2195,66 @@ fn paint_screen2(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
                     }
 
                     // Line 2: Plain-language description
+                    let body_avail_w = (arc.right - name_x - d(12)).max(d(40));
                     draw_txt(
                         dc,
                         f.body,
                         PAL.text_sec,
                         item.desc(app.ru),
-                        Rect::new(name_x, arc.top + d(33), arc.right - name_x - d(12), d(20)),
+                        Rect::new(name_x, arc.top + d(33), body_avail_w, d(20)),
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     );
 
-                    // Line 3: Amber warning badge when `item.warn(app.ru).is_some()`
+                    // Line 3 (optional): Smart Paid-Incumbent advice pill
+                    let mut next_sub_y = arc.top + d(56);
+                    if let Some(ref advice_txt) = advice_opt {
+                        let (inc_bg, inc_bdr, inc_dot, inc_fg) = match advice {
+                            IncumbentAdvice::OptionalMigration { .. } => {
+                                (rgb(35, 36, 40), PAL.accent_dim, PAL.accent, rgb(232, 196, 132))
+                            }
+                            IncumbentAdvice::RecommendedDefault { .. } => {
+                                (PAL.green_bg, PAL.green_dim, PAL.green, PAL.green)
+                            }
+                            IncumbentAdvice::None => unreachable!(),
+                        };
+                        let inc_h = d(22);
+                        let dot_sz = d(5).max(4);
+                        let adv_txt_w = measure_txt_w(dc, f.small, advice_txt);
+                        let pill_w = (d(8) + dot_sz + d(6) + adv_txt_w + d(12)).min(body_avail_w);
+                        let inc_rc = Rect::new(name_x, next_sub_y, pill_w, inc_h);
+                        draw_round(dc, inc_rc, inc_bg, inc_bdr, d(5));
+                        draw_round(
+                            dc,
+                            Rect::new(
+                                inc_rc.left + d(8),
+                                inc_rc.top + (inc_h - dot_sz) / 2,
+                                dot_sz,
+                                dot_sz,
+                            ),
+                            inc_dot,
+                            inc_dot,
+                            dot_sz / 2,
+                        );
+                        let adv_tx = inc_rc.left + d(8) + dot_sz + d(6);
+                        draw_txt(
+                            dc,
+                            f.small,
+                            inc_fg,
+                            advice_txt,
+                            Rect::new(
+                                adv_tx,
+                                inc_rc.top,
+                                (inc_rc.right - adv_tx - d(8)).max(d(20)),
+                                inc_h,
+                            ),
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                        next_sub_y += d(26);
+                    }
+
+                    // Line 3/4 (optional): Amber warning badge when `item.warn(app.ru).is_some()`
                     if let Some(warn_txt) = warn_opt {
-                        let wrc = Rect::new(name_x, arc.top + d(56), arc.right - name_x - d(12), d(22));
+                        let wrc = Rect::new(name_x, next_sub_y, body_avail_w, d(22));
                         draw_round(dc, wrc, PAL.warn_bg, PAL.accent_dim, d(5));
                         let tri_rc = Rect::new(wrc.left + d(7), wrc.top + d(4), d(13), d(13));
                         draw_warn_triangle(dc, tri_rc, PAL.accent, d(1).max(1));
@@ -2832,5 +2964,129 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn screen2_all_91_apps_pills_and_incumbent_badges_zero_clipping_across_dpis_and_locales() {
+        let all_paid = PaidIncumbents {
+            has_ms_office: true,
+            has_adobe_photoshop: true,
+            has_adobe_acrobat: true,
+            has_winrar_or_7zip: true,
+            has_visual_studio: true,
+        };
+        let clean = PaidIncumbents::default();
+
+        for dpi in [96u32, 144u32, 173u32, 216u32] {
+            let d = |v: i32| dip(dpi, v);
+            let w = d(DEFAULT_W_DIP);
+            let h = d(DEFAULT_H_DIP);
+            let dib = OffscreenDib::new(0, w, h).expect("dib");
+            let dc = dib.hdc();
+            let f = Fonts::create(dpi);
+            let (vp, _) = compute_packs_viewport(w, h, dpi);
+            let indent = d(18);
+            let arc_w = vp.width() - indent;
+
+            for ru in [true, false] {
+                let rec_col_w = measure_recommendation_col_w(dc, f.badge, ru, dpi);
+                for item in suite_catalog::SUITE_CATALOG {
+                    let size_txt = suite_catalog::format_est_size(item.est_mb, ru);
+                    let size_txt_w = measure_txt_w(dc, f.mono_xs, &size_txt);
+                    let size_w = (size_txt_w + d(4)).max(d(66));
+                    assert!(
+                        size_txt_w <= size_w,
+                        "size '{size_txt}' overflows {size_w}px on '{}' @ {dpi} DPI",
+                        item.id
+                    );
+
+                    let rec_label = item.recommendation_label(ru);
+                    let rec_txt_w = measure_txt_w(dc, f.badge, rec_label);
+                    assert!(
+                        rec_txt_w + d(8) <= rec_col_w,
+                        "rec '{rec_label}' ({rec_txt_w}px) overflows pill ({rec_col_w}px) @ {dpi} DPI (ru={ru})"
+                    );
+
+                    let lic_txt_w = measure_txt_w(dc, f.mono_xs, item.license);
+                    let lic_w = (lic_txt_w + d(16)).max(d(42));
+                    assert!(
+                        lic_txt_w + d(8) <= lic_w,
+                        "license '{}' ({lic_txt_w}px) overflows pill ({lic_w}px) @ {dpi} DPI",
+                        item.license
+                    );
+
+                    // Verify non-overlapping horizontal Line 1 budget and zero App Name truncation
+                    let size_left = arc_w - d(12) - size_w;
+                    let rec_left = size_left - d(8) - rec_col_w;
+                    let lic_left = rec_left - d(6) - lic_w;
+                    let name_x = d(12) + d(16) + d(10);
+                    let name_avail = lic_left - name_x - d(10);
+                    let name_w = measure_txt_w(dc, f.sub, item.name);
+                    assert!(
+                        name_w <= name_avail,
+                        "app name '{}' ({name_w}px) truncated inside {name_avail}px @ {dpi} DPI (ru={ru})",
+                        item.name
+                    );
+                    assert!(lic_left + lic_w <= rec_left);
+                    assert!(rec_left + rec_col_w <= size_left);
+
+                    // Verify incumbent advice pill & row height for both clean & all-paid machines
+                    let body_avail_w = arc_w - name_x - d(12);
+                    for inc in [&clean, &all_paid] {
+                        let row_h = app_row_height(item, ru, inc, dpi);
+                        let advice = item.incumbent_advice(inc);
+                        let advice_opt = format_incumbent_advice(advice, ru);
+                        let mut next_y = d(56);
+                        if let Some(ref adv_txt) = advice_opt {
+                            let dot_sz = d(5).max(4);
+                            let adv_w = measure_txt_w(dc, f.small, adv_txt);
+                            let pill_w = d(8) + dot_sz + d(6) + adv_w + d(12);
+                            assert!(
+                                pill_w <= body_avail_w,
+                                "incumbent pill '{adv_txt}' ({pill_w}px) overflows {body_avail_w}px on '{}' @ {dpi} DPI",
+                                item.id
+                            );
+                            assert!(
+                                next_y + d(22) < row_h,
+                                "incumbent pill escapes row height ({row_h}px) on '{}' @ {dpi} DPI",
+                                item.id
+                            );
+                            next_y += d(26);
+                        }
+                        if item.warn(ru).is_some() {
+                            assert!(
+                                next_y + d(22) < row_h,
+                                "warning bar escapes row height ({row_h}px) on '{}' @ {dpi} DPI",
+                                item.id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hover_hint_for_app_includes_recommendation_incumbent_advice_and_description() {
+        let mut app = crate::build_test_render_app("screen2-office", 96, true, SetupLook::Classic).unwrap();
+        let hint_ru_clean = hover_hint_for_action(&app, BtnAction::ToggleApp("onlyoffice"));
+        assert!(hint_ru_clean.contains("4/5 Советуем"));
+        assert!(hint_ru_clean.contains("Нет Microsoft Office · рекомендуем"));
+        assert!(hint_ru_clean.contains(suite_catalog::find_app_by_id("onlyoffice").unwrap().desc(true)));
+
+        app.paid_incumbents.has_ms_office = true;
+        let hint_ru_paid = hover_hint_for_action(&app, BtnAction::ToggleApp("onlyoffice"));
+        assert!(hint_ru_paid.contains("4/5 Советуем"));
+        assert!(hint_ru_paid.contains("Есть Microsoft Office · по желанию"));
+
+        app.ru = false;
+        let hint_en_paid = hover_hint_for_action(&app, BtnAction::ToggleApp("onlyoffice"));
+        assert!(hint_en_paid.contains("4/5 Recommended"));
+        assert!(hint_en_paid.contains("Has Microsoft Office · optional"));
+        assert!(hint_en_paid.contains(suite_catalog::find_app_by_id("onlyoffice").unwrap().desc(false)));
+
+        app.paid_incumbents.has_ms_office = false;
+        let hint_en_clean = hover_hint_for_action(&app, BtnAction::ToggleApp("onlyoffice"));
+        assert!(hint_en_clean.contains("No Microsoft Office · recommended"));
     }
 }

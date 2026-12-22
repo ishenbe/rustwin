@@ -111,6 +111,9 @@ const WM_APP_SUBSYSTEM_MUTATION_DONE: u32 = 0x8008;
 const WM_APP_PACK_QUEUE_UPDATE: u32 = 0x8009;
 const WM_APP_UPDATE_STATE: u32 = 0x800A;
 const WM_APP_ICONS_READY: u32 = 0x800B;
+/// Message posted to `RustWinBarRightClass` to trigger instant look/theme reload.
+const BAR_WM_RELOAD_LOOK: u32 = 0x8005;
+const RUSTWIN_CORE_KEY_PREFIX: &str = "__rustwin_core__:";
 const MB_YESNO: u32 = 0x0000_0004;
 const MB_ICONQUESTION: u32 = 0x0000_0020;
 const MB_DEFBUTTON2: u32 = 0x0000_0100;
@@ -559,6 +562,480 @@ const fn module_launch_target(kind: ModuleToggleKind) -> Option<(&'static str, &
     }
 }
 
+/// Wakes running `rustwin-bar` so theme/look changes propagate instantaneously across the desktop.
+fn notify_bar_reload_look() {
+    let cls = to_wide_nul("RustWinBarRightClass");
+    unsafe {
+        let hwnd = FindWindowW(cls.as_ptr(), null());
+        if hwnd != 0 {
+            let _ = PostMessageW(hwnd, BAR_WM_RELOAD_LOOK, 0, 0);
+        }
+    }
+}
+
+/// Pure state transition for the 1-click `Win ↔ RustWin` header theme toggle.
+/// Saves any active non-`System` theme in `last_rustwin_theme` when switching to Windows Native,
+/// and restores `last_rustwin_theme` (defaulting to `SolarForge`) when switching back.
+pub(crate) fn compute_quick_win_theme_toggle(
+    current: UiTheme,
+    last_rustwin_theme: &mut UiTheme,
+) -> UiTheme {
+    if current == UiTheme::System {
+        if *last_rustwin_theme == UiTheme::System {
+            *last_rustwin_theme = UiTheme::SolarForge;
+        }
+        *last_rustwin_theme
+    } else {
+        *last_rustwin_theme = current;
+        UiTheme::System
+    }
+}
+
+/// Returns `true` when clicking the header `↻ Обновления` button should kick off a fresh live check.
+/// Always re-checks (including from `UpToDate`, `Available`, `Launched`, `Error`, `Idle`) unless
+/// a check or download is already actively in progress.
+pub(crate) fn should_recheck_updates_from_header(state: &about::UpdateUiState) -> bool {
+    !matches!(
+        state,
+        about::UpdateUiState::Checking | about::UpdateUiState::Downloading { .. }
+    )
+}
+
+/// Returns `(fill_bg, border, text_fg)` for `1..=5` recommendation/necessity badges (WCAG-safe on dark & light).
+fn recommendation_badge_colors(rating: u8, p: &Palette) -> (u32, u32, u32) {
+    match rating {
+        5 => (p.safety_green_bg, p.safety_green_fg, p.safety_green_fg),
+        4 => (p.safety_info_bg, p.cyan, p.safety_info_fg),
+        3 => (p.safety_info_bg, p.border, p.safety_info_fg),
+        2 => (p.safety_amber_bg, p.warm, p.safety_amber_fg),
+        _ => (p.track, p.border, p.muted),
+    }
+}
+
+/// Localized necessity/recommendation badge label (`1..=5`) shared across built-in module cards.
+fn module_recommendation_label(rating: u8, lang: Lang) -> &'static str {
+    match rating {
+        5 => tr(lang, "5/5 База", "5/5 Essential"),
+        4 => tr(lang, "4/5 Советуем", "4/5 Recommended"),
+        3 => tr(lang, "3/5 Полезно", "3/5 Useful"),
+        2 => tr(lang, "2/5 По задаче", "2/5 Situational"),
+        _ => tr(lang, "1/5 Профи", "1/5 Niche"),
+    }
+}
+
+/// Incumbent-aware remaining pack defaults for `DreamSuite` (skips `OptionalMigration` apps such as
+/// ONLYOFFICE when Microsoft Office is already detected on the machine).
+pub(crate) fn smart_remaining_pack_defaults(
+    pack: dream_suite::SuitePack,
+    installed_ids: &HashSet<&'static str>,
+    incumbents: &rustwin_vram::suite_catalog::PaidIncumbents,
+) -> (Vec<&'static str>, u32) {
+    let smart_ids = rustwin_vram::suite_catalog::smart_pack_defaults(pack, incumbents);
+    let (raw_ids, _) = dream_suite::remaining_pack_defaults_cached(pack, installed_ids);
+    let ids: Vec<&'static str> = raw_ids
+        .into_iter()
+        .filter(|id| smart_ids.contains(id))
+        .collect();
+    let mb = dream_suite::estimate_total_mb(&ids);
+    (ids, mb)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ModControl {
+    Toggle(ModuleToggleKind, bool, Option<(&'static str, HitAction)>),
+    ActionOnly(&'static str, bool, &'static str, HitAction),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ModCardSpec {
+    pub(crate) title: &'static str,
+    pub(crate) desc: &'static str,
+    pub(crate) shortcut: String,
+    pub(crate) rating: u8,
+    pub(crate) tip: TipKey,
+    pub(crate) ctrl: ModControl,
+}
+
+#[cfg(test)]
+pub(crate) const BUILTIN_MODULES_COUNT: usize = 14;
+
+/// Builds all 14 real built-in RustWin OS module cards for `Hub → Плагины → Модули RustWin`.
+pub(crate) fn build_builtin_module_cards(
+    ms: &RustWinModulesState,
+    gpu_on: bool,
+    lang: Lang,
+) -> Vec<ModCardSpec> {
+    let launch_btn = |kind: ModuleToggleKind| -> Option<(&'static str, HitAction)> {
+        module_launch_target(kind)
+            .map(|(exe, args)| (tr(lang, "Открыть", "Open"), HitAction::LaunchModuleApp(exe, args)))
+    };
+    vec![
+        ModCardSpec {
+            title: tr(lang, "Скриншотер и редактор", "Snip & Annotate"),
+            desc: tr(
+                lang,
+                "Мгновенный захват области экрана со стрелками, размытием, OCR и копированием в буфер.",
+                "Instant screen region capture with arrows, blur redaction, OCR, and clipboard copy.",
+            ),
+            shortcut: ms.snip_shortcut.clone(),
+            rating: 5,
+            tip: TipKey::ModSnip,
+            ctrl: ModControl::Toggle(
+                ModuleToggleKind::Snip,
+                ms.snip_annotate,
+                launch_btn(ModuleToggleKind::Snip),
+            ),
+        },
+        ModCardSpec {
+            title: tr(lang, "Палитра команд и буфер", "Command Palette & Clipboard"),
+            desc: tr(
+                lang,
+                "Быстрый запуск программ, поиск файлов, калькулятор и история буфера обмена.",
+                "Fast app launcher, instant file search, calculator, and clipboard history.",
+            ),
+            shortcut: ms.palette_shortcut.clone(),
+            rating: 5,
+            tip: TipKey::ModPalette,
+            ctrl: ModControl::Toggle(
+                ModuleToggleKind::Palette,
+                ms.palette_hotkeys,
+                launch_btn(ModuleToggleKind::Palette),
+            ),
+        },
+        ModCardSpec {
+            title: tr(lang, "Плавающая панель и пульт", "Floating Bar & Quick Panel"),
+            desc: tr(
+                lang,
+                "Компактный пульт громкости, яркости и датчиков с нулевым расходом видеопамяти.",
+                "Compact zero-VRAM quick controls for volume, brightness, and live system sensors.",
+            ),
+            shortcut: ms.bar_shortcut.clone(),
+            rating: 4,
+            tip: TipKey::ModBar,
+            ctrl: ModControl::Toggle(
+                ModuleToggleKind::Bar,
+                ms.stage_a_floating_wings,
+                launch_btn(ModuleToggleKind::Bar),
+            ),
+        },
+        ModCardSpec {
+            title: tr(lang, "Подсветка активного окна", "Active Window Border"),
+            desc: tr(
+                lang,
+                "Тонкая акцентная рамка вокруг окна в фокусе — помогает мгновенно видеть активное окно.",
+                "Subtle accent frame around the focused window so you always see where keyboard focus is.",
+            ),
+            shortcut: tr(lang, "Авто", "Auto").to_string(),
+            rating: 3,
+            tip: TipKey::ModBorder,
+            ctrl: ModControl::Toggle(ModuleToggleKind::Border, ms.active_border, None),
+        },
+        ModCardSpec {
+            title: tr(lang, "Быстрый блокнот RustWin Pad", "RustWin Pad"),
+            desc: tr(
+                lang,
+                "Сверхлёгкий нативный текстовый редактор. Переключатель привязывает .txt только для вашего профиля.",
+                "Ultra-fast native text editor. The switch associates .txt files for your current user only.",
+            ),
+            shortcut: if ms.pad_registered {
+                tr(lang, ".txt привязан", ".txt bound").to_string()
+            } else {
+                tr(lang, ".txt по умолч.", ".txt default").to_string()
+            },
+            rating: 4,
+            tip: TipKey::ModPad,
+            ctrl: ModControl::Toggle(
+                ModuleToggleKind::Pad,
+                ms.pad_registered,
+                launch_btn(ModuleToggleKind::Pad),
+            ),
+        },
+        ModCardSpec {
+            title: tr(lang, "Защита от фризов GPU", "GPU Freeze Guard"),
+            desc: tr(
+                lang,
+                "Автопилот видеопамяти: мягко освобождает VRAM от локального ИИ при запуске игр и тяжёлых 3D-задач.",
+                "VRAM Autopilot: asks local AI runtimes to yield video memory when games or 3D apps start.",
+            ),
+            shortcut: if gpu_on {
+                tr(lang, "Автопилот активен", "Autopilot active").to_string()
+            } else {
+                tr(lang, "Ручной режим", "Manual mode").to_string()
+            },
+            rating: 5,
+            tip: TipKey::ModGpuShield,
+            ctrl: ModControl::Toggle(ModuleToggleKind::GpuShield, gpu_on, None),
+        },
+        ModCardSpec {
+            title: tr(lang, "ИИ-мост (MCP Server)", "AI Bridge (MCP Server)"),
+            desc: tr(
+                lang,
+                "Локальный сервер Model Context Protocol для безопасного доступа ИИ-ассистентов к статусу ПК.",
+                "Local Model Context Protocol bridge letting supported AI clients inspect PC health safely.",
+            ),
+            shortcut: "rustwin-mcp.exe".to_string(),
+            rating: 4,
+            tip: TipKey::ModMcp,
+            ctrl: ModControl::ActionOnly(
+                if ms.mcp_exe_present {
+                    tr(lang, "Готов", "Ready")
+                } else {
+                    tr(lang, "Не найден", "Missing")
+                },
+                ms.mcp_exe_present,
+                tr(lang, "Настроить MCP", "Configure MCP"),
+                HitAction::SetupMcp,
+            ),
+        },
+        ModCardSpec {
+            title: tr(lang, "Защита приватности и USB", "Privacy & USB Guard"),
+            desc: tr(
+                lang,
+                "Очистка EXIF/GPS метаданных, шредер файлов, следы проводника и защита флешек USB.",
+                "Lossless EXIF/GPS stripping, file shredder, Explorer trace cleanup, and USB protection.",
+            ),
+            shortcut: tr(lang, "Инструменты", "Tools").to_string(),
+            rating: 5,
+            tip: TipKey::ModPrivacy,
+            ctrl: ModControl::ActionOnly(
+                tr(lang, "Доступен", "Available"),
+                true,
+                tr(lang, "Открыть", "Open"),
+                HitAction::OpenPrivacyTools,
+            ),
+        },
+        ModCardSpec {
+            title: tr(lang, "Сборщик .exe без CMake (rustwin build)", "Zero-CMake .exe Builder"),
+            desc: tr(
+                lang,
+                "Собирает .c, .cpp, .rs и rustbuild.toml напрямую через MSVC/Clang/Rust без CMake и vcvars64.",
+                "Builds .c, .cpp, .rs and rustbuild.toml directly via MSVC/Clang/Rust without CMake or vcvars64.",
+            ),
+            shortcut: "rustwin build".to_string(),
+            rating: 4,
+            tip: TipKey::ModBuilder,
+            ctrl: ModControl::ActionOnly(
+                tr(lang, "Встроен", "Built-in"),
+                true,
+                tr(lang, "Проверить", "Check"),
+                HitAction::CheckBuildToolchains,
+            ),
+        },
+        ModCardSpec {
+            title: tr(lang, "Нативные CLI-утилиты Rust", "Native Rust CLI Tools"),
+            desc: tr(
+                lang,
+                "Встроенные rustwin hash (SHA-256), du (место на диске), find (поиск) и dev (UUID/Base64/JSON) без сторонних установок.",
+                "Built-in rustwin hash (SHA-256), du (disk usage), find (fast search), and dev (UUID/Base64/JSON) with 0 external installs.",
+            ),
+            shortcut: "hash · du · find · dev".to_string(),
+            rating: 4,
+            tip: TipKey::ModNativeCli,
+            ctrl: ModControl::ActionOnly(
+                tr(lang, "Встроен", "Built-in"),
+                true,
+                tr(lang, "Открыть", "Open"),
+                HitAction::OpenNativeCliTools,
+            ),
+        },
+        ModCardSpec {
+            title: tr(lang, "Доктор системы v2", "Self-Healing Doctor v2"),
+            desc: tr(
+                lang,
+                "Обратимое лечение MS Store, Windows Update, звука, сети, WSL2 и игр в 1 клик с автобэкапом.",
+                "1-click reversible fixes for MS Store, Windows Update, Audio, Network, WSL2 & Gaming.",
+            ),
+            shortcut: tr(lang, "Система → Доктор", "System → Doctor").to_string(),
+            rating: 5,
+            tip: TipKey::ModDoctor,
+            ctrl: ModControl::ActionOnly(
+                tr(lang, "Доступен", "Available"),
+                true,
+                tr(lang, "Открыть", "Open"),
+                HitAction::OpenSystemSubTab(SystemSubTab::Doctor),
+            ),
+        },
+        ModCardSpec {
+            title: tr(lang, "NVMe SMART и TRIM", "NVMe SMART & TRIM"),
+            desc: tr(
+                lang,
+                "Мониторинг износа и температуры SSD/NVMe и штатная оптимизация TRIM без сторонних программ.",
+                "Disk wear & temperature monitoring plus native Windows SSD TRIM with zero bloat.",
+            ),
+            shortcut: tr(lang, "Система → Сеть/Диски", "System → Net/Disk").to_string(),
+            rating: 5,
+            tip: TipKey::ModSmartTrim,
+            ctrl: ModControl::ActionOnly(
+                tr(lang, "Доступен", "Available"),
+                true,
+                tr(lang, "Открыть", "Open"),
+                HitAction::OpenSystemSubTab(SystemSubTab::NetDisk),
+            ),
+        },
+        ModCardSpec {
+            title: tr(lang, "Песочница AppContainer и AI Undo", "AppContainer Sandbox & AI Undo"),
+            desc: tr(
+                lang,
+                "Изоляция Win32 AppContainer без лишних прав и побайтный SHA-256 откат изменений файлов.",
+                "Zero-capability Win32 AppContainer isolation and SHA-256 byte-for-byte file rollback.",
+            ),
+            shortcut: "sandbox · undo".to_string(),
+            rating: 4,
+            tip: TipKey::ModSandboxUndo,
+            ctrl: ModControl::ActionOnly(
+                tr(lang, "Встроен", "Built-in"),
+                true,
+                tr(lang, "Открыть", "Open"),
+                HitAction::OpenSystemToolsSection(tools_panel::ToolsSection::System),
+            ),
+        },
+        ModCardSpec {
+            title: tr(lang, "Радар, Locksmith и BSOD", "Radar, Locksmith & BSOD"),
+            desc: tr(
+                lang,
+                "0 OpenProcess закрытие зависших окон, поиск блокировок файлов, разбор дампов BSOD и убийца портов.",
+                "0 OpenProcess hung-window killer, File Locksmith, BSOD PAGEDU64 decoder & port killer.",
+            ),
+            shortcut: tr(lang, "Диагностика", "Diagnostics").to_string(),
+            rating: 5,
+            tip: TipKey::ModRadarBsod,
+            ctrl: ModControl::ActionOnly(
+                tr(lang, "Доступен", "Available"),
+                true,
+                tr(lang, "Открыть", "Open"),
+                HitAction::OpenSystemToolsSection(tools_panel::ToolsSection::Diagnostics),
+            ),
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CoreToolSpec {
+    pub(crate) id: &'static str,
+    pub(crate) name_ru: &'static str,
+    pub(crate) name_en: &'static str,
+    pub(crate) exe: &'static str,
+    pub(crate) desc_ru: &'static str,
+    pub(crate) desc_en: &'static str,
+    pub(crate) btn_ru: &'static str,
+    pub(crate) btn_en: &'static str,
+}
+
+/// All 8 real installed RustWin OS Core tools showcased in `Custom Plugins` and pinned at the top of `Installed`.
+pub(crate) const CORE_RUSTWIN_TOOLS: [CoreToolSpec; 8] = [
+    CoreToolSpec {
+        id: "rustwin-hub",
+        name_ru: "RustWin Hub",
+        name_en: "RustWin Hub",
+        exe: "rustwin-hub.exe",
+        desc_ru: "Диспетчер задач, пульт Windows, каталог программ, автозагрузка и диагностика (0.0 MiB VRAM).",
+        desc_en: "Task Manager, Windows control panel, app catalog, startup manager & diagnostics (0.0 MiB VRAM).",
+        btn_ru: "Модули",
+        btn_en: "Modules",
+    },
+    CoreToolSpec {
+        id: "snip-palette",
+        name_ru: "Snip & Palette",
+        name_en: "Snip & Palette",
+        exe: "rustwin-palette.exe",
+        desc_ru: "Скриншотер со стрелками/размытием/OCR, палитра быстрого запуска и история буфера обмена.",
+        desc_en: "Screen snip with arrows/blur/OCR, instant command palette launcher & clipboard history.",
+        btn_ru: "Открыть",
+        btn_en: "Open",
+    },
+    CoreToolSpec {
+        id: "floating-bar",
+        name_ru: "Floating Bar & Quick Panel",
+        name_en: "Floating Bar & Quick Panel",
+        exe: "rustwin-bar.exe",
+        desc_ru: "Компактная плавающая панель датчиков CPU/GPU/VRAM и выдвижной пульт звука и яркости.",
+        desc_en: "Compact zero-VRAM floating telemetry bar and slide-out quick controls for audio & brightness.",
+        btn_ru: "Открыть",
+        btn_en: "Open",
+    },
+    CoreToolSpec {
+        id: "rustwin-pad",
+        name_ru: "RustWin Pad",
+        name_en: "RustWin Pad",
+        exe: "rustwin-pad.exe",
+        desc_ru: "Сверхлёгкий нативный текстовый блокнот Win32 для заметок, конфигов и больших логов.",
+        desc_en: "Ultra-fast native Win32 notepad for notes, configs, and large logs at 0.0 MiB VRAM.",
+        btn_ru: "Открыть",
+        btn_en: "Open",
+    },
+    CoreToolSpec {
+        id: "rustwin-mcp",
+        name_ru: "RustWin MCP (18 tools)",
+        name_en: "RustWin MCP (18 tools)",
+        exe: "rustwin-mcp.exe",
+        desc_ru: "Локальный ИИ-мост Model Context Protocol: безопасный доступ ассистентов к GPU, песочнице и Доктору.",
+        desc_en: "Local Model Context Protocol AI bridge for safe assistant access to GPU leases, sandbox & Doctor.",
+        btn_ru: "Проверить",
+        btn_en: "Configure",
+    },
+    CoreToolSpec {
+        id: "zero-cmake-builder",
+        name_ru: "Zero-CMake Builder (rustwin build)",
+        name_en: "Zero-CMake Builder (rustwin build)",
+        exe: "rustwin.exe",
+        desc_ru: "Собирает .c, .cpp, .rs и rustbuild.toml напрямую в .exe через MSVC/Clang/Rust без CMake.",
+        desc_en: "Compiles .c, .cpp, .rs & rustbuild.toml straight to .exe via MSVC/Clang/Rust without CMake.",
+        btn_ru: "Проверить",
+        btn_en: "Check",
+    },
+    CoreToolSpec {
+        id: "native-rust-cli",
+        name_ru: "Native Rust CLI (hash/du/find/dev)",
+        name_en: "Native Rust CLI (hash/du/find/dev)",
+        exe: "rustwin.exe",
+        desc_ru: "Встроенные консольные утилиты SHA-256, анализ диска, быстрый поиск, UUID/Base64/JSON и AI Undo.",
+        desc_en: "Built-in CLI utilities for SHA-256, disk usage, fast search, UUID/Base64/JSON & AI Undo.",
+        btn_ru: "Открыть",
+        btn_en: "Open",
+    },
+    CoreToolSpec {
+        id: "setup-repair",
+        name_ru: "Setup & System Repair",
+        name_en: "Setup & System Repair",
+        exe: "rustwin-setup.exe",
+        desc_ru: "Мастер установки, Доктор системы v2 и обратимый откат системных изменений RustWin.",
+        desc_en: "Guided setup wizard, Doctor v2 self-healing repairs & reversible RustWin rollback.",
+        btn_ru: "Открыть",
+        btn_en: "Open",
+    },
+];
+
+pub(crate) fn core_tool_action(spec: &CoreToolSpec) -> HitAction {
+    match spec.id {
+        "rustwin-hub" => HitAction::AppsSubTab(AppsSubTab::Modules),
+        "snip-palette" => HitAction::LaunchModuleApp("rustwin-palette.exe", &[]),
+        "floating-bar" => HitAction::LaunchModuleApp("rustwin-bar.exe", &[]),
+        "rustwin-pad" => HitAction::LaunchModuleApp("rustwin-pad.exe", &[]),
+        "rustwin-mcp" => HitAction::SetupMcp,
+        "zero-cmake-builder" => HitAction::CheckBuildToolchains,
+        "native-rust-cli" => HitAction::OpenNativeCliTools,
+        _ => HitAction::OpenSystemSubTab(SystemSubTab::Doctor),
+    }
+}
+
+fn probe_core_tool_sizes_kb() -> [u64; 8] {
+    let mut out = [0u64; 8];
+    for (i, spec) in CORE_RUSTWIN_TOOLS.iter().enumerate() {
+        let path = rustwin_vram::paths::sibling_exe(spec.exe);
+        if let Ok(meta) = std::fs::metadata(&path) {
+            out[i] = meta.len().div_ceil(1024);
+        }
+    }
+    out
+}
+
+fn current_rustwin_install_dir() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
+        .unwrap_or_default()
+}
+
 type FileStamp = (bool, Option<std::time::SystemTime>, u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -935,12 +1412,17 @@ pub(crate) enum HitAction {
     SelectListeningPort(usize),
     RequestKillPortOwner,
     HeaderUpdates,
+    QuickToggleWinTheme,
     HeaderMoreTabs,
     DismissUpdatedBanner,
     ToggleModule(ModuleToggleKind),
     LaunchModuleApp(&'static str, &'static [&'static str]),
     SetupMcp,
     OpenPrivacyTools,
+    CheckBuildToolchains,
+    OpenNativeCliTools,
+    OpenSystemSubTab(SystemSubTab),
+    OpenSystemToolsSection(tools_panel::ToolsSection),
     SuiteStatusFilter(SuiteStatusFilter),
     ClearSuiteSearch,
     CancelPackQueue,
@@ -1210,7 +1692,13 @@ struct SharedWorkerData {
     entered_settings: AtomicBool,
 }
 
-type AppsScanResult = (Vec<apps::InstalledApp>, HashSet<&'static str>);
+struct AppsScanResult {
+    apps: Vec<apps::InstalledApp>,
+    catalog_ids: HashSet<&'static str>,
+    incumbents: rustwin_vram::suite_catalog::PaidIncumbents,
+    core_sizes_kb: [u64; 8],
+    core_install_dir: String,
+}
 
 struct LaunchOptions {
     tab: HubTab,
@@ -1353,6 +1841,7 @@ struct HubApp {
     icon_cache: IconCache,
     lang: Lang,
     theme: UiTheme,
+    last_rustwin_theme: UiTheme,
     theme_locked: bool,
     theme_stamp: Option<ThemeFileStamp>,
     onboarding_active: bool,
@@ -1421,6 +1910,9 @@ struct HubApp {
     look_switch_until: Option<Instant>,
     apps: Vec<apps::InstalledApp>,
     installed_catalog_ids: HashSet<&'static str>,
+    paid_incumbents: rustwin_vram::suite_catalog::PaidIncumbents,
+    core_app_sizes_kb: [u64; 8],
+    core_install_dir: String,
     apps_loading: bool,
     apps_loaded: bool,
     apps_search: String,
@@ -1795,8 +2287,17 @@ impl HubApp {
             .spawn(move || {
                 let list = apps::collect_installed_apps();
                 let catalog_ids = dream_suite::compute_installed_catalog_ids(&list);
+                let incumbents = rustwin_vram::suite_catalog::detect_paid_incumbents();
+                let core_sizes_kb = probe_core_tool_sizes_kb();
+                let core_install_dir = current_rustwin_install_dir();
                 if let Ok(mut g) = slot.lock() {
-                    *g = Some((list, catalog_ids));
+                    *g = Some(AppsScanResult {
+                        apps: list,
+                        catalog_ids,
+                        incumbents,
+                        core_sizes_kb,
+                        core_install_dir,
+                    });
                 }
                 unsafe {
                     let _ = PostMessageW(hwnd, WM_APP_APPS_DONE, 0, 0);
@@ -3420,6 +3921,9 @@ impl HubApp {
             self.settings.look_mode = "hybrid".into();
             self.look_switch_until = Some(Instant::now() + Duration::from_secs(4));
             let _ = rustwin_vram::win_visual::refresh_win_visual();
+            if self.theme != UiTheme::System {
+                self.last_rustwin_theme = self.theme;
+            }
             self.theme = UiTheme::System;
             self.theme_locked = false;
             persist_hub_theme(UiTheme::System);
@@ -3439,6 +3943,9 @@ impl HubApp {
             self.settings.look_mode = "classic".into();
             self.look_switch_until = Some(Instant::now() + Duration::from_secs(4));
             let _ = rustwin_vram::win_visual::refresh_win_visual();
+            if self.theme != UiTheme::System {
+                self.last_rustwin_theme = self.theme;
+            }
             self.theme = UiTheme::System;
             self.theme_locked = false;
             persist_hub_theme(UiTheme::System);
@@ -4102,14 +4609,69 @@ impl HubApp {
         self.set_unified_dnd(next_dnd, true);
     }
 
-    fn selected_app_row(&self) -> Option<&apps::InstalledApp> {
+    fn build_core_installed_apps(&self) -> Vec<apps::InstalledApp> {
+        let is_user = self.install_scope != rustwin_vram::updater::UpdateScope::Machine;
+        let lang = self.lang;
+        CORE_RUSTWIN_TOOLS
+            .iter()
+            .enumerate()
+            .map(|(i, spec)| apps::InstalledApp {
+                key_name: format!("{RUSTWIN_CORE_KEY_PREFIX}{}", spec.id),
+                display_name: tr(lang, spec.name_ru, spec.name_en).to_string(),
+                publisher: format!("RustWin OS · Apache-2.0 · {}", spec.exe),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                install_date: String::new(),
+                estimated_size_kb: self.core_app_sizes_kb[i],
+                install_location: self.core_install_dir.clone(),
+                uninstall_string: String::new(),
+                quiet_uninstall_string: String::new(),
+                is_user_scope: is_user,
+            })
+            .collect()
+    }
+
+    fn selected_app_row(&self) -> Option<apps::InstalledApp> {
         let id = self.selected_app_id.as_deref()?;
-        self.apps.iter().find(|a| a.stable_id() == id)
+        if let Some(core) = self
+            .build_core_installed_apps()
+            .into_iter()
+            .find(|a| a.stable_id() == id)
+        {
+            return Some(core);
+        }
+        self.apps.iter().find(|a| a.stable_id() == id).cloned()
     }
 
     fn selected_startup_row(&self) -> Option<&StartupRow> {
         let id = self.selected_startup_id.as_deref()?;
         self.startup.iter().find(|r| r.stable_id() == id)
+    }
+
+    fn filtered_installed_rows(&self) -> Vec<apps::InstalledApp> {
+        let q = self.apps_search.trim().to_lowercase();
+        let mut out: Vec<apps::InstalledApp> = self
+            .build_core_installed_apps()
+            .into_iter()
+            .filter(|a| {
+                match self.apps_scope_filter {
+                    AppsScopeFilter::All => {}
+                    AppsScopeFilter::User if !a.is_user_scope => return false,
+                    AppsScopeFilter::System if a.is_user_scope => return false,
+                    _ => {}
+                }
+                q.is_empty()
+                    || a.display_name.to_lowercase().contains(&q)
+                    || a.publisher.to_lowercase().contains(&q)
+                    || a.version.to_lowercase().contains(&q)
+                    || "rustwin core 0.0 mib vram встроен built-in".contains(&q)
+            })
+            .collect();
+        for idx in self.filtered_apps_indices() {
+            if let Some(app) = self.apps.get(idx) {
+                out.push(app.clone());
+            }
+        }
+        out
     }
 
     fn filtered_apps_indices(&self) -> Vec<usize> {
@@ -4227,6 +4789,9 @@ impl HubApp {
                 self.theme_stamp = Some(stamp);
                 let next = read_active_theme();
                 if next != self.theme {
+                    if next != UiTheme::System {
+                        self.last_rustwin_theme = next;
+                    }
                     self.theme = next;
                     self.apply_dwm_chrome();
                 }
@@ -5459,11 +6024,15 @@ impl HubApp {
                 self.revert_look_to_classic(false);
             }
             HitAction::SetTheme(t) => {
+                if t != UiTheme::System {
+                    self.last_rustwin_theme = t;
+                }
                 self.theme = t;
                 self.theme_locked = false;
                 persist_hub_theme(t);
                 self.theme_stamp = Some(current_theme_file_stamp());
                 self.apply_dwm_chrome();
+                notify_bar_reload_look();
                 run_cli_bg(vec!["style".into(), t.as_str().into()]);
                 self.set_toast(
                     format!("{} → {}", tr(self.lang, "Тема", "Theme"), t.title()),
@@ -5704,8 +6273,17 @@ impl HubApp {
                 self.confirm = None;
             }
             HitAction::RequestUninstallApp => {
-                if let Some(app) = self.selected_app_row().cloned() {
-                    if let Some(cmd) = apps::best_uninstall_cmd(&app).map(ToString::to_string) {
+                if let Some(app) = self.selected_app_row() {
+                    if app.key_name.starts_with(RUSTWIN_CORE_KEY_PREFIX) {
+                        self.set_toast(
+                            tr(
+                                self.lang,
+                                "Встроенный компонент RustWin OS — управляется через RustWin Setup",
+                                "Built-in RustWin OS core component — managed via RustWin Setup",
+                            ),
+                            false,
+                        );
+                    } else if let Some(cmd) = apps::best_uninstall_cmd(&app).map(ToString::to_string) {
                         self.confirm = Some(ConfirmAction::UninstallApp {
                             name: app.display_name,
                             cmd,
@@ -5728,7 +6306,7 @@ impl HubApp {
                 }
             }
             HitAction::OpenAppFolder => {
-                if let Some(app) = self.selected_app_row().cloned() {
+                if let Some(app) = self.selected_app_row() {
                     if let Some(dir) = apps::resolve_install_folder(&app) {
                         match open_folder_path(&dir, self.lang) {
                             Ok(m) => self.set_toast(m, false),
@@ -5752,7 +6330,7 @@ impl HubApp {
                 }
             }
             HitAction::CopyAppInfo => {
-                if let Some(app) = self.selected_app_row().cloned() {
+                if let Some(app) = self.selected_app_row() {
                     let info = format!(
                         "{} {} · {} · {}",
                         app.display_name,
@@ -6158,8 +6736,11 @@ impl HubApp {
                 self.apps_scroll = 0;
             }
             HitAction::InstallPackDefaults(pack) => {
-                let (ids, mb) =
-                    dream_suite::remaining_pack_defaults_cached(pack, &self.installed_catalog_ids);
+                let (ids, mb) = smart_remaining_pack_defaults(
+                    pack,
+                    &self.installed_catalog_ids,
+                    &self.paid_incumbents,
+                );
                 if ids.is_empty() {
                     self.set_toast(
                         tr(
@@ -6489,10 +7070,40 @@ impl HubApp {
                 let should_check = self
                     .update_state
                     .lock()
-                    .is_ok_and(|st| matches!(*st, about::UpdateUiState::Idle | about::UpdateUiState::Error(_)));
+                    .is_ok_and(|st| should_recheck_updates_from_header(&st));
                 if should_check {
                     self.start_update_check_bg();
                 }
+            }
+            HitAction::QuickToggleWinTheme => {
+                let next = compute_quick_win_theme_toggle(self.theme, &mut self.last_rustwin_theme);
+                if next == UiTheme::System {
+                    let _ = rustwin_vram::win_visual::refresh_win_visual();
+                    let _ = refresh_windows_dwm_accent();
+                }
+                self.theme = next;
+                self.theme_locked = false;
+                persist_hub_theme(next);
+                self.theme_stamp = Some(current_theme_file_stamp());
+                self.apply_dwm_chrome();
+                notify_bar_reload_look();
+                self.set_toast(
+                    if next == UiTheme::System {
+                        tr(
+                            self.lang,
+                            "Тема → Windows (нативный стиль ОС)",
+                            "Theme → Windows Native UI",
+                        )
+                        .to_string()
+                    } else {
+                        format!(
+                            "{} → {} (RustWin)",
+                            tr(self.lang, "Тема", "Theme"),
+                            next.title()
+                        )
+                    },
+                    false,
+                );
             }
             HitAction::HeaderMoreTabs => {
                 // Pop up a clean native Win32 menu with any overflow header tabs
@@ -6640,12 +7251,103 @@ impl HubApp {
                 );
             }
             HitAction::OpenPrivacyTools => {
+                self.trigger_action(HitAction::OpenSystemToolsSection(
+                    tools_panel::ToolsSection::FsPrivacy,
+                ));
+            }
+            HitAction::CheckBuildToolchains => {
+                let lang = self.lang;
+                let hwnd = self.hwnd;
+                if hwnd == 0 {
+                    let report = rustwin_vram::builder::detect_toolchains();
+                    let is_err = !report.has_c_cpp_compiler() && !report.has_rust();
+                    self.set_toast(report.summary_line(lang == Lang::Ru), is_err);
+                    return;
+                }
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-toolchain-probe".into())
+                    .spawn(move || {
+                        let report = rustwin_vram::builder::detect_toolchains();
+                        let msg = report.summary_line(lang == Lang::Ru);
+                        let is_err = !report.has_c_cpp_compiler() && !report.has_rust();
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 0));
+                        }
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                        }
+                    });
+                self.set_toast(
+                    tr(
+                        lang,
+                        "Поиск компиляторов C/C++/Rust (MSVC, Clang, Cargo)...",
+                        "Probing C/C++/Rust toolchains (MSVC, Clang, Cargo)...",
+                    ),
+                    false,
+                );
+            }
+            HitAction::OpenNativeCliTools => {
+                self.trigger_action(HitAction::OpenSystemToolsSection(
+                    tools_panel::ToolsSection::System,
+                ));
+                self.set_toast(
+                    tr(
+                        self.lang,
+                        "CLI: rustwin hash <файл> · du <папка> · find <маска> · dev uuid/b64/json",
+                        "CLI: rustwin hash <file> · du <dir> · find <glob> · dev uuid/b64/json",
+                    ),
+                    false,
+                );
+            }
+            HitAction::OpenSystemSubTab(sub) => {
+                self.onboarding_active = false;
+                self.clear_tooltip_state();
+                self.tab = HubTab::System;
+                self.system_subtab = sub;
+                self.search_focused = false;
+                self.confirm = None;
+                if let Ok(g) = self.shared.lock() {
+                    g.active_tab.store(HubTab::System as u8, Ordering::Release);
+                }
+                match sub {
+                    SystemSubTab::Overview if !self.drift_loaded && !self.drift_loading => {
+                        self.start_drift_scan_bg();
+                    }
+                    SystemSubTab::Services if !self.services_loaded && !self.services_loading => {
+                        self.start_services_scan_bg();
+                    }
+                    SystemSubTab::Tasks if !self.tasks_loaded && !self.tasks_loading => {
+                        self.start_tasks_scan_bg();
+                    }
+                    SystemSubTab::NetDisk if !self.net_disk_loaded && !self.net_disk_loading => {
+                        self.start_net_disk_scan_bg(None);
+                    }
+                    SystemSubTab::Crashes if !self.events_loaded && !self.events_loading => {
+                        self.start_events_scan_bg();
+                    }
+                    SystemSubTab::Doctor if !self.doctor_v2_loaded && !self.doctor_v2_loading => {
+                        self.start_doctor_v2_scan_bg(true);
+                    }
+                    SystemSubTab::Tools => {
+                        self.start_active_tools_section_scan_bg(false);
+                    }
+                    _ => {}
+                }
+            }
+            HitAction::OpenSystemToolsSection(section) => {
+                self.onboarding_active = false;
                 self.clear_tooltip_state();
                 self.tab = HubTab::System;
                 self.system_subtab = SystemSubTab::Tools;
-                self.tools_state.section = tools_panel::ToolsSection::FsPrivacy;
+                self.tools_state.section = section;
                 self.tools_state.scroll = 0;
-                self.start_fs_privacy_scan_bg();
+                self.search_focused = false;
+                self.confirm = None;
+                if let Ok(g) = self.shared.lock() {
+                    g.active_tab.store(HubTab::System as u8, Ordering::Release);
+                }
+                self.start_active_tools_section_scan_bg(false);
             }
             HitAction::OpenPluginsFolder => match rustwin_vram::plugins::plugins_dir() {
                 Ok(dir) => {
@@ -6876,63 +7578,76 @@ impl HubApp {
             HitAction::ToggleLang,
         );
 
-        // Persistent 1-click `↻ Обновления` / `Updates` pill (strictly opt-in — 0 auto network!)
-        let upd_available = self
+        // Persistent 1-click `↻ Обновления` / `Updates` CTA (strictly opt-in — 0 auto network!)
+        let (upd_avail_tag, upd_checking) = self
             .update_state
             .lock()
-            .is_ok_and(|st| matches!(*st, about::UpdateUiState::Available(_)));
-        let upd_checking = self
-            .update_state
-            .lock()
-            .is_ok_and(|st| matches!(*st, about::UpdateUiState::Checking | about::UpdateUiState::Downloading { .. }));
-        let upd_lbl = if upd_checking {
-            tr(self.lang, "Проверка...", "Checking...")
+            .map(|st| match &*st {
+                about::UpdateUiState::Available(info) => {
+                    let raw = if info.latest_tag.is_empty() {
+                        info.latest_version.as_str()
+                    } else {
+                        info.latest_tag.as_str()
+                    };
+                    (Some(about::format_version_tag(raw)), false)
+                }
+                about::UpdateUiState::Checking | about::UpdateUiState::Downloading { .. } => {
+                    (None, true)
+                }
+                _ => (None, false),
+            })
+            .unwrap_or((None, false));
+        let upd_available = upd_avail_tag.is_some();
+        let upd_lbl = if let Some(ref tag) = upd_avail_tag {
+            if self.lang == Lang::Ru {
+                format!("Обновить → {tag}")
+            } else {
+                format!("Update → {tag}")
+            }
+        } else if upd_checking {
+            tr(self.lang, "Проверка...", "Checking...").to_string()
         } else {
-            tr(self.lang, "Обновления", "Updates")
+            tr(self.lang, "Обновления", "Updates").to_string()
         };
         let icon_slot = self.dip(18);
-        let dot_slot = if upd_available { self.dip(12) } else { 0 };
-        let upd_w = (measure_text_width(mem_dc, f_small, upd_lbl)
-            + icon_slot
-            + dot_slot
-            + self.dip(22))
-        .clamp(self.dip(98), self.dip(148));
-        let upd_rc = Rect::new(lang_rc.left - self.dip(8) - upd_w, ctrl_y, upd_w, ctrl_h);
+        let upd_max_w = if upd_available { self.dip(184) } else { self.dip(146) };
+        let upd_w = (measure_text_width(mem_dc, f_small, &upd_lbl) + icon_slot + self.dip(22))
+            .clamp(self.dip(102), upd_max_w);
+        let upd_rc = Rect::new(lang_rc.left - self.dip(6) - upd_w, ctrl_y, upd_w, ctrl_h);
         let upd_hov = upd_rc.contains(self.hover_pt.0, self.hover_pt.1);
-        let upd_bg = if upd_hov { p.hover } else { p.pill_bg };
-        let upd_bd = if upd_hov || upd_available { p.accent } else { p.border };
+        let (upd_bg, upd_bd, upd_ico_col, upd_txt_col) = if upd_available {
+            let ink = contrasting_ink(p.accent);
+            (p.accent, p.accent, ink, ink)
+        } else {
+            (
+                if upd_hov { p.hover } else { p.pill_bg },
+                p.accent,
+                p.accent,
+                p.text,
+            )
+        };
         draw_round_box(mem_dc, upd_rc, upd_bg, upd_bd, self.dip(8));
         draw_refresh_icon(
             mem_dc,
             canvas,
-            upd_rc.left + self.dip(15),
+            upd_rc.left + self.dip(14),
             upd_rc.top + ctrl_h / 2,
             self.dip(5).max(4),
-            if upd_available || upd_hov { p.accent } else { p.text_secondary },
+            upd_ico_col,
         );
         draw_text(
             mem_dc,
             f_small,
-            if upd_available || upd_hov { p.text } else { p.text_secondary },
-            upd_lbl,
+            upd_txt_col,
+            &upd_lbl,
             Rect::new(
-                upd_rc.left + self.dip(26),
+                upd_rc.left + self.dip(25),
                 upd_rc.top,
-                (upd_rc.width() - self.dip(32) - dot_slot).max(40),
+                (upd_rc.width() - self.dip(31)).max(40),
                 ctrl_h,
             ),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
-        if upd_available {
-            let dot_r = self.dip(3).max(3) as f32;
-            canvas.draw_circle_aa(
-                (upd_rc.right - self.dip(10)) as f32,
-                (upd_rc.top + ctrl_h / 2) as f32,
-                dot_r,
-                p.accent,
-                p.accent,
-            );
-        }
         self.hits.push(HitZone {
             rect: upd_rc,
             action: HitAction::HeaderUpdates,
@@ -6943,7 +7658,57 @@ impl HubApp {
             is_icon: false,
         });
 
-        let mut right_edge = upd_rc.left - self.dip(8);
+        // 1-Click Instant `Win ↔ RustWin` Theme Toggle Pill right next to Updates & RU/EN
+        let is_win_theme = self.theme == UiTheme::System;
+        let theme_lbl = if is_win_theme {
+            tr(self.lang, "Тема: RustWin", "RustWin UI")
+        } else {
+            tr(self.lang, "Тема: Win", "Windows UI")
+        };
+        let swatch_slot = self.dip(14);
+        let theme_w = (measure_text_width(mem_dc, f_small, theme_lbl) + swatch_slot + self.dip(20))
+            .clamp(self.dip(88), self.dip(138));
+        let theme_rc = Rect::new(upd_rc.left - self.dip(6) - theme_w, ctrl_y, theme_w, ctrl_h);
+        let theme_hov = theme_rc.contains(self.hover_pt.0, self.hover_pt.1);
+        let theme_bg = if theme_hov { p.hover } else { p.pill_bg };
+        let theme_bd = if theme_hov { p.accent } else { p.border };
+        draw_round_box(mem_dc, theme_rc, theme_bg, theme_bd, self.dip(8));
+        let swatch_col = if is_win_theme {
+            self.last_rustwin_theme.palette().accent
+        } else {
+            p.cyan
+        };
+        canvas.draw_circle_aa(
+            (theme_rc.left + self.dip(12)) as f32,
+            (theme_rc.top + ctrl_h / 2) as f32,
+            self.dip(4).max(3) as f32,
+            swatch_col,
+            swatch_col,
+        );
+        draw_text(
+            mem_dc,
+            f_small,
+            p.text,
+            theme_lbl,
+            Rect::new(
+                theme_rc.left + self.dip(21),
+                theme_rc.top,
+                (theme_rc.width() - self.dip(27)).max(36),
+                ctrl_h,
+            ),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        self.hits.push(HitZone {
+            rect: theme_rc,
+            action: HitAction::QuickToggleWinTheme,
+        });
+        self.tips.push(TipZone {
+            rect: theme_rc,
+            key: TipKey::QuickThemeToggle,
+            is_icon: false,
+        });
+
+        let mut right_edge = theme_rc.left - self.dip(8);
 
         // Compact live GPU temp + 0 VRAM telemetry pill (shown when space allows; read-only tooltip, never clickable)
         let telem_txt = if let Some(ref sn) = self.snap {
@@ -8489,13 +9254,15 @@ impl HubApp {
 
         // 1. Summary Header + Sort Pills + Refresh
         let hdr_h = self.dip(34);
-        let total_kb: u64 = self.apps.iter().map(|a| a.estimated_size_kb).sum();
+        let core_cnt = CORE_RUSTWIN_TOOLS.len();
+        let total_apps_cnt = core_cnt + self.apps.len();
+        let core_kb: u64 = self.core_app_sizes_kb.iter().sum();
+        let total_kb: u64 = core_kb + self.apps.iter().map(|a| a.estimated_size_kb).sum::<u64>();
         let sum_badge = if self.apps_loading && !self.apps_loaded {
             tr(lang, "Сканирование реестра...", "Scanning registry...").to_string()
         } else {
             format!(
-                "{} {} · {}",
-                self.apps.len(),
+                "{total_apps_cnt} {} · {}",
                 tr(lang, "прогр.", "apps"),
                 format_kb_bilingual(total_kb, lang)
             )
@@ -8631,12 +9398,12 @@ impl HubApp {
             fx += sw + self.dip(5);
         }
 
-        let filtered = self.filtered_apps_indices();
+        let filtered_rows = self.filtered_installed_rows();
         let shown_lbl = format!(
             "{}: {} / {}",
             tr(lang, "Показано", "Showing"),
-            filtered.len(),
-            self.apps.len()
+            filtered_rows.len(),
+            total_apps_cnt
         );
         if area.right - fx >= self.dip(70) {
             draw_text(
@@ -8700,12 +9467,12 @@ impl HubApp {
         let row_h = self.dip(44);
         let vis = ((tbl_h - th_h - self.dip(4)) / row_h).max(1) as usize;
         self.last_apps_vis_rows = vis;
-        let max_sc = filtered.len().saturating_sub(vis);
+        let max_sc = filtered_rows.len().saturating_sub(vis);
         if self.apps_scroll > max_sc {
             self.apps_scroll = max_sc;
         }
 
-        if filtered.is_empty() {
+        if filtered_rows.is_empty() {
             let empty_msg = if self.apps_loading {
                 tr(lang, "Загрузка установленных программ из реестра...", "Loading installed applications from registry...")
             } else {
@@ -8720,11 +9487,11 @@ impl HubApp {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
         } else {
-            let visible_rows: Vec<apps::InstalledApp> = filtered
+            let visible_rows: Vec<apps::InstalledApp> = filtered_rows
                 .iter()
                 .skip(self.apps_scroll)
                 .take(vis)
-                .filter_map(|&idx| self.apps.get(idx).cloned())
+                .cloned()
                 .collect();
             for (vi, app) in visible_rows.iter().enumerate() {
                 let ry = tbl_rc.top + th_h + self.dip(2) + vi as i32 * row_h;
@@ -8734,6 +9501,7 @@ impl HubApp {
                     inner_w - self.dip(6),
                     row_h - self.dip(2),
                 );
+                let is_core = app.key_name.starts_with(RUSTWIN_CORE_KEY_PREFIX);
                 let app_id = app.stable_id();
                 let sel = self.selected_app_id.as_deref() == Some(app_id.as_str());
                 let hov = rrc.contains(self.hover_pt.0, self.hover_pt.1);
@@ -8745,17 +9513,52 @@ impl HubApp {
                     fill_solid(hdc, rrc, p.surface_alt);
                 }
 
-                // Line 1: Display name
-                draw_text(
-                    hdc,
-                    f_sub,
-                    p.text,
-                    &app.display_name,
-                    Rect::new(tbl_rc.left + self.dip(14), ry + self.dip(4), name_w, self.dip(20)),
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
+                // Line 1: Display name (+ RustWin Core · 0.0 MiB VRAM badge for built-in components)
+                if is_core {
+                    let core_badge = "RustWin Core · 0.0 MiB VRAM";
+                    let cb_w = measure_text_width(hdc, f_mono_s, core_badge) + self.dip(12);
+                    let name_cap = (name_w - cb_w - self.dip(10)).max(self.dip(110));
+                    let name_draw_w = measure_text_width(hdc, f_sub, &app.display_name).min(name_cap);
+                    draw_text(
+                        hdc,
+                        f_sub,
+                        p.text,
+                        &app.display_name,
+                        Rect::new(tbl_rc.left + self.dip(14), ry + self.dip(4), name_draw_w + self.dip(4), self.dip(20)),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    let cb_x = tbl_rc.left + self.dip(14) + name_draw_w + self.dip(8);
+                    let cb_avail = (tbl_rc.left + self.dip(14) + name_w - cb_x).max(0);
+                    if cb_avail >= self.dip(90) {
+                        let cb_rc = Rect::new(cb_x, ry + self.dip(5), cb_w.min(cb_avail), self.dip(18));
+                        draw_round_box(hdc, cb_rc, p.safety_green_bg, p.safety_green_fg, self.dip(5));
+                        draw_text(
+                            hdc,
+                            f_mono_s,
+                            p.safety_green_fg,
+                            core_badge,
+                            Rect::new(cb_rc.left + self.dip(4), cb_rc.top, (cb_rc.width() - self.dip(8)).max(24), cb_rc.height()),
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                    }
+                } else {
+                    draw_text(
+                        hdc,
+                        f_sub,
+                        p.text,
+                        &app.display_name,
+                        Rect::new(tbl_rc.left + self.dip(14), ry + self.dip(4), name_w, self.dip(20)),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
                 // Line 2: Publisher + scope tag
-                let scope_tag = if app.is_user_scope { "HKCU" } else { "HKLM" };
+                let scope_tag = if is_core {
+                    tr(lang, "В комплекте", "Included")
+                } else if app.is_user_scope {
+                    "HKCU"
+                } else {
+                    "HKLM"
+                };
                 let pub_line = if app.publisher.is_empty() {
                     scope_tag.to_string()
                 } else {
@@ -8771,21 +9574,33 @@ impl HubApp {
                 );
 
                 // Version
-                let ver_txt = if app.version.is_empty() { "—" } else { &app.version };
+                let ver_txt = if app.version.is_empty() {
+                    "—".to_string()
+                } else if is_core {
+                    format!("v{}", app.version)
+                } else {
+                    app.version.clone()
+                };
                 draw_text(
                     hdc,
                     f_mono_s,
-                    p.muted,
-                    ver_txt,
+                    if is_core { p.accent } else { p.muted },
+                    &ver_txt,
                     Rect::new(x_ver, ry, w_ver, row_h),
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
                 // Size
-                let sz_txt = format_kb_bilingual(app.estimated_size_kb, lang);
+                let sz_txt = if is_core && app.estimated_size_kb == 0 {
+                    "0 VRAM".to_string()
+                } else {
+                    format_kb_bilingual(app.estimated_size_kb, lang)
+                };
                 draw_text(
                     hdc,
                     f_mono,
-                    if app.estimated_size_kb >= 512 * 1024 {
+                    if is_core && app.estimated_size_kb == 0 {
+                        p.green
+                    } else if app.estimated_size_kb >= 512 * 1024 {
                         p.accent
                     } else if app.estimated_size_kb > 0 {
                         p.text
@@ -8797,11 +9612,17 @@ impl HubApp {
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
                 );
                 // Install Date
-                let dt_txt = if app.install_date.is_empty() { "—" } else { &app.install_date };
+                let dt_txt = if is_core {
+                    tr(lang, "Встроен", "Built-in")
+                } else if app.install_date.is_empty() {
+                    "—"
+                } else {
+                    &app.install_date
+                };
                 draw_text(
                     hdc,
                     f_mono_s,
-                    p.muted,
+                    if is_core { p.green } else { p.muted },
                     dt_txt,
                     Rect::new(x_date, ry, w_date, row_h),
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
@@ -8825,7 +9646,7 @@ impl HubApp {
             sb_track,
             self.apps_scroll,
             vis,
-            filtered.len(),
+            filtered_rows.len(),
             p.track,
             p.border,
         );
@@ -8838,10 +9659,11 @@ impl HubApp {
             );
             self.paint_confirm_bar(hdc, p, f_sub, f_small, area, act_y, &prompt);
         } else {
-            let has_sel = self.selected_app_row().is_some();
-            let can_uninstall = self
-                .selected_app_row()
-                .is_some_and(|a| apps::best_uninstall_cmd(a).is_some());
+            let sel_row = self.selected_app_row();
+            let has_sel = sel_row.is_some();
+            let can_uninstall = sel_row
+                .as_ref()
+                .is_some_and(|a| !a.key_name.starts_with(RUSTWIN_CORE_KEY_PREFIX) && apps::best_uninstall_cmd(a).is_some());
             let b_uninst = Rect::new(area.left, act_y + self.dip(4), self.dip(156), self.dip(36));
             let b_folder = Rect::new(b_uninst.right + self.dip(8), act_y + self.dip(4), self.dip(148), self.dip(36));
             let b_copy = Rect::new(b_folder.right + self.dip(8), act_y + self.dip(4), self.dip(132), self.dip(36));
@@ -8965,8 +9787,11 @@ impl HubApp {
         let installed_cnt = self.installed_catalog_ids.len();
 
         let pack_btn_w = if let Some(pack) = self.suite_pack {
-            let (rem_ids, rem_mb) =
-                dream_suite::remaining_pack_defaults_cached(pack, &self.installed_catalog_ids);
+            let (rem_ids, rem_mb) = smart_remaining_pack_defaults(
+                pack,
+                &self.installed_catalog_ids,
+                &self.paid_incumbents,
+            );
             let btn_lbl = if rem_ids.is_empty() {
                 tr(
                     lang,
@@ -9358,8 +10183,8 @@ impl HubApp {
         let inner_w = tbl_rc.width() - sb_gutter;
         let hdr_right_lbl = tr(
             lang,
-            "Лицензия · Размер · Действие",
-            "License · Size · Action",
+            "Рейтинг · Лицензия · Размер · Действие",
+            "Rating · License · Size · Action",
         );
         let hdr_right_w = measure_text_width(hdc, f_small, hdr_right_lbl) + self.dip(12);
         let hdr_left_txt = if let Some(pack) = self.suite_pack {
@@ -9398,7 +10223,7 @@ impl HubApp {
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
 
-        let row_h = self.dip(68);
+        let row_h = self.dip(84);
         let vis = ((tbl_h - th_h - self.dip(4)) / row_h).max(1) as usize;
         self.last_suite_vis_rows = vis;
         let max_sc = filtered.len().saturating_sub(vis);
@@ -9453,12 +10278,12 @@ impl HubApp {
                 let content_left = tbl_rc.left + self.dip(14);
                 let content_right = x_act - self.dip(12);
 
-                // ---- Line 1: Right-anchored Est Size + License badges ----
+                // ---- Line 1: Right-anchored Est Size + License + Recommendation (1/5..5/5) badges ----
                 let pill_h = self.dip(20);
-                let line1_y = ry + self.dip(5);
+                let line1_y = ry + self.dip(6);
                 let size_str = dream_suite::format_est_size(app.est_mb, is_ru);
                 let size_w = (measure_text_width(hdc, f_mono_s, &size_str) + self.dip(14))
-                    .max(self.dip(58));
+                    .max(self.dip(56));
                 let size_rc = Rect::new(content_right - size_w, line1_y, size_w, pill_h);
                 draw_round_box(hdc, size_rc, p.track, p.border, self.dip(5));
                 draw_text(
@@ -9474,7 +10299,7 @@ impl HubApp {
                     || app.license.eq_ignore_ascii_case("Freeware");
                 let lic_col = if lic_is_proprietary { p.warm } else { p.green };
                 let lic_w = (measure_text_width(hdc, f_mono_s, app.license) + self.dip(14))
-                    .clamp(self.dip(48), self.dip(148));
+                    .clamp(self.dip(48), self.dip(156));
                 let lic_rc = Rect::new(size_rc.left - self.dip(6) - lic_w, line1_y, lic_w, pill_h);
                 draw_round_box(hdc, lic_rc, p.track, lic_col, self.dip(5));
                 draw_text(
@@ -9486,8 +10311,23 @@ impl HubApp {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
 
-                // ---- Line 1: Left-to-right Name + INSTALLED badge + Replaces badge ----
-                let left_limit = lic_rc.left - self.dip(10);
+                let rec_lbl = app.recommendation_label(is_ru);
+                let (rec_bg, rec_bd, rec_fg) = recommendation_badge_colors(app.recommendation, p);
+                let rec_w = (measure_text_width(hdc, f_mono_s, rec_lbl) + self.dip(14))
+                    .clamp(self.dip(78), self.dip(136));
+                let rec_rc = Rect::new(lic_rc.left - self.dip(6) - rec_w, line1_y, rec_w, pill_h);
+                draw_round_box(hdc, rec_rc, rec_bg, rec_bd, self.dip(5));
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    rec_fg,
+                    rec_lbl,
+                    Rect::new(rec_rc.left + self.dip(4), rec_rc.top, rec_rc.width() - self.dip(8), pill_h),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+
+                // ---- Line 1: Left-to-right Name + INSTALLED + Smart Incumbent badge + Replaces badge ----
+                let left_limit = rec_rc.left - self.dip(10);
                 let mut lx = content_left;
 
                 let inst_lbl = tr(lang, "УСТАНОВЛЕНО", "INSTALLED");
@@ -9524,6 +10364,45 @@ impl HubApp {
                     lx += inst_w + self.dip(6);
                 }
 
+                // Smart MS Office / Adobe / WinRAR / VS incumbent advice pill
+                let advice_pill = match app.incumbent_advice(&self.paid_incumbents) {
+                    rustwin_vram::suite_catalog::IncumbentAdvice::OptionalMigration { incumbent } => {
+                        let txt = if is_ru {
+                            format!("Есть {incumbent} · по желанию")
+                        } else {
+                            format!("Has {incumbent} · optional")
+                        };
+                        Some((txt, p.safety_info_bg, p.border, p.safety_info_fg))
+                    }
+                    rustwin_vram::suite_catalog::IncumbentAdvice::RecommendedDefault { missing } => {
+                        let txt = if is_ru {
+                            format!("Нет {missing} · рекомендуем")
+                        } else {
+                            format!("No {missing} · recommended")
+                        };
+                        Some((txt, p.safety_green_bg, p.safety_green_fg, p.safety_green_fg))
+                    }
+                    rustwin_vram::suite_catalog::IncumbentAdvice::None => None,
+                };
+                if let Some((adv_txt, adv_bg, adv_bd, adv_fg)) = advice_pill {
+                    let adv_rem = left_limit - lx;
+                    if adv_rem >= self.dip(96) {
+                        let adv_w = (measure_text_width(hdc, f_small, &adv_txt) + self.dip(14))
+                            .min(adv_rem);
+                        let adv_rc = Rect::new(lx, line1_y, adv_w, pill_h);
+                        draw_round_box(hdc, adv_rc, adv_bg, adv_bd, self.dip(5));
+                        draw_text(
+                            hdc,
+                            f_small,
+                            adv_fg,
+                            &adv_txt,
+                            Rect::new(adv_rc.left + self.dip(6), adv_rc.top, (adv_rc.width() - self.dip(12)).max(24), pill_h),
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                        lx += adv_w + self.dip(6);
+                    }
+                }
+
                 let rep_rem = left_limit - lx;
                 if rep_rem >= self.dip(84) {
                     let rep_txt = format!(
@@ -9545,15 +10424,19 @@ impl HubApp {
                     );
                 }
 
-                // ---- Line 2: Plain RU/EN description ----
+                // ---- Line 2: Clear plain-language "Для чего" description (2-line generous wrapped height) ----
                 let desc_w = (content_right - content_left).max(self.dip(120));
-                draw_text(
+                let desc_line = format!(
+                    "{}: {}",
+                    tr(lang, "Для чего", "What it's for"),
+                    app.desc(is_ru)
+                );
+                draw_text_wrapped(
                     hdc,
                     f_small,
-                    p.muted,
-                    app.desc(is_ru),
-                    Rect::new(content_left, ry + self.dip(28), desc_w, self.dip(18)),
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    p.text_secondary,
+                    &desc_line,
+                    Rect::new(content_left, ry + self.dip(29), desc_w, self.dip(33)),
                 );
 
                 // ---- Line 3: Amber ⚠ warning note OR quiet WinGet package ID / Pack tag ----
@@ -9564,7 +10447,7 @@ impl HubApp {
                         f_small,
                         p.warm,
                         &warn_line,
-                        Rect::new(content_left, ry + self.dip(47), desc_w, self.dip(17)),
+                        Rect::new(content_left, ry + self.dip(63), desc_w, self.dip(17)),
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     );
                 } else {
@@ -9582,7 +10465,7 @@ impl HubApp {
                         f_mono_s,
                         p.muted,
                         &meta_line,
-                        Rect::new(content_left, ry + self.dip(47), desc_w, self.dip(17)),
+                        Rect::new(content_left, ry + self.dip(63), desc_w, self.dip(17)),
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     );
                 }
@@ -9724,12 +10607,16 @@ impl HubApp {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
+        let ms = self.modules_state.clone();
+        let gpu_on = self.autopilot_enabled || ms.gpu_lease_auto_yield;
+        let cards = build_builtin_module_cards(&ms, gpu_on, lang);
+
         let list_top = area.top + hdr_h + self.dip(8);
         let vp_h = (area.bottom - list_top).max(160);
         let cols = if area.width() < self.dip(888) { 1 } else { 2 };
         let gap = self.dip(12);
-        let card_h = self.dip(116);
-        let rows = (8 + cols - 1) / cols;
+        let card_h = self.dip(124);
+        let rows = (cards.len() as i32 + cols - 1) / cols;
         let total_h = rows * card_h + (rows - 1).max(0) * gap + self.dip(4);
         let max_scroll = (total_h - vp_h).max(0);
         self.modules_max_scroll = max_scroll;
@@ -9748,153 +10635,6 @@ impl HubApp {
         let clipped_canvas = canvas.clipped(clip_rc);
         let hits_start = self.hits.len();
         let tips_start = self.tips.len();
-
-        let ms = self.modules_state.clone();
-        let gpu_on = self.autopilot_enabled || ms.gpu_lease_auto_yield;
-
-        enum ModControl {
-            Toggle(ModuleToggleKind, bool, Option<(&'static str, HitAction)>),
-            ActionOnly(&'static str, bool, &'static str, HitAction),
-        }
-        struct ModCardSpec {
-            title: &'static str,
-            desc: &'static str,
-            shortcut: String,
-            tip: TipKey,
-            ctrl: ModControl,
-        }
-        let launch_btn = |kind: ModuleToggleKind| -> Option<(&'static str, HitAction)> {
-            module_launch_target(kind)
-                .map(|(exe, args)| (tr(lang, "Открыть", "Open"), HitAction::LaunchModuleApp(exe, args)))
-        };
-        let cards = [
-            ModCardSpec {
-                title: tr(lang, "Скриншотер и редактор", "Snip & Annotate"),
-                desc: tr(
-                    lang,
-                    "Мгновенный захват области экрана со стрелками, размытием и копированием в буфер.",
-                    "Instant screen region capture with arrows, blur redaction, and clipboard copy.",
-                ),
-                shortcut: ms.snip_shortcut.clone(),
-                tip: TipKey::ModSnip,
-                ctrl: ModControl::Toggle(
-                    ModuleToggleKind::Snip,
-                    ms.snip_annotate,
-                    launch_btn(ModuleToggleKind::Snip),
-                ),
-            },
-            ModCardSpec {
-                title: tr(lang, "Палитра команд и буфер", "Command Palette & Clipboard"),
-                desc: tr(
-                    lang,
-                    "Быстрый запуск программ, поиск файлов, калькулятор и история буфера обмена.",
-                    "Fast app launcher, instant file search, calculator, and clipboard history.",
-                ),
-                shortcut: ms.palette_shortcut.clone(),
-                tip: TipKey::ModPalette,
-                ctrl: ModControl::Toggle(
-                    ModuleToggleKind::Palette,
-                    ms.palette_hotkeys,
-                    launch_btn(ModuleToggleKind::Palette),
-                ),
-            },
-            ModCardSpec {
-                title: tr(lang, "Плавающая панель и пульт", "Floating Bar & Quick Panel"),
-                desc: tr(
-                    lang,
-                    "Компактный пульт громкости, яркости и датчиков с нулевым расходом видеопамяти.",
-                    "Compact zero-VRAM quick controls for volume, brightness, and live system sensors.",
-                ),
-                shortcut: ms.bar_shortcut.clone(),
-                tip: TipKey::ModBar,
-                ctrl: ModControl::Toggle(
-                    ModuleToggleKind::Bar,
-                    ms.stage_a_floating_wings,
-                    launch_btn(ModuleToggleKind::Bar),
-                ),
-            },
-            ModCardSpec {
-                title: tr(lang, "Подсветка активного окна", "Active Window Border"),
-                desc: tr(
-                    lang,
-                    "Тонкая акцентная рамка вокруг окна в фокусе — помогает мгновенно видеть активное окно.",
-                    "Subtle accent frame around the focused window so you always see where keyboard focus is.",
-                ),
-                shortcut: tr(lang, "Авто", "Auto").to_string(),
-                tip: TipKey::ModBorder,
-                ctrl: ModControl::Toggle(ModuleToggleKind::Border, ms.active_border, None),
-            },
-            ModCardSpec {
-                title: tr(lang, "Быстрый блокнот RustWin Pad", "RustWin Pad"),
-                desc: tr(
-                    lang,
-                    "Сверхлёгкий нативный текстовый редактор. Переключатель привязывает .txt только для вашего профиля.",
-                    "Ultra-fast native text editor. The switch associates .txt files for your current user only.",
-                ),
-                shortcut: if ms.pad_registered {
-                    tr(lang, ".txt привязан", ".txt bound").to_string()
-                } else {
-                    tr(lang, ".txt по умолч.", ".txt default").to_string()
-                },
-                tip: TipKey::ModPad,
-                ctrl: ModControl::Toggle(
-                    ModuleToggleKind::Pad,
-                    ms.pad_registered,
-                    launch_btn(ModuleToggleKind::Pad),
-                ),
-            },
-            ModCardSpec {
-                title: tr(lang, "Защита от фризов GPU", "GPU Freeze Guard"),
-                desc: tr(
-                    lang,
-                    "Автопилот видеопамяти: мягко освобождает VRAM от локального ИИ при запуске игр и тяжёлых 3D-задач.",
-                    "VRAM Autopilot: asks local AI runtimes to yield video memory when games or 3D apps start.",
-                ),
-                shortcut: if gpu_on {
-                    tr(lang, "Автопилот активен", "Autopilot active").to_string()
-                } else {
-                    tr(lang, "Ручной режим", "Manual mode").to_string()
-                },
-                tip: TipKey::ModGpuShield,
-                ctrl: ModControl::Toggle(ModuleToggleKind::GpuShield, gpu_on, None),
-            },
-            ModCardSpec {
-                title: tr(lang, "ИИ-мост (MCP Server)", "AI Bridge (MCP Server)"),
-                desc: tr(
-                    lang,
-                    "Локальный сервер Model Context Protocol для безопасного доступа ИИ-ассистентов к статусу ПК.",
-                    "Local Model Context Protocol bridge letting supported AI clients inspect PC health safely.",
-                ),
-                shortcut: "rustwin-mcp.exe".to_string(),
-                tip: TipKey::ModMcp,
-                ctrl: ModControl::ActionOnly(
-                    if ms.mcp_exe_present {
-                        tr(lang, "Готов", "Ready")
-                    } else {
-                        tr(lang, "Не найден", "Missing")
-                    },
-                    ms.mcp_exe_present,
-                    tr(lang, "Настроить MCP", "Configure MCP"),
-                    HitAction::SetupMcp,
-                ),
-            },
-            ModCardSpec {
-                title: tr(lang, "Защита приватности и USB", "Privacy & USB Guard"),
-                desc: tr(
-                    lang,
-                    "Очистка EXIF/GPS метаданных, шредер файлов, следы проводника и защита флешек USB.",
-                    "Lossless EXIF/GPS stripping, file shredder, Explorer trace cleanup, and USB protection.",
-                ),
-                shortcut: tr(lang, "Инструменты", "Tools").to_string(),
-                tip: TipKey::ModPrivacy,
-                ctrl: ModControl::ActionOnly(
-                    tr(lang, "Доступен", "Available"),
-                    true,
-                    tr(lang, "Открыть", "Open"),
-                    HitAction::OpenPrivacyTools,
-                ),
-            },
-        ];
 
         let ip = self.dip(14);
         for (i, card) in cards.into_iter().enumerate() {
@@ -9937,6 +10677,12 @@ impl HubApp {
                 p,
             );
 
+            // Necessity rating badge (color-coded 5/5 База | 4/5 Советуем | 3/5 Полезно)
+            let rate_lbl = module_recommendation_label(card.rating, lang);
+            let (rate_bg, rate_bd, rate_fg) = recommendation_badge_colors(card.rating, p);
+            let rate_w = (measure_text_width(hdc, f_mono_s, rate_lbl) + self.dip(14))
+                .clamp(self.dip(76), self.dip(126));
+
             match card.ctrl {
                 ModControl::Toggle(kind, on, open_opt) => {
                     let sw_rc = Rect::new(
@@ -9951,22 +10697,22 @@ impl HubApp {
                         action: HitAction::ToggleModule(kind),
                     });
 
-                    // Plain 2-line wrapped description
+                    // Plain-language 2-line wrapped "Для чего" description
                     draw_text_wrapped(
                         hdc,
                         f_small,
-                        p.muted,
+                        p.text_secondary,
                         card.desc,
                         Rect::new(
                             rc.left + ip,
                             rc.top + self.dip(38),
                             rc.width() - ip * 2,
-                            self.dip(38),
+                            self.dip(44),
                         ),
                     );
 
-                    // Bottom metadata row: shortcut badge + optional Launch button
-                    let bot_y = rc.bottom - self.dip(32);
+                    // Bottom metadata row: necessity badge + shortcut badge + optional Launch button
+                    let bot_y = rc.bottom - self.dip(34);
                     let mut left_avail = rc.width() - ip * 2;
                     if let Some((btn_lbl, act)) = open_opt {
                         let bw = (measure_text_width(hdc, f_small, btn_lbl) + self.dip(20))
@@ -9975,18 +10721,32 @@ impl HubApp {
                         self.draw_btn(hdc, f_small, p, brc, btn_lbl, p.pill_bg, p.text, act);
                         left_avail = (brc.left - rc.left - ip - self.dip(8)).max(60);
                     }
-                    let sc_w = (measure_text_width(hdc, f_mono_s, &card.shortcut) + self.dip(14))
-                        .min(left_avail);
-                    let sc_rc = Rect::new(rc.left + ip, bot_y + self.dip(2), sc_w, self.dip(20));
-                    draw_round_box(hdc, sc_rc, p.surface_alt, p.border, self.dip(5));
+                    let rate_draw_w = rate_w.min(left_avail);
+                    let rate_rc = Rect::new(rc.left + ip, bot_y + self.dip(2), rate_draw_w, self.dip(20));
+                    draw_round_box(hdc, rate_rc, rate_bg, rate_bd, self.dip(5));
                     draw_text(
                         hdc,
                         f_mono_s,
-                        if is_active { p.text_secondary } else { p.muted },
-                        &card.shortcut,
-                        sc_rc,
+                        rate_fg,
+                        rate_lbl,
+                        Rect::new(rate_rc.left + self.dip(4), rate_rc.top, (rate_rc.width() - self.dip(8)).max(20), rate_rc.height()),
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     );
+                    let sc_avail = (left_avail - rate_draw_w - self.dip(6)).max(0);
+                    if sc_avail >= self.dip(44) {
+                        let sc_w = (measure_text_width(hdc, f_mono_s, &card.shortcut) + self.dip(14))
+                            .min(sc_avail);
+                        let sc_rc = Rect::new(rate_rc.right + self.dip(6), bot_y + self.dip(2), sc_w, self.dip(20));
+                        draw_round_box(hdc, sc_rc, p.surface_alt, p.border, self.dip(5));
+                        draw_text(
+                            hdc,
+                            f_mono_s,
+                            if is_active { p.text_secondary } else { p.muted },
+                            &card.shortcut,
+                            Rect::new(sc_rc.left + self.dip(4), sc_rc.top, (sc_rc.width() - self.dip(8)).max(20), sc_rc.height()),
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                    }
                 }
                 ModControl::ActionOnly(status_lbl, ok, btn_lbl, act) => {
                     let st_rc = Rect::new(
@@ -10013,35 +10773,49 @@ impl HubApp {
                     draw_text_wrapped(
                         hdc,
                         f_small,
-                        p.muted,
+                        p.text_secondary,
                         card.desc,
                         Rect::new(
                             rc.left + ip,
                             rc.top + self.dip(38),
                             rc.width() - ip * 2,
-                            self.dip(38),
+                            self.dip(44),
                         ),
                     );
 
-                    let bot_y = rc.bottom - self.dip(32);
+                    let bot_y = rc.bottom - self.dip(34);
                     let bw = (measure_text_width(hdc, f_small, btn_lbl) + self.dip(22))
-                        .max(self.dip(88));
+                        .max(self.dip(84));
                     let brc = Rect::new(rc.right - ip - bw, bot_y, bw, self.dip(24));
                     self.draw_btn(hdc, f_small, p, brc, btn_lbl, p.pill_bg, p.accent, act);
 
-                    let sc_avail = (brc.left - rc.left - ip - self.dip(8)).max(60);
-                    let sc_w = (measure_text_width(hdc, f_mono_s, &card.shortcut) + self.dip(14))
-                        .min(sc_avail);
-                    let sc_rc = Rect::new(rc.left + ip, bot_y + self.dip(2), sc_w, self.dip(20));
-                    draw_round_box(hdc, sc_rc, p.surface_alt, p.border, self.dip(5));
+                    let left_avail = (brc.left - rc.left - ip - self.dip(8)).max(60);
+                    let rate_draw_w = rate_w.min(left_avail);
+                    let rate_rc = Rect::new(rc.left + ip, bot_y + self.dip(2), rate_draw_w, self.dip(20));
+                    draw_round_box(hdc, rate_rc, rate_bg, rate_bd, self.dip(5));
                     draw_text(
                         hdc,
                         f_mono_s,
-                        p.muted,
-                        &card.shortcut,
-                        sc_rc,
+                        rate_fg,
+                        rate_lbl,
+                        Rect::new(rate_rc.left + self.dip(4), rate_rc.top, (rate_rc.width() - self.dip(8)).max(20), rate_rc.height()),
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     );
+                    let sc_avail = (left_avail - rate_draw_w - self.dip(6)).max(0);
+                    if sc_avail >= self.dip(44) {
+                        let sc_w = (measure_text_width(hdc, f_mono_s, &card.shortcut) + self.dip(14))
+                            .min(sc_avail);
+                        let sc_rc = Rect::new(rate_rc.right + self.dip(6), bot_y + self.dip(2), sc_w, self.dip(20));
+                        draw_round_box(hdc, sc_rc, p.surface_alt, p.border, self.dip(5));
+                        draw_text(
+                            hdc,
+                            f_mono_s,
+                            p.muted,
+                            &card.shortcut,
+                            Rect::new(sc_rc.left + self.dip(4), sc_rc.top, (sc_rc.width() - self.dip(8)).max(20), sc_rc.height()),
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                    }
                 }
             }
         }
@@ -10145,7 +10919,7 @@ impl HubApp {
             );
         }
 
-        let title = tr(lang, "Пользовательские плагины (.toml)", "Custom Local Plugins (.toml)");
+        let title = tr(lang, "Встроенные инструменты и свои плагины", "Built-in Tools & Custom Plugins");
         let title_limit = (if is_elevated_blocked { ref_rc.left } else { example_rc.left })
             - area.left
             - self.dip(32);
@@ -10172,9 +10946,183 @@ impl HubApp {
         let body_rc = Rect::new(area.left, body_top, area.width(), body_h);
 
         let snapshot = self.custom_plugins.clone();
+
+        // Compute unified scrollable content height:
+        // Section 1 (always visible & scrollable, even when elevated): 8 Built-in RustWin Core Tools
+        // Section 2 (directly below): Custom %LOCALAPPDATA%\RustWin\plugins\*.toml
+        let sec_hdr_h = self.dip(26);
+        let gap = self.dip(10);
+        let core_cols = if body_rc.width() < self.dip(860) { 1 } else { 2 };
+        let core_card_h = self.dip(116);
+        let core_rows = (CORE_RUSTWIN_TOOLS.len() as i32 + core_cols - 1) / core_cols;
+        let core_grid_h = core_rows * core_card_h + (core_rows - 1).max(0) * gap;
+        let sec1_h = sec_hdr_h + self.dip(6) + core_grid_h;
+
+        let custom_card_h = self.dip(112);
+        let sec2_body_h = match &snapshot {
+            None => self.dip(68),
+            Some(Err(_)) => self.dip(92),
+            Some(Ok(rustwin_vram::plugins::PluginCatalogResult::DisabledElevated)) => self.dip(96),
+            Some(Ok(rustwin_vram::plugins::PluginCatalogResult::Ready { plugins, .. })) => {
+                if plugins.is_empty() {
+                    self.dip(132)
+                } else {
+                    plugins.len() as i32 * custom_card_h + (plugins.len() as i32 - 1).max(0) * gap
+                }
+            }
+        };
+        let sec_gap = self.dip(16);
+        let sec2_h = sec_hdr_h + self.dip(6) + sec2_body_h;
+        let total_h = sec1_h + sec_gap + sec2_h + self.dip(6);
+        let max_scroll = (total_h - body_h).max(0);
+        self.custom_plugins_max_scroll = max_scroll;
+        self.custom_plugins_scroll = self.custom_plugins_scroll.clamp(0, max_scroll);
+
+        let sb_gutter = if max_scroll > 0 { self.dip(10) } else { 0 };
+        let clip_rc = Rect::new(body_rc.left, body_rc.top, (body_rc.width() - sb_gutter).max(200), body_h);
+        let clip_rgn = unsafe { CreateRectRgn(clip_rc.left, clip_rc.top, clip_rc.right, clip_rc.bottom) };
+        if clip_rgn != 0 {
+            unsafe {
+                let _ = SelectClipRgn(hdc, clip_rgn);
+            }
+        }
+        let clipped_canvas = canvas.clipped(clip_rc);
+        let hits_start = self.hits.len();
+        let ip = self.dip(14);
+        let mut cursor_y = clip_rc.top - self.custom_plugins_scroll;
+
+        // ---- Section 1: Built-in RustWin Tools (Included by Default) ----
+        let sec1_title = tr(
+            lang,
+            "Встроенные инструменты RustWin (в комплекте по умолчанию)",
+            "Built-in RustWin Tools (Included by Default)",
+        );
+        let sec1_meta = format!("8 · 0.0 MiB VRAM · v{}", env!("CARGO_PKG_VERSION"));
+        let sec1_meta_w = measure_text_width(hdc, f_mono_s, &sec1_meta) + self.dip(8);
+        draw_text(
+            hdc,
+            f_sub,
+            p.accent,
+            sec1_title,
+            Rect::new(clip_rc.left, cursor_y, (clip_rc.width() - sec1_meta_w - self.dip(10)).max(120), sec_hdr_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        draw_text(
+            hdc,
+            f_mono_s,
+            p.muted,
+            &sec1_meta,
+            Rect::new(clip_rc.right - sec1_meta_w, cursor_y, sec1_meta_w, sec_hdr_h),
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+        cursor_y += sec_hdr_h + self.dip(6);
+
+        let core_card_w = (clip_rc.width() - gap * (core_cols - 1)) / core_cols;
+        let builtin_badge = tr(lang, "Встроено · 5/5", "Built-in · 5/5");
+        let lic_badge = "Apache-2.0";
+        let builtin_w = (measure_text_width(hdc, f_mono_s, builtin_badge) + self.dip(12)).max(self.dip(88));
+        let lic_w = (measure_text_width(hdc, f_mono_s, lic_badge) + self.dip(12)).max(self.dip(66));
+
+        for (i, spec) in CORE_RUSTWIN_TOOLS.iter().enumerate() {
+            let col = (i as i32) % core_cols;
+            let row = (i as i32) / core_cols;
+            let cx = clip_rc.left + col * (core_card_w + gap);
+            let cy = cursor_y + row * (core_card_h + gap);
+            let rc = Rect::new(cx, cy, core_card_w, core_card_h);
+            draw_round_box(hdc, rc, p.surface, p.border, self.dip(10));
+            draw_top_specular(hdc, rc, p.specular, self.dip(10));
+
+            let top_y = rc.top + self.dip(10);
+            let lic_rc = Rect::new(rc.right - ip - lic_w, top_y, lic_w, self.dip(20));
+            draw_round_box(hdc, lic_rc, p.track, p.border, self.dip(5));
+            draw_text(hdc, f_mono_s, p.muted, lic_badge, lic_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            let bi_rc = Rect::new(lic_rc.left - self.dip(6) - builtin_w, top_y, builtin_w, self.dip(20));
+            draw_round_box(hdc, bi_rc, p.safety_green_bg, p.safety_green_fg, self.dip(5));
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.safety_green_fg,
+                builtin_badge,
+                bi_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            let name = tr(lang, spec.name_ru, spec.name_en);
+            let title_w_avail = (bi_rc.left - rc.left - ip - self.dip(8)).max(self.dip(90));
+            draw_text(
+                hdc,
+                f_sub,
+                p.text,
+                name,
+                Rect::new(rc.left + ip, top_y, title_w_avail, self.dip(20)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+
+            // Plain-language "для чего это" wrapped description
+            let desc = tr(lang, spec.desc_ru, spec.desc_en);
+            draw_text_wrapped(
+                hdc,
+                f_small,
+                p.text_secondary,
+                desc,
+                Rect::new(
+                    rc.left + ip,
+                    rc.top + self.dip(35),
+                    rc.width() - ip * 2,
+                    self.dip(40),
+                ),
+            );
+
+            // Bottom row: executable pill (left) + 1-click Open/Check button (right)
+            let bot_y = rc.bottom - self.dip(34);
+            let btn_lbl = tr(lang, spec.btn_ru, spec.btn_en);
+            let bw = (measure_text_width(hdc, f_small, btn_lbl) + self.dip(22)).max(self.dip(84));
+            let brc = Rect::new(rc.right - ip - bw, bot_y, bw, self.dip(24));
+            self.draw_btn(hdc, f_small, p, brc, btn_lbl, p.pill_bg, p.accent, core_tool_action(spec));
+
+            let exe_avail = (brc.left - rc.left - ip - self.dip(8)).max(56);
+            let exe_w = (measure_text_width(hdc, f_mono_s, spec.exe) + self.dip(14)).min(exe_avail);
+            let exe_rc = Rect::new(rc.left + ip, bot_y + self.dip(2), exe_w, self.dip(20));
+            draw_round_box(hdc, exe_rc, p.surface_alt, p.border, self.dip(5));
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.cyan,
+                spec.exe,
+                Rect::new(exe_rc.left + self.dip(4), exe_rc.top, (exe_rc.width() - self.dip(8)).max(20), exe_rc.height()),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+
+        cursor_y += core_grid_h + sec_gap;
+
+        // ---- Section 2: Custom User Plugins (%LOCALAPPDATA%\RustWin\plugins\*.toml) ----
+        let sec2_title = tr(lang, "Пользовательские плагины (.toml)", "Custom Local Plugins (.toml)");
+        let sec2_hint = r"%LOCALAPPDATA%\RustWin\plugins";
+        let sec2_hint_w = measure_text_width(hdc, f_mono_s, sec2_hint) + self.dip(8);
+        draw_text(
+            hdc,
+            f_sub,
+            p.text,
+            sec2_title,
+            Rect::new(clip_rc.left, cursor_y, (clip_rc.width() - sec2_hint_w - self.dip(10)).max(120), sec_hdr_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        draw_text(
+            hdc,
+            f_mono_s,
+            p.muted,
+            sec2_hint,
+            Rect::new(clip_rc.right - sec2_hint_w, cursor_y, sec2_hint_w, sec_hdr_h),
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        cursor_y += sec_hdr_h + self.dip(6);
+
         match snapshot {
             None => {
-                draw_round_box(hdc, body_rc, p.surface, p.border, self.dip(10));
+                let st_rc = Rect::new(clip_rc.left, cursor_y, clip_rc.width(), self.dip(68));
+                draw_round_box(hdc, st_rc, p.surface, p.border, self.dip(10));
                 draw_text(
                     hdc,
                     f_body,
@@ -10184,22 +11132,23 @@ impl HubApp {
                     } else {
                         tr(lang, "Нажмите «Обновить» для загрузки плагинов", "Click Refresh to load local plugins")
                     },
-                    Rect::new(body_rc.left + self.dip(18), body_rc.top + self.dip(20), body_rc.width() - self.dip(36), self.dip(28)),
+                    Rect::new(st_rc.left + self.dip(18), st_rc.top + self.dip(20), st_rc.width() - self.dip(36), self.dip(28)),
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
             }
             Some(Err(err)) => {
-                draw_round_box(hdc, body_rc, p.surface, p.coral, self.dip(10));
+                let err_rc = Rect::new(clip_rc.left, cursor_y, clip_rc.width(), self.dip(92));
+                draw_round_box(hdc, err_rc, p.surface, p.coral, self.dip(10));
                 draw_text_wrapped(
                     hdc,
                     f_body,
                     p.coral,
                     &err,
-                    Rect::new(body_rc.left + self.dip(18), body_rc.top + self.dip(18), body_rc.width() - self.dip(36), self.dip(80)),
+                    Rect::new(err_rc.left + self.dip(18), err_rc.top + self.dip(18), err_rc.width() - self.dip(36), self.dip(60)),
                 );
             }
             Some(Ok(rustwin_vram::plugins::PluginCatalogResult::DisabledElevated)) => {
-                let notice_rc = Rect::new(body_rc.left, body_rc.top, body_rc.width(), self.dip(92));
+                let notice_rc = Rect::new(clip_rc.left, cursor_y, clip_rc.width(), self.dip(96));
                 draw_round_box(hdc, notice_rc, p.safety_amber_bg, p.warm, self.dip(10));
                 draw_text(
                     hdc,
@@ -10219,15 +11168,15 @@ impl HubApp {
                     p.text_secondary,
                     tr(
                         lang,
-                        "Чтобы просматривать, одобрять и запускать плагины из %LOCALAPPDATA%\\RustWin\\plugins, запустите RustWin Hub от обычного пользователя (без UAC).",
-                        "To inspect, approve, and launch .toml plugins from %LOCALAPPDATA%\\RustWin\\plugins, run RustWin Hub as a standard user (Medium IL).",
+                        "Встроенные инструменты RustWin выше работают всегда. Чтобы одобрять и запускать свои .toml плагины из %LOCALAPPDATA%\\RustWin\\plugins, запустите Hub от обычного пользователя (без UAC).",
+                        "Built-in RustWin tools above stay available anytime. To approve and launch custom .toml plugins from %LOCALAPPDATA%\\RustWin\\plugins, run Hub as a standard user (Medium IL).",
                     ),
-                    Rect::new(notice_rc.left + self.dip(16), notice_rc.top + self.dip(42), notice_rc.width() - self.dip(32), self.dip(40)),
+                    Rect::new(notice_rc.left + self.dip(16), notice_rc.top + self.dip(42), notice_rc.width() - self.dip(32), self.dip(44)),
                 );
             }
             Some(Ok(rustwin_vram::plugins::PluginCatalogResult::Ready { plugins_dir, plugins })) => {
                 if plugins.is_empty() {
-                    let empty_rc = Rect::new(body_rc.left, body_rc.top, body_rc.width(), self.dip(132));
+                    let empty_rc = Rect::new(clip_rc.left, cursor_y, clip_rc.width(), self.dip(132));
                     draw_round_box(hdc, empty_rc, p.surface, p.border, self.dip(10));
                     draw_text(
                         hdc,
@@ -10261,180 +11210,160 @@ impl HubApp {
                         ),
                         Rect::new(empty_rc.left + self.dip(16), empty_rc.top + self.dip(70), empty_rc.width() - self.dip(32), self.dip(48)),
                     );
-                    return;
-                }
+                } else {
+                    for (idx, pl) in plugins.iter().enumerate() {
+                        let cy = cursor_y + idx as i32 * (custom_card_h + gap);
+                        let rc = Rect::new(clip_rc.left, cy, clip_rc.width(), custom_card_h);
+                        let valid = pl.invalid_reason.is_none();
+                        let can_launch = valid && pl.approved;
+                        let border_col = if !valid {
+                            p.coral
+                        } else if pl.approved {
+                            p.border
+                        } else {
+                            p.warm
+                        };
+                        draw_round_box(hdc, rc, p.surface, border_col, self.dip(10));
 
-                let gap = self.dip(10);
-                let card_h = self.dip(112);
-                let total_h = plugins.len() as i32 * (card_h + gap);
-                let max_scroll = (total_h - body_h).max(0);
-                self.custom_plugins_max_scroll = max_scroll;
-                self.custom_plugins_scroll = self.custom_plugins_scroll.clamp(0, max_scroll);
-
-                let sb_gutter = if max_scroll > 0 { self.dip(10) } else { 0 };
-                let clip_rc = Rect::new(body_rc.left, body_rc.top, (body_rc.width() - sb_gutter).max(200), body_h);
-                let clip_rgn = unsafe { CreateRectRgn(clip_rc.left, clip_rc.top, clip_rc.right, clip_rc.bottom) };
-                if clip_rgn != 0 {
-                    unsafe {
-                        let _ = SelectClipRgn(hdc, clip_rgn);
-                    }
-                }
-                let clipped_canvas = canvas.clipped(clip_rc);
-                let hits_start = self.hits.len();
-                let ip = self.dip(14);
-
-                for (idx, pl) in plugins.iter().enumerate() {
-                    let cy = clip_rc.top - self.custom_plugins_scroll + idx as i32 * (card_h + gap);
-                    let rc = Rect::new(clip_rc.left, cy, clip_rc.width(), card_h);
-                    let valid = pl.invalid_reason.is_none();
-                    let can_launch = valid && pl.approved;
-                    let border_col = if !valid {
-                        p.coral
-                    } else if pl.approved {
-                        p.border
-                    } else {
-                        p.warm
-                    };
-                    draw_round_box(hdc, rc, p.surface, border_col, self.dip(10));
-
-                    // Right side: Consent Toggle Switch + Launch button
-                    let launch_w = self.dip(104);
-                    let launch_rc = Rect::new(
-                        rc.right - ip - launch_w,
-                        rc.bottom - self.dip(36),
-                        launch_w,
-                        self.dip(26),
-                    );
-                    if can_launch {
-                        self.draw_btn(
-                            hdc,
-                            f_small,
-                            p,
-                            launch_rc,
-                            tr(lang, "Запустить", "Launch"),
-                            p.accent,
-                            contrasting_ink(p.accent),
-                            HitAction::LaunchCustomPlugin(idx),
+                        // Right side: Consent Toggle Switch + Launch button
+                        let launch_w = self.dip(104);
+                        let launch_rc = Rect::new(
+                            rc.right - ip - launch_w,
+                            rc.bottom - self.dip(36),
+                            launch_w,
+                            self.dip(26),
                         );
-                    } else {
-                        draw_round_box(hdc, launch_rc, p.track, p.border, self.dip(8));
+                        if can_launch {
+                            self.draw_btn(
+                                hdc,
+                                f_small,
+                                p,
+                                launch_rc,
+                                tr(lang, "Запустить", "Launch"),
+                                p.accent,
+                                contrasting_ink(p.accent),
+                                HitAction::LaunchCustomPlugin(idx),
+                            );
+                        } else {
+                            draw_round_box(hdc, launch_rc, p.track, p.border, self.dip(8));
+                            draw_text(
+                                hdc,
+                                f_small,
+                                p.muted,
+                                tr(lang, "Запустить", "Launch"),
+                                launch_rc,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                            );
+                        }
+
+                        let sw_rc = Rect::new(
+                            rc.right - ip - self.dip(42),
+                            rc.top + self.dip(12),
+                            self.dip(42),
+                            self.dip(24),
+                        );
+                        draw_toggle_switch(hdc, clipped_canvas, sw_rc, pl.approved && valid, valid, p, self.dpi);
+                        if valid {
+                            self.hits.push(HitZone {
+                                rect: sw_rc,
+                                action: HitAction::TogglePluginApproval(idx),
+                            });
+                        }
+                        let consent_lbl = if !valid {
+                            tr(lang, "Заблокирован", "Blocked")
+                        } else if pl.approved {
+                            tr(lang, "Одобрен", "Approved")
+                        } else {
+                            tr(lang, "Требует одобрения", "Needs approval")
+                        };
+                        let cl_w = (measure_text_width(hdc, f_mono_s, consent_lbl) + self.dip(14)).max(self.dip(76));
+                        let cl_rc = Rect::new(sw_rc.left - self.dip(8) - cl_w, rc.top + self.dip(14), cl_w, self.dip(20));
+                        let (cbg, cfg) = if !valid {
+                            (p.safety_red_bg, p.safety_red_fg)
+                        } else if pl.approved {
+                            (p.safety_green_bg, p.safety_green_fg)
+                        } else {
+                            (p.safety_amber_bg, p.safety_amber_fg)
+                        };
+                        draw_round_box(hdc, cl_rc, cbg, cbg, self.dip(5));
+                        draw_text(hdc, f_mono_s, cfg, consent_lbl, cl_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+                        // Left side: Name + version + category, Description, Exact command (`exe args`) or invalid reason
+                        let title_line = format!("{}  v{}  ·  {}", pl.name, pl.version, pl.category);
+                        draw_text(
+                            hdc,
+                            f_sub,
+                            p.text,
+                            &title_line,
+                            Rect::new(rc.left + ip, rc.top + self.dip(12), (cl_rc.left - rc.left - ip - self.dip(10)).max(120), self.dip(22)),
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
                         draw_text(
                             hdc,
                             f_small,
                             p.muted,
-                            tr(lang, "Запустить", "Launch"),
-                            launch_rc,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                            &pl.description,
+                            Rect::new(rc.left + ip, rc.top + self.dip(38), rc.width() - ip * 2, self.dip(20)),
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                        let cmd_str = if let Some(ref reason) = pl.invalid_reason {
+                            format!("{}: {reason}", tr(lang, "Ошибка проверки", "Validation error"))
+                        } else if pl.args.is_empty() {
+                            format!(
+                                "{}  ·  SHA-256 {}",
+                                pl.exe.display(),
+                                &pl.sha256[..pl.sha256.len().min(12)]
+                            )
+                        } else {
+                            format!(
+                                "{} {}  ·  SHA-256 {}",
+                                pl.exe.display(),
+                                pl.args.join(" "),
+                                &pl.sha256[..pl.sha256.len().min(12)]
+                            )
+                        };
+                        draw_text(
+                            hdc,
+                            f_mono_s,
+                            if valid { p.text_secondary } else { p.coral },
+                            &cmd_str,
+                            Rect::new(
+                                rc.left + ip,
+                                rc.bottom - self.dip(34),
+                                (launch_rc.left - rc.left - ip - self.dip(10)).max(120),
+                                self.dip(22),
+                            ),
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                         );
                     }
-
-                    let sw_rc = Rect::new(
-                        rc.right - ip - self.dip(42),
-                        rc.top + self.dip(12),
-                        self.dip(42),
-                        self.dip(24),
-                    );
-                    draw_toggle_switch(hdc, clipped_canvas, sw_rc, pl.approved && valid, valid, p, self.dpi);
-                    if valid {
-                        self.hits.push(HitZone {
-                            rect: sw_rc,
-                            action: HitAction::TogglePluginApproval(idx),
-                        });
-                    }
-                    let consent_lbl = if !valid {
-                        tr(lang, "Заблокирован", "Blocked")
-                    } else if pl.approved {
-                        tr(lang, "Одобрен", "Approved")
-                    } else {
-                        tr(lang, "Требует одобрения", "Needs approval")
-                    };
-                    let cl_w = (measure_text_width(hdc, f_mono_s, consent_lbl) + self.dip(14)).max(self.dip(76));
-                    let cl_rc = Rect::new(sw_rc.left - self.dip(8) - cl_w, rc.top + self.dip(14), cl_w, self.dip(20));
-                    let (cbg, cfg) = if !valid {
-                        (p.safety_red_bg, p.safety_red_fg)
-                    } else if pl.approved {
-                        (p.safety_green_bg, p.safety_green_fg)
-                    } else {
-                        (p.safety_amber_bg, p.safety_amber_fg)
-                    };
-                    draw_round_box(hdc, cl_rc, cbg, cbg, self.dip(5));
-                    draw_text(hdc, f_mono_s, cfg, consent_lbl, cl_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-                    // Left side: Name + version + category, Description, Exact command (`exe args`) or invalid reason
-                    let title_line = format!("{}  v{}  ·  {}", pl.name, pl.version, pl.category);
-                    draw_text(
-                        hdc,
-                        f_sub,
-                        p.text,
-                        &title_line,
-                        Rect::new(rc.left + ip, rc.top + self.dip(12), (cl_rc.left - rc.left - ip - self.dip(10)).max(120), self.dip(22)),
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-                    draw_text(
-                        hdc,
-                        f_small,
-                        p.muted,
-                        &pl.description,
-                        Rect::new(rc.left + ip, rc.top + self.dip(38), rc.width() - ip * 2, self.dip(20)),
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-                    let cmd_str = if let Some(ref reason) = pl.invalid_reason {
-                        format!("{}: {reason}", tr(lang, "Ошибка проверки", "Validation error"))
-                    } else if pl.args.is_empty() {
-                        format!(
-                            "{}  ·  SHA-256 {}",
-                            pl.exe.display(),
-                            &pl.sha256[..pl.sha256.len().min(12)]
-                        )
-                    } else {
-                        format!(
-                            "{} {}  ·  SHA-256 {}",
-                            pl.exe.display(),
-                            pl.args.join(" "),
-                            &pl.sha256[..pl.sha256.len().min(12)]
-                        )
-                    };
-                    draw_text(
-                        hdc,
-                        f_mono_s,
-                        if valid { p.text_secondary } else { p.coral },
-                        &cmd_str,
-                        Rect::new(
-                            rc.left + ip,
-                            rc.bottom - self.dip(34),
-                            (launch_rc.left - rc.left - ip - self.dip(10)).max(120),
-                            self.dip(22),
-                        ),
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-                }
-
-                if clip_rgn != 0 {
-                    unsafe {
-                        let _ = SelectClipRgn(hdc, 0);
-                        let _ = DeleteObject(clip_rgn);
-                    }
-                }
-                clip_hits_to_rect(&mut self.hits, hits_start, clip_rc);
-
-                if max_scroll > 0 {
-                    let sb_track = Rect::new(
-                        area.right - self.dip(6),
-                        clip_rc.top + self.dip(4),
-                        self.dip(5),
-                        (clip_rc.height() - self.dip(8)).max(24),
-                    );
-                    draw_scrollbar(
-                        hdc,
-                        sb_track,
-                        self.custom_plugins_scroll as usize,
-                        body_h as usize,
-                        total_h as usize,
-                        p.track,
-                        p.border,
-                    );
                 }
             }
+        }
+
+        if clip_rgn != 0 {
+            unsafe {
+                let _ = SelectClipRgn(hdc, 0);
+                let _ = DeleteObject(clip_rgn);
+            }
+        }
+        clip_hits_to_rect(&mut self.hits, hits_start, clip_rc);
+
+        if max_scroll > 0 {
+            let sb_track = Rect::new(
+                area.right - self.dip(6),
+                clip_rc.top + self.dip(4),
+                self.dip(5),
+                (clip_rc.height() - self.dip(8)).max(24),
+            );
+            draw_scrollbar(
+                hdc,
+                sb_track,
+                self.custom_plugins_scroll as usize,
+                body_h as usize,
+                total_h as usize,
+                p.track,
+                p.border,
+            );
         }
     }
 
@@ -17234,9 +18163,12 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
         WM_APP_APPS_DONE => {
             if let Ok(mut app) = cell.try_borrow_mut() {
                 let fresh = app.apps_bg.lock().ok().and_then(|mut g| g.take());
-                if let Some((fresh_apps, catalog_ids)) = fresh {
-                    app.apps = fresh_apps;
-                    app.installed_catalog_ids = catalog_ids;
+                if let Some(res) = fresh {
+                    app.apps = res.apps;
+                    app.installed_catalog_ids = res.catalog_ids;
+                    app.paid_incumbents = res.incumbents;
+                    app.core_app_sizes_kb = res.core_sizes_kb;
+                    app.core_install_dir = res.core_install_dir;
                     app.apps_loaded = true;
                 }
                 app.apps_loading = false;
@@ -18460,7 +19392,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                         _ => {}
                     }
                 } else if app.tab == HubTab::Apps && app.apps_subtab == AppsSubTab::Installed {
-                    let ids = app.filtered_apps_indices();
+                    let rows = app.filtered_installed_rows();
                     let vis = app.last_apps_vis_rows.max(1);
                     match wp {
                         VK_ESCAPE => {
@@ -18472,22 +19404,22 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             app.apps_search.pop();
                             app.apps_scroll = 0;
                         }
-                        VK_UP if !ids.is_empty() => {
+                        VK_UP if !rows.is_empty() => {
                             let cur_pos = app.selected_app_id.as_deref().and_then(|sel| {
-                                ids.iter().position(|&x| app.apps[x].stable_id() == sel)
+                                rows.iter().position(|r| r.stable_id() == sel)
                             });
                             let next_pos = cur_pos.map_or(0, |p| p.saturating_sub(1));
-                            app.selected_app_id = Some(app.apps[ids[next_pos]].stable_id());
+                            app.selected_app_id = Some(rows[next_pos].stable_id());
                             if next_pos < app.apps_scroll {
                                 app.apps_scroll = next_pos;
                             }
                         }
-                        VK_DOWN if !ids.is_empty() => {
+                        VK_DOWN if !rows.is_empty() => {
                             let cur_pos = app.selected_app_id.as_deref().and_then(|sel| {
-                                ids.iter().position(|&x| app.apps[x].stable_id() == sel)
+                                rows.iter().position(|r| r.stable_id() == sel)
                             });
-                            let next_pos = cur_pos.map_or(0, |p| (p + 1).min(ids.len() - 1));
-                            app.selected_app_id = Some(app.apps[ids[next_pos]].stable_id());
+                            let next_pos = cur_pos.map_or(0, |p| (p + 1).min(rows.len() - 1));
+                            app.selected_app_id = Some(rows[next_pos].stable_id());
                             if next_pos >= app.apps_scroll + vis {
                                 app.apps_scroll = next_pos + 1 - vis;
                             }
@@ -19439,7 +20371,7 @@ fn maybe_run_diagnostic_cli() -> bool {
                 "apps-modules" => (HubTab::Apps, AppsSubTab::Modules, SystemSubTab::Overview),
                 "apps-plugins" => (HubTab::Apps, AppsSubTab::CustomPlugins, SystemSubTab::Overview),
                 "apps-installed" => (HubTab::Apps, AppsSubTab::Installed, SystemSubTab::Overview),
-                "apps-suite" | "apps-suite-heavy" | "apps-suite-queue" => {
+                "apps-suite" | "apps-suite-heavy" | "apps-suite-office" | "apps-suite-queue" => {
                     (HubTab::Apps, AppsSubTab::DreamSuite, SystemSubTab::Overview)
                 }
                 "settings-look-revert"
@@ -19713,6 +20645,8 @@ fn maybe_run_diagnostic_cli() -> bool {
 
             let test_suite_pack = if tab_arg == "apps-suite-heavy" {
                 Some(dream_suite::SuitePack::CodingHeavy)
+            } else if tab_arg == "apps-suite-office" {
+                Some(dream_suite::SuitePack::Office)
             } else {
                 None
             };
@@ -19786,6 +20720,11 @@ fn maybe_run_diagnostic_cli() -> bool {
                 icon_cache: IconCache::default(),
                 lang,
                 theme,
+                last_rustwin_theme: if theme != UiTheme::System {
+                    theme
+                } else {
+                    UiTheme::SolarForge
+                },
                 theme_locked: true,
                 theme_stamp: None,
                 onboarding_active,
@@ -19854,6 +20793,9 @@ fn maybe_run_diagnostic_cli() -> bool {
                 look_switch_until: None,
                 apps: live_apps,
                 installed_catalog_ids: live_catalog_ids,
+                paid_incumbents: rustwin_vram::suite_catalog::PaidIncumbents::default(),
+                core_app_sizes_kb: [0; 8],
+                core_install_dir: String::new(),
                 apps_loading: false,
                 apps_loaded: true,
                 apps_search: String::new(),
@@ -20217,6 +21159,11 @@ fn main() {
         icon_cache: IconCache::new_async(hwnd, WM_APP_ICONS_READY),
         lang: initial_lang,
         theme: initial_theme,
+        last_rustwin_theme: if initial_theme != UiTheme::System {
+            initial_theme
+        } else {
+            UiTheme::SolarForge
+        },
         theme_locked,
         theme_stamp: Some(current_theme_file_stamp()),
         onboarding_active: initial_onboarding,
@@ -20285,6 +21232,9 @@ fn main() {
         look_switch_until: None,
         apps: Vec::new(),
         installed_catalog_ids: HashSet::new(),
+        paid_incumbents: rustwin_vram::suite_catalog::PaidIncumbents::default(),
+        core_app_sizes_kb: [0; 8],
+        core_install_dir: String::new(),
         apps_loading: false,
         apps_loaded: false,
         apps_search: String::new(),
@@ -21087,5 +22037,118 @@ mod tests {
                 assert_eq!(r.height(), h);
             }
         }
+    }
+
+    #[test]
+    fn quick_win_theme_toggle_roundtrips_solar_forge_and_nebula_glass() {
+        // SolarForge -> System -> SolarForge
+        let mut last = UiTheme::SolarForge;
+        let t1 = compute_quick_win_theme_toggle(UiTheme::SolarForge, &mut last);
+        assert_eq!(t1, UiTheme::System);
+        assert_eq!(last, UiTheme::SolarForge);
+        let t2 = compute_quick_win_theme_toggle(t1, &mut last);
+        assert_eq!(t2, UiTheme::SolarForge);
+        assert_eq!(last, UiTheme::SolarForge);
+
+        // NebulaGlass -> System -> NebulaGlass
+        let mut last_nebula = UiTheme::SolarForge;
+        let n1 = compute_quick_win_theme_toggle(UiTheme::NebulaGlass, &mut last_nebula);
+        assert_eq!(n1, UiTheme::System);
+        assert_eq!(last_nebula, UiTheme::NebulaGlass);
+        let n2 = compute_quick_win_theme_toggle(n1, &mut last_nebula);
+        assert_eq!(n2, UiTheme::NebulaGlass);
+        assert_eq!(last_nebula, UiTheme::NebulaGlass);
+
+        // Defensive guard: if last_rustwin_theme somehow equals System, falls back to SolarForge
+        let mut corrupt_last = UiTheme::System;
+        let recovered = compute_quick_win_theme_toggle(UiTheme::System, &mut corrupt_last);
+        assert_eq!(recovered, UiTheme::SolarForge);
+        assert_eq!(corrupt_last, UiTheme::SolarForge);
+    }
+
+    #[test]
+    fn header_updates_rechecks_from_up_to_date_and_blocks_only_active_ops() {
+        assert!(should_recheck_updates_from_header(&about::UpdateUiState::Idle));
+        assert!(should_recheck_updates_from_header(
+            &about::UpdateUiState::UpToDate {
+                latest: "v2.3.1".into()
+            }
+        ));
+        assert!(should_recheck_updates_from_header(
+            &about::UpdateUiState::Error("timeout".into())
+        ));
+        assert!(should_recheck_updates_from_header(
+            &about::UpdateUiState::Launched {
+                tag: "v2.4.0".into(),
+                sha256_short: "abcdef123456".into(),
+            }
+        ));
+        assert!(!should_recheck_updates_from_header(&about::UpdateUiState::Checking));
+        assert!(!should_recheck_updates_from_header(
+            &about::UpdateUiState::Downloading {
+                done: 100,
+                total: 1000,
+                stage: "Downloading...".into(),
+            }
+        ));
+    }
+
+    #[test]
+    fn all_14_builtin_modules_and_8_core_tools_are_complete_and_allowlisted() {
+        let ms = RustWinModulesState::default();
+        for lang in [Lang::Ru, Lang::En] {
+            let cards = build_builtin_module_cards(&ms, true, lang);
+            assert_eq!(cards.len(), BUILTIN_MODULES_COUNT);
+            assert_eq!(cards.len(), 14);
+            for card in &cards {
+                assert!(!card.title.trim().is_empty());
+                assert!(!card.desc.trim().is_empty());
+                assert!(!card.shortcut.trim().is_empty());
+                assert!((1..=5).contains(&card.rating), "invalid rating for {}", card.title);
+                assert!(!module_recommendation_label(card.rating, lang).is_empty());
+                if let ModControl::Toggle(_, _, Some((_, HitAction::LaunchModuleApp(exe, _))))
+                | ModControl::ActionOnly(_, _, _, HitAction::LaunchModuleApp(exe, _)) = &card.ctrl
+                {
+                    assert!(
+                        REAL_RUSTWIN_EXES.contains(exe),
+                        "module launch target `{exe}` must stay inside REAL_RUSTWIN_EXES"
+                    );
+                }
+            }
+        }
+
+        // All 8 built-in core tools showcased in Custom Plugins & pinned in Installed
+        assert_eq!(CORE_RUSTWIN_TOOLS.len(), 8);
+        for spec in &CORE_RUSTWIN_TOOLS {
+            assert!(!spec.name_ru.trim().is_empty() && !spec.name_en.trim().is_empty());
+            assert!(!spec.desc_ru.trim().is_empty() && !spec.desc_en.trim().is_empty());
+            assert!(
+                REAL_RUSTWIN_EXES.contains(&spec.exe),
+                "core tool `{}` binary `{}` must be in REAL_RUSTWIN_EXES",
+                spec.id,
+                spec.exe
+            );
+            if let HitAction::LaunchModuleApp(exe, _) = core_tool_action(spec) {
+                assert!(REAL_RUSTWIN_EXES.contains(&exe));
+            }
+        }
+
+        // Incumbent-aware pack defaults: MS Office owners must NOT have ONLYOFFICE auto-selected
+        let installed: HashSet<&'static str> = HashSet::new();
+        let no_inc = rustwin_vram::suite_catalog::PaidIncumbents::default();
+        let (ids_without_office, _) =
+            smart_remaining_pack_defaults(dream_suite::SuitePack::Office, &installed, &no_inc);
+        assert!(ids_without_office.contains(&"onlyoffice"));
+
+        let with_office = rustwin_vram::suite_catalog::PaidIncumbents {
+            has_ms_office: true,
+            ..Default::default()
+        };
+        let (ids_with_office, _) =
+            smart_remaining_pack_defaults(dream_suite::SuitePack::Office, &installed, &with_office);
+        assert!(
+            !ids_with_office.contains(&"onlyoffice"),
+            "ONLYOFFICE must not be auto-checked when Microsoft Office is installed"
+        );
     }
 }

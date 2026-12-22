@@ -253,6 +253,7 @@ pub enum ItemAction {
     OpenUri(String),
     OpenFolder(PathBuf),
     RunRustwin(Vec<String>),
+    RunSibling { exe: String, args: Vec<String> },
     ConfirmThenRustwin { prompt: String, args: Vec<String> },
     InspectGguf(PathBuf),
     CopyText(String),
@@ -504,8 +505,131 @@ pub fn collect_ai_actions() -> Vec<PaletteItem> {
     collect_ai_actions_for(rustwin_vram::paths::is_ui_russian())
 }
 
+fn parse_comfort_ui_theme(raw: &str) -> String {
+    for line in raw.lines() {
+        let t = line.split('#').next().unwrap_or("").trim();
+        if let Some((k, v)) = t.split_once('=')
+            && k.trim() == "ui_theme"
+        {
+            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return val.to_ascii_lowercase();
+            }
+        }
+    }
+    "solar-forge".into()
+}
+
+fn read_current_ui_theme() -> String {
+    let mut best: Option<(Option<SystemTime>, String)> = None;
+    for p in rustwin_vram::paths::comfort_config_candidates() {
+        if !rustwin_vram::paths::has_no_reparse_in_chain(&p) {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&p) {
+            let mt = fs::metadata(&p).and_then(|m| m.modified()).ok();
+            let take = match &best {
+                None => true,
+                Some((prev_mt, _)) => match (prev_mt, mt) {
+                    (Some(a), Some(b)) => b > *a,
+                    (None, Some(_)) => true,
+                    _ => false,
+                },
+            };
+            if take {
+                best = Some((mt, raw));
+            }
+        }
+    }
+    match best {
+        Some((_, raw)) => parse_comfort_ui_theme(&raw),
+        None => "solar-forge".into(),
+    }
+}
+
+fn toggled_ui_theme(current: &str) -> &'static str {
+    if matches!(
+        current.trim().to_ascii_lowercase().as_str(),
+        "system" | "native" | "windows"
+    ) {
+        "solar-forge"
+    } else {
+        "system"
+    }
+}
+
 fn collect_curated_actions_core(ru: bool) -> Vec<PaletteItem> {
     let mut out = collect_ai_actions_for(ru);
+    out.push(PaletteItem {
+        kind: ItemKind::OsAction,
+        title: if ru {
+            "Обновление RustWin OS (Проверить и установить)"
+        } else {
+            "RustWin OS Update (Check & Install)"
+        }
+        .into(),
+        subtitle: if ru {
+            ">update · Проверить и установить обновление RustWin"
+        } else {
+            ">update · Check & install RustWin OS update"
+        }
+        .into(),
+        search_blob: ">update update обновление обновить проверить установить release version версия rustwin-hub"
+            .into(),
+        base_rank: 639,
+        action: ItemAction::RunSibling {
+            exe: "rustwin-hub.exe".into(),
+            args: vec!["--about".into(), "--check-updates".into()],
+        },
+    });
+    let next_theme = toggled_ui_theme(&read_current_ui_theme());
+    let (theme_title_ru, theme_title_en) = if next_theme == "solar-forge" {
+        (
+            "Быстрая смена темы: Windows → RustWin (Solar Forge)",
+            "Quick Theme Toggle: Windows → RustWin (Solar Forge)",
+        )
+    } else {
+        (
+            "Быстрая смена темы: RustWin → Нативный Windows",
+            "Quick Theme Toggle: RustWin → Native Windows",
+        )
+    };
+    out.push(PaletteItem {
+        kind: ItemKind::OsAction,
+        title: if ru { theme_title_ru } else { theme_title_en }.into(),
+        subtitle: if ru {
+            ">theme · Быстро переключить тему: Windows ↔ RustWin"
+        } else {
+            ">theme · Quick toggle: Windows ↔ RustWin theme"
+        }
+        .into(),
+        search_blob: format!(
+            "{} {} >theme theme тема тему стиль style переключить toggle windows native rustwin solar-forge",
+            theme_title_ru.to_lowercase(),
+            theme_title_en.to_lowercase()
+        ),
+        base_rank: 637,
+        action: ItemAction::RunRustwin(vec!["style".into(), next_theme.into()]),
+    });
+    out.push(PaletteItem {
+        kind: ItemKind::OsAction,
+        title: if ru {
+            "Компиляторы и сборка .exe (Zero-CMake Builder)"
+        } else {
+            "Check Compilers (Zero-CMake .exe Builder)"
+        }
+        .into(),
+        subtitle: if ru {
+            ">build · Проверить компиляторы (сборка .exe без CMake)"
+        } else {
+            ">build · Check compilers (Zero-CMake .exe builder)"
+        }
+        .into(),
+        search_blob: ">build build doctor compiler compilers компилятор компиляторы сборка exe cmake zero-cmake msvc clang gcc rustc zig"
+            .into(),
+        base_rank: 636,
+        action: ItemAction::RunRustwin(vec!["build".into(), "--doctor".into()]),
+    });
     let mut push_cmd = |kind: ItemKind,
                         title_ru: &str,
                         sub_ru: &str,
@@ -1149,6 +1273,11 @@ pub fn item_freq_key(action: &ItemAction) -> Option<String> {
         ItemAction::RunRustwin(args) | ItemAction::ConfirmThenRustwin { args, .. } => {
             let s = args.join(" ").to_ascii_lowercase();
             (!s.is_empty()).then(|| format!("cmd:{s}"))
+        }
+        ItemAction::RunSibling { exe, args } => {
+            let s = format!("{} {}", exe.to_ascii_lowercase(), args.join(" ").to_ascii_lowercase());
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| format!("sib:{trimmed}"))
         }
         ItemAction::OpenUri(uri) => {
             let s = uri.trim().to_ascii_lowercase();
@@ -2952,12 +3081,95 @@ pub fn execute_action(action: &ItemAction, fg_before: isize) {
         ItemAction::RunRustwin(args) => {
             let exe = rustwin_cli_exe();
             if exe.is_file() {
-                let _ = Command::new(exe)
+                let is_build_doctor = args.first().map(String::as_str) == Some("build")
+                    && args.iter().any(|a| a == "--doctor");
+                if is_build_doctor {
+                    const MB_OK: u32 = 0x0000_0000;
+                    const MB_ICONINFORMATION: u32 = 0x0000_0040;
+                    const MB_ICONWARNING: u32 = 0x0000_0030;
+                    const MB_TOPMOST: u32 = 0x0004_0000;
+                    let ru = rustwin_vram::paths::is_ui_russian();
+                    let cap = to_wide_nul(if ru {
+                        "RustWin Builder — Проверка компиляторов"
+                    } else {
+                        "RustWin Builder — Compiler Doctor"
+                    });
+                    let args_owned = args.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let _ = std::thread::Builder::new()
+                        .name("palette-build-doctor".into())
+                        .spawn(move || {
+                            let res = Command::new(exe)
+                                .args(&args_owned)
+                                .stdin(Stdio::null())
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .output();
+                            let _ = tx.send(res);
+                        });
+                    let (icon, body) = match rx.recv_timeout(std::time::Duration::from_secs(8)) {
+                        Ok(Ok(out)) => {
+                            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            let combined = match (stdout.is_empty(), stderr.is_empty()) {
+                                (false, true) => stdout,
+                                (true, false) => stderr,
+                                (false, false) => format!("{stdout}\n\n{stderr}"),
+                                (true, true) => if ru {
+                                    "Проверка компиляторов завершена.".into()
+                                } else {
+                                    "Compiler check finished.".into()
+                                },
+                            };
+                            let clipped: String = combined.chars().take(2000).collect();
+                            let ic = if out.status.success() {
+                                MB_ICONINFORMATION
+                            } else {
+                                MB_ICONWARNING
+                            };
+                            (ic, clipped)
+                        }
+                        Ok(Err(e)) => (
+                            MB_ICONWARNING,
+                            if ru {
+                                format!("Не удалось запустить rustwin build --doctor:\n{e}")
+                            } else {
+                                format!("Failed to launch rustwin build --doctor:\n{e}")
+                            },
+                        ),
+                        Err(_) => (
+                            MB_ICONWARNING,
+                            if ru {
+                                "Проверка компиляторов превысила 8 с. Запустите `rustwin build --doctor` в терминале."
+                                    .into()
+                            } else {
+                                "Compiler check exceeded 8s timeout. Run `rustwin build --doctor` in a terminal."
+                                    .into()
+                            },
+                        ),
+                    };
+                    let body_w = to_wide_nul(&body);
+                    unsafe {
+                        let _ = MessageBoxW(0, body_w.as_ptr(), cap.as_ptr(), MB_OK | icon | MB_TOPMOST);
+                    }
+                } else {
+                    let _ = Command::new(exe)
+                        .args(args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
+            }
+        }
+        ItemAction::RunSibling { exe, args } => {
+            let path = rustwin_vram::paths::sibling_exe(exe);
+            if path.is_file() {
+                let _ = Command::new(path)
                     .args(args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
                     .spawn();
             }
         }
@@ -3365,6 +3577,58 @@ mod tests {
             i.subtitle == ">style system · Native Windows Light/Dark colors & accent"
                 && matches!(&i.action, ItemAction::RunRustwin(args) if args == &["style", "system"])
         }));
+        assert!(ru.iter().any(|i| {
+            i.subtitle == ">update · Проверить и установить обновление RustWin"
+                && matches!(
+                    &i.action,
+                    ItemAction::RunSibling { exe, args }
+                        if exe == "rustwin-hub.exe" && args == &["--about", "--check-updates"]
+                )
+        }));
+        assert!(en.iter().any(|i| {
+            i.subtitle == ">update · Check & install RustWin OS update"
+                && matches!(
+                    &i.action,
+                    ItemAction::RunSibling { exe, args }
+                        if exe == "rustwin-hub.exe" && args == &["--about", "--check-updates"]
+                )
+        }));
+        assert!(ru.iter().any(|i| {
+            i.subtitle == ">theme · Быстро переключить тему: Windows ↔ RustWin"
+                && matches!(
+                    &i.action,
+                    ItemAction::RunRustwin(args)
+                        if args == &["style", "system"] || args == &["style", "solar-forge"]
+                )
+        }));
+        assert!(en.iter().any(|i| {
+            i.subtitle == ">theme · Quick toggle: Windows ↔ RustWin theme"
+                && matches!(
+                    &i.action,
+                    ItemAction::RunRustwin(args)
+                        if args == &["style", "system"] || args == &["style", "solar-forge"]
+                )
+        }));
+        assert!(ru.iter().any(|i| {
+            i.subtitle == ">build · Проверить компиляторы (сборка .exe без CMake)"
+                && matches!(&i.action, ItemAction::RunRustwin(args) if args == &["build", "--doctor"])
+        }));
+        assert!(en.iter().any(|i| {
+            i.subtitle == ">build · Check compilers (Zero-CMake .exe builder)"
+                && matches!(&i.action, ItemAction::RunRustwin(args) if args == &["build", "--doctor"])
+        }));
+
+        // Verify direct >update / >theme / >build and RU/EN keyword searchability
+        for q in [">update", "обновление", ">theme", "тема", ">build", "компилятор"] {
+            let hits = filter_items(PaletteMode::Unified, q, &ru, &[], &[]);
+            assert!(!hits.is_empty(), "expected palette hits for RU query '{q}'");
+        }
+        assert_eq!(toggled_ui_theme("system"), "solar-forge");
+        assert_eq!(toggled_ui_theme("native"), "solar-forge");
+        assert_eq!(toggled_ui_theme("windows"), "solar-forge");
+        assert_eq!(toggled_ui_theme("solar-forge"), "system");
+        assert_eq!(parse_comfort_ui_theme("ui_theme = \"system\"\n"), "system");
+        assert_eq!(parse_comfort_ui_theme(""), "solar-forge");
     }
 
     #[test]

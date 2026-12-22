@@ -18,6 +18,6 @@ AppsAndFeaturesEntries:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/ishenbe/rustwin/releases/download/v2.3.1/RustWin-Setup-v2.3.1-win64.exe
-    InstallerSha256: E1E10DBD3126D60AC05A70E16F6E5078C291749AB51E531F70603515D1D24599
+    InstallerSha256: EB9EA502DA772BA8B802AB06250128255AED917B146D55EB20A76C2992289FF2
 ManifestType: installer
 ManifestVersion: 1.9.0

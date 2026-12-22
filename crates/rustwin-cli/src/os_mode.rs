@@ -1,8 +1,13 @@
 //! Declarative OS State, Mode Profiles (`rustwin mode <workstation|compute|gaming|stock>`),
-//! and Visual Shell Look (`rustwin look [status|classic|hybrid|full] [--no-theme]`).
+//! and Visual Shell Look (`rustwin look [status|classic|hybrid|full|toggle] [--no-theme] [--json]`).
 
+use std::ffi::OsString;
 use std::fs;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::{fixes, hardware, theme_os};
 use rustwin_vram::VramProfile;
@@ -56,6 +61,7 @@ pub struct LookStatus {
 pub enum LookAction {
     Status,
     Set(LookMode),
+    Toggle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,15 +300,194 @@ pub fn read_look_status() -> LookStatus {
     }
 }
 
-pub fn format_look_status_json(st: &LookStatus) -> String {
+fn format_look_result_json(ok: bool, st: &LookStatus) -> String {
     format!(
-        "{{\"ok\":true,\"look_mode\":\"{}\",\"active_border\":{},\"stage_a_floating_wings\":{},\"ui_theme\":\"{}\",\"manifest\":\"{}\"}}",
+        "{{\"ok\":{},\"look_mode\":\"{}\",\"active_border\":{},\"stage_a_floating_wings\":{},\"ui_theme\":\"{}\",\"manifest\":\"{}\"}}",
+        ok,
         st.look_mode.as_str(),
         st.active_border,
         st.stage_a_floating_wings,
         rustwin_vram::json_escape(&st.ui_theme),
         rustwin_vram::json_escape(&st.manifest.display().to_string()),
     )
+}
+
+pub fn format_look_status_json(st: &LookStatus) -> String {
+    format_look_result_json(true, st)
+}
+
+/// Computes the toggle destination for `rustwin look toggle`:
+/// - When currently in Windows Native (`Classic`, or `Hybrid` with `ui_theme == "system"`),
+///   switches to `LookMode::Full`.
+/// - Otherwise (`Full`, or any non-`system` theme), switches to `LookMode::Classic`.
+pub fn toggle_target_look(st: &LookStatus) -> LookMode {
+    let is_windows_native = st.look_mode == LookMode::Classic
+        || (st.look_mode == LookMode::Hybrid && st.ui_theme.trim().eq_ignore_ascii_case("system"));
+    if is_windows_native {
+        LookMode::Full
+    } else {
+        LookMode::Classic
+    }
+}
+
+fn local_theme_sync_hook_path() -> PathBuf {
+    rustwin_vram::paths::local_appdata_root().join("theme-sync-hook.ps1")
+}
+
+fn system32_powershell_exe() -> PathBuf {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: u32) -> u32;
+    }
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` is valid writable UTF-16 storage of length `buf.len()`.
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let sys32 = if n > 0 && n < buf.len() {
+        let p = PathBuf::from(OsString::from_wide(&buf[..n]));
+        if p.is_absolute() {
+            p
+        } else {
+            PathBuf::from(format!(
+                "{}:\\Windows\\System32",
+                rustwin_vram::paths::system_drive_letter()
+            ))
+        }
+    } else {
+        PathBuf::from(format!(
+            "{}:\\Windows\\System32",
+            rustwin_vram::paths::system_drive_letter()
+        ))
+    };
+    sys32.join(r"WindowsPowerShell\v1.0\powershell.exe")
+}
+
+/// Maps `(look, ui_theme)` to the companion hook `-Mode` argument (`"windows"` vs `"rustwin"`).
+pub fn theme_sync_hook_mode(look: LookMode, ui_theme: &str) -> &'static str {
+    if matches!(look, LookMode::Classic | LookMode::Hybrid)
+        && ui_theme.trim().eq_ignore_ascii_case("system")
+    {
+        "windows"
+    } else {
+        "rustwin"
+    }
+}
+
+/// Builds the PowerShell argv for invoking the optional local `theme-sync-hook.ps1`.
+pub fn build_theme_sync_hook_args(hook_path: &Path, look: LookMode, ui_theme: &str) -> Vec<String> {
+    let mode = theme_sync_hook_mode(look, ui_theme);
+    vec![
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-WindowStyle".into(),
+        "Hidden".into(),
+        "-ExecutionPolicy".into(),
+        "Bypass".into(),
+        "-File".into(),
+        hook_path.to_string_lossy().into_owned(),
+        "-Mode".into(),
+        mode.into(),
+        "-Look".into(),
+        look.as_str().into(),
+        "-Theme".into(),
+        ui_theme.trim().into(),
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThemeSyncHookOutcome {
+    Absent,
+    RejectedUnsafe,
+    ExecutedOk,
+    FailedOrTimedOut,
+}
+
+fn run_local_theme_sync_hook_detailed(look: LookMode, ui_theme: &str) -> ThemeSyncHookOutcome {
+    let hook = local_theme_sync_hook_path();
+    if fs::symlink_metadata(&hook).is_err() {
+        return ThemeSyncHookOutcome::Absent;
+    }
+    if !rustwin_vram::paths::has_no_reparse_in_chain(&hook)
+        || !rustwin_vram::paths::is_safe_local_path(&hook, false)
+        || !hook.is_file()
+    {
+        return ThemeSyncHookOutcome::RejectedUnsafe;
+    }
+    let ps_exe = system32_powershell_exe();
+    if !ps_exe.is_file() || !rustwin_vram::paths::is_safe_local_path(&ps_exe, false) {
+        return ThemeSyncHookOutcome::FailedOrTimedOut;
+    }
+    let args = build_theme_sync_hook_args(&hook, look, ui_theme);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    if !rustwin_vram::paths::is_confirmed_unprivileged() {
+        // Security invariant: NEVER execute a user-writable script at High IL!
+        return if rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
+            &ps_exe,
+            &arg_refs,
+            true,
+            8000,
+        ) {
+            ThemeSyncHookOutcome::ExecutedOk
+        } else {
+            ThemeSyncHookOutcome::FailedOrTimedOut
+        };
+    }
+    let Ok(mut child) = Command::new(&ps_exe)
+        .args(&arg_refs)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(crate::sys::CREATE_NO_WINDOW)
+        .spawn()
+    else {
+        return ThemeSyncHookOutcome::FailedOrTimedOut;
+    };
+    let deadline = Instant::now() + Duration::from_millis(8000);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                return if st.success() {
+                    ThemeSyncHookOutcome::ExecutedOk
+                } else {
+                    ThemeSyncHookOutcome::FailedOrTimedOut
+                };
+            }
+            Err(_) => return ThemeSyncHookOutcome::FailedOrTimedOut,
+            Ok(None) if Instant::now() >= deadline => {
+                return ThemeSyncHookOutcome::FailedOrTimedOut;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+fn run_local_theme_sync_hook_with_quiet(look: LookMode, ui_theme: &str, quiet: bool) -> bool {
+    match run_local_theme_sync_hook_detailed(look, ui_theme) {
+        ThemeSyncHookOutcome::Absent => false,
+        ThemeSyncHookOutcome::ExecutedOk => {
+            if !quiet {
+                println!(
+                    "  [OK] Executed local theme-sync-hook.ps1 (mode={})",
+                    theme_sync_hook_mode(look, ui_theme)
+                );
+            }
+            true
+        }
+        ThemeSyncHookOutcome::RejectedUnsafe => {
+            eprintln!("  [WARN] Skipped local theme-sync-hook.ps1 (unsafe path or reparse point)");
+            false
+        }
+        ThemeSyncHookOutcome::FailedOrTimedOut => {
+            eprintln!("  [WARN] Local theme-sync-hook.ps1 exited non-zero or timed out (non-fatal)");
+            false
+        }
+    }
+}
+
+/// Runs optional per-user `%LOCALAPPDATA%\RustWin\theme-sync-hook.ps1` after a look switch.
+/// Validates local non-reparse paths strictly and de-elevates to Medium IL if caller is elevated.
+/// Non-fatal when absent, slow, or non-zero exit.
+pub fn run_local_theme_sync_hook(look: LookMode, ui_theme: &str) -> bool {
+    run_local_theme_sync_hook_with_quiet(look, ui_theme, false)
 }
 
 pub fn print_look_status(want_json: bool) {
@@ -330,22 +515,24 @@ pub fn parse_look_args(rest: &[String]) -> Result<LookCliArgs, String> {
             "--json" => want_json = true,
             flag if flag.starts_with('-') => {
                 return Err(format!(
-                    "Unknown flag '{flag}' (usage: rustwin look [status|classic|hybrid|full] [--no-theme] [--json])"
+                    "Unknown flag '{flag}' (usage: rustwin look [status|classic|hybrid|full|toggle] [--no-theme] [--json])"
                 ));
             }
             pos => {
                 if action.is_some() {
                     return Err(format!(
-                        "Unexpected argument '{pos}' (usage: rustwin look [status|classic|hybrid|full] [--no-theme] [--json])"
+                        "Unexpected argument '{pos}' (usage: rustwin look [status|classic|hybrid|full|toggle] [--no-theme] [--json])"
                     ));
                 }
                 if pos.eq_ignore_ascii_case("status") {
                     action = Some(LookAction::Status);
+                } else if pos.eq_ignore_ascii_case("toggle") {
+                    action = Some(LookAction::Toggle);
                 } else if let Some(m) = LookMode::parse(pos) {
                     action = Some(LookAction::Set(m));
                 } else {
                     return Err(format!(
-                        "Unknown look mode '{pos}' (expected: status, classic, hybrid, full)"
+                        "Unknown look mode '{pos}' (expected: status, classic, hybrid, full, toggle)"
                     ));
                 }
             }
@@ -360,6 +547,10 @@ pub fn parse_look_args(rest: &[String]) -> Result<LookCliArgs, String> {
 }
 
 pub fn switch_look_mode(look: LookMode, no_theme: bool) -> i32 {
+    switch_look_mode_inner(look, no_theme, false)
+}
+
+fn switch_look_mode_inner(look: LookMode, no_theme: bool, quiet: bool) -> i32 {
     let prev = read_look_status();
     if let Err(e) = rustwin_vram::journal::record_before_mutation(
         "os_look",
@@ -373,11 +564,13 @@ pub fn switch_look_mode(look: LookMode, no_theme: bool) -> i32 {
         return 1;
     }
 
-    println!(
-        "=== Switching RustWin OS Look -> {} ({}) ===",
-        look.as_str().to_uppercase(),
-        look.label()
-    );
+    if !quiet {
+        println!(
+            "=== Switching RustWin OS Look -> {} ({}) ===",
+            look.as_str().to_uppercase(),
+            look.label()
+        );
+    }
     let mut exit_code = 0;
 
     let path = manifest_path();
@@ -391,19 +584,23 @@ pub fn switch_look_mode(look: LookMode, no_theme: bool) -> i32 {
         return 1;
     }
     let enabled = matches!(look, LookMode::Hybrid | LookMode::Full);
-    println!(
-        "  [OK] Updated {} (look_mode=\"{}\", active_border={}, stage_a_floating_wings={})",
-        path.display(),
-        look.as_str(),
-        enabled,
-        enabled
-    );
+    if !quiet {
+        println!(
+            "  [OK] Updated {} (look_mode=\"{}\", active_border={}, stage_a_floating_wings={})",
+            path.display(),
+            look.as_str(),
+            enabled,
+            enabled
+        );
+    }
 
     let cur_comfort = hardware::get_night_light();
     let next_theme = target_ui_theme_for_look(look, &cur_comfort.ui_theme);
     match hardware::set_ui_theme(&next_theme, &cur_comfort.ui_font) {
         Ok((t, f)) => {
-            println!("  [OK] Persisted Hub/Bar UI theme -> ui_theme=\"{t}\", ui_font=\"{f}\"");
+            if !quiet {
+                println!("  [OK] Persisted Hub/Bar UI theme -> ui_theme=\"{t}\", ui_font=\"{f}\"");
+            }
         }
         Err(e) => {
             eprintln!("  [ERR] Failed to persist ui_theme in display-comfort.toml: {e}");
@@ -412,20 +609,32 @@ pub fn switch_look_mode(look: LookMode, no_theme: bool) -> i32 {
     }
 
     if no_theme {
-        println!("  [SKIP] OS wallpaper/DWM theme step skipped (--no-theme)");
+        if !quiet {
+            println!("  [SKIP] OS wallpaper/DWM theme step skipped (--no-theme)");
+        }
     } else {
         match look {
             LookMode::Classic | LookMode::Hybrid => {
-                if theme_os::rollback_os_theme() != 0 {
+                let rc = if quiet {
+                    theme_os::rollback_os_theme_quiet()
+                } else {
+                    theme_os::rollback_os_theme()
+                };
+                if rc != 0 {
                     exit_code = 1;
                 }
             }
             LookMode::Full => {
                 if theme_os::has_hero_wallpaper() {
-                    if theme_os::apply_os_theme() != 0 {
+                    let rc = if quiet {
+                        theme_os::apply_os_theme_quiet()
+                    } else {
+                        theme_os::apply_os_theme()
+                    };
+                    if rc != 0 {
                         exit_code = 1;
                     }
-                } else {
+                } else if !quiet {
                     println!(
                         "  [SKIP] themes/cosmic-carbon/hero.jpg not found (OS wallpaper/DWM apply skipped gracefully)"
                     );
@@ -435,9 +644,17 @@ pub fn switch_look_mode(look: LookMode, no_theme: bool) -> i32 {
     }
 
     if signal_daemon_reload() {
-        println!("  [OK] Signaled rustwind IPC reload (wings/borders policy synced)");
-    } else {
+        if !quiet {
+            println!("  [OK] Signaled rustwind IPC reload (wings/borders policy synced)");
+        }
+    } else if !quiet {
         println!("  [INFO] rustwind daemon offline (settings will apply on next start)");
+    }
+
+    if quiet {
+        let _ = run_local_theme_sync_hook_with_quiet(look, &next_theme, true);
+    } else {
+        let _ = run_local_theme_sync_hook(look, &next_theme);
     }
 
     exit_code
@@ -456,7 +673,28 @@ pub fn run_look_cmd(rest: &[String]) -> i32 {
             print_look_status(args.want_json);
             0
         }
-        LookAction::Set(mode) => switch_look_mode(mode, args.no_theme),
+        LookAction::Set(mode) => {
+            if args.want_json {
+                let code = switch_look_mode_inner(mode, args.no_theme, true);
+                let st = read_look_status();
+                println!("{}", format_look_result_json(code == 0, &st));
+                code
+            } else {
+                switch_look_mode(mode, args.no_theme)
+            }
+        }
+        LookAction::Toggle => {
+            let cur = read_look_status();
+            let target = toggle_target_look(&cur);
+            if args.want_json {
+                let code = switch_look_mode_inner(target, args.no_theme, true);
+                let st = read_look_status();
+                println!("{}", format_look_result_json(code == 0, &st));
+                code
+            } else {
+                switch_look_mode(target, args.no_theme)
+            }
+        }
     }
 }
 
@@ -1048,5 +1286,105 @@ mod tests {
         assert!(j.contains("\"active_border\":true"));
         assert!(j.contains("\"stage_a_floating_wings\":true"));
         assert!(j.contains("\"ui_theme\":\"system\""));
+    }
+
+    #[test]
+    fn look_toggle_cli_parsing_target_selection_and_hook_args() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<String>>();
+
+        assert_eq!(
+            parse_look_args(&s(&["toggle"])).unwrap(),
+            LookCliArgs {
+                action: LookAction::Toggle,
+                no_theme: false,
+                want_json: false,
+            }
+        );
+        assert_eq!(
+            parse_look_args(&s(&["TOGGLE", "--no-theme", "--json"])).unwrap(),
+            LookCliArgs {
+                action: LookAction::Toggle,
+                no_theme: true,
+                want_json: true,
+            }
+        );
+        assert!(parse_look_args(&s(&["toggle", "full"])).is_err());
+
+        let mk = |look_mode: LookMode, ui_theme: &str| LookStatus {
+            look_mode,
+            active_border: look_mode != LookMode::Classic,
+            stage_a_floating_wings: look_mode != LookMode::Classic,
+            ui_theme: ui_theme.into(),
+            manifest: PathBuf::from(r"C:\ProgramData\Test\rustwin-os.toml"),
+        };
+
+        // Windows Native -> Full RustWin
+        assert_eq!(toggle_target_look(&mk(LookMode::Classic, "system")), LookMode::Full);
+        assert_eq!(toggle_target_look(&mk(LookMode::Classic, "solar-forge")), LookMode::Full);
+        assert_eq!(toggle_target_look(&mk(LookMode::Hybrid, "system")), LookMode::Full);
+        assert_eq!(toggle_target_look(&mk(LookMode::Hybrid, "SYSTEM")), LookMode::Full);
+
+        // Full or non-system Hybrid -> Classic Windows
+        assert_eq!(toggle_target_look(&mk(LookMode::Full, "solar-forge")), LookMode::Classic);
+        assert_eq!(toggle_target_look(&mk(LookMode::Full, "nebula-glass")), LookMode::Classic);
+        assert_eq!(toggle_target_look(&mk(LookMode::Full, "system")), LookMode::Classic);
+        assert_eq!(toggle_target_look(&mk(LookMode::Hybrid, "solar-forge")), LookMode::Classic);
+
+        // Hook mode and argv formatting
+        assert_eq!(theme_sync_hook_mode(LookMode::Classic, "system"), "windows");
+        assert_eq!(theme_sync_hook_mode(LookMode::Hybrid, "system"), "windows");
+        assert_eq!(theme_sync_hook_mode(LookMode::Hybrid, "solar-forge"), "rustwin");
+        assert_eq!(theme_sync_hook_mode(LookMode::Full, "solar-forge"), "rustwin");
+        assert_eq!(theme_sync_hook_mode(LookMode::Full, "system"), "rustwin");
+
+        let hook_path = PathBuf::from(r"C:\TestRoot\RustWin\theme-sync-hook.ps1");
+        let win_args = build_theme_sync_hook_args(&hook_path, LookMode::Classic, "system");
+        assert_eq!(
+            win_args,
+            vec![
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                r"C:\TestRoot\RustWin\theme-sync-hook.ps1",
+                "-Mode",
+                "windows",
+                "-Look",
+                "classic",
+                "-Theme",
+                "system",
+            ]
+        );
+        let rw_args = build_theme_sync_hook_args(&hook_path, LookMode::Full, "solar-forge");
+        assert_eq!(
+            rw_args,
+            vec![
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                r"C:\TestRoot\RustWin\theme-sync-hook.ps1",
+                "-Mode",
+                "rustwin",
+                "-Look",
+                "full",
+                "-Theme",
+                "solar-forge",
+            ]
+        );
+
+        let ps = system32_powershell_exe();
+        assert!(ps.is_absolute());
+        assert!(
+            ps.to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(r"\windowspowershell\v1.0\powershell.exe")
+        );
     }
 }

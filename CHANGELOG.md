@@ -2,6 +2,21 @@
 
 All notable changes to **RustWin** are documented in this file.
 
+## [2.4.0-beta.2] - 2026-12-22 (Public Beta)
+
+> **Status:** **Public Beta (`v2.4.0-beta.2`).** Upgrades the 1-click **Original Windows ↔ RustWin** switch so Windows DWM accent/titlebars, wallpaper, desktop panels, classic Windows Shell Stock Icons (`SHGetStockIconInfo`), and companion file managers all transform together in 1 click.
+
+### Fixed & Improved
+- **True Full-System Original Windows Restoration (`theme_os.rs`, `os_mode.rs`, `win_visual.rs`, `doctor.rs`):**
+  - `rollback_os_theme()` now automatically cleans up residual Solar Forge amber DWM accents (`0xFF289AD9` / `0xFF23A6F5` / `0xFF35ADF6`) and `cosmic-carbon\hero.jpg` wallpaper **even when `rustwin-theme-snapshot.tsv` is absent**, resetting DWM to authentic Windows 10/11 Blue `#0078D4` with neutral titlebars (`ColorPrevalence = 0`) and broadcasting `WM_SETTINGCHANGE` (`ImmersiveColorSet`, `WindowsThemeElement`) to refresh all open windows immediately.
+  - Guarded `apply_sovereignty_hkcu` so `DWM\ColorPrevalence` stays `0` whenever an amber accent is active (no harsh orange titlebars on standard Windows dialogs).
+  - Added **`rustwin look toggle`** and a safe, non-reparse, Medium-IL companion theme sync hook (`%LOCALAPPDATA%\RustWin\theme-sync-hook.ps1`) so external file managers and desktop panels switch in lockstep with RustWin.
+- **Full 1-Click Look Toggle & Classic Windows Shell Stock Icons (`rustwin-hub`, `rustwin-bar`, `rustwind`, `rustwin-palette`):**
+  - Wired Hub header **`Windows Look` / `RustWin Look`**, System Tray, and Command Palette **`>theme`** to trigger full `rustwin look classic ↔ full` transitions (with `WM_APP_LOOK_SYNC_DONE` + `WM_RELOAD_LOOK` live repaint across Hub, wings, and Quick Settings).
+  - Added 6 cached classic Windows Shell Stock Icons (`SIID_DESKTOPPC`, `SIID_APPLICATION`, `SIID_AUDIOFILES`, `SIID_SHIELD`, `SIID_DRIVEFIXED`, `SIID_DRIVEREMOVE`) and crisp `6px/4px` Fluent panel geometry across Hub & Quick Settings in Windows Native mode (`0.0 MiB` UI VRAM).
+
+---
+
 ## [2.4.0-beta.1] - 2026-12-22 (Public Beta)
 
 > **Status:** **Public Beta (`v2.4.0-beta.1`).** Adds built-in zero-dependency pure-Rust everyday developer & power utilities (`rustwin build` zero-CMake `.exe` compiler, `hash`, `du`, `find`, `dev`), **1-click instant `Windows ↔ RustWin` theme switching** (Hub header, System Tray, Command Palette `>theme`), **unmissable always-recheck Updates** (Hub header, Palette `>update`, Quick Settings `↻ Update`), **14 built-in RustWin modules + core tools in Custom Plugins & Installed**, **`1/5..5/5` necessity ratings & plain-language descriptions across all 91 catalog apps**, and **smart MS Office / Adobe / WinRAR / VS incumbent detection** in Hub & Setup Screen 2.

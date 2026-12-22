@@ -1728,6 +1728,14 @@ pub fn read_sovereignty_status() -> SovereigntyStatus {
     }
 }
 
+fn sovereignty_dwm_color_prevalence(enable: bool, dwm_accent_abgr: Option<u32>) -> u32 {
+    if enable && !dwm_accent_abgr.is_some_and(crate::win_visual::is_rustwin_amber_accent_abgr) {
+        1
+    } else {
+        0
+    }
+}
+
 /// Applies or reverts the HKCU Win7 Clarity preset (`DynamicScrollbars`, `MinAnimate`, `ColorPrevalence`).
 pub fn apply_sovereignty_hkcu(enable: bool) -> Result<Vec<String>, String> {
     let mut actions = Vec::new();
@@ -1778,7 +1786,14 @@ pub fn apply_sovereignty_hkcu(enable: bool) -> Result<Vec<String>, String> {
     )?;
     actions.push(format!("MinAnimate={min_anim}"));
 
-    let accent = if enable { 1u32 } else { 0u32 };
+    let dwm_accent_abgr = read_reg_dword(
+        HKEY_CURRENT_USER,
+        r"SOFTWARE\Microsoft\Windows\DWM",
+        "AccentColor",
+    );
+    let amber_guarded =
+        enable && dwm_accent_abgr.is_some_and(crate::win_visual::is_rustwin_amber_accent_abgr);
+    let accent = sovereignty_dwm_color_prevalence(enable, dwm_accent_abgr);
     let prev_accent = read_reg_dword(
         HKEY_CURRENT_USER,
         r"SOFTWARE\Microsoft\Windows\DWM",
@@ -1798,7 +1813,11 @@ pub fn apply_sovereignty_hkcu(enable: bool) -> Result<Vec<String>, String> {
         "ColorPrevalence",
         accent,
     )?;
-    actions.push(format!("ColorPrevalence={accent}"));
+    if amber_guarded {
+        actions.push("ColorPrevalence=0 (amber accent guard)".into());
+    } else {
+        actions.push(format!("ColorPrevalence={accent}"));
+    }
 
     broadcast_setting_change("ImmersiveColorSet");
     Ok(actions)
@@ -2348,6 +2367,13 @@ mod tests {
 
     #[test]
     fn sovereignty_path_cfgmgr32_and_circuit_breakers_read_cleanly() {
+        assert_eq!(sovereignty_dwm_color_prevalence(true, Some(0xFFD4_7800)), 1);
+        assert_eq!(sovereignty_dwm_color_prevalence(true, None), 1);
+        assert_eq!(sovereignty_dwm_color_prevalence(true, Some(0xFF28_9AD9)), 0);
+        assert_eq!(sovereignty_dwm_color_prevalence(true, Some(0xFF23_A6F5)), 0);
+        assert_eq!(sovereignty_dwm_color_prevalence(false, Some(0xFFD4_7800)), 0);
+        assert_eq!(sovereignty_dwm_color_prevalence(false, Some(0xFF28_9AD9)), 0);
+
         let sov = read_sovereignty_status();
         assert!(sov.to_json().contains("always_show_scrollbars"));
 

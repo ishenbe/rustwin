@@ -25,10 +25,15 @@ const SHGSI_SMALLICON: u32 = 0x0000_0001;
 
 /// Native Windows Shell Stock Icon IDs (`SHSTOCKICONID`, `shellapi.h`).
 pub const SIID_APPLICATION: u32 = 2;
+pub const SIID_FOLDER: u32 = 3;
+pub const SIID_FOLDEROPEN: u32 = 4;
 pub const SIID_DRIVEREMOVE: u32 = 7;
 pub const SIID_DRIVEFIXED: u32 = 8;
+pub const SIID_MYNETWORK: u32 = 17;
 pub const SIID_AUDIOFILES: u32 = 71;
 pub const SIID_SHIELD: u32 = 77;
+pub const SIID_INFO: u32 = 79;
+pub const SIID_SOFTWARE: u32 = 82;
 pub const SIID_DESKTOPPC: u32 = 94;
 
 /// Canonical Windows 11/10 Fluent surface reference colors (`COLORREF = 0x00BBGGRR`).
@@ -116,6 +121,33 @@ pub const fn g_of(c: u32) -> u8 {
 
 pub const fn b_of(c: u32) -> u8 {
     ((c >> 16) & 0xFF) as u8
+}
+
+/// Returns `true` if a Windows DWM `AccentColor` DWORD (`0xAABBGGRR`, or 24-bit `COLORREF`)
+/// matches a RustWin Solar Forge / Cosmic Carbon amber accent (within ±8 per RGB channel).
+pub const fn is_rustwin_amber_accent_abgr(abgr: u32) -> bool {
+    const AMBER_ACCENTS: [(u8, u8, u8); 4] = [
+        (0xD9, 0x9A, 0x28), // 0xFF289AD9 (#D99A28)
+        (0xF6, 0xAD, 0x35), // 0xFF35ADF6 (#F6AD35)
+        (0xF5, 0xA6, 0x23), // 0xFF23A6F5 (#F5A623)
+        (0xC9, 0x8A, 0x1A), // 0xFF1A8AC9 (#C98A1A)
+    ];
+    const TOLERANCE: u8 = 8;
+    let r = r_of(abgr);
+    let g = g_of(abgr);
+    let b = b_of(abgr);
+    let mut i = 0;
+    while i < AMBER_ACCENTS.len() {
+        let (ar, ag, ab) = AMBER_ACCENTS[i];
+        if r.abs_diff(ar) <= TOLERANCE
+            && g.abs_diff(ag) <= TOLERANCE
+            && b.abs_diff(ab) <= TOLERANCE
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Blends `fg` over `bg` with integer weight `alpha` in `0..=255`.
@@ -497,9 +529,65 @@ mod tests {
 
     #[test]
     fn live_windows_stock_icon_loads_and_frees_cleanly() {
-        let pc = OwnedStockIcon::load(SIID_DESKTOPPC, true);
-        assert_ne!(pc.handle(), 0, "expected valid SIID_DESKTOPPC HICON from shell32");
-        let shield = OwnedStockIcon::load(SIID_SHIELD, true);
-        assert_ne!(shield.handle(), 0, "expected valid SIID_SHIELD HICON from shell32");
+        for siid in [
+            SIID_FOLDER,
+            SIID_FOLDEROPEN,
+            SIID_MYNETWORK,
+            SIID_SHIELD,
+            SIID_INFO,
+            SIID_SOFTWARE,
+            SIID_DESKTOPPC,
+        ] {
+            let ico = OwnedStockIcon::load(siid, true);
+            assert_ne!(ico.handle(), 0, "expected valid stock icon HICON for SIID={siid}");
+        }
+    }
+
+    #[test]
+    fn detects_rustwin_amber_accents_without_false_positives_on_windows_accents() {
+        // Exact Solar Forge / Cosmic Carbon amber accents (0xAABBGGRR and alpha-stripped)
+        for amber in [
+            0xFF28_9AD9, // #D99A28
+            0x0028_9AD9, // #D99A28 (alpha 0)
+            0xFF35_ADF6, // #F6AD35
+            0xFF23_A6F5, // #F5A623
+            0xFF1A_8AC9, // #C98A1A
+        ] {
+            assert!(
+                is_rustwin_amber_accent_abgr(amber),
+                "expected RustWin amber detection for 0x{amber:08X}"
+            );
+        }
+
+        // ±8 per-channel tolerance boundary
+        assert!(is_rustwin_amber_accent_abgr(
+            0xFF00_0000 | rgb(0xD9 + 8, 0x9A - 8, 0x28 + 8)
+        ));
+        assert!(is_rustwin_amber_accent_abgr(
+            0xFF00_0000 | rgb(0xC9 - 8, 0x8A + 8, 0x1A - 8)
+        ));
+        assert!(!is_rustwin_amber_accent_abgr(
+            0xFF00_0000 | rgb(0xD9 + 9, 0x9A, 0x28)
+        ));
+
+        // Standard Windows 10/11 accents and extremes must NEVER false-positive
+        for non_amber in [
+            0xFFD4_7800, // Windows Blue #0078D4
+            0xFF00_B9FF, // Windows Gold #FFB900
+            0xFF0C_63F7, // Windows Orange #F7630C
+            0xFF10_7C10, // Windows Green #107C10
+            0xFF23_11E8, // Windows Red #E81123
+            0xFF98_1788, // Windows Purple #881798
+            0xFF9A_8200, // Windows Teal #00829A
+            0xFF6B_5C51, // Windows Slate #515C6B
+            0xFF00_0000, // Black
+            0xFFFF_FFFF, // White
+            0x0000_0000, // Zero
+        ] {
+            assert!(
+                !is_rustwin_amber_accent_abgr(non_amber),
+                "unexpected amber false positive on 0x{non_amber:08X}"
+            );
+        }
     }
 }

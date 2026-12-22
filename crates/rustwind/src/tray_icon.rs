@@ -275,11 +275,11 @@ fn is_windows_native_theme(theme: &str) -> bool {
     )
 }
 
-fn next_toggled_ui_theme(current: &str) -> &'static str {
+fn next_toggled_look_args(current: &str) -> [&'static str; 2] {
     if is_windows_native_theme(current) {
-        "solar-forge"
+        ["look", "full"]
     } else {
-        "system"
+        ["look", "classic"]
     }
 }
 
@@ -379,13 +379,13 @@ impl TrayState {
                 CMD_TOGGLE_WIN_THEME,
                 if win_native {
                     tr(
-                        "Переключить тему: RustWin (Solar Forge)",
-                        "Switch Theme: RustWin (Solar Forge)",
+                        "Переключить вид: RustWin (Solar Forge)",
+                        "Switch Look: RustWin (Solar Forge)",
                     )
                 } else {
                     tr(
-                        "Переключить тему: Нативный Windows",
-                        "Switch Theme: Native Windows",
+                        "Переключить вид: Обычная Windows",
+                        "Switch Look: Classic Windows",
                     )
                 },
                 false,
@@ -497,8 +497,8 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: is
                     spawn_sibling_medium("rustwin-hub.exe", &["--about", "--check-updates"], false)
                 }
                 CMD_TOGGLE_WIN_THEME => {
-                    let next_theme = next_toggled_ui_theme(&read_active_ui_theme());
-                    spawn_sibling_medium("rustwin.exe", &["style", next_theme], true);
+                    let args = next_toggled_look_args(&read_active_ui_theme());
+                    spawn_sibling_medium("rustwin.exe", &args, true);
                 }
                 CMD_TOGGLE_NIGHT => spawn_sibling_medium("rustwin.exe", &["night", "toggle"], true),
                 CMD_TOGGLE_MIC => spawn_sibling_medium("rustwin.exe", &["audio", "mic", "toggle"], true),
@@ -832,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn tray_theme_toggle_parses_comfort_toml_and_flips_between_system_and_solar_forge() {
+    fn tray_theme_toggle_parses_comfort_toml_and_flips_between_classic_and_full_look() {
         assert_eq!(
             parse_comfort_ui_theme("night_enabled = false\nui_theme = \"system\" # active\n"),
             "system"
@@ -846,10 +846,11 @@ mod tests {
         assert!(!is_windows_native_theme("solar-forge"));
         assert!(!is_windows_native_theme("nebula-glass"));
 
-        assert_eq!(next_toggled_ui_theme("system"), "solar-forge");
-        assert_eq!(next_toggled_ui_theme("native"), "solar-forge");
-        assert_eq!(next_toggled_ui_theme("windows"), "solar-forge");
-        assert_eq!(next_toggled_ui_theme("solar-forge"), "system");
-        assert_eq!(next_toggled_ui_theme("daylight-studio"), "system");
+        assert_eq!(next_toggled_look_args("system"), ["look", "full"]);
+        assert_eq!(next_toggled_look_args("native"), ["look", "full"]);
+        assert_eq!(next_toggled_look_args("windows"), ["look", "full"]);
+        assert_eq!(next_toggled_look_args("solar-forge"), ["look", "classic"]);
+        assert_eq!(next_toggled_look_args("daylight-studio"), ["look", "classic"]);
+        assert_eq!(next_toggled_look_args("nebula-glass"), ["look", "classic"]);
     }
 }

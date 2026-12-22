@@ -53,7 +53,7 @@ use gdi::{
     GdiSurface, PixelCanvas, Rect, dip_px, draw_clipped_table_header, draw_info_icon,
     draw_refresh_icon, draw_round_box, draw_round_box_stroke, draw_scrollbar, draw_speaker_glyph,
     draw_text, draw_text_wrapped, draw_toggle_switch, draw_top_specular, fill_solid,
-    measure_text_width,
+    measure_text_width, measure_wrapped_text,
 };
 use i18n::{Lang, ProcPriority, format_kb_bilingual, format_size_bilingual, tr};
 use icons::IconCache;
@@ -62,8 +62,8 @@ use theme::{
     read_active_theme, refresh_windows_dwm_accent,
 };
 use tooltips::{
-    HOVER_TIP_DELAY_MS, HOVER_TIP_TIMER_ID, TipKey, TipZone, clip_tips_to_rect,
-    paint_tooltip_overlay,
+    HOVER_TIP_DELAY_MS, HOVER_TIP_TIMER_ID, TipKey, TipSafety, TipZone, clip_tips_to_rect,
+    compute_tooltip_rect, paint_tooltip_overlay,
 };
 
 const HUB_CLASS_NAME: &str = "RustWinHubWndClass";
@@ -111,6 +111,7 @@ const WM_APP_SUBSYSTEM_MUTATION_DONE: u32 = 0x8008;
 const WM_APP_PACK_QUEUE_UPDATE: u32 = 0x8009;
 const WM_APP_UPDATE_STATE: u32 = 0x800A;
 const WM_APP_ICONS_READY: u32 = 0x800B;
+const WM_APP_LOOK_SYNC_DONE: u32 = 0x800C;
 /// Message posted to `RustWinBarRightClass` to trigger instant look/theme reload.
 const BAR_WM_RELOAD_LOOK: u32 = 0x8005;
 const RUSTWIN_CORE_KEY_PREFIX: &str = "__rustwin_core__:";
@@ -589,6 +590,153 @@ pub(crate) fn compute_quick_win_theme_toggle(
         *last_rustwin_theme = current;
         UiTheme::System
     }
+}
+
+/// Maps the target theme of the 1-click header toggle to the full-system `rustwin.exe look` argument.
+pub(crate) const fn quick_win_theme_look_arg(next: UiTheme) -> &'static str {
+    if matches!(next, UiTheme::System) {
+        "classic"
+    } else {
+        "full"
+    }
+}
+
+/// Returns the clear localized label for the 1-click header desktop-look toggle button.
+pub(crate) fn quick_win_theme_button_label(is_win_theme: bool, lang: Lang) -> &'static str {
+    if is_win_theme {
+        tr(lang, "Тема: RustWin", "RustWin Look")
+    } else {
+        tr(lang, "Тема: Обычная Win", "Windows Look")
+    }
+}
+
+/// Returns dynamic `(title, body)` tooltip copy for the 1-click desktop-look toggle button.
+pub(crate) fn quick_win_theme_tooltip_copy(is_win_theme: bool, lang: Lang) -> (&'static str, &'static str) {
+    if is_win_theme {
+        (
+            tr(lang, "Вернуть вид RustWin OS (1 клик)", "Restore RustWin Look (1 Click)"),
+            tr(
+                lang,
+                "В 1 клик возвращает стиль Solar Forge / RustWin для Hub, панелей, обоев и Проводника (0.0 MiB VRAM).",
+                "Restores Solar Forge / RustWin look across Hub, panels, wallpaper, and File Explorer in 1 click (0.0 MiB VRAM).",
+            ),
+        )
+    } else {
+        (
+            tr(lang, "Обычная Windows (1 клик)", "Original Windows Look (1 Click)"),
+            tr(
+                lang,
+                "В 1 клик переключает Hub, панели, цвета/обои Windows, классические иконки и Проводник в оригинальный вид Windows.",
+                "Switches Hub, panels, Windows colors/wallpaper, classic icons, and File Explorer to the original Windows look in 1 click.",
+            ),
+        )
+    }
+}
+
+/// Authentic Windows 11/10 Fluent corner radius (`6 DIP` cards, `4 DIP` inner controls) in
+/// `UiTheme::System`, preserving sculpted RustWin corners for all Cosmic themes.
+pub(crate) const fn card_radius_dip(theme: UiTheme, rustwin_dip: i32) -> i32 {
+    if matches!(theme, UiTheme::System) {
+        if rustwin_dip >= 9 {
+            6
+        } else if rustwin_dip > 4 {
+            4
+        } else {
+            rustwin_dip
+        }
+    } else {
+        rustwin_dip
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_custom_tooltip_overlay(
+    hdc: isize,
+    canvas: PixelCanvas,
+    viewport_w: i32,
+    viewport_h: i32,
+    hdr_h: i32,
+    footer_h: i32,
+    dpi: u32,
+    lang: Lang,
+    p: &Palette,
+    f_sub: isize,
+    f_small: isize,
+    f_mono_s: isize,
+    title: &str,
+    body: &str,
+    safety: TipSafety,
+    anchor: Rect,
+    pinned: bool,
+    rad_dip: i32,
+) -> Rect {
+    let pad = dip_px(dpi, 14);
+    let max_tip_w = dip_px(dpi, 344).min((viewport_w - dip_px(dpi, 24)).max(dip_px(dpi, 220)));
+    let min_tip_w = dip_px(dpi, 280).min(max_tip_w);
+
+    let title_single_w =
+        measure_text_width(hdc, f_sub, title) + pad * 2 + if pinned { dip_px(dpi, 20) } else { 0 };
+    let safety_txt = safety.label(lang);
+    let safety_single_w = measure_text_width(hdc, f_mono_s, safety_txt) + dip_px(dpi, 18) + pad * 2;
+    let tip_w = title_single_w.max(safety_single_w).clamp(min_tip_w, max_tip_w);
+    let inner_w = (tip_w - pad * 2).max(120);
+
+    let (_, title_h_raw) = measure_wrapped_text(hdc, f_sub, title, inner_w);
+    let title_h = title_h_raw.max(dip_px(dpi, 18));
+    let (_, body_h_raw) = measure_wrapped_text(hdc, f_small, body, inner_w);
+    let body_h = body_h_raw.max(dip_px(dpi, 18));
+    let pill_h = dip_px(dpi, 22);
+    let gap_tb = dip_px(dpi, 6);
+    let gap_bs = dip_px(dpi, 10);
+    let tip_h = pad + title_h + gap_tb + body_h + gap_bs + pill_h + pad;
+
+    let rc = compute_tooltip_rect(anchor, tip_w, tip_h, viewport_w, viewport_h, hdr_h, footer_h, dpi);
+    let rad = dip_px(dpi, rad_dip);
+
+    canvas.draw_soft_shadow(rc, dip_px(dpi, 4), dip_px(dpi, 4), 88);
+    draw_round_box(hdc, rc, p.tooltip_bg, p.tooltip_border, rad);
+
+    let title_rc = Rect::new(
+        rc.left + pad,
+        rc.top + pad,
+        inner_w - if pinned { dip_px(dpi, 18) } else { 0 },
+        title_h,
+    );
+    draw_text_wrapped(hdc, f_sub, p.text, title, title_rc);
+    if pinned {
+        draw_text(
+            hdc,
+            f_mono_s,
+            p.muted,
+            "×",
+            Rect::new(rc.right - pad - dip_px(dpi, 14), rc.top + pad, dip_px(dpi, 14), dip_px(dpi, 18)),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+
+    let body_y = rc.top + pad + title_h + gap_tb;
+    let body_rc = Rect::new(rc.left + pad, body_y, inner_w, body_h + dip_px(dpi, 2));
+    draw_text_wrapped(hdc, f_small, p.text_secondary, body, body_rc);
+
+    let (pill_bg, pill_fg) = safety.colors(p);
+    let pill_y = body_y + body_h + gap_bs;
+    let pill_w = (measure_text_width(hdc, f_mono_s, safety_txt) + dip_px(dpi, 16)).min(inner_w);
+    let pill_rc = Rect::new(rc.left + pad, pill_y, pill_w, pill_h);
+    draw_round_box(hdc, pill_rc, pill_bg, pill_bg, dip_px(dpi, 4));
+    draw_text(
+        hdc,
+        f_mono_s,
+        pill_fg,
+        safety_txt,
+        Rect::new(
+            pill_rc.left + dip_px(dpi, 6),
+            pill_rc.top,
+            (pill_rc.width() - dip_px(dpi, 12)).max(20),
+            pill_h,
+        ),
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    rc
 }
 
 /// Returns `true` when clicking the header `↻ Обновления` button should kick off a fresh live check.
@@ -1829,10 +1977,59 @@ fn apply_titlebar_dark_mode(hwnd: isize, is_dark: bool) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WinStockKind {
+    DesktopPc,
+    Application,
+    Audio,
+    Shield,
+    DriveFixed,
+    DriveRemove,
+}
+
+/// Cached 16px classic Windows Shell stock icons (`SHGetStockIconInfo`, RAII `DestroyIcon` on Drop).
+struct WinStockIcons {
+    desktop_pc: rustwin_vram::win_visual::OwnedStockIcon,
+    application: rustwin_vram::win_visual::OwnedStockIcon,
+    audio: rustwin_vram::win_visual::OwnedStockIcon,
+    shield: rustwin_vram::win_visual::OwnedStockIcon,
+    drive_fixed: rustwin_vram::win_visual::OwnedStockIcon,
+    drive_remove: rustwin_vram::win_visual::OwnedStockIcon,
+}
+
+impl WinStockIcons {
+    fn load() -> Self {
+        use rustwin_vram::win_visual::{
+            OwnedStockIcon, SIID_APPLICATION, SIID_AUDIOFILES, SIID_DESKTOPPC, SIID_DRIVEFIXED,
+            SIID_DRIVEREMOVE, SIID_SHIELD,
+        };
+        let _com = icons::ComStaGuard::init();
+        Self {
+            desktop_pc: OwnedStockIcon::load(SIID_DESKTOPPC, true),
+            application: OwnedStockIcon::load(SIID_APPLICATION, true),
+            audio: OwnedStockIcon::load(SIID_AUDIOFILES, true),
+            shield: OwnedStockIcon::load(SIID_SHIELD, true),
+            drive_fixed: OwnedStockIcon::load(SIID_DRIVEFIXED, true),
+            drive_remove: OwnedStockIcon::load(SIID_DRIVEREMOVE, true),
+        }
+    }
+
+    const fn handle(&self, kind: WinStockKind) -> isize {
+        match kind {
+            WinStockKind::DesktopPc => self.desktop_pc.handle(),
+            WinStockKind::Application => self.application.handle(),
+            WinStockKind::Audio => self.audio.handle(),
+            WinStockKind::Shield => self.shield.handle(),
+            WinStockKind::DriveFixed => self.drive_fixed.handle(),
+            WinStockKind::DriveRemove => self.drive_remove.handle(),
+        }
+    }
+}
+
 struct HubApp {
     hwnd: isize,
     window_icon: isize,
-    win_pc_icon: rustwin_vram::win_visual::OwnedStockIcon,
+    win_icons: WinStockIcons,
     dpi: u32,
     width: i32,
     height: i32,
@@ -2022,6 +2219,52 @@ struct HubApp {
 impl HubApp {
     fn dip(&self, v: i32) -> i32 {
         (v as i64 * self.dpi as i64 / 96) as i32
+    }
+
+    fn card_radius(&self, rustwin_dip: i32) -> i32 {
+        self.dip(card_radius_dip(self.theme, rustwin_dip))
+    }
+
+    /// Draws a themed Hub card with crisp 6px Windows Fluent corners & hairline borders in
+    /// `UiTheme::System`, or sculpted rounded corners + top specular rim in RustWin themes.
+    fn draw_card_box(
+        &self,
+        hdc: isize,
+        rc: Rect,
+        fill: u32,
+        border: u32,
+        specular: u32,
+        rustwin_dip: i32,
+    ) {
+        let rad = self.card_radius(rustwin_dip);
+        draw_round_box(hdc, rc, fill, border, rad);
+        if self.theme != UiTheme::System {
+            draw_top_specular(hdc, rc, specular, rad);
+        }
+    }
+
+    /// Draws a classic 16 DIP Windows Shell stock icon (`SHGetStockIconInfo`) ONLY when
+    /// `self.theme == UiTheme::System`, returning the horizontal x-offset (`icon + gap`) so
+    /// section titles never overlap at 96 / 144 / 173 DPI.
+    fn draw_win_section_icon(
+        &self,
+        hdc: isize,
+        x: i32,
+        row_top: i32,
+        row_h: i32,
+        kind: WinStockKind,
+    ) -> i32 {
+        if self.theme != UiTheme::System {
+            return 0;
+        }
+        let hicon = self.win_icons.handle(kind);
+        if hicon == 0 {
+            return 0;
+        }
+        let sz = self.dip(16).max(16);
+        let iy = row_top + (row_h - sz) / 2;
+        let ok = unsafe { DrawIconEx(hdc, x, iy, hicon, sz, sz, 0, 0, DI_NORMAL) != 0 };
+        if ok { sz + self.dip(6) } else { 0 }
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -3866,6 +4109,10 @@ impl HubApp {
     }
 
     fn run_look_cli_async(&self, mode: &'static str) {
+        self.run_look_cli_async_with_theme(mode, None);
+    }
+
+    fn run_look_cli_async_with_theme(&self, mode: &'static str, preserve_daylight: Option<UiTheme>) {
         let hwnd = self.hwnd;
         let shared = Arc::clone(&self.shared);
         run_cli_bg_checked(vec!["look".into(), mode.into()], move |ok| {
@@ -3873,11 +4120,13 @@ impl HubApp {
                 g.force_refresh.store(true, Ordering::Release);
             }
             if hwnd != 0 {
+                let keep_daylight =
+                    usize::from(ok && preserve_daylight == Some(UiTheme::DaylightStudio));
                 unsafe {
                     if !ok {
                         let _ = PostMessageW(hwnd, WM_APP_CLI_ERR, 0, 0);
                     }
-                    let _ = PostMessageW(hwnd, WM_APP_DATA, 0, 0);
+                    let _ = PostMessageW(hwnd, WM_APP_LOOK_SYNC_DONE, keep_daylight, 0);
                 }
             }
         });
@@ -7077,6 +7326,10 @@ impl HubApp {
             }
             HitAction::QuickToggleWinTheme => {
                 let next = compute_quick_win_theme_toggle(self.theme, &mut self.last_rustwin_theme);
+                let look_arg = quick_win_theme_look_arg(next);
+                self.cancel_look_revert_timer();
+                self.settings.look_mode = look_arg.into();
+                self.look_switch_until = Some(Instant::now() + Duration::from_secs(4));
                 if next == UiTheme::System {
                     let _ = rustwin_vram::win_visual::refresh_win_visual();
                     let _ = refresh_windows_dwm_accent();
@@ -7087,18 +7340,19 @@ impl HubApp {
                 self.theme_stamp = Some(current_theme_file_stamp());
                 self.apply_dwm_chrome();
                 notify_bar_reload_look();
+                self.run_look_cli_async_with_theme(look_arg, Some(next));
                 self.set_toast(
                     if next == UiTheme::System {
                         tr(
                             self.lang,
-                            "Тема → Windows (нативный стиль ОС)",
-                            "Theme → Windows Native UI",
+                            "Обычная Windows: цвета, обои, панели и Проводник возвращены",
+                            "Windows Look: colors, wallpaper, panels & File Explorer restored",
                         )
                         .to_string()
                     } else {
                         format!(
-                            "{} → {} (RustWin)",
-                            tr(self.lang, "Тема", "Theme"),
+                            "{} → {} (RustWin OS)",
+                            tr(self.lang, "Вид ОС", "Desktop Look"),
                             next.title()
                         )
                     },
@@ -7521,7 +7775,7 @@ impl HubApp {
 
         let pad = self.dip(14);
         let ico_sz = self.dip(24).max(16);
-        let drew_header_icon = if self.theme == UiTheme::System && self.win_pc_icon.handle() != 0 {
+        let drew_header_icon = if self.theme == UiTheme::System && self.win_icons.desktop_pc.handle() != 0 {
             let win_ico_sz = self.dip(20).max(16);
             let win_ico_x = pad + (ico_sz - win_ico_sz) / 2;
             let win_ico_y = (hdr_h - win_ico_sz) / 2;
@@ -7530,7 +7784,7 @@ impl HubApp {
                     mem_dc,
                     win_ico_x,
                     win_ico_y,
-                    self.win_pc_icon.handle(),
+                    self.win_icons.desktop_pc.handle(),
                     win_ico_sz,
                     win_ico_sz,
                     0,
@@ -7626,7 +7880,7 @@ impl HubApp {
                 p.text,
             )
         };
-        draw_round_box(mem_dc, upd_rc, upd_bg, upd_bd, self.dip(8));
+        draw_round_box(mem_dc, upd_rc, upd_bg, upd_bd, self.card_radius(8));
         draw_refresh_icon(
             mem_dc,
             canvas,
@@ -7658,21 +7912,17 @@ impl HubApp {
             is_icon: false,
         });
 
-        // 1-Click Instant `Win ↔ RustWin` Theme Toggle Pill right next to Updates & RU/EN
+        // 1-Click Instant `Win ↔ RustWin` Full Desktop Look Toggle Pill right next to Updates & RU/EN
         let is_win_theme = self.theme == UiTheme::System;
-        let theme_lbl = if is_win_theme {
-            tr(self.lang, "Тема: RustWin", "RustWin UI")
-        } else {
-            tr(self.lang, "Тема: Win", "Windows UI")
-        };
+        let theme_lbl = quick_win_theme_button_label(is_win_theme, self.lang);
         let swatch_slot = self.dip(14);
-        let theme_w = (measure_text_width(mem_dc, f_small, theme_lbl) + swatch_slot + self.dip(20))
-            .clamp(self.dip(88), self.dip(138));
+        let theme_w = (measure_text_width(mem_dc, f_small, theme_lbl) + swatch_slot + self.dip(22))
+            .clamp(self.dip(98), self.dip(182));
         let theme_rc = Rect::new(upd_rc.left - self.dip(6) - theme_w, ctrl_y, theme_w, ctrl_h);
         let theme_hov = theme_rc.contains(self.hover_pt.0, self.hover_pt.1);
         let theme_bg = if theme_hov { p.hover } else { p.pill_bg };
         let theme_bd = if theme_hov { p.accent } else { p.border };
-        draw_round_box(mem_dc, theme_rc, theme_bg, theme_bd, self.dip(8));
+        draw_round_box(mem_dc, theme_rc, theme_bg, theme_bd, self.card_radius(8));
         let swatch_col = if is_win_theme {
             self.last_rustwin_theme.palette().accent
         } else {
@@ -7742,7 +7992,7 @@ impl HubApp {
         let min_tabs_need = sum_sub + (tabs.len() as i32) * self.dip(12) + ((tabs.len() as i32) - 1) * tab_gap;
         if right_edge - tx >= min_tabs_need + telem_w + self.dip(14) {
             let st_rc = Rect::new(right_edge - telem_w, ctrl_y + self.dip(2), telem_w, ctrl_h - self.dip(4));
-            draw_round_box(mem_dc, st_rc, p.track, p.border, self.dip(7));
+            draw_round_box(mem_dc, st_rc, p.track, p.border, self.card_radius(7));
             draw_text(
                 mem_dc,
                 f_mono_s,
@@ -7797,7 +8047,7 @@ impl HubApp {
                     Rect::new(rc.left, rc.top + self.dip(2), rc.width(), rc.height() - self.dip(6)),
                     p.hover,
                     p.hover,
-                    self.dip(7),
+                    self.card_radius(7),
                 );
             }
             draw_text(
@@ -8065,23 +8315,47 @@ impl HubApp {
             None
         };
         if let Some((tip_key, anchor_rc, is_pinned)) = active_tip {
-            let painted_rc = paint_tooltip_overlay(
-                mem_dc,
-                canvas,
-                w,
-                h,
-                hdr_h,
-                footer_h,
-                self.dpi,
-                self.lang,
-                &p,
-                f_sub,
-                f_small,
-                f_mono_s,
-                tip_key,
-                anchor_rc,
-                is_pinned,
-            );
+            let painted_rc = if tip_key == TipKey::QuickThemeToggle {
+                let (tt, tb) = quick_win_theme_tooltip_copy(self.theme == UiTheme::System, self.lang);
+                paint_custom_tooltip_overlay(
+                    mem_dc,
+                    canvas,
+                    w,
+                    h,
+                    hdr_h,
+                    footer_h,
+                    self.dpi,
+                    self.lang,
+                    &p,
+                    f_sub,
+                    f_small,
+                    f_mono_s,
+                    tt,
+                    tb,
+                    TipSafety::Reversible,
+                    anchor_rc,
+                    is_pinned,
+                    card_radius_dip(self.theme, 8),
+                )
+            } else {
+                paint_tooltip_overlay(
+                    mem_dc,
+                    canvas,
+                    w,
+                    h,
+                    hdr_h,
+                    footer_h,
+                    self.dpi,
+                    self.lang,
+                    &p,
+                    f_sub,
+                    f_small,
+                    f_mono_s,
+                    tip_key,
+                    anchor_rc,
+                    is_pinned,
+                )
+            };
             self.active_tip_rect = Some(painted_rc);
         } else {
             self.active_tip_rect = None;
@@ -8242,30 +8516,43 @@ impl HubApp {
             },
         ];
 
+        let kpi_icons = [
+            WinStockKind::Application,
+            WinStockKind::DesktopPc,
+            WinStockKind::DesktopPc,
+            WinStockKind::DriveFixed,
+        ];
         for (i, card) in kpis.iter().enumerate() {
             let KpiSpec { lbl, val_main, val_unit, sub, pct, col, spark } = card;
             let cx = area.left + (card_w + gap) * i as i32;
             let rc = Rect::new(cx, area.top, card_w, kpi_h);
-            draw_round_box(
+            self.draw_card_box(
                 hdc,
                 rc,
                 p.surface,
                 if *pct >= 88.0 { p.coral } else { p.border },
-                self.dip(10),
+                p.specular,
+                10,
             );
-            draw_top_specular(hdc, rc, p.specular, self.dip(10));
             let ip = self.dip(12);
             let show_spark = spark.is_some() && card_w >= self.dip(220);
             let spark_w = if show_spark { self.dip(92) } else { 0 };
             let text_w = card_w - ip * 2 - if show_spark { spark_w + self.dip(8) } else { 0 };
 
+            let kpi_ico_dx = self.draw_win_section_icon(
+                hdc,
+                cx + ip,
+                rc.top + self.dip(8),
+                self.dip(16),
+                kpi_icons[i],
+            );
             draw_text(
                 hdc,
                 f_small,
                 p.muted,
                 lbl,
-                Rect::new(cx + ip, rc.top + self.dip(8), text_w, self.dip(16)),
-                DT_LEFT | DT_SINGLELINE,
+                Rect::new(cx + ip + kpi_ico_dx, rc.top + self.dip(8), (text_w - kpi_ico_dx).max(36), self.dip(16)),
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
             // Split KPI typography: large primary number + muted unit/denominator suffix
             let main_w = measure_text_width(hdc, f_kpi, val_main).min(text_w);
@@ -8348,7 +8635,7 @@ impl HubApp {
         let lag_y = ac_y + if ac_h > 0 { ac_h + gap } else { 0 };
         let lag_h = if self.lag_banner_open { self.dip(62) } else { self.dip(30) };
         let lag_rc = Rect::new(area.left, lag_y, area.width(), lag_h);
-        draw_round_box(hdc, lag_rc, p.surface, p.border, self.dip(9));
+        draw_round_box(hdc, lag_rc, p.surface, p.border, self.card_radius(9));
 
         let lag_inputs: Vec<rustwin_vram::telemetry::LagCulpritInput> = self
             .snap
@@ -8686,10 +8973,11 @@ impl HubApp {
         let tbl_top = tb_y + tb_h + gap;
         let tbl_h = (act_y - gap - detail_h - detail_gap - tbl_top).max(100);
         let tbl_rc = Rect::new(area.left, tbl_top, area.width(), tbl_h);
-        draw_round_box(hdc, tbl_rc, p.surface, p.border, self.dip(10));
+        let tbl_rad = self.card_radius(10);
+        draw_round_box(hdc, tbl_rc, p.surface, p.border, tbl_rad);
 
         let th_h = self.dip(30);
-        draw_clipped_table_header(hdc, tbl_rc, th_h, self.dip(10), p.surface_alt, p.border);
+        draw_clipped_table_header(hdc, tbl_rc, th_h, tbl_rad, p.surface_alt, p.border);
 
         let sb_gutter = self.dip(14);
         let inner_w = tbl_rc.width() - sb_gutter;
@@ -9198,8 +9486,7 @@ impl HubApp {
         // ---- Top 4-button segmented sub-bar: RustWin Modules | App Catalog | Custom Plugins | Installed ----
         let bar_h = self.dip(38);
         let bar_rc = Rect::new(area.left, area.top, area.width(), bar_h);
-        draw_round_box(hdc, bar_rc, p.surface, p.border, self.dip(10));
-        draw_top_specular(hdc, bar_rc, p.specular, self.dip(10));
+        self.draw_card_box(hdc, bar_rc, p.surface, p.border, p.specular, 10);
 
         let sub_tabs = [
             (AppsSubTab::Modules, tr(lang, "Модули RustWin", "RustWin Modules")),
@@ -9422,10 +9709,11 @@ impl HubApp {
         let tbl_top = tb_y + tb_h + gap;
         let tbl_h = (act_y - gap - tbl_top).max(120);
         let tbl_rc = Rect::new(area.left, tbl_top, area.width(), tbl_h);
-        draw_round_box(hdc, tbl_rc, p.surface, p.border, self.dip(10));
+        let tbl_rad = self.card_radius(10);
+        draw_round_box(hdc, tbl_rc, p.surface, p.border, tbl_rad);
 
         let th_h = self.dip(30);
-        draw_clipped_table_header(hdc, tbl_rc, th_h, self.dip(10), p.surface_alt, p.border);
+        draw_clipped_table_header(hdc, tbl_rc, th_h, tbl_rad, p.surface_alt, p.border);
 
         let sb_gutter = self.dip(14);
         let inner_w = tbl_rc.width() - sb_gutter;
@@ -10174,10 +10462,11 @@ impl HubApp {
         let foot_h = if has_confirm { self.dip(44) } else { 0 };
         let tbl_h = (area.bottom - list_top - foot_h - if has_confirm { gap } else { 0 }).max(140);
         let tbl_rc = Rect::new(area.left, list_top, area.width(), tbl_h);
-        draw_round_box(hdc, tbl_rc, p.surface, p.border, self.dip(10));
+        let tbl_rad = self.card_radius(10);
+        draw_round_box(hdc, tbl_rc, p.surface, p.border, tbl_rad);
 
         let th_h = self.dip(28);
-        draw_clipped_table_header(hdc, tbl_rc, th_h, self.dip(10), p.surface_alt, p.border);
+        draw_clipped_table_header(hdc, tbl_rc, th_h, tbl_rad, p.surface_alt, p.border);
 
         let sb_gutter = self.dip(14);
         let inner_w = tbl_rc.width() - sb_gutter;
@@ -10593,15 +10882,16 @@ impl HubApp {
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
+        let mod_ico_dx = self.draw_win_section_icon(hdc, area.left, area.top, hdr_h, WinStockKind::Application);
         draw_text(
             hdc,
             f_title,
             p.text,
             tr(lang, "Встроенные модули RustWin", "Built-in RustWin Modules"),
             Rect::new(
-                area.left,
+                area.left + mod_ico_dx,
                 area.top,
-                (badge_rc.left - area.left - self.dip(10)).max(self.dip(140)),
+                (badge_rc.left - area.left - mod_ico_dx - self.dip(10)).max(self.dip(120)),
                 hdr_h,
             ),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -10647,8 +10937,7 @@ impl HubApp {
                 ModControl::Toggle(_, on, _) => on,
                 ModControl::ActionOnly(_, ok, _, _) => ok,
             };
-            draw_round_box(hdc, rc, p.surface, p.border, self.dip(10));
-            draw_top_specular(hdc, rc, p.specular, self.dip(10));
+            self.draw_card_box(hdc, rc, p.surface, p.border, p.specular, 10);
 
             // Top row: Title + geometric ⓘ icon (left), Switch or Status pill (right)
             let top_y = rc.top + self.dip(12);
@@ -10919,23 +11208,26 @@ impl HubApp {
             );
         }
 
+        let plug_ico_dx =
+            self.draw_win_section_icon(hdc, area.left, area.top, hdr_h, WinStockKind::Application);
         let title = tr(lang, "Встроенные инструменты и свои плагины", "Built-in Tools & Custom Plugins");
         let title_limit = (if is_elevated_blocked { ref_rc.left } else { example_rc.left })
             - area.left
+            - plug_ico_dx
             - self.dip(32);
-        let title_w = measure_text_width(hdc, f_title, title).min(title_limit.max(120));
+        let title_w = measure_text_width(hdc, f_title, title).min(title_limit.max(110));
         draw_text(
             hdc,
             f_title,
             p.text,
             title,
-            Rect::new(area.left, area.top, title_w + self.dip(4), hdr_h),
+            Rect::new(area.left + plug_ico_dx, area.top, title_w + self.dip(4), hdr_h),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         let _ = self.draw_info_tip_icon(
             hdc,
             canvas,
-            area.left + title_w + self.dip(8),
+            area.left + plug_ico_dx + title_w + self.dip(8),
             area.top + hdr_h / 2,
             TipKey::CustomPlugins,
             p,
@@ -11029,8 +11321,7 @@ impl HubApp {
             let cx = clip_rc.left + col * (core_card_w + gap);
             let cy = cursor_y + row * (core_card_h + gap);
             let rc = Rect::new(cx, cy, core_card_w, core_card_h);
-            draw_round_box(hdc, rc, p.surface, p.border, self.dip(10));
-            draw_top_specular(hdc, rc, p.specular, self.dip(10));
+            self.draw_card_box(hdc, rc, p.surface, p.border, p.specular, 10);
 
             let top_y = rc.top + self.dip(10);
             let lic_rc = Rect::new(rc.right - ip - lic_w, top_y, lic_w, self.dip(20));
@@ -11603,10 +11894,11 @@ impl HubApp {
         let tbl_top = sb_y + sb_h + gap;
         let tbl_h = (area.bottom - tbl_top).max(120);
         let tbl_rc = Rect::new(area.left, tbl_top, area.width(), tbl_h);
-        draw_round_box(hdc, tbl_rc, p.surface, p.border, self.dip(10));
+        let tbl_rad = self.card_radius(10);
+        draw_round_box(hdc, tbl_rc, p.surface, p.border, tbl_rad);
 
         let th_h = self.dip(30);
-        draw_clipped_table_header(hdc, tbl_rc, th_h, self.dip(10), p.surface_alt, p.border);
+        draw_clipped_table_header(hdc, tbl_rc, th_h, tbl_rad, p.surface_alt, p.border);
 
         let sb_gutter = self.dip(14);
         let inner_w = tbl_rc.width() - sb_gutter;
@@ -11882,16 +12174,16 @@ impl HubApp {
         // =====================================================================
         // CARD 1 (Top-Left): «Экран и звук» / Display & Audio
         // =====================================================================
-        draw_round_box(hdc, rc1, p.surface, p.border, self.dip(10));
-        draw_top_specular(hdc, rc1, p.specular, self.dip(10));
+        self.draw_card_box(hdc, rc1, p.surface, p.border, p.specular, 10);
         let mut y = rc1.top + self.dip(12);
+        let c1_dx = self.draw_win_section_icon(hdc, rc1.left + ip, y, self.dip(22), WinStockKind::Audio);
         draw_text(
             hdc,
             f_sub,
             p.text,
             tr(lang, "Экран и звук", "Display & Audio"),
-            Rect::new(rc1.left + ip, y, rc1.width() - ip * 2, self.dip(22)),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            Rect::new(rc1.left + ip + c1_dx, y, (rc1.width() - ip * 2 - c1_dx).max(80), self.dip(22)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         y += self.dip(28);
 
@@ -12082,16 +12374,17 @@ impl HubApp {
         // =====================================================================
         // CARD 2 (Top-Right): «Режим работы ПК» / PC Mode + Inline VRAM Autopilot Switch
         // =====================================================================
-        draw_round_box(hdc, rc2, p.surface, p.border, self.dip(10));
-        draw_top_specular(hdc, rc2, p.specular, self.dip(10));
+        self.draw_card_box(hdc, rc2, p.surface, p.border, p.specular, 10);
         let mut ry = rc2.top + self.dip(12);
+        let c2_dx =
+            self.draw_win_section_icon(hdc, rc2.left + ip, ry, self.dip(22), WinStockKind::DesktopPc);
         draw_text(
             hdc,
             f_sub,
             p.text,
             tr(lang, "Режим работы ПК", "PC Mode"),
-            Rect::new(rc2.left + ip, ry, rc2.width() - ip * 2, self.dip(22)),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            Rect::new(rc2.left + ip + c2_dx, ry, (rc2.width() - ip * 2 - c2_dx).max(80), self.dip(22)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         ry += self.dip(28);
 
@@ -12135,15 +12428,16 @@ impl HubApp {
             );
             let active = self.settings.os_mode.eq_ignore_ascii_case(id);
             let hov = mrc.contains(self.hover_pt.0, self.hover_pt.1);
+            let mode_rad = self.card_radius(9);
             if active {
-                draw_round_box_stroke(hdc, mrc, p.selected, p.accent, self.dip(9), self.dip(2).max(2));
+                draw_round_box_stroke(hdc, mrc, p.selected, p.accent, mode_rad, self.dip(2).max(2));
             } else {
                 draw_round_box(
                     hdc,
                     mrc,
                     if hov { p.hover } else { p.surface_alt },
                     if hov { p.accent } else { p.border },
-                    self.dip(9),
+                    mode_rad,
                 );
             }
             draw_text(
@@ -12176,7 +12470,7 @@ impl HubApp {
 
         // Inline VRAM Autopilot row with real 40×22 toggle switch + geometric ⓘ
         let ap_box = Rect::new(rc2.left + ip, ry, rc2.width() - ip * 2, self.dip(46));
-        draw_round_box(hdc, ap_box, p.surface_alt, p.border, self.dip(8));
+        draw_round_box(hdc, ap_box, p.surface_alt, p.border, self.card_radius(8));
         let ap_sw_rc = Rect::new(
             ap_box.right - self.dip(12) - self.dip(42),
             ap_box.top + (ap_box.height() - self.dip(24)) / 2,
@@ -12228,8 +12522,7 @@ impl HubApp {
         // =====================================================================
         // CARD 3 (Bottom-Left): «Монитор и видеокарта» + Power Plan + DNS
         // =====================================================================
-        draw_round_box(hdc, rc3, p.surface, p.border, self.dip(10));
-        draw_top_specular(hdc, rc3, p.specular, self.dip(10));
+        self.draw_card_box(hdc, rc3, p.surface, p.border, p.specular, 10);
         let mut gy = rc3.top + self.dip(12);
         let nv_btn_w = self.dip(116);
         let nv_btn_rc = Rect::new(rc3.right - ip - nv_btn_w, gy, nv_btn_w, self.dip(24));
@@ -12252,15 +12545,17 @@ impl HubApp {
         } else {
             tr(lang, "Монитор и видеокарта", "Display & GPU").to_string()
         };
+        let c3_dx =
+            self.draw_win_section_icon(hdc, rc3.left + ip, gy, self.dip(22), WinStockKind::DesktopPc);
         draw_text(
             hdc,
             f_sub,
             p.text,
             &gpu_title,
             Rect::new(
-                rc3.left + ip,
+                rc3.left + ip + c3_dx,
                 gy,
-                (nv_btn_rc.left - rc3.left - ip - self.dip(8)).max(100),
+                (nv_btn_rc.left - rc3.left - ip - c3_dx - self.dip(8)).max(80),
                 self.dip(22),
             ),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -12486,25 +12781,27 @@ impl HubApp {
         // =====================================================================
         // CARD 4 (Bottom-Right): «Внешний вид и система» / Appearance & Hotkeys
         // =====================================================================
-        draw_round_box(hdc, rc4, p.surface, p.border, self.dip(10));
-        draw_top_specular(hdc, rc4, p.specular, self.dip(10));
+        self.draw_card_box(hdc, rc4, p.surface, p.border, p.specular, 10);
         let mut ay = rc4.top + self.dip(12);
 
         // 4.1 3-Way Desktop Look selector (`Familiar` | `Win + All` | `Full RustWin`) + ⓘ
+        let c4_dx =
+            self.draw_win_section_icon(hdc, rc4.left + ip, ay, self.dip(20), WinStockKind::Application);
         let look_lbl = tr(lang, "Внешний вид Windows", "Windows Desktop Look");
-        let look_tw = measure_text_width(hdc, f_sub, look_lbl);
+        let look_max_w = (rc4.width() - ip * 2 - c4_dx - self.dip(26)).max(80);
+        let look_tw = measure_text_width(hdc, f_sub, look_lbl).min(look_max_w);
         draw_text(
             hdc,
             f_sub,
             p.text,
             look_lbl,
-            Rect::new(rc4.left + ip, ay, look_tw + self.dip(4), self.dip(20)),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            Rect::new(rc4.left + ip + c4_dx, ay, look_tw + self.dip(4), self.dip(20)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         let _ = self.draw_info_tip_icon(
             hdc,
             clipped_canvas,
-            rc4.left + ip + look_tw + self.dip(6),
+            rc4.left + ip + c4_dx + look_tw + self.dip(6),
             ay + self.dip(10),
             TipKey::DualLook,
             p,
@@ -12538,15 +12835,16 @@ impl HubApp {
             let lrc = look_rects[i];
             let active = self.settings.look_mode.eq_ignore_ascii_case(id);
             let hov = lrc.contains(self.hover_pt.0, self.hover_pt.1);
+            let look_rad = self.card_radius(8);
             if active {
-                draw_round_box_stroke(hdc, lrc, p.selected, p.accent, self.dip(8), self.dip(2).max(2));
+                draw_round_box_stroke(hdc, lrc, p.selected, p.accent, look_rad, self.dip(2).max(2));
             } else {
                 draw_round_box(
                     hdc,
                     lrc,
                     if hov { p.hover } else { p.surface_alt },
                     if hov { p.accent } else { p.border },
-                    self.dip(8),
+                    look_rad,
                 );
             }
             draw_text(
@@ -12622,15 +12920,16 @@ impl HubApp {
             let active = self.theme == *t;
             let hov = trc.contains(self.hover_pt.0, self.hover_pt.1);
             let tp = t.palette();
+            let th_rad = self.card_radius(8);
             if active {
-                draw_round_box_stroke(hdc, trc, p.selected, p.accent, self.dip(8), self.dip(2).max(2));
+                draw_round_box_stroke(hdc, trc, p.selected, p.accent, th_rad, self.dip(2).max(2));
             } else {
                 draw_round_box(
                     hdc,
                     trc,
                     if hov { p.hover } else { p.pill_bg },
                     if hov { p.accent } else { p.border },
-                    self.dip(8),
+                    th_rad,
                 );
             }
             let sw_r = self.dip(6).max(5) as f32;
@@ -12704,7 +13003,7 @@ impl HubApp {
         // =====================================================================
         // BOTTOM QUICK UTILITY ROW (No duplicates of top tabs or Stock mode!)
         // =====================================================================
-        draw_round_box(hdc, rc_bot, p.surface, p.border, self.dip(10));
+        draw_round_box(hdc, rc_bot, p.surface, p.border, self.card_radius(10));
         let util_y = rc_bot.top + (bot_h - self.dip(30)) / 2;
         let util_h = self.dip(30);
         let util_specs = [
@@ -13089,10 +13388,11 @@ impl HubApp {
         let mic_extra = if self.audio.mic_available { 74 } else { 0 };
         let top_h = self.dip(172 + (dev_rows - 1) * 38 + mic_extra);
         let top_rc = Rect::new(area.left, area.top, area.width(), top_h);
-        draw_round_box(hdc, top_rc, p.surface, p.border, self.dip(12));
-        draw_top_specular(hdc, top_rc, p.specular, self.dip(12));
+        self.draw_card_box(hdc, top_rc, p.surface, p.border, p.specular, 12);
 
         let mut y = top_rc.top + self.dip(14);
+        let aud_ico_dx =
+            self.draw_win_section_icon(hdc, top_rc.left + ip, y, self.dip(24), WinStockKind::Audio);
         draw_text(
             hdc,
             f_title,
@@ -13102,7 +13402,12 @@ impl HubApp {
                 "Общая громкость, микрофон и устройства вывода (WASAPI COM)",
                 "Master Volume, Microphone & Audio Output Devices (WASAPI COM)",
             ),
-            Rect::new(top_rc.left + ip, y, top_rc.width() - ip * 2 - self.dip(130), self.dip(24)),
+            Rect::new(
+                top_rc.left + ip + aud_ico_dx,
+                y,
+                (top_rc.width() - ip * 2 - aud_ico_dx - self.dip(130)).max(120),
+                self.dip(24),
+            ),
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         self.draw_btn(
@@ -13244,8 +13549,7 @@ impl HubApp {
         let mix_top = top_rc.bottom + gap;
         let mix_h = (area.bottom - mix_top).max(140);
         let mix_rc = Rect::new(area.left, mix_top, area.width(), mix_h);
-        draw_round_box(hdc, mix_rc, p.surface, p.border, self.dip(12));
-        draw_top_specular(hdc, mix_rc, p.specular, self.dip(12));
+        self.draw_card_box(hdc, mix_rc, p.surface, p.border, p.specular, 12);
 
         let sessions = self.audio.sessions.clone();
         let active_n = sessions.iter().filter(|s| s.active).count();
@@ -13255,12 +13559,24 @@ impl HubApp {
             sessions.len(),
             tr(lang, "играют сейчас", "active now")
         );
+        let mix_ico_dx = self.draw_win_section_icon(
+            hdc,
+            mix_rc.left + ip,
+            mix_rc.top + self.dip(14),
+            self.dip(24),
+            WinStockKind::Audio,
+        );
         draw_text(
             hdc,
             f_title,
             p.text,
             &hdr_txt,
-            Rect::new(mix_rc.left + ip, mix_rc.top + self.dip(14), mix_rc.width() - ip * 2 - self.dip(116), self.dip(24)),
+            Rect::new(
+                mix_rc.left + ip + mix_ico_dx,
+                mix_rc.top + self.dip(14),
+                (mix_rc.width() - ip * 2 - mix_ico_dx - self.dip(116)).max(120),
+                self.dip(24),
+            ),
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         self.draw_btn(
@@ -13538,10 +13854,11 @@ impl HubApp {
         let tbl_top = area.top + top_h + self.dip(8);
         let tbl_h = (act_y - self.dip(10) - tbl_top).max(100);
         let tbl_rc = Rect::new(area.left, tbl_top, area.width(), tbl_h);
-        draw_round_box(hdc, tbl_rc, p.surface, p.border, self.dip(10));
+        let tbl_rad = self.card_radius(10);
+        draw_round_box(hdc, tbl_rc, p.surface, p.border, tbl_rad);
 
         let th_h = self.dip(30);
-        draw_clipped_table_header(hdc, tbl_rc, th_h, self.dip(10), p.surface_alt, p.border);
+        draw_clipped_table_header(hdc, tbl_rc, th_h, tbl_rad, p.surface_alt, p.border);
         let sb_gutter = self.dip(14);
         let inner_w = tbl_rc.width() - sb_gutter;
         let c1 = self.dip(220);
@@ -13672,8 +13989,7 @@ impl HubApp {
         // ---- Top 7-button segmented sub-bar ----
         let bar_h = self.dip(38);
         let bar_rc = Rect::new(area.left, area.top, area.width(), bar_h);
-        draw_round_box(hdc, bar_rc, p.surface, p.border, self.dip(10));
-        draw_top_specular(hdc, bar_rc, p.specular, self.dip(10));
+        self.draw_card_box(hdc, bar_rc, p.surface, p.border, p.specular, 10);
 
         let sub_tabs = [
             (SystemSubTab::Overview, tr(lang, "Обзор", "Overview")),
@@ -15254,8 +15570,7 @@ impl HubApp {
         // ---- 1. Top Drives + WHQL DriverStore + SSD TRIM / Disk Optimization + Top Folders Card ----
         let top_h = self.dip(132);
         let top_rc = Rect::new(area.left, area.top, area.width(), top_h);
-        draw_round_box(hdc, top_rc, p.surface, p.border, self.dip(10));
-        draw_top_specular(hdc, top_rc, p.specular, self.dip(10));
+        self.draw_card_box(hdc, top_rc, p.surface, p.border, p.specular, 10);
 
         let drv_w = self.dip(250).min((top_rc.width() * 30) / 100);
         let drv_rc = Rect::new(
@@ -15264,7 +15579,7 @@ impl HubApp {
             drv_w,
             self.dip(54),
         );
-        draw_round_box(hdc, drv_rc, p.surface_alt, p.border, self.dip(8));
+        draw_round_box(hdc, drv_rc, p.surface_alt, p.border, self.card_radius(8));
         let ds = &self.net_disk.driverstore;
         draw_text(
             hdc,
@@ -15330,7 +15645,7 @@ impl HubApp {
                     d_rc,
                     if sel { p.selected } else { p.surface_alt },
                     if sel { p.accent } else { p.border },
-                    self.dip(8),
+                    self.card_radius(8),
                 );
                 let pct_col = if d.used_pct >= 90.0 {
                     p.coral
@@ -15339,12 +15654,29 @@ impl HubApp {
                 } else {
                     p.green
                 };
+                let drv_kind = if d.bus_type.eq_ignore_ascii_case("USB") {
+                    WinStockKind::DriveRemove
+                } else {
+                    WinStockKind::DriveFixed
+                };
+                let drv_ico_dx = self.draw_win_section_icon(
+                    hdc,
+                    d_rc.left + self.dip(8),
+                    d_rc.top + self.dip(4),
+                    self.dip(20),
+                    drv_kind,
+                );
                 draw_text(
                     hdc,
                     f_sub,
                     p.text,
                     &d.letter,
-                    Rect::new(d_rc.left + self.dip(8), d_rc.top + self.dip(4), self.dip(28), self.dip(20)),
+                    Rect::new(
+                        d_rc.left + self.dip(8) + drv_ico_dx,
+                        d_rc.top + self.dip(4),
+                        self.dip(28),
+                        self.dip(20),
+                    ),
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
                 let media_lbl = if d.bus_type.eq_ignore_ascii_case("NVMe") {
@@ -15389,8 +15721,8 @@ impl HubApp {
                 } else {
                     p.muted
                 };
-                let smart_x = d_rc.left + self.dip(34);
-                let smart_w = (d_rc.right - self.dip(48) - smart_x).max(self.dip(30));
+                let smart_x = d_rc.left + self.dip(34) + drv_ico_dx;
+                let smart_w = (d_rc.right - self.dip(48) - smart_x).max(self.dip(20));
                 draw_text(
                     hdc,
                     f_mono_s,
@@ -16785,15 +17117,22 @@ impl HubApp {
             } else {
                 p.green
             };
-            draw_round_box(
+            self.draw_card_box(
                 hdc,
                 rc,
                 p.surface,
                 if d.used_pct >= 88.0 { p.coral } else { p.border },
-                self.dip(10),
+                p.specular,
+                10,
             );
-            draw_top_specular(hdc, rc, p.specular, self.dip(10));
             let ip = self.dip(12);
+            let disk_ico_dx = self.draw_win_section_icon(
+                hdc,
+                dx + ip,
+                rc.top + self.dip(9),
+                self.dip(20),
+                WinStockKind::DriveFixed,
+            );
             draw_text(
                 hdc,
                 f_sub,
@@ -16804,7 +17143,12 @@ impl HubApp {
                     d.free_gb,
                     tr(lang, "ГБ своб.", "GB free")
                 ),
-                Rect::new(dx + ip, rc.top + self.dip(9), dw - ip * 2, self.dip(20)),
+                Rect::new(
+                    dx + ip + disk_ico_dx,
+                    rc.top + self.dip(9),
+                    (dw - ip * 2 - disk_ico_dx).max(40),
+                    self.dip(20),
+                ),
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
             draw_text(
@@ -16839,8 +17183,7 @@ impl HubApp {
         } else {
             p.warm
         };
-        draw_round_box(hdc, drift_rc, p.surface, drift_border, self.dip(10));
-        draw_top_specular(hdc, drift_rc, p.specular, self.dip(10));
+        self.draw_card_box(hdc, drift_rc, p.surface, drift_border, p.specular, 10);
 
         let dip_pad = self.dip(14);
         let fix_lbl = tr(lang, "Восстановить настройки", "Restore Settings");
@@ -16892,21 +17235,33 @@ impl HubApp {
             );
         }
 
+        let drift_ico_dx = self.draw_win_section_icon(
+            hdc,
+            drift_rc.left + dip_pad,
+            drift_rc.top + self.dip(12),
+            self.dip(24),
+            WinStockKind::Shield,
+        );
         let drift_title = tr(lang, "Контроль настроек и безопасности", "Settings Drift & Security");
         let title_w = measure_text_width(hdc, f_sub, drift_title)
-            .min((base_rc.left - drift_rc.left - dip_pad - self.dip(36)).max(110));
+            .min((base_rc.left - drift_rc.left - dip_pad - drift_ico_dx - self.dip(36)).max(90));
         draw_text(
             hdc,
             f_sub,
             p.text,
             drift_title,
-            Rect::new(drift_rc.left + dip_pad, drift_rc.top + self.dip(12), title_w + self.dip(4), self.dip(24)),
+            Rect::new(
+                drift_rc.left + dip_pad + drift_ico_dx,
+                drift_rc.top + self.dip(12),
+                title_w + self.dip(4),
+                self.dip(24),
+            ),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         let after_drift_ico = self.draw_info_tip_icon(
             hdc,
             clipped_canvas,
-            drift_rc.left + dip_pad + title_w + self.dip(6),
+            drift_rc.left + dip_pad + drift_ico_dx + title_w + self.dip(6),
             drift_rc.top + self.dip(24),
             TipKey::DriftMonitor,
             p,
@@ -17021,8 +17376,7 @@ impl HubApp {
 
         // ---- LEFT CARD: Safe Visual Cache & Junk Cleaner (Preview-First) ----
         let clean_rc = Rect::new(clip_rc.left, box_top, clean_w, box_h);
-        draw_round_box(hdc, clean_rc, p.surface, p.border, self.dip(10));
-        draw_top_specular(hdc, clean_rc, p.specular, self.dip(10));
+        self.draw_card_box(hdc, clean_rc, p.surface, p.border, p.specular, 10);
 
         let cip = self.dip(14);
         let btn_clean_w = self.dip(138);
@@ -17073,25 +17427,37 @@ impl HubApp {
             .filter(|c| self.cache_selected.contains(c.id))
             .map(|c| c.bytes)
             .sum();
+        let clean_ico_dx = self.draw_win_section_icon(
+            hdc,
+            clean_rc.left + cip,
+            clean_rc.top + self.dip(10),
+            self.dip(24),
+            WinStockKind::DriveFixed,
+        );
         let clean_hdr = format!(
             "{} · {}",
             tr(lang, "Очистка кэша", "Safe Cache Cleaner"),
             format_size_bilingual(sel_bytes, lang)
         );
-        let ch_max_w = (btn_scan_rc.left - clean_rc.left - cip - self.dip(30)).max(100);
+        let ch_max_w = (btn_scan_rc.left - clean_rc.left - cip - clean_ico_dx - self.dip(30)).max(80);
         let ch_tw = measure_text_width(hdc, f_sub, &clean_hdr).min(ch_max_w);
         draw_text(
             hdc,
             f_sub,
             p.text,
             &clean_hdr,
-            Rect::new(clean_rc.left + cip, clean_rc.top + self.dip(10), ch_tw + self.dip(4), self.dip(24)),
+            Rect::new(
+                clean_rc.left + cip + clean_ico_dx,
+                clean_rc.top + self.dip(10),
+                ch_tw + self.dip(4),
+                self.dip(24),
+            ),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         let _ = self.draw_info_tip_icon(
             hdc,
             clipped_canvas,
-            clean_rc.left + cip + ch_tw + self.dip(6),
+            clean_rc.left + cip + clean_ico_dx + ch_tw + self.dip(6),
             clean_rc.top + self.dip(22),
             TipKey::CacheCleaner,
             p,
@@ -17259,8 +17625,7 @@ impl HubApp {
             box_h
         };
         let box_rc = Rect::new(clean_rc.right + split_gap, box_top, basis_w, basis_card_h);
-        draw_round_box(hdc, box_rc, p.surface, p.border, self.dip(10));
-        draw_top_specular(hdc, box_rc, p.specular, self.dip(10));
+        self.draw_card_box(hdc, box_rc, p.surface, p.border, p.specular, 10);
 
         let ip = self.dip(14);
         let btn_ref_rc = Rect::new(
@@ -17304,23 +17669,38 @@ impl HubApp {
 
         let mut basis_tip_pos: Option<(i32, i32)> = None;
         if let Some(ref sn) = self.snap {
+            let basis_ico_dx = self.draw_win_section_icon(
+                hdc,
+                box_rc.left + ip,
+                box_rc.top + self.dip(10),
+                self.dip(24),
+                WinStockKind::DesktopPc,
+            );
             let hdr = format!(
                 "{} · {}/{}",
                 tr(lang, "Проверки системы", "System Checks"),
                 sn.basis.applied_count,
                 sn.basis.total_count
             );
-            let hdr_max_w = (hdr_right - box_rc.left - ip - self.dip(26)).max(90);
+            let hdr_max_w = (hdr_right - box_rc.left - ip - basis_ico_dx - self.dip(26)).max(80);
             let hdr_tw = measure_text_width(hdc, f_sub, &hdr).min(hdr_max_w);
             draw_text(
                 hdc,
                 f_sub,
                 if all_basis_pass { p.green } else { p.warm },
                 &hdr,
-                Rect::new(box_rc.left + ip, box_rc.top + self.dip(10), hdr_tw + self.dip(4), self.dip(24)),
+                Rect::new(
+                    box_rc.left + ip + basis_ico_dx,
+                    box_rc.top + self.dip(10),
+                    hdr_tw + self.dip(4),
+                    self.dip(24),
+                ),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
-            basis_tip_pos = Some((box_rc.left + ip + hdr_tw + self.dip(6), box_rc.top + self.dip(22)));
+            basis_tip_pos = Some((
+                box_rc.left + ip + basis_ico_dx + hdr_tw + self.dip(6),
+                box_rc.top + self.dip(22),
+            ));
 
             if basis_collapsed {
                 let sum_rc = Rect::new(
@@ -17474,7 +17854,7 @@ impl HubApp {
         let hov = rc.contains(self.hover_pt.0, self.hover_pt.1);
         let fill = if hov && bg == p.pill_bg { p.hover } else { bg };
         let border = if hov { p.accent } else { p.border };
-        draw_round_box(hdc, rc, fill, border, self.dip(8));
+        draw_round_box(hdc, rc, fill, border, self.card_radius(8));
         let pad_x = self.dip(4);
         let txt_rc = Rect::new(
             rc.left + pad_x,
@@ -18099,6 +18479,23 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
         WM_APP_DATA => {
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.sync_from_worker();
+            }
+            unsafe {
+                let _ = InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_APP_LOOK_SYNC_DONE => {
+            let _ = rustwin_vram::win_visual::refresh_win_visual();
+            let _ = refresh_windows_dwm_accent();
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                if wp == 1 && app.theme == UiTheme::DaylightStudio {
+                    persist_hub_theme(UiTheme::DaylightStudio);
+                    app.theme_stamp = Some(current_theme_file_stamp());
+                }
+                app.sync_from_worker();
+                app.apply_dwm_chrome();
+                notify_bar_reload_look();
             }
             unsafe {
                 let _ = InvalidateRect(hwnd, null(), 0);
@@ -20708,10 +21105,7 @@ fn maybe_run_diagnostic_cli() -> bool {
             let mut app = HubApp {
                 hwnd: 0,
                 window_icon: 0,
-                win_pc_icon: rustwin_vram::win_visual::OwnedStockIcon::load(
-                    rustwin_vram::win_visual::SIID_DESKTOPPC,
-                    true,
-                ),
+                win_icons: WinStockIcons::load(),
                 dpi,
                 width,
                 height,
@@ -21147,10 +21541,7 @@ fn main() {
     let app = Box::new(RefCell::new(HubApp {
         hwnd,
         window_icon,
-        win_pc_icon: rustwin_vram::win_visual::OwnedStockIcon::load(
-            rustwin_vram::win_visual::SIID_DESKTOPPC,
-            true,
-        ),
+        win_icons: WinStockIcons::load(),
         dpi,
         width: cr.width(),
         height: cr.height(),
@@ -22064,6 +22455,45 @@ mod tests {
         let recovered = compute_quick_win_theme_toggle(UiTheme::System, &mut corrupt_last);
         assert_eq!(recovered, UiTheme::SolarForge);
         assert_eq!(corrupt_last, UiTheme::SolarForge);
+
+        // Full-system `rustwin.exe look` arg mapping + header labels & dynamic tooltips
+        assert_eq!(quick_win_theme_look_arg(UiTheme::System), "classic");
+        assert_eq!(quick_win_theme_look_arg(UiTheme::SolarForge), "full");
+        assert_eq!(quick_win_theme_look_arg(UiTheme::NebulaGlass), "full");
+        assert_eq!(quick_win_theme_look_arg(UiTheme::DaylightStudio), "full");
+
+        assert_eq!(quick_win_theme_button_label(false, Lang::Ru), "Тема: Обычная Win");
+        assert_eq!(quick_win_theme_button_label(false, Lang::En), "Windows Look");
+        assert_eq!(quick_win_theme_button_label(true, Lang::Ru), "Тема: RustWin");
+        assert_eq!(quick_win_theme_button_label(true, Lang::En), "RustWin Look");
+
+        for is_win in [false, true] {
+            for lang in [Lang::Ru, Lang::En] {
+                let (tt, tb) = quick_win_theme_tooltip_copy(is_win, lang);
+                assert!(!tt.is_empty() && !tb.is_empty());
+            }
+        }
+
+        // Authentic Windows 11/10 Fluent 6px card / 4px control geometry in System mode
+        assert_eq!(card_radius_dip(UiTheme::System, 12), 6);
+        assert_eq!(card_radius_dip(UiTheme::System, 10), 6);
+        assert_eq!(card_radius_dip(UiTheme::System, 8), 4);
+        assert_eq!(card_radius_dip(UiTheme::System, 3), 3);
+        assert_eq!(card_radius_dip(UiTheme::SolarForge, 10), 10);
+        assert_eq!(card_radius_dip(UiTheme::SolarForge, 8), 8);
+
+        // All 6 classic Windows Shell stock icons must load cleanly and drop without leaking
+        let icons = WinStockIcons::load();
+        for kind in [
+            WinStockKind::DesktopPc,
+            WinStockKind::Application,
+            WinStockKind::Audio,
+            WinStockKind::Shield,
+            WinStockKind::DriveFixed,
+            WinStockKind::DriveRemove,
+        ] {
+            assert_ne!(icons.handle(kind), 0, "expected valid shell32 stock HICON");
+        }
     }
 
     #[test]

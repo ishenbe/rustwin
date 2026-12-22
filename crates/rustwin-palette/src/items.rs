@@ -547,14 +547,14 @@ fn read_current_ui_theme() -> String {
     }
 }
 
-fn toggled_ui_theme(current: &str) -> &'static str {
+fn toggled_look_mode(current: &str) -> &'static str {
     if matches!(
         current.trim().to_ascii_lowercase().as_str(),
         "system" | "native" | "windows"
     ) {
-        "solar-forge"
+        "full"
     } else {
-        "system"
+        "classic"
     }
 }
 
@@ -582,34 +582,34 @@ fn collect_curated_actions_core(ru: bool) -> Vec<PaletteItem> {
             args: vec!["--about".into(), "--check-updates".into()],
         },
     });
-    let next_theme = toggled_ui_theme(&read_current_ui_theme());
-    let (theme_title_ru, theme_title_en) = if next_theme == "solar-forge" {
+    let next_look = toggled_look_mode(&read_current_ui_theme());
+    let (theme_title_ru, theme_title_en) = if next_look == "full" {
         (
-            "Быстрая смена темы: Windows → RustWin (Solar Forge)",
-            "Quick Theme Toggle: Windows → RustWin (Solar Forge)",
+            "Быстрая смена вида: Обычная Windows → RustWin (Solar Forge)",
+            "Quick Look Toggle: Windows → RustWin (Solar Forge)",
         )
     } else {
         (
-            "Быстрая смена темы: RustWin → Нативный Windows",
-            "Quick Theme Toggle: RustWin → Native Windows",
+            "Быстрая смена вида: RustWin → Обычная Windows",
+            "Quick Look Toggle: RustWin → Classic Windows",
         )
     };
     out.push(PaletteItem {
         kind: ItemKind::OsAction,
         title: if ru { theme_title_ru } else { theme_title_en }.into(),
         subtitle: if ru {
-            ">theme · Быстро переключить тему: Windows ↔ RustWin"
+            ">theme · В 1 клик: цвета Windows, панели, иконки, обои и Проводник"
         } else {
-            ">theme · Quick toggle: Windows ↔ RustWin theme"
+            ">theme · 1-click: Windows colors, panels, icons, wallpaper & File Explorer"
         }
         .into(),
         search_blob: format!(
-            "{} {} >theme theme тема тему стиль style переключить toggle windows native rustwin solar-forge",
+            "{} {} >theme theme тема тему стиль style вид look classic full переключить toggle windows native rustwin solar-forge иконки панели проводник explorer wallpaper обои",
             theme_title_ru.to_lowercase(),
             theme_title_en.to_lowercase()
         ),
         base_rank: 637,
-        action: ItemAction::RunRustwin(vec!["style".into(), next_theme.into()]),
+        action: ItemAction::RunRustwin(vec!["look".into(), next_look.into()]),
     });
     out.push(PaletteItem {
         kind: ItemKind::OsAction,
@@ -3594,19 +3594,19 @@ mod tests {
                 )
         }));
         assert!(ru.iter().any(|i| {
-            i.subtitle == ">theme · Быстро переключить тему: Windows ↔ RustWin"
+            i.subtitle == ">theme · В 1 клик: цвета Windows, панели, иконки, обои и Проводник"
                 && matches!(
                     &i.action,
                     ItemAction::RunRustwin(args)
-                        if args == &["style", "system"] || args == &["style", "solar-forge"]
+                        if args == &["look", "classic"] || args == &["look", "full"]
                 )
         }));
         assert!(en.iter().any(|i| {
-            i.subtitle == ">theme · Quick toggle: Windows ↔ RustWin theme"
+            i.subtitle == ">theme · 1-click: Windows colors, panels, icons, wallpaper & File Explorer"
                 && matches!(
                     &i.action,
                     ItemAction::RunRustwin(args)
-                        if args == &["style", "system"] || args == &["style", "solar-forge"]
+                        if args == &["look", "classic"] || args == &["look", "full"]
                 )
         }));
         assert!(ru.iter().any(|i| {
@@ -3623,10 +3623,11 @@ mod tests {
             let hits = filter_items(PaletteMode::Unified, q, &ru, &[], &[]);
             assert!(!hits.is_empty(), "expected palette hits for RU query '{q}'");
         }
-        assert_eq!(toggled_ui_theme("system"), "solar-forge");
-        assert_eq!(toggled_ui_theme("native"), "solar-forge");
-        assert_eq!(toggled_ui_theme("windows"), "solar-forge");
-        assert_eq!(toggled_ui_theme("solar-forge"), "system");
+        assert_eq!(toggled_look_mode("system"), "full");
+        assert_eq!(toggled_look_mode("native"), "full");
+        assert_eq!(toggled_look_mode("windows"), "full");
+        assert_eq!(toggled_look_mode("solar-forge"), "classic");
+        assert_eq!(toggled_look_mode("nebula-glass"), "classic");
         assert_eq!(parse_comfort_ui_theme("ui_theme = \"system\"\n"), "system");
         assert_eq!(parse_comfort_ui_theme(""), "solar-forge");
     }

@@ -14,6 +14,14 @@ use crate::sys::{reg_query_value, run_silent_result};
 const SPI_SETDESKWALLPAPER: u32 = 0x0014;
 const SPIF_UPDATEINIFILE: u32 = 0x01;
 const SPIF_SENDCHANGE: u32 = 0x02;
+const HWND_BROADCAST: isize = 0xFFFF;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const SMTO_ABORTIFHUNG: u32 = 0x0002;
+
+/// Authentic Windows 10/11 Blue (`#0078D4`) DWM & Explorer accent defaults.
+const WIN_BLUE_ACCENT_ABGR_DEC: &str = "4292114432"; // 0xFFD47800 (#0078D4)
+const WIN_BLUE_COLORIZATION_ARGB_DEC: &str = "3288365268"; // 0xC40078D4
+const WIN_BLUE_START_ABGR_DEC: &str = "4289617664"; // 0xFFAE5F00
 
 fn system32_reg_exe() -> String {
     #[link(name = "kernel32")]
@@ -69,6 +77,36 @@ unsafe extern "system" {
         pvParam: *mut std::ffi::c_void,
         fWinIni: u32,
     ) -> i32;
+    fn SendMessageTimeoutW(
+        hWnd: isize,
+        Msg: u32,
+        wParam: usize,
+        lParam: isize,
+        fuFlags: u32,
+        uTimeout: u32,
+        lpdwResult: *mut usize,
+    ) -> isize;
+}
+
+/// Broadcasts `WM_SETTINGCHANGE` (`ImmersiveColorSet` + `WindowsThemeElement`) so Explorer,
+/// Windows dialogs, and live desktop apps refresh colors immediately without waiting for re-login.
+pub fn broadcast_windows_theme_change() {
+    for section in ["ImmersiveColorSet", "WindowsThemeElement"] {
+        let wide: Vec<u16> = OsStr::new(section).encode_wide().chain(Some(0)).collect();
+        let mut result: usize = 0;
+        // SAFETY: `wide` is null-terminated UTF-16 valid for the duration of SendMessageTimeoutW.
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                wide.as_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                500,
+                &raw mut result,
+            );
+        }
+    }
 }
 
 const ABSENT_MARKER: &str = "__ABSENT__";
@@ -431,16 +469,120 @@ fn is_safe_small_numeric_sz(raw: &str) -> bool {
     !t.is_empty() && t.len() <= 8 && t.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn parse_reg_dword_dec(raw: &str) -> Option<String> {
+fn parse_reg_dword_u32(raw: &str) -> Option<u32> {
     let t = raw.trim();
     if t.is_empty() {
         return None;
     }
     t.strip_prefix("0x")
         .or_else(|| t.strip_prefix("0X"))
-        .and_then(|h| u64::from_str_radix(h, 16).ok())
-        .or_else(|| t.parse::<u64>().ok())
-        .map(|n| n.to_string())
+        .and_then(|h| u32::from_str_radix(h, 16).ok())
+        .or_else(|| t.parse::<u32>().ok())
+}
+
+fn parse_reg_dword_dec(raw: &str) -> Option<String> {
+    parse_reg_dword_u32(raw).map(|n| n.to_string())
+}
+
+fn is_cosmic_carbon_wallpaper(raw: &str) -> bool {
+    let norm = raw
+        .trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    norm == r"cosmic-carbon\hero.jpg" || norm.ends_with(r"\cosmic-carbon\hero.jpg")
+}
+
+fn stock_windows_wallpaper_candidates(apps_dark: bool, sys_drive: char) -> Vec<PathBuf> {
+    let root = format!("{sys_drive}:\\Windows\\Web\\Wallpaper");
+    if apps_dark {
+        vec![
+            PathBuf::from(format!(r"{root}\Windows\img19.jpg")),
+            PathBuf::from(format!(r"{root}\Windows\img0.jpg")),
+            PathBuf::from(format!(r"{root}\ThemeA\img20.jpg")),
+        ]
+    } else {
+        vec![
+            PathBuf::from(format!(r"{root}\Windows\img0.jpg")),
+            PathBuf::from(format!(r"{root}\ThemeA\img20.jpg")),
+        ]
+    }
+}
+
+fn find_stock_windows_wallpaper(apps_dark: bool) -> Option<PathBuf> {
+    let drive = rustwin_vram::paths::system_drive_letter();
+    stock_windows_wallpaper_candidates(apps_dark, drive)
+        .into_iter()
+        .find(|p| p.is_file() && rustwin_vram::paths::is_safe_local_path(p, false))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BaselineResetDecision {
+    reset_accent_to_blue: bool,
+    reset_wallpaper_to_stock: bool,
+}
+
+fn decide_windows_baseline_reset(
+    accent_raw: Option<&str>,
+    wallpaper_raw: Option<&str>,
+) -> BaselineResetDecision {
+    let accent_is_amber = accent_raw
+        .and_then(parse_reg_dword_u32)
+        .is_some_and(rustwin_vram::win_visual::is_rustwin_amber_accent_abgr);
+    let wall_is_cosmic = wallpaper_raw.is_some_and(is_cosmic_carbon_wallpaper);
+    BaselineResetDecision {
+        reset_accent_to_blue: accent_is_amber || wall_is_cosmic,
+        reset_wallpaper_to_stock: wall_is_cosmic,
+    }
+}
+
+fn apply_clean_windows_baseline(reset_wall: bool, quiet: bool) -> usize {
+    let mut errs = 0usize;
+    let dwm = r"HKCU\Software\Microsoft\Windows\DWM";
+    let pers = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    let explorer_accent = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent";
+
+    for (key, name, val) in [
+        (dwm, "AccentColor", WIN_BLUE_ACCENT_ABGR_DEC),
+        (dwm, "ColorizationColor", WIN_BLUE_COLORIZATION_ARGB_DEC),
+        (dwm, "ColorPrevalence", "0"),
+        (pers, "ColorPrevalence", "0"),
+        (explorer_accent, "AccentColorMenu", WIN_BLUE_ACCENT_ABGR_DEC),
+        (explorer_accent, "StartColorMenu", WIN_BLUE_START_ABGR_DEC),
+    ] {
+        if let Err(e) = reg_dword(key, name, val) {
+            eprintln!("  [ERR] Clean Windows baseline {key}\\{name}: {e}");
+            errs += 1;
+        }
+    }
+    if errs == 0 && !quiet {
+        println!(
+            "  [OK] Windows accent reset to authentic Windows Blue (#0078D4, ColorPrevalence=0)"
+        );
+    }
+
+    if reset_wall {
+        let apps_dark = reg_query_value(pers, Some("AppsUseLightTheme"))
+            .as_deref()
+            .and_then(parse_reg_dword_u32)
+            == Some(0);
+        if let Some(best) = find_stock_windows_wallpaper(apps_dark) {
+            match set_desktop_wallpaper(&best) {
+                Ok(()) => {
+                    if !quiet {
+                        println!("  [OK] Stock Windows wallpaper restored -> {}", best.display());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("  [ERR] Stock Windows wallpaper restore: {e}");
+                    errs += 1;
+                }
+            }
+        } else if !quiet {
+            println!("  [SKIP] No standard stock Windows wallpaper found (skipped gracefully)");
+        }
+    }
+    errs
 }
 
 fn reg_delete_val(key: &str, name: &str) -> Result<(), String> {
@@ -469,7 +611,17 @@ fn restore_reg_dword(key: &str, name: &str, raw: Option<&String>) -> Result<(), 
 }
 
 pub fn apply_os_theme() -> i32 {
-    println!("=== Applying OS-Wide RustWin Cosmic Carbon + Solar Neon Theme ===");
+    apply_os_theme_inner(false)
+}
+
+pub fn apply_os_theme_quiet() -> i32 {
+    apply_os_theme_inner(true)
+}
+
+fn apply_os_theme_inner(quiet: bool) -> i32 {
+    if !quiet {
+        println!("=== Applying OS-Wide RustWin Cosmic Carbon + Solar Neon Theme ===");
+    }
     if let Err(e) = save_theme_snapshot_once() {
         eprintln!("  [ERR] Aborted (fail-closed): cannot save pre-mutation theme snapshot: {e}");
         return 1;
@@ -488,7 +640,11 @@ pub fn apply_os_theme() -> i32 {
     let _ = reg_sz(r"HKCU\Control Panel\Desktop", "TileWallpaper", "0");
     let hero = hero_wallpaper_path();
     match set_desktop_wallpaper(&hero) {
-        Ok(()) => println!("  [OK] Desktop Wallpaper -> {} (Fill)", hero.display()),
+        Ok(()) => {
+            if !quiet {
+                println!("  [OK] Desktop Wallpaper -> {} (Fill)", hero.display());
+            }
+        }
         Err(e) => {
             eprintln!("  [ERR] Wallpaper: {e}");
             errs += 1;
@@ -502,7 +658,7 @@ pub fn apply_os_theme() -> i32 {
     {
         eprintln!("  [ERR] Dark mode: {e}");
         errs += 1;
-    } else {
+    } else if !quiet {
         println!("  [OK] Windows 11 System & App Dark Mode enabled (neutral dark chrome)");
     }
 
@@ -510,7 +666,7 @@ pub fn apply_os_theme() -> i32 {
     if let Err(e) = reg_dword(dwm, "ColorPrevalence", "0") {
         eprintln!("  [ERR] DWM Titlebar ColorPrevalence: {e}");
         errs += 1;
-    } else {
+    } else if !quiet {
         println!("  [OK] DWM Titlebars set to neutral dark graphite (ColorPrevalence=0; no harsh amber bars)");
     }
 
@@ -529,85 +685,154 @@ pub fn apply_os_theme() -> i32 {
     }
 
     match apply_windows_terminal_theme() {
-        Ok(msg) => println!("  [OK] Windows Terminal: {msg}"),
+        Ok(msg) => {
+            if !quiet {
+                println!("  [OK] Windows Terminal: {msg}");
+            }
+        }
         Err(e) => {
             eprintln!("  [WARN] Windows Terminal: {e}");
         }
     }
 
+    broadcast_windows_theme_change();
     i32::from(errs > 0)
 }
 
 pub fn rollback_os_theme() -> i32 {
-    println!("=== Rolling Back OS Theme from Snapshot ===");
-    let Some((snap_path, can_delete_snap)) = resolve_rollback_snapshot() else {
-        println!("  No theme snapshot found (nothing to restore).");
-        return 0;
-    };
-    let Ok(text) = fs::read_to_string(&snap_path) else {
-        println!("  No theme snapshot found (nothing to restore).");
-        return 0;
-    };
-    let mut vals: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for line in text.lines() {
-        if let Some((k, v)) = line.split_once('\t') {
-            vals.insert(k.to_string(), v.to_string());
-        }
+    rollback_os_theme_inner(false)
+}
+
+pub fn rollback_os_theme_quiet() -> i32 {
+    rollback_os_theme_inner(true)
+}
+
+fn rollback_os_theme_inner(quiet: bool) -> i32 {
+    if !quiet {
+        println!("=== Rolling Back OS Theme from Snapshot ===");
     }
-    let mut errs = 0usize;
     let desk = r"HKCU\Control Panel\Desktop";
-    if let Err(e) = restore_reg_numeric_sz(desk, "WallpaperStyle", vals.get("wall_style")) {
-        eprintln!("  [ERR] WallpaperStyle restore: {e}");
-        errs += 1;
-    }
-    if let Err(e) = restore_reg_numeric_sz(desk, "TileWallpaper", vals.get("tile_wall")) {
-        eprintln!("  [ERR] TileWallpaper restore: {e}");
-        errs += 1;
-    }
-    match vals.get("wallpaper").map(String::as_str) {
-        Some(ABSENT_MARKER) | Some("") => {
-            if let Err(e) = set_desktop_wallpaper_raw("") {
-                eprintln!("  [ERR] Solid-color wallpaper restore: {e}");
-                errs += 1;
-            } else {
-                println!("  [OK] Desktop wallpaper cleared to solid-color baseline");
+    let pers = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    let dwm = r"HKCU\Software\Microsoft\Windows\DWM";
+
+    let mut errs = 0usize;
+    let mut had_snapshot = false;
+    let mut snap_to_delete: Option<PathBuf> = None;
+    let mut snapshot_accent_was_amber = false;
+    let mut snapshot_wall_was_cosmic = false;
+
+    if let Some((snap_path, can_delete_snap)) = resolve_rollback_snapshot()
+        && let Ok(text) = fs::read_to_string(&snap_path)
+    {
+        had_snapshot = true;
+        let mut vals: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('\t') {
+                vals.insert(k.to_string(), v.to_string());
             }
         }
-        Some(wall)
-            if Path::new(wall).is_file()
-                && rustwin_vram::paths::is_safe_local_path(Path::new(wall), false) =>
-        {
-            match set_desktop_wallpaper(Path::new(wall)) {
-                Ok(()) => println!("  [OK] Wallpaper restored -> {wall}"),
-                Err(e) => {
-                    eprintln!("  [ERR] Wallpaper restore: {e}");
+        if let Err(e) = restore_reg_numeric_sz(desk, "WallpaperStyle", vals.get("wall_style")) {
+            eprintln!("  [ERR] WallpaperStyle restore: {e}");
+            errs += 1;
+        }
+        if let Err(e) = restore_reg_numeric_sz(desk, "TileWallpaper", vals.get("tile_wall")) {
+            eprintln!("  [ERR] TileWallpaper restore: {e}");
+            errs += 1;
+        }
+        match vals.get("wallpaper").map(String::as_str) {
+            Some(ABSENT_MARKER) | Some("") => {
+                if let Err(e) = set_desktop_wallpaper_raw("") {
+                    eprintln!("  [ERR] Solid-color wallpaper restore: {e}");
                     errs += 1;
+                } else if !quiet {
+                    println!("  [OK] Desktop wallpaper cleared to solid-color baseline");
                 }
             }
+            Some(wall) if is_cosmic_carbon_wallpaper(wall) => {
+                snapshot_wall_was_cosmic = true;
+            }
+            Some(wall)
+                if Path::new(wall).is_file()
+                    && rustwin_vram::paths::is_safe_local_path(Path::new(wall), false) =>
+            {
+                match set_desktop_wallpaper(Path::new(wall)) {
+                    Ok(()) => {
+                        if !quiet {
+                            println!("  [OK] Wallpaper restored -> {wall}");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("  [ERR] Wallpaper restore: {e}");
+                        errs += 1;
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => {}
-    }
-    let pers = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
-    for (snap_k, reg_k) in [
-        ("apps_light", "AppsUseLightTheme"),
-        ("sys_light", "SystemUsesLightTheme"),
-        ("pers_prev", "ColorPrevalence"),
-    ] {
-        if let Err(e) = restore_reg_dword(pers, reg_k, vals.get(snap_k)) {
-            eprintln!("  [ERR] Personalize\\{reg_k} restore: {e}");
-            errs += 1;
+        for (snap_k, reg_k) in [
+            ("apps_light", "AppsUseLightTheme"),
+            ("sys_light", "SystemUsesLightTheme"),
+            ("pers_prev", "ColorPrevalence"),
+        ] {
+            if let Err(e) = restore_reg_dword(pers, reg_k, vals.get(snap_k)) {
+                eprintln!("  [ERR] Personalize\\{reg_k} restore: {e}");
+                errs += 1;
+            }
         }
-    }
-    let dwm = r"HKCU\Software\Microsoft\Windows\DWM";
-    for (snap_k, reg_k) in [("accent", "AccentColor"), ("dwm_prev", "ColorPrevalence")] {
-        if let Err(e) = restore_reg_dword(dwm, reg_k, vals.get(snap_k)) {
-            eprintln!("  [ERR] DWM\\{reg_k} restore: {e}");
-            errs += 1;
+        for (snap_k, reg_k) in [("accent", "AccentColor"), ("dwm_prev", "ColorPrevalence")] {
+            if let Err(e) = restore_reg_dword(dwm, reg_k, vals.get(snap_k)) {
+                eprintln!("  [ERR] DWM\\{reg_k} restore: {e}");
+                errs += 1;
+            }
         }
+        snapshot_accent_was_amber = vals
+            .get("accent")
+            .and_then(|v| parse_reg_dword_u32(v))
+            .is_some_and(rustwin_vram::win_visual::is_rustwin_amber_accent_abgr);
+        if can_delete_snap {
+            snap_to_delete = Some(snap_path);
+        }
+    } else if !quiet {
+        println!(
+            "  No theme snapshot found; checking live DWM accent & wallpaper for residual RustWin theme..."
+        );
     }
-    if errs == 0 {
-        println!("  [OK] DWM Accent, ColorPrevalence, and Light/Dark theme state restored");
-        if can_delete_snap && rustwin_vram::paths::has_no_reparse_in_chain(&snap_path) {
+
+    // Always inspect live HKCU state (handles both missing snapshots and snapshots captured over amber/cosmic-carbon)
+    let live_accent = reg_query_value(dwm, Some("AccentColor"));
+    let live_dwm_prev = reg_query_value(dwm, Some("ColorPrevalence"));
+    let live_wall = reg_query_value(desk, Some("WallPaper"));
+    let mut decision = decide_windows_baseline_reset(
+        live_accent.as_deref(),
+        live_wall.as_deref(),
+    );
+    if snapshot_accent_was_amber {
+        decision.reset_accent_to_blue = true;
+    }
+    if snapshot_wall_was_cosmic {
+        decision.reset_accent_to_blue = true;
+        decision.reset_wallpaper_to_stock = true;
+    }
+
+    if decision.reset_accent_to_blue {
+        if !quiet {
+            let prev_str = live_dwm_prev.as_deref().unwrap_or("(unset)");
+            println!(
+                "  [INFO] Residual RustWin theme detected (DWM ColorPrevalence={prev_str}); restoring clean Windows baseline..."
+            );
+        }
+        errs += apply_clean_windows_baseline(decision.reset_wallpaper_to_stock, quiet);
+    } else if !had_snapshot && !quiet {
+        println!("  Live Windows theme is already clean (nothing to restore).");
+    }
+
+    if errs == 0 && had_snapshot {
+        if !quiet {
+            println!("  [OK] DWM Accent, ColorPrevalence, and Light/Dark theme state restored");
+        }
+        if let Some(snap_path) = snap_to_delete
+            && rustwin_vram::paths::has_no_reparse_in_chain(&snap_path)
+        {
             let _ = fs::remove_file(&snap_path);
         }
     }
@@ -618,7 +843,11 @@ pub fn rollback_os_theme() -> i32 {
             && rustwin_vram::paths::has_no_reparse_in_chain(&term_path)
         {
             match fs::copy(&bak, &term_path) {
-                Ok(_) => println!("  [OK] Windows Terminal settings restored from backup"),
+                Ok(_) => {
+                    if !quiet {
+                        println!("  [OK] Windows Terminal settings restored from backup");
+                    }
+                }
                 Err(e) => {
                     eprintln!("  [ERR] Windows Terminal restore: {e}");
                     errs += 1;
@@ -626,6 +855,7 @@ pub fn rollback_os_theme() -> i32 {
             }
         }
     }
+    broadcast_windows_theme_change();
     i32::from(errs > 0)
 }
 
@@ -715,5 +945,99 @@ mod tests {
         let reg = system32_reg_exe();
         assert!(Path::new(&reg).is_absolute());
         assert!(reg.to_ascii_lowercase().ends_with(r"\reg.exe"));
+    }
+
+    #[test]
+    fn windows_blue_baseline_constants_and_rollback_decisions_match_spec() {
+        assert_eq!(0xFFD4_7800u32.to_string(), WIN_BLUE_ACCENT_ABGR_DEC);
+        assert_eq!(0xC400_78D4u32.to_string(), WIN_BLUE_COLORIZATION_ARGB_DEC);
+        assert_eq!(0xFFAE_5F00u32.to_string(), WIN_BLUE_START_ABGR_DEC);
+
+        assert!(is_cosmic_carbon_wallpaper(
+            r"C:\Program Files\RustWin\themes\cosmic-carbon\hero.jpg"
+        ));
+        assert!(is_cosmic_carbon_wallpaper(
+            "C:/ProgramData/RustWin/themes/COSMIC-CARBON/HERO.JPG"
+        ));
+        assert!(!is_cosmic_carbon_wallpaper(
+            r"C:\Windows\Web\Wallpaper\Windows\img19.jpg"
+        ));
+        assert!(!is_cosmic_carbon_wallpaper(r"C:\not-cosmic-carbon\hero.jpg"));
+        assert!(!is_cosmic_carbon_wallpaper(""));
+
+        // Amber accent + cosmic-carbon wallpaper -> reset both
+        assert_eq!(
+            decide_windows_baseline_reset(
+                Some("0xff289ad9"),
+                Some(r"C:\Program Files\RustWin\themes\cosmic-carbon\hero.jpg")
+            ),
+            BaselineResetDecision {
+                reset_accent_to_blue: true,
+                reset_wallpaper_to_stock: true,
+            }
+        );
+        // Amber accent + custom user wallpaper -> reset accent only, keep user wallpaper
+        assert_eq!(
+            decide_windows_baseline_reset(
+                Some("4280851161"),
+                Some(r"C:\Photos\landscape.jpg")
+            ),
+            BaselineResetDecision {
+                reset_accent_to_blue: true,
+                reset_wallpaper_to_stock: false,
+            }
+        );
+        // Windows Blue + cosmic-carbon wallpaper -> reset both
+        assert_eq!(
+            decide_windows_baseline_reset(
+                Some("0xffd47800"),
+                Some(r"C:\ProgramData\RustWin\themes\cosmic-carbon\hero.jpg")
+            ),
+            BaselineResetDecision {
+                reset_accent_to_blue: true,
+                reset_wallpaper_to_stock: true,
+            }
+        );
+        // Clean Windows Blue + stock wallpaper -> leave untouched
+        assert_eq!(
+            decide_windows_baseline_reset(
+                Some("0xffd47800"),
+                Some(r"C:\Windows\Web\Wallpaper\Windows\img19.jpg")
+            ),
+            BaselineResetDecision {
+                reset_accent_to_blue: false,
+                reset_wallpaper_to_stock: false,
+            }
+        );
+        // Absent values -> leave untouched
+        assert_eq!(
+            decide_windows_baseline_reset(None, None),
+            BaselineResetDecision {
+                reset_accent_to_blue: false,
+                reset_wallpaper_to_stock: false,
+            }
+        );
+        // Overflow > u32::MAX must not parse as valid REG_DWORD
+        assert_eq!(parse_reg_dword_u32("0x100000000"), None);
+        assert_eq!(parse_reg_dword_u32("99999999999"), None);
+
+        // Dark vs Light stock wallpaper preference order
+        let dark = stock_windows_wallpaper_candidates(true, 'C');
+        assert_eq!(
+            dark,
+            vec![
+                PathBuf::from(r"C:\Windows\Web\Wallpaper\Windows\img19.jpg"),
+                PathBuf::from(r"C:\Windows\Web\Wallpaper\Windows\img0.jpg"),
+                PathBuf::from(r"C:\Windows\Web\Wallpaper\ThemeA\img20.jpg"),
+            ]
+        );
+        let light = stock_windows_wallpaper_candidates(false, 'C');
+        assert_eq!(
+            light,
+            vec![
+                PathBuf::from(r"C:\Windows\Web\Wallpaper\Windows\img0.jpg"),
+                PathBuf::from(r"C:\Windows\Web\Wallpaper\ThemeA\img20.jpg"),
+            ]
+        );
     }
 }

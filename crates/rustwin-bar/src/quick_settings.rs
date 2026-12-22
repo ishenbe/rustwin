@@ -49,6 +49,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
+const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_SETCURSOR: u32 = 0x0020;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -59,6 +60,8 @@ const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
+const DI_NORMAL: u32 = 0x0003;
 const TME_LEAVE: u32 = 0x0000_0002;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
@@ -212,6 +215,17 @@ unsafe extern "system" {
     ) -> i32;
     fn DestroyMenu(hMenu: isize) -> i32;
     fn ClientToScreen(hWnd: isize, lpPoint: *mut QsPoint) -> i32;
+    fn DrawIconEx(
+        hdc: isize,
+        xLeft: i32,
+        yTop: i32,
+        hIcon: isize,
+        cxWidth: i32,
+        cyWidth: i32,
+        istepIfAniCur: u32,
+        hbrFlickerFreeDraw: isize,
+        diFlags: u32,
+    ) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -646,6 +660,7 @@ struct QsInner {
     font_sub: isize,
     font_foot: isize,
     font_val: isize,
+    win_pc_icon: rustwin_vram::win_visual::OwnedStockIcon,
 }
 
 impl QsInner {
@@ -1131,8 +1146,29 @@ unsafe fn draw_tile_icon(hdc: isize, kind: u8, cx: i32, cy: i32, r: i32, color: 
     }
 }
 
+/// Returns `(card_rad, pill_rad, small_rad)` scaled for `dpi`: crisp authentic Windows 11/10
+/// Fluent geometry (`6 / 5 / 4 DIP`) in `UiTheme::System`, vs sculpted rounded pills in RustWin.
+fn qs_corner_radii(theme: UiTheme, dpi: i32) -> (i32, i32, i32) {
+    let sc = |px: i32| (px * dpi.max(96) + 48) / 96;
+    if theme == UiTheme::System {
+        (sc(6), sc(5), sc(4))
+    } else {
+        (sc(12), sc(10), sc(9))
+    }
+}
+
+fn qs_dwm_border_color(theme: UiTheme, pal: ThemePalette) -> u32 {
+    if theme == UiTheme::System {
+        pal.border
+    } else {
+        pal.accent
+    }
+}
+
 fn paint_qs(hwnd: isize, st: &QsInner) {
     let p = st.pal;
+    let is_win_native = st.comfort.cfg.ui_theme == UiTheme::System;
+    let (rad, pill_rad, small_rad) = qs_corner_radii(st.comfort.cfg.ui_theme, st.dpi);
     unsafe {
         let mut ps: PaintStruct = zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);
@@ -1166,10 +1202,24 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
         let _ = FillRect(mem_dc, &full, br_bg);
 
         let pad = st.scale(14);
-        let rad = st.scale(12);
 
-        // Header strip with native GDI brand dot (zero missing-glyph fallback)
-        {
+        // Header strip: authentic classic Windows PC stock icon in Windows Native mode, or GDI brand dot
+        let hdr_text_x = if is_win_native && st.win_pc_icon.handle() != 0 {
+            let ico_sz = st.scale(16).max(16);
+            let ico_y = st.scale(22) - ico_sz / 2;
+            let _ = DrawIconEx(
+                mem_dc,
+                pad,
+                ico_y,
+                st.win_pc_icon.handle(),
+                ico_sz,
+                ico_sz,
+                0,
+                0,
+                DI_NORMAL,
+            );
+            pad + ico_sz + st.scale(6)
+        } else {
             let dr = st.scale(4).max(3);
             let dcx = pad + dr;
             let dcy = st.scale(22);
@@ -1180,14 +1230,15 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             let _ = SelectObject(mem_dc, prev_b);
             let _ = SelectObject(mem_dc, prev_p);
             let _ = DeleteObject(br_dot);
-        }
+            pad + st.scale(14)
+        };
         let ru = rustwin_vram::paths::is_ui_russian();
         draw_txt(
             mem_dc,
             st.font_hdr,
             p.accent,
             if ru { "ПУЛЬТ RUSTWIN" } else { "RUSTWIN QUICK" },
-            Rect { left: pad + st.scale(14), top: st.scale(10), right: w / 2 + st.scale(8), bottom: st.scale(34) },
+            Rect { left: hdr_text_x, top: st.scale(10), right: w / 2 + st.scale(8), bottom: st.scale(34) },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         draw_txt(
@@ -1299,7 +1350,9 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             let _ = SelectObject(mem_dc, if active || hov { act_pen } else { pen_b });
             let _ = SelectObject(mem_dc, if active { act_br } else if hov { br_hov } else { br_tile });
             let _ = RoundRect(mem_dc, rc.left, rc.top, rc.right, rc.bottom, rad, rad);
-            draw_specular_edge(mem_dc, rc, st.scale(10), if active { act_pen } else { pen_spec });
+            if !is_win_native {
+                draw_specular_edge(mem_dc, rc, st.scale(10), if active { act_pen } else { pen_spec });
+            }
 
             // Left crisp vector icon
             let ic_cx = rc.left + st.scale(22);
@@ -1353,8 +1406,10 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             let hov = st.hover == Some(HitZone::AudioOutput) || st.focused == Some(HitZone::AudioOutput);
             let _ = SelectObject(mem_dc, if hov { pen_sec } else { pen_b });
             let _ = SelectObject(mem_dc, if hov { br_hov } else { br_tile });
-            let _ = RoundRect(mem_dc, arc.left, arc.top, arc.right, arc.bottom, st.scale(10), st.scale(10));
-            draw_specular_edge(mem_dc, arc, st.scale(10), if hov { pen_sec } else { pen_spec });
+            let _ = RoundRect(mem_dc, arc.left, arc.top, arc.right, arc.bottom, pill_rad, pill_rad);
+            if !is_win_native {
+                draw_specular_edge(mem_dc, arc, st.scale(10), if hov { pen_sec } else { pen_spec });
+            }
             draw_speaker_icon(mem_dc, arc.left + st.scale(19), (arc.top + arc.bottom) / 2, st.scale(12), p.secondary, false);
             draw_txt(
                 mem_dc,
@@ -1427,8 +1482,10 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             let hov = st.hover == Some(zone) || st.focused == Some(zone);
             let _ = SelectObject(mem_dc, if is_warn { pen_warm } else if active || hov { pen_sec } else { pen_b });
             let _ = SelectObject(mem_dc, if is_warn { br_warm_t } else if active { br_sec_t } else if hov { br_hov } else { br_tile });
-            let _ = RoundRect(mem_dc, nrc.left, nrc.top, nrc.right, nrc.bottom, st.scale(9), st.scale(9));
-            draw_specular_edge(mem_dc, nrc, st.scale(8), if is_warn { pen_warm } else if active || hov { pen_sec } else { pen_spec });
+            let _ = RoundRect(mem_dc, nrc.left, nrc.top, nrc.right, nrc.bottom, small_rad, small_rad);
+            if !is_win_native {
+                draw_specular_edge(mem_dc, nrc, st.scale(8), if is_warn { pen_warm } else if active || hov { pen_sec } else { pen_spec });
+            }
             let dot_r = st.scale(3).max(2);
             let dot_x = nrc.left + st.scale(11);
             let dot_y = (nrc.top + nrc.bottom) / 2;
@@ -1525,7 +1582,7 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 let hov = st.hover == Some(HitZone::SliderMute);
                 let _ = SelectObject(mem_dc, if st.audio.muted || hov { pen_warm } else { pen_b });
                 let _ = SelectObject(mem_dc, if st.audio.muted { br_warm_t } else if hov { br_hov } else { br_tile });
-                let _ = RoundRect(mem_dc, mrc.left, mrc.top, mrc.right, mrc.bottom, st.scale(10), st.scale(10));
+                let _ = RoundRect(mem_dc, mrc.left, mrc.top, mrc.right, mrc.bottom, pill_rad, pill_rad);
                 draw_speaker_icon(
                     mem_dc,
                     (mrc.left + mrc.right) / 2 - st.scale(1),
@@ -1541,7 +1598,7 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 let hov = enabled && st.hover == Some(btn_zone);
                 let _ = SelectObject(mem_dc, if hov { acc_pen } else { pen_b });
                 let _ = SelectObject(mem_dc, if hov { br_hov } else { br_tile });
-                let _ = RoundRect(mem_dc, brc.left, brc.top, brc.right, brc.bottom, st.scale(10), st.scale(10));
+                let _ = RoundRect(mem_dc, brc.left, brc.top, brc.right, brc.bottom, pill_rad, pill_rad);
                 draw_txt(
                     mem_dc,
                     st.font_val,
@@ -1559,7 +1616,8 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                     || st.dragging == Some(kind));
             let _ = SelectObject(mem_dc, if hov { acc_pen } else { pen_b });
             let _ = SelectObject(mem_dc, br_trk);
-            let _ = RoundRect(mem_dc, trc.left, trc.top, trc.right, trc.bottom, st.scale(11), st.scale(11));
+            let track_rad = if is_win_native { pill_rad } else { st.scale(11) };
+            let _ = RoundRect(mem_dc, trc.left, trc.top, trc.right, trc.bottom, track_rad, track_rad);
 
             // Top row inside capsule: label (left) + crisp mono readout (right)
             draw_txt(
@@ -1697,7 +1755,7 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             let br_t = CreateSolidBrush(if active { tp.tile_accent } else if hov { p.hover } else { p.surface });
             let prev_p = SelectObject(mem_dc, pen_t);
             let prev_b = SelectObject(mem_dc, br_t);
-            let _ = RoundRect(mem_dc, trc.left, trc.top, trc.right, trc.bottom, st.scale(9), st.scale(9));
+            let _ = RoundRect(mem_dc, trc.left, trc.top, trc.right, trc.bottom, small_rad, small_rad);
 
             // Theme accent swatch dot (strictly deselect before DeleteObject)
             let dr = st.scale(3).max(3);
@@ -1742,8 +1800,10 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                     br_tile
                 },
             );
-            let _ = RoundRect(mem_dc, urc.left, urc.top, urc.right, urc.bottom, st.scale(9), st.scale(9));
-            draw_specular_edge(mem_dc, urc, st.scale(8), if awake_on || hov { pen_warm } else { pen_spec });
+            let _ = RoundRect(mem_dc, urc.left, urc.top, urc.right, urc.bottom, small_rad, small_rad);
+            if !is_win_native {
+                draw_specular_edge(mem_dc, urc, st.scale(8), if awake_on || hov { pen_warm } else { pen_spec });
+            }
 
             // Glowing status indicator dot (outer warm halo when active + bright core; strictly deselect before DeleteObject)
             let dot_cx = urc.left + st.scale(13);
@@ -1816,8 +1876,10 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             let hov = st.hover == Some(zone) || st.focused == Some(zone);
             let _ = SelectObject(mem_dc, if hov { pen_acc } else { pen_b });
             let _ = SelectObject(mem_dc, if hov { br_hov } else { br_tile });
-            let _ = RoundRect(mem_dc, urc.left, urc.top, urc.right, urc.bottom, st.scale(9), st.scale(9));
-            draw_specular_edge(mem_dc, urc, st.scale(8), if hov { pen_acc } else { pen_spec });
+            let _ = RoundRect(mem_dc, urc.left, urc.top, urc.right, urc.bottom, small_rad, small_rad);
+            if !is_win_native {
+                draw_specular_edge(mem_dc, urc, st.scale(8), if hov { pen_acc } else { pen_spec });
+            }
             draw_txt(
                 mem_dc,
                 st.font_foot,
@@ -1846,8 +1908,10 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             let hov = st.hover == Some(zone) || st.focused == Some(zone);
             let _ = SelectObject(mem_dc, if hov { pen_acc } else { pen_b });
             let _ = SelectObject(mem_dc, if hov { br_hov } else { br_tile });
-            let _ = RoundRect(mem_dc, frc.left, frc.top, frc.right, frc.bottom, st.scale(9), st.scale(9));
-            draw_specular_edge(mem_dc, frc, st.scale(8), if hov { pen_acc } else { pen_spec });
+            let _ = RoundRect(mem_dc, frc.left, frc.top, frc.right, frc.bottom, small_rad, small_rad);
+            if !is_win_native {
+                draw_specular_edge(mem_dc, frc, st.scale(8), if hov { pen_acc } else { pen_spec });
+            }
             draw_txt(
                 mem_dc,
                 st.font_foot,
@@ -1867,8 +1931,10 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             let hov = st.hover == Some(HitZone::FootUpdate) || st.focused == Some(HitZone::FootUpdate);
             let _ = SelectObject(mem_dc, if hov { pen_acc } else { pen_b });
             let _ = SelectObject(mem_dc, if hov { br_hov } else { br_tile });
-            let _ = RoundRect(mem_dc, frc.left, frc.top, frc.right, frc.bottom, st.scale(9), st.scale(9));
-            draw_specular_edge(mem_dc, frc, st.scale(8), if hov { pen_acc } else { pen_spec });
+            let _ = RoundRect(mem_dc, frc.left, frc.top, frc.right, frc.bottom, small_rad, small_rad);
+            if !is_win_native {
+                draw_specular_edge(mem_dc, frc, st.scale(8), if hov { pen_acc } else { pen_spec });
+            }
             draw_refresh_icon(
                 mem_dc,
                 frc.left + st.scale(14),
@@ -1915,7 +1981,7 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
         let _ = SelectObject(mem_dc, old_br);
         let _ = SelectObject(mem_dc, old_pen);
         if !rustwin_vram::nt_basis::is_windows_11() {
-            let br_rim = CreateSolidBrush(p.accent);
+            let br_rim = CreateSolidBrush(if is_win_native { p.border } else { p.accent });
             let _ = FrameRect(mem_dc, &full, br_rim);
             let _ = DeleteObject(br_rim);
         }
@@ -2016,10 +2082,13 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
                 }
                 HitZone::ThemePick(theme) => {
                     let ru = rustwin_vram::paths::is_ui_russian();
+                    if theme == UiTheme::System {
+                        let _ = rustwin_vram::win_visual::refresh_win_visual();
+                    }
                     st.comfort.cfg.ui_theme = theme;
                     st.pal = theme.palette();
                     save_comfort_config(&st.comfort.cfg);
-                    new_border_col = Some((st.pal.accent, theme.is_dark()));
+                    new_border_col = Some((qs_dwm_border_color(theme, st.pal), theme.is_dark()));
                     st.pending_toast = Some((
                         if ru { "ТЕМА RUSTWIN OS" } else { "RUSTWIN OS THEME" }.into(),
                         theme.display_name().into(),
@@ -2203,6 +2272,27 @@ unsafe extern "system" fn qs_wnd_proc(
                     let mut ps: PaintStruct = zeroed();
                     let _ = BeginPaint(hwnd, &mut ps);
                     let _ = EndPaint(hwnd, &ps);
+                }
+                0
+            }
+            WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                let _ = rustwin_vram::win_visual::refresh_win_visual();
+                let dwm_upd = cell.try_borrow_mut().ok().map(|mut st| {
+                    let theme = st.comfort.cfg.ui_theme;
+                    st.pal = theme.palette();
+                    (qs_dwm_border_color(theme, st.pal), theme.is_dark(), st.visible)
+                });
+                if let Some((bc, is_dark, vis)) = dwm_upd {
+                    apply_immersive_dark_mode(hwnd, is_dark);
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_BORDER_COLOR,
+                        (&raw const bc).cast(),
+                        size_of::<u32>() as u32,
+                    );
+                    if vis {
+                        let _ = InvalidateRect(hwnd, null(), 0);
+                    }
                 }
                 0
             }
@@ -2550,7 +2640,7 @@ impl QuickSettingsFlyout {
                 (&raw const corner).cast(),
                 size_of::<u32>() as u32,
             );
-            let border = pal.accent;
+            let border = qs_dwm_border_color(cfg.ui_theme, pal);
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR,
@@ -2602,6 +2692,10 @@ impl QuickSettingsFlyout {
                 font_sub: 0,
                 font_foot: 0,
                 font_val: 0,
+                win_pc_icon: rustwin_vram::win_visual::OwnedStockIcon::load(
+                    rustwin_vram::win_visual::SIID_DESKTOPPC,
+                    true,
+                ),
             };
             let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
             inner.rebuild_fonts(dpi, faces);
@@ -2629,7 +2723,7 @@ impl QuickSettingsFlyout {
         };
         unsafe {
             apply_immersive_dark_mode(self.hwnd, theme.is_dark());
-            let border = pal.accent;
+            let border = qs_dwm_border_color(theme, pal);
             let _ = DwmSetWindowAttribute(
                 self.hwnd,
                 DWMWA_BORDER_COLOR,
@@ -2740,6 +2834,9 @@ impl QuickSettingsFlyout {
         }
 
         let cfg = load_comfort_config();
+        if cfg.ui_theme == UiTheme::System {
+            let _ = rustwin_vram::win_visual::refresh_win_visual();
+        }
         let Ok(snap) = (unsafe {
             (*self.inner).try_borrow().map(|st| {
                 st.hw.set_qs_visible(true);
@@ -2769,7 +2866,8 @@ impl QuickSettingsFlyout {
                 st.net_down_kbps = snap.net_down_kbps;
                 st.net_up_kbps = snap.net_up_kbps;
                 let is_dark = cfg.ui_theme.is_dark();
-                st.pal = cfg.ui_theme.palette();
+                let theme = cfg.ui_theme;
+                st.pal = theme.palette();
                 st.comfort.cfg = cfg;
                 if let Some(b) = snap.ddc_brightness {
                     st.comfort.brightness_pct = b;
@@ -2785,7 +2883,13 @@ impl QuickSettingsFlyout {
                 st.opened_at = Instant::now();
                 st.visible = true;
                 st.build_zones();
-                (st.width, st.height, st.scale(10), st.pal.accent, is_dark)
+                (
+                    st.width,
+                    st.height,
+                    st.scale(10),
+                    qs_dwm_border_color(theme, st.pal),
+                    is_dark,
+                )
             })
         }) else {
             return;
@@ -2964,5 +3068,27 @@ mod tests {
                 "dpi={dpi}: update pill too narrow for ↻ Обновить / ↻ Update"
             );
         }
+    }
+
+    #[test]
+    fn windows_native_quick_settings_uses_crisp_fluent_radii_and_stock_icon() {
+        for dpi in [96i32, 144, 173] {
+            let (sys_card, sys_pill, sys_small) = qs_corner_radii(UiTheme::System, dpi);
+            let (rw_card, rw_pill, rw_small) = qs_corner_radii(UiTheme::SolarForge, dpi);
+            assert!(sys_card < rw_card && sys_pill < rw_pill && sys_small < rw_small);
+            assert_eq!(sys_card, (6 * dpi + 48) / 96);
+            assert_eq!(sys_pill, (5 * dpi + 48) / 96);
+            assert_eq!(sys_small, (4 * dpi + 48) / 96);
+        }
+        let sys_pal = UiTheme::System.palette();
+        assert_eq!(qs_dwm_border_color(UiTheme::System, sys_pal), sys_pal.border);
+        let sf_pal = UiTheme::SolarForge.palette();
+        assert_eq!(qs_dwm_border_color(UiTheme::SolarForge, sf_pal), sf_pal.accent);
+
+        let ico = rustwin_vram::win_visual::OwnedStockIcon::load(
+            rustwin_vram::win_visual::SIID_DESKTOPPC,
+            true,
+        );
+        assert_ne!(ico.handle(), 0, "Quick Settings SIID_DESKTOPPC stock icon must load");
     }
 }

@@ -1484,7 +1484,11 @@ fn paint_wing(hwnd: isize, state: &mut BarState, is_left: bool) {
     let font_mono = state.font_mono;
     let font_ui = state.font_ui;
     let sc10 = state.scale(10);
-    let rad = state.scale(8);
+    let rad = if ui_theme == UiTheme::System {
+        state.scale(5)
+    } else {
+        state.scale(8)
+    };
     let isz = state.scale(20).max(16);
     let dr = state.scale(4).max(4);
 
@@ -1528,7 +1532,7 @@ fn paint_wing(hwnd: isize, state: &mut BarState, is_left: bool) {
         let _ = FillRect(mem_dc, &full_rc, br_bg);
 
         let old_pen = SelectObject(mem_dc, pen_spec);
-        if !dock_attached {
+        if !dock_attached && ui_theme != UiTheme::System {
             let _ = MoveToEx(mem_dc, sc10, 0, null_mut());
             let _ = LineTo(mem_dc, w - sc10, 0);
         }
@@ -2057,17 +2061,26 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                 0
             }
             WM_RELOAD_LOOK if !is_left => {
+                // Always refresh live Windows Personalization & DWM accent BEFORE rebuilding palettes
+                // so switching to Windows Native immediately picks up restored Windows Blue / Light/Dark!
+                let _ = rustwin_vram::win_visual::refresh_win_visual();
                 let hl = cell.try_borrow_mut().map_or(0, |mut state| {
                     let _ = refresh_look_from_disk(&mut state.tel, true);
-                    if state.refresh_comfort_cache() {
-                        let (next_theme, next_font) = if let Some(ref mut qs) = state.qs {
-                            qs.sync_external_comfort()
-                        } else {
-                            (state.cached_comfort.ui_theme, state.cached_comfort.ui_font.clone())
-                        };
-                        state.apply_theme_and_font(next_theme, next_font);
-                    }
-                    state.sync_border_policy();
+                    let comfort_path = data_dir().join("display-comfort.toml");
+                    state.comfort_mtime = std::fs::metadata(&comfort_path)
+                        .and_then(|m| m.modified())
+                        .ok();
+                    state.cached_comfort = comfort::load_comfort_config();
+                    let (next_theme, next_font) = if let Some(ref mut qs) = state.qs {
+                        qs.sync_external_comfort()
+                    } else {
+                        (state.cached_comfort.ui_theme, state.cached_comfort.ui_font.clone())
+                    };
+                    state.ui_theme = next_theme;
+                    state.ui_font = next_font;
+                    // Unconditionally refresh palette, fonts, OSD, Quick Settings & DWM chrome on BOTH wings.
+                    state.apply_visual_state();
+                    state.rebuild_layouts();
                     state.invalidate_wing_fingerprints();
                     state.hwnd_left
                 });
@@ -2620,5 +2633,45 @@ mod tests {
             &pills_b,
         );
         assert_ne!(fp1, fp_txt);
+
+        // Windows Native DWM accent / Light-Dark shift must invalidate System wing fingerprint
+        struct OverrideReset;
+        impl Drop for OverrideReset {
+            fn drop(&mut self) {
+                rustwin_vram::win_visual::set_test_visual_override(None);
+            }
+        }
+        let _reset = OverrideReset;
+        rustwin_vram::win_visual::set_test_visual_override(Some((
+            false,
+            false,
+            rustwin_vram::win_visual::WIN_DEFAULT_ACCENT,
+        )));
+        let fp_win_dark = compute_wing_fingerprint(
+            sr,
+            false,
+            DOCK_SOLID_DARK_BG,
+            UiTheme::System,
+            "system",
+            96,
+            None,
+            &pills_b,
+        );
+        rustwin_vram::win_visual::set_test_visual_override(Some((
+            true,
+            true,
+            rustwin_vram::win_visual::WIN_DEFAULT_ACCENT,
+        )));
+        let fp_win_light = compute_wing_fingerprint(
+            sr,
+            false,
+            DOCK_SOLID_DARK_BG,
+            UiTheme::System,
+            "system",
+            96,
+            None,
+            &pills_b,
+        );
+        assert_ne!(fp_win_dark, fp_win_light);
     }
 }

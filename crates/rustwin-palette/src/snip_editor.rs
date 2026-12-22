@@ -62,6 +62,7 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
+const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_SETCURSOR: u32 = 0x0020;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_CHAR: u32 = 0x0102;
@@ -71,6 +72,7 @@ const WM_LBUTTONUP: u32 = 0x0202;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 
 const VK_BACK: usize = 0x08;
 const VK_RETURN: usize = 0x0D;
@@ -152,6 +154,151 @@ const COL_CORAL: u32 = rgb(248, 113, 113);
 const COL_CANCEL_BG: u32 = rgb(56, 26, 32);
 const COL_CANCEL_HOV: u32 = rgb(82, 34, 42);
 const COL_LOUPE_GRID: u32 = rgb(40, 48, 62);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnipChromePalette {
+    is_light: bool,
+    bg_bar: u32,
+    bar_border: u32,
+    shadow: u32,
+    btn_bg: u32,
+    btn_hov: u32,
+    btn_act: u32,
+    btn_act_ink: u32,
+    text: u32,
+    muted: u32,
+    sel_border: u32,
+    green: u32,
+    green_hov: u32,
+    green_ink: u32,
+    cyan_bg: u32,
+    cyan_hov: u32,
+    cyan_border: u32,
+    cyan_text: u32,
+    coral: u32,
+    cancel_bg: u32,
+    cancel_hov: u32,
+    loupe_grid: u32,
+    swatch_ring: u32,
+    swatch_idle_border: u32,
+}
+
+impl SnipChromePalette {
+    const fn default_dark() -> Self {
+        Self {
+            is_light: false,
+            bg_bar: COL_BG_BAR,
+            bar_border: COL_BAR_BORDER,
+            shadow: COL_SHADOW,
+            btn_bg: COL_BTN_BG,
+            btn_hov: COL_BTN_HOV,
+            btn_act: COL_BTN_ACT,
+            btn_act_ink: COL_INK,
+            text: COL_TEXT,
+            muted: COL_MUTED,
+            sel_border: COL_SEL_BORDER,
+            green: COL_GREEN,
+            green_hov: COL_GREEN_HOV,
+            green_ink: COL_INK,
+            cyan_bg: COL_CYAN_BG,
+            cyan_hov: COL_CYAN_HOV,
+            cyan_border: COL_SEL_BORDER,
+            cyan_text: COL_TEXT,
+            coral: COL_CORAL,
+            cancel_bg: COL_CANCEL_BG,
+            cancel_hov: COL_CANCEL_HOV,
+            loupe_grid: COL_LOUPE_GRID,
+            swatch_ring: rgb(255, 255, 255),
+            swatch_idle_border: rgb(104, 118, 140),
+        }
+    }
+}
+
+fn is_system_theme(theme_name: &str) -> bool {
+    matches!(
+        theme_name.trim().to_ascii_lowercase().as_str(),
+        "system" | "native" | "windows" | "slate"
+    )
+}
+
+fn snip_palette_for_theme(theme_name: &str) -> SnipChromePalette {
+    if !is_system_theme(theme_name) {
+        return SnipChromePalette::default_dark();
+    }
+    use rustwin_vram::win_visual::*;
+    let vis = cached_win_visual();
+    let accent = vis.app_accent();
+    let accent_ink = vis.app_accent_ink();
+    if vis.apps_light {
+        SnipChromePalette {
+            is_light: true,
+            bg_bar: WIN_LIGHT_BG,
+            bar_border: WIN_LIGHT_BORDER,
+            shadow: rgb(140, 140, 140),
+            btn_bg: WIN_LIGHT_SURFACE,
+            btn_hov: WIN_LIGHT_HOVER,
+            btn_act: accent,
+            btn_act_ink: accent_ink,
+            text: WIN_LIGHT_TEXT,
+            muted: WIN_LIGHT_MUTED,
+            sel_border: accent,
+            green: rgb(15, 123, 15),
+            green_hov: rgb(12, 102, 12),
+            green_ink: rgb(255, 255, 255),
+            cyan_bg: vis.selected_light,
+            cyan_hov: blend_rgb(WIN_LIGHT_SURFACE, accent, 58),
+            cyan_border: accent,
+            cyan_text: WIN_LIGHT_TEXT,
+            coral: rgb(196, 43, 28),
+            cancel_bg: rgb(253, 231, 233),
+            cancel_hov: rgb(249, 206, 210),
+            loupe_grid: WIN_LIGHT_BORDER,
+            swatch_ring: WIN_LIGHT_TEXT,
+            swatch_idle_border: WIN_LIGHT_MUTED,
+        }
+    } else {
+        SnipChromePalette {
+            is_light: false,
+            bg_bar: WIN_DARK_BG,
+            bar_border: WIN_DARK_BORDER,
+            shadow: rgb(12, 12, 12),
+            btn_bg: WIN_DARK_SURFACE,
+            btn_hov: WIN_DARK_HOVER,
+            btn_act: accent,
+            btn_act_ink: accent_ink,
+            text: WIN_DARK_TEXT,
+            muted: WIN_DARK_MUTED,
+            sel_border: accent,
+            green: rgb(108, 203, 95),
+            green_hov: rgb(128, 218, 116),
+            green_ink: rgb(16, 19, 24),
+            cyan_bg: vis.selected_dark,
+            cyan_hov: blend_rgb(WIN_DARK_SURFACE, accent, 78),
+            cyan_border: accent,
+            cyan_text: WIN_DARK_TEXT,
+            coral: rgb(255, 153, 164),
+            cancel_bg: rgb(68, 39, 38),
+            cancel_hov: rgb(92, 48, 46),
+            loupe_grid: WIN_DARK_BORDER,
+            swatch_ring: rgb(255, 255, 255),
+            swatch_idle_border: WIN_DARK_MUTED,
+        }
+    }
+}
+
+fn load_snip_chrome_palette() -> (SnipChromePalette, bool) {
+    let raw = fs::read_to_string(rustwin_vram::paths::data_dir().join("display-comfort.toml"))
+        .unwrap_or_default();
+    let theme_name = raw
+        .lines()
+        .find_map(|l| {
+            let t = l.split('#').next().unwrap_or("").trim();
+            let (k, v) = t.split_once('=')?;
+            (k.trim() == "ui_theme").then(|| v.trim().trim_matches('"').to_ascii_lowercase())
+        })
+        .unwrap_or_else(|| "solar-forge".into());
+    (snip_palette_for_theme(&theme_name), is_system_theme(&theme_name))
+}
 
 /// 7 crisp annotation color swatches (`(R, G, B)`).
 pub const COLOR_SWATCHES: [(u8, u8, u8); 7] = [
@@ -2384,6 +2531,8 @@ struct EditorState {
     height: i32,
     dpi: u32,
     ru: bool,
+    pal: SnipChromePalette,
+    is_system_theme: bool,
     bright_bgra: Vec<u8>,
     dim_bgra: Vec<u8>,
     window_rects: Vec<Rect>,
@@ -3415,9 +3564,9 @@ fn build_toolbar_layout_with_fit(
     }
 }
 
-fn draw_vertical_divider(hdc: isize, x: i32, top: i32, bottom: i32, width: i32) {
+fn draw_vertical_divider(hdc: isize, x: i32, top: i32, bottom: i32, width: i32, color: u32) {
     unsafe {
-        let pen = CreatePen(PS_SOLID, width.max(1), COL_BAR_BORDER);
+        let pen = CreatePen(PS_SOLID, width.max(1), color);
         let old_p = SelectObject(hdc, pen);
         let _ = MoveToEx(hdc, x, top, null_mut());
         let _ = LineTo(hdc, x, bottom);
@@ -3429,6 +3578,7 @@ fn draw_vertical_divider(hdc: isize, x: i32, top: i32, bottom: i32, width: i32) 
 fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
     let ru = st.ru;
     let dpi = st.dpi;
+    let pal = st.pal;
     let layout = compute_toolbar_layout(sel, st.width, st.height, dpi, ru);
     let bar_rc = layout.bar_rc;
     let bw_1 = scale_px(1, dpi);
@@ -3442,13 +3592,13 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
         right: bar_rc.right + bw_1,
         bottom: bar_rc.bottom + bw_1,
     };
-    draw_box(hdc, halo, COL_SHADOW, COL_SHADOW, bar_rad + bw_1, bw_1);
-    draw_box(hdc, bar_rc, COL_BG_BAR, COL_BAR_BORDER, bar_rad, bw_1);
+    draw_box(hdc, halo, pal.shadow, pal.shadow, bar_rad + bw_1, bw_1);
+    draw_box(hdc, bar_rc, pal.bg_bar, pal.bar_border, bar_rad, bw_1);
 
     // Vertical dividers for Row 1 and Row 2
     let div_pad = scale_px(6, dpi);
-    draw_vertical_divider(hdc, layout.div1_x, layout.row1_y + div_pad, layout.row1_y + layout.row1_h - div_pad, bw_1);
-    draw_vertical_divider(hdc, layout.div2_x, layout.row2_y + div_pad, layout.row2_y + layout.row2_h - div_pad, bw_1);
+    draw_vertical_divider(hdc, layout.div1_x, layout.row1_y + div_pad, layout.row1_y + layout.row1_h - div_pad, bw_1, pal.bar_border);
+    draw_vertical_divider(hdc, layout.div2_x, layout.row2_y + div_pad, layout.row2_y + layout.row2_h - div_pad, bw_1, pal.bar_border);
 
     let icon_sz = scale_px_fit(20, dpi, layout.fit_scale);
     let stroke_px = scale_px(2, dpi);
@@ -3462,9 +3612,9 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
         match hit.action {
             EditorAction::Tool(tool) => {
                 let active = st.tool == tool;
-                let fill = if active { COL_BTN_ACT } else if hov { COL_BTN_HOV } else { COL_BTN_BG };
-                let border = if active { COL_BTN_ACT } else if hov { COL_SEL_BORDER } else { COL_BAR_BORDER };
-                let fg = if active { COL_INK } else { COL_TEXT };
+                let fill = if active { pal.btn_act } else if hov { pal.btn_hov } else { pal.btn_bg };
+                let border = if active { pal.btn_act } else if hov { pal.sel_border } else { pal.bar_border };
+                let fg = if active { pal.btn_act_ink } else { pal.text };
                 draw_box(hdc, rc, fill, border, btn_rad, bw_1);
 
                 let cx = (rc.left + rc.right) / 2;
@@ -3482,9 +3632,9 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
             EditorAction::Undo | EditorAction::Redo => {
                 let is_redo = hit.action == EditorAction::Redo;
                 let enabled = if is_redo { can_redo } else { can_undo };
-                let fill = if enabled && hov { COL_BTN_HOV } else { COL_BTN_BG };
-                let border = if enabled && hov { COL_SEL_BORDER } else { COL_BAR_BORDER };
-                let fg = if enabled { COL_TEXT } else { COL_MUTED };
+                let fill = if enabled && hov { pal.btn_hov } else { pal.btn_bg };
+                let border = if enabled && hov { pal.sel_border } else { pal.bar_border };
+                let fg = if enabled { pal.text } else { pal.muted };
                 draw_box(hdc, rc, fill, border, btn_rad, bw_1);
 
                 let cx = (rc.left + rc.right) / 2;
@@ -3514,11 +3664,11 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
                 let slot_r = rc.width().min(rc.height()) / 2;
                 unsafe {
                     if selected {
-                        // Crisp 2.5px-scaled pure white outer ring + inner gap + vivid color core
+                        // Crisp 2.5px-scaled contrasting outer ring + inner gap + vivid color core
                         let ring_w = ((2.5 * (dpi.max(96) as f32 / 96.0)).round() as i32).max(2);
                         let outer_r = (slot_r - ring_w / 2).max(4);
-                        let ring_pen = CreatePen(PS_SOLID, ring_w, rgb(255, 255, 255));
-                        let bg_br = CreateSolidBrush(COL_BG_BAR);
+                        let ring_pen = CreatePen(PS_SOLID, ring_w, pal.swatch_ring);
+                        let bg_br = CreateSolidBrush(pal.bg_bar);
                         let old_p = SelectObject(hdc, ring_pen);
                         let old_b = SelectObject(hdc, bg_br);
                         let _ = Ellipse(hdc, cx - outer_r, cy - outer_r, cx + outer_r, cy + outer_r);
@@ -3540,7 +3690,7 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
                         let _ = DeleteObject(core_pen);
                     } else {
                         let dot_r = (scale_px_fit(13, dpi, layout.fit_scale)).min(slot_r - 1).max(4);
-                        let border_col = if hov { rgb(244, 247, 250) } else { rgb(104, 118, 140) };
+                        let border_col = if hov { pal.text } else { pal.swatch_idle_border };
                         let br = CreateSolidBrush(rgb(r, g, b));
                         let pen = CreatePen(PS_SOLID, if hov { stroke_px } else { bw_1 }, border_col);
                         let old_b = SelectObject(hdc, br);
@@ -3555,9 +3705,9 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
             }
             EditorAction::Stroke(idx) => {
                 let active = st.stroke_idx == idx;
-                let fill = if active { COL_BTN_ACT } else if hov { COL_BTN_HOV } else { COL_BTN_BG };
-                let border = if active { COL_BTN_ACT } else if hov { COL_SEL_BORDER } else { COL_BAR_BORDER };
-                let dot_col = if active { COL_INK } else { COL_TEXT };
+                let fill = if active { pal.btn_act } else if hov { pal.btn_hov } else { pal.btn_bg };
+                let border = if active { pal.btn_act } else if hov { pal.sel_border } else { pal.bar_border };
+                let dot_col = if active { pal.btn_act_ink } else { pal.text };
                 draw_box(hdc, rc, fill, border, btn_rad, bw_1);
 
                 // Upper half: filled circle proportional to thickness (`S / M / L`)
@@ -3591,13 +3741,13 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
                 draw_label(hdc, st.font_small, dot_col, STROKE_SIZES[idx].1, lbl_rc);
             }
             EditorAction::Copy => {
-                let fill = if hov { COL_GREEN_HOV } else { COL_GREEN };
-                draw_box(hdc, rc, fill, COL_GREEN, btn_rad, bw_1);
+                let fill = if hov { pal.green_hov } else { pal.green };
+                draw_box(hdc, rc, fill, pal.green, btn_rad, bw_1);
                 let chk_sz = scale_px_fit(13, dpi, layout.fit_scale);
                 let pad = scale_px_fit(8, dpi, layout.fit_scale);
                 let chk_cx = rc.left + pad + chk_sz / 2;
                 let chk_cy = (rc.top + rc.bottom) / 2;
-                draw_check_icon(hdc, chk_cx, chk_cy, chk_sz, COL_INK, stroke_px);
+                draw_check_icon(hdc, chk_cx, chk_cy, chk_sz, pal.green_ink, stroke_px);
                 let lbl = acts[0].1;
                 let trc = Rect {
                     left: rc.left + pad + chk_sz + scale_px_fit(3, dpi, layout.fit_scale),
@@ -3605,33 +3755,33 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
                     right: rc.right - scale_px_fit(4, dpi, layout.fit_scale),
                     bottom: rc.bottom,
                 };
-                draw_label(hdc, st.font_btn, COL_INK, lbl, trc);
+                draw_label(hdc, st.font_btn, pal.green_ink, lbl, trc);
             }
             EditorAction::CopyAndSave => {
                 let lbl = acts
                     .iter()
                     .find(|a| a.0 == EditorAction::CopyAndSave)
                     .map_or("", |a| a.1);
-                let fill = if hov { COL_CYAN_HOV } else { COL_CYAN_BG };
-                draw_box(hdc, rc, fill, COL_SEL_BORDER, btn_rad, bw_1);
-                draw_label(hdc, st.font_btn, COL_TEXT, lbl, rc);
+                let fill = if hov { pal.cyan_hov } else { pal.cyan_bg };
+                draw_box(hdc, rc, fill, pal.cyan_border, btn_rad, bw_1);
+                draw_label(hdc, st.font_btn, pal.cyan_text, lbl, rc);
             }
             EditorAction::OpenSnipsFolder => {
-                let fill = if hov { COL_BTN_HOV } else { COL_BTN_BG };
-                let border = if hov { COL_SEL_BORDER } else { COL_BAR_BORDER };
+                let fill = if hov { pal.btn_hov } else { pal.btn_bg };
+                let border = if hov { pal.sel_border } else { pal.bar_border };
                 draw_box(hdc, rc, fill, border, btn_rad, bw_1);
                 let cx = (rc.left + rc.right) / 2;
                 let cy = (rc.top + rc.bottom) / 2;
                 let ico_sz = scale_px_fit(18, dpi, layout.fit_scale);
-                draw_folder_icon(hdc, cx, cy, ico_sz, COL_BTN_ACT, stroke_px);
+                draw_folder_icon(hdc, cx, cy, ico_sz, pal.btn_act, stroke_px);
             }
             EditorAction::Cancel => {
-                let fill = if hov { COL_CANCEL_HOV } else { COL_CANCEL_BG };
-                draw_box(hdc, rc, fill, COL_CORAL, btn_rad, bw_1);
+                let fill = if hov { pal.cancel_hov } else { pal.cancel_bg };
+                draw_box(hdc, rc, fill, pal.coral, btn_rad, bw_1);
                 let cx = (rc.left + rc.right) / 2;
                 let cy = (rc.top + rc.bottom) / 2;
                 let close_sz = scale_px_fit(18, dpi, layout.fit_scale);
-                draw_close_icon(hdc, cx, cy, close_sz, COL_CORAL, stroke_px);
+                draw_close_icon(hdc, cx, cy, close_sz, pal.coral, stroke_px);
             }
             EditorAction::SavePng
             | EditorAction::Pin
@@ -3641,10 +3791,10 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
                     .iter()
                     .find(|a| a.0 == hit.action)
                     .map_or("", |a| a.1);
-                let fill = if hov { COL_BTN_HOV } else { COL_BTN_BG };
-                let border = if hov { COL_SEL_BORDER } else { COL_BAR_BORDER };
+                let fill = if hov { pal.btn_hov } else { pal.btn_bg };
+                let border = if hov { pal.sel_border } else { pal.bar_border };
                 draw_box(hdc, rc, fill, border, btn_rad, bw_1);
-                draw_label(hdc, st.font_btn, COL_TEXT, lbl, rc);
+                draw_label(hdc, st.font_btn, pal.text, lbl, rc);
             }
             EditorAction::Delay => {
                 let lbl = if ru {
@@ -3652,10 +3802,10 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
                 } else {
                     format!("{}s", st.delay_secs)
                 };
-                let fill = if hov { COL_BTN_HOV } else { COL_BTN_BG };
-                let border = if hov { COL_SEL_BORDER } else { COL_BAR_BORDER };
+                let fill = if hov { pal.btn_hov } else { pal.btn_bg };
+                let border = if hov { pal.sel_border } else { pal.bar_border };
                 draw_box(hdc, rc, fill, border, btn_rad, bw_1);
-                draw_label(hdc, st.font_btn, COL_TEXT, &lbl, rc);
+                draw_label(hdc, st.font_btn, pal.text, &lbl, rc);
             }
         }
     }
@@ -3690,9 +3840,9 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
             right: tip_rc.right + bw_1,
             bottom: tip_rc.bottom + bw_1,
         };
-        draw_box(hdc, tip_halo, COL_SHADOW, COL_SHADOW, tip_rad + bw_1, bw_1);
-        draw_box(hdc, tip_rc, COL_BG_BAR, COL_SEL_BORDER, tip_rad, bw_1);
-        draw_label(hdc, st.font_small, COL_TEXT, &tip, tip_rc);
+        draw_box(hdc, tip_halo, pal.shadow, pal.shadow, tip_rad + bw_1, bw_1);
+        draw_box(hdc, tip_rc, pal.bg_bar, pal.sel_border, tip_rad, bw_1);
+        draw_label(hdc, st.font_small, pal.text, &tip, tip_rc);
     }
 
     st.hits = layout.hits;
@@ -3735,12 +3885,13 @@ fn draw_crosshair_and_loupe(hdc: isize, st: &EditorState) {
         return;
     }
     let dpi = st.dpi;
+    let pal = st.pal;
     let bw_1 = scale_px(1, dpi);
     let gap = scale_px(10, dpi);
 
     unsafe {
         // 1. Full-viewport ShareX precision crosshair lines (with clear center gap)
-        let cross_pen = CreatePen(PS_DOT, 1, COL_SEL_BORDER);
+        let cross_pen = CreatePen(PS_DOT, 1, pal.sel_border);
         let old_p = SelectObject(hdc, cross_pen);
         SetBkMode(hdc, TRANSPARENT);
         if py - gap > 0 {
@@ -3793,8 +3944,8 @@ fn draw_crosshair_and_loupe(hdc: isize, st: &EditorState) {
             right: card_rc.right + bw_1,
             bottom: card_rc.bottom + bw_1,
         };
-        draw_box(hdc, halo, COL_SHADOW, COL_SHADOW, rad + bw_1, bw_1);
-        draw_box(hdc, card_rc, COL_BG_BAR, COL_SEL_BORDER, rad, bw_1);
+        draw_box(hdc, halo, pal.shadow, pal.shadow, rad + bw_1, bw_1);
+        draw_box(hdc, card_rc, pal.bg_bar, pal.sel_border, rad, bw_1);
 
         let gx = lx + (card_w - grid_sz) / 2;
         let gy = ly + pad;
@@ -3833,7 +3984,7 @@ fn draw_crosshair_and_loupe(hdc: isize, st: &EditorState) {
         );
 
         // Subtle pixel grid + crisp center pixel reticle
-        let grid_pen = CreatePen(PS_SOLID, 1, COL_LOUPE_GRID);
+        let grid_pen = CreatePen(PS_SOLID, 1, pal.loupe_grid);
         let old_gp = SelectObject(hdc, grid_pen);
         for i in 1..LOUPE_GRID {
             let ox = gx + i * cell;
@@ -3846,7 +3997,7 @@ fn draw_crosshair_and_loupe(hdc: isize, st: &EditorState) {
         let _ = SelectObject(hdc, old_gp);
         let _ = DeleteObject(grid_pen);
 
-        let border_pen = CreatePen(PS_SOLID, bw_1, COL_BAR_BORDER);
+        let border_pen = CreatePen(PS_SOLID, bw_1, pal.bar_border);
         let old_bp = SelectObject(hdc, border_pen);
         let old_bb = SelectObject(hdc, GetStockObject(NULL_BRUSH));
         let _ = Rectangle(hdc, gx, gy, gx + grid_sz, gy + grid_sz);
@@ -3857,7 +4008,7 @@ fn draw_crosshair_and_loupe(hdc: isize, st: &EditorState) {
         let half = LOUPE_GRID / 2;
         let cx0 = gx + half * cell;
         let cy0 = gy + half * cell;
-        let ret_pen = CreatePen(PS_SOLID, scale_px(2, dpi), COL_BTN_ACT);
+        let ret_pen = CreatePen(PS_SOLID, scale_px(2, dpi), pal.btn_act);
         let old_rp = SelectObject(hdc, ret_pen);
         let old_rb = SelectObject(hdc, GetStockObject(NULL_BRUSH));
         let _ = Rectangle(hdc, cx0, cy0, cx0 + cell + 1, cy0 + cell + 1);
@@ -3871,7 +4022,7 @@ fn draw_crosshair_and_loupe(hdc: isize, st: &EditorState) {
         let row_h = info_h / 2;
         let sw_sz = scale_px(16, dpi);
         let sw_rc = Rect::new(lx + pad, info_y + (row_h - sw_sz) / 2, sw_sz, sw_sz);
-        draw_box(hdc, sw_rc, rgb(r, g, b), COL_TEXT, scale_px(4, dpi), bw_1);
+        draw_box(hdc, sw_rc, rgb(r, g, b), pal.text, scale_px(4, dpi), bw_1);
 
         let hex_txt = format!("#{:02X}{:02X}{:02X}", r, g, b);
         let hex_rc = Rect {
@@ -3882,7 +4033,7 @@ fn draw_crosshair_and_loupe(hdc: isize, st: &EditorState) {
         };
         let old_f = SelectObject(hdc, st.font_mono);
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COL_TEXT);
+        SetTextColor(hdc, pal.text);
         let hex_w = to_wide_nul(&hex_txt);
         let mut hrc = hex_rc;
         let _ = DrawTextW(
@@ -3907,7 +4058,7 @@ fn draw_crosshair_and_loupe(hdc: isize, st: &EditorState) {
             right: card_rc.right - pad,
             bottom: info_y + info_h,
         };
-        draw_label(hdc, st.font_small, COL_MUTED, &dim_txt, dim_rc);
+        draw_label(hdc, st.font_small, pal.muted, &dim_txt, dim_rc);
     }
 }
 
@@ -3916,6 +4067,7 @@ fn paint_editor_to_dc(hdc: isize, st: &mut EditorState) {
     let w = st.width.max(1);
     let h = st.height.max(1);
     let dpi = st.dpi;
+    let pal = st.pal;
     let bw_1 = scale_px(1, dpi);
 
     unsafe {
@@ -4002,10 +4154,10 @@ fn paint_editor_to_dc(hdc: isize, st: &mut EditorState) {
                 if bx1 > bx0 + 2 && by1 > by0 + 2 {
                     SetBkMode(hdc, TRANSPARENT);
                     let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                    let dark_pen = CreatePen(PS_SOLID, scale_px(1, dpi), COL_SHADOW);
+                    let dark_pen = CreatePen(PS_SOLID, scale_px(1, dpi), pal.shadow);
                     let old_p = SelectObject(hdc, dark_pen);
                     let _ = Rectangle(hdc, bx0 - 1, by0 - 1, bx1 + 1, by1 + 1);
-                    let dash_pen = CreatePen(PS_DASH, 1, COL_BTN_ACT);
+                    let dash_pen = CreatePen(PS_DASH, 1, pal.btn_act);
                     let _ = SelectObject(hdc, dash_pen);
                     let _ = Rectangle(hdc, bx0, by0, bx1, by1);
                     let _ = SelectObject(hdc, old_p);
@@ -4016,7 +4168,7 @@ fn paint_editor_to_dc(hdc: isize, st: &mut EditorState) {
             }
 
             // Crisp DPI-scaled selection outline
-            let pen = CreatePen(PS_SOLID, scale_px(2, dpi), COL_SEL_BORDER);
+            let pen = CreatePen(PS_SOLID, scale_px(2, dpi), pal.sel_border);
             let old_p = SelectObject(hdc, pen);
             let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
             let _ = Rectangle(hdc, sel.left, sel.top, sel.right, sel.bottom);
@@ -4061,8 +4213,8 @@ fn paint_editor_to_dc(hdc: isize, st: &mut EditorState) {
                 sel.top + b_gap
             };
             let brc = Rect::new(bx, by, badge_w, badge_h);
-            draw_box(hdc, brc, COL_BG_BAR, COL_BAR_BORDER, scale_px(8, dpi), bw_1);
-            draw_label(hdc, st.font_small, COL_TEXT, &badge_txt, brc);
+            draw_box(hdc, brc, pal.bg_bar, pal.bar_border, scale_px(8, dpi), bw_1);
+            draw_label(hdc, st.font_small, pal.text, &badge_txt, brc);
 
             // Floating Crisp Toolbar (shown once selection drag finishes)
             if !matches!(st.drag, DragMode::CreatingSelection { .. }) {
@@ -4097,7 +4249,7 @@ fn paint_editor_to_dc(hdc: isize, st: &mut EditorState) {
                         crop.as_ptr().cast(), &sub_bmi, DIB_RGB_COLORS,
                     );
                 }
-                let pen = CreatePen(PS_SOLID, scale_px(3, dpi), COL_BTN_ACT);
+                let pen = CreatePen(PS_SOLID, scale_px(3, dpi), pal.btn_act);
                 let old_p = SelectObject(hdc, pen);
                 let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
                 let _ = Rectangle(hdc, hw.left, hw.top, hw.right, hw.bottom);
@@ -4121,8 +4273,8 @@ fn paint_editor_to_dc(hdc: isize, st: &mut EditorState) {
                     hw.top + b_gap
                 };
                 let brc = Rect::new(bx, by, badge_w, badge_h);
-                draw_box(hdc, brc, COL_BG_BAR, COL_BTN_ACT, scale_px(8, dpi), bw_1);
-                draw_label(hdc, st.font_small, COL_TEXT, &snap_txt, brc);
+                draw_box(hdc, brc, pal.bg_bar, pal.btn_act, scale_px(8, dpi), bw_1);
+                draw_label(hdc, st.font_small, pal.text, &snap_txt, brc);
             }
 
             // Top DPI-scaled hint pill before first drag
@@ -4136,8 +4288,8 @@ fn paint_editor_to_dc(hdc: isize, st: &mut EditorState) {
             let ph = scale_px(44, dpi);
             let py = scale_px(24, dpi);
             let prc = Rect::new((w - pw) / 2, py, pw, ph);
-            draw_box(hdc, prc, COL_BG_BAR, COL_SEL_BORDER, scale_px(12, dpi), bw_1);
-            draw_label(hdc, st.font_ui, COL_TEXT, hint, prc);
+            draw_box(hdc, prc, pal.bg_bar, pal.sel_border, scale_px(12, dpi), bw_1);
+            draw_label(hdc, st.font_ui, pal.text, hint, prc);
         }
 
         // 3. Precision Crosshair + 9×9 Pixel Zoom Loupe during Idle hover or active selection drag
@@ -4700,6 +4852,26 @@ unsafe extern "system" fn editor_wnd_proc(
                 }
                 0
             }
+            WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                let _ = rustwin_vram::win_visual::refresh_win_visual();
+                let repaint = if let Ok(mut st) = cell.try_borrow_mut()
+                    && st.is_system_theme
+                {
+                    let new_pal = snip_palette_for_theme("system");
+                    if new_pal != st.pal {
+                        st.pal = new_pal;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if repaint {
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
             WM_CLOSE => {
                 let _ = ReleaseCapture();
                 let _ = DestroyWindow(hwnd);
@@ -4872,6 +5044,7 @@ fn run_snip_editor_session(
             Point { x: vw / 2, y: vh / 2 }
         };
         let initial_hover = find_hover_window(&window_rects, initial_pt.x, initial_pt.y);
+        let (pal, is_system_theme) = load_snip_chrome_palette();
 
         let raw_state = Box::into_raw(Box::new(RefCell::new(EditorState {
             vx,
@@ -4880,6 +5053,8 @@ fn run_snip_editor_session(
             height: vh,
             dpi,
             ru,
+            pal,
+            is_system_theme,
             bright_bgra,
             dim_bgra,
             window_rects,
@@ -5305,6 +5480,7 @@ pub fn render_snip_test_png_with_lang(
     });
 
     let fonts = create_editor_fonts(eff_dpi);
+    let (pal, is_system_theme) = load_snip_chrome_palette();
     let mut st = EditorState {
         vx: 0,
         vy: 0,
@@ -5312,6 +5488,8 @@ pub fn render_snip_test_png_with_lang(
         height: h,
         dpi: eff_dpi,
         ru,
+        pal,
+        is_system_theme,
         bright_bgra,
         dim_bgra,
         window_rects: Vec::new(),
@@ -5813,6 +5991,8 @@ mod tests {
             height: 600,
             dpi: 96,
             ru: true,
+            pal: SnipChromePalette::default_dark(),
+            is_system_theme: false,
             bright_bgra: vec![0u8; 4],
             dim_bgra: vec![0u8; 4],
             window_rects: vec![Rect::new(10, 10, 200, 150)],
@@ -5999,5 +6179,35 @@ mod tests {
         assert_eq!(stack.items.len(), 2);
         assert!(matches!(stack.items[0], Annotation::Rect { .. }));
         assert!(matches!(stack.items[1], Annotation::Text { size: 36, .. }));
+    }
+
+    #[test]
+    fn snip_toolbar_palette_uses_windows_native_fluent_and_preserves_solar_forge_amber() {
+        use rustwin_vram::win_visual::*;
+        let guard = crate::WinVisualOverrideGuard::acquire(Some((true, true, rgb(0, 120, 212))));
+        let vis_light = cached_win_visual();
+        for alias in ["system", "native", "windows", "slate"] {
+            let p = snip_palette_for_theme(alias);
+            assert!(p.is_light, "expected light toolbar for {alias}");
+            assert_eq!(p.bg_bar, WIN_LIGHT_BG);
+            assert_eq!(p.bar_border, WIN_LIGHT_BORDER);
+            assert_eq!(p.btn_act, vis_light.app_accent());
+            assert_eq!(p.btn_act_ink, vis_light.app_accent_ink());
+            assert_ne!(p.btn_act, COL_BTN_ACT);
+        }
+
+        guard.set(Some((false, false, rgb(232, 17, 35))));
+        let vis_dark = cached_win_visual();
+        let p_dark = snip_palette_for_theme("system");
+        assert!(!p_dark.is_light);
+        assert_eq!(p_dark.bg_bar, WIN_DARK_BG);
+        assert_eq!(p_dark.bar_border, WIN_DARK_BORDER);
+        assert_eq!(p_dark.btn_act, vis_dark.app_accent());
+        assert_eq!(p_dark.btn_act_ink, vis_dark.app_accent_ink());
+
+        let solar = snip_palette_for_theme("solar-forge");
+        assert!(!solar.is_light);
+        assert_eq!(solar.btn_act, COL_BTN_ACT);
+        assert_eq!(solar.bg_bar, COL_BG_BAR);
     }
 }

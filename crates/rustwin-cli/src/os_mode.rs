@@ -1,5 +1,5 @@
 //! Declarative OS State, Mode Profiles (`rustwin mode <workstation|compute|gaming|stock>`),
-//! and Visual Shell Look (`rustwin look [status|classic|full] [--no-theme]`).
+//! and Visual Shell Look (`rustwin look [status|classic|hybrid|full] [--no-theme]`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ use rustwin_vram::policy::apply_vram_profile;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LookMode {
     Classic,
+    Hybrid,
     Full,
 }
 
@@ -19,6 +20,7 @@ impl LookMode {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "classic" | "windows" | "native" => Some(Self::Classic),
+            "hybrid" | "windows-plus" | "windows-visual" | "win-native" => Some(Self::Hybrid),
             "full" | "rustwin" | "cosmic" => Some(Self::Full),
             _ => None,
         }
@@ -27,6 +29,7 @@ impl LookMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Classic => "classic",
+            Self::Hybrid => "hybrid",
             Self::Full => "full",
         }
     }
@@ -34,6 +37,7 @@ impl LookMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Classic => "Classic Windows",
+            Self::Hybrid => "Windows Look · Full RustWin",
             Self::Full => "Full RustWin OS",
         }
     }
@@ -208,7 +212,7 @@ fn read_look_mode_from_toml(raw: &str) -> LookMode {
 pub fn apply_look_to_manifest_str(existing: &str, look: LookMode) -> String {
     let enabled = match look {
         LookMode::Classic => "false",
-        LookMode::Full => "true",
+        LookMode::Hybrid | LookMode::Full => "true",
     };
     let look_val = format!("\"{}\"", look.as_str());
     let s1 = upsert_toml_kv(existing, "look_mode", &look_val);
@@ -218,7 +222,7 @@ pub fn apply_look_to_manifest_str(existing: &str, look: LookMode) -> String {
 
 fn target_ui_theme_for_look(look: LookMode, current_theme: &str) -> String {
     match look {
-        LookMode::Classic => "system".to_string(),
+        LookMode::Classic | LookMode::Hybrid => "system".to_string(),
         LookMode::Full => {
             let cur = current_theme.trim().to_ascii_lowercase();
             if matches!(
@@ -270,11 +274,15 @@ pub fn read_look_status() -> LookStatus {
     let look_mode = read_look_mode_from_toml(&raw);
     let active_border = match look_mode {
         LookMode::Classic => false,
-        LookMode::Full => read_existing_bool_key(&raw, "active_border").unwrap_or(true),
+        LookMode::Hybrid | LookMode::Full => {
+            read_existing_bool_key(&raw, "active_border").unwrap_or(true)
+        }
     };
     let stage_a_floating_wings = match look_mode {
         LookMode::Classic => false,
-        LookMode::Full => read_existing_bool_key(&raw, "stage_a_floating_wings").unwrap_or(true),
+        LookMode::Hybrid | LookMode::Full => {
+            read_existing_bool_key(&raw, "stage_a_floating_wings").unwrap_or(true)
+        }
     };
     let ui_theme = hardware::get_night_light().ui_theme;
     LookStatus {
@@ -322,13 +330,13 @@ pub fn parse_look_args(rest: &[String]) -> Result<LookCliArgs, String> {
             "--json" => want_json = true,
             flag if flag.starts_with('-') => {
                 return Err(format!(
-                    "Unknown flag '{flag}' (usage: rustwin look [status|classic|full] [--no-theme] [--json])"
+                    "Unknown flag '{flag}' (usage: rustwin look [status|classic|hybrid|full] [--no-theme] [--json])"
                 ));
             }
             pos => {
                 if action.is_some() {
                     return Err(format!(
-                        "Unexpected argument '{pos}' (usage: rustwin look [status|classic|full] [--no-theme] [--json])"
+                        "Unexpected argument '{pos}' (usage: rustwin look [status|classic|hybrid|full] [--no-theme] [--json])"
                     ));
                 }
                 if pos.eq_ignore_ascii_case("status") {
@@ -337,7 +345,7 @@ pub fn parse_look_args(rest: &[String]) -> Result<LookCliArgs, String> {
                     action = Some(LookAction::Set(m));
                 } else {
                     return Err(format!(
-                        "Unknown look mode '{pos}' (expected: status, classic, full)"
+                        "Unknown look mode '{pos}' (expected: status, classic, hybrid, full)"
                     ));
                 }
             }
@@ -382,7 +390,7 @@ pub fn switch_look_mode(look: LookMode, no_theme: bool) -> i32 {
         eprintln!("  [ERR] Failed to save rustwin-os.toml: {e}");
         return 1;
     }
-    let enabled = look == LookMode::Full;
+    let enabled = matches!(look, LookMode::Hybrid | LookMode::Full);
     println!(
         "  [OK] Updated {} (look_mode=\"{}\", active_border={}, stage_a_floating_wings={})",
         path.display(),
@@ -407,7 +415,7 @@ pub fn switch_look_mode(look: LookMode, no_theme: bool) -> i32 {
         println!("  [SKIP] OS wallpaper/DWM theme step skipped (--no-theme)");
     } else {
         match look {
-            LookMode::Classic => {
+            LookMode::Classic | LookMode::Hybrid => {
                 if theme_os::rollback_os_theme() != 0 {
                     exit_code = 1;
                 }
@@ -998,6 +1006,47 @@ mod tests {
         assert!(j.contains("\"look_mode\":\"classic\""));
         assert!(j.contains("\"active_border\":false"));
         assert!(j.contains("\"stage_a_floating_wings\":false"));
+        assert!(j.contains("\"ui_theme\":\"system\""));
+    }
+
+    #[test]
+    fn hybrid_look_mode_aliases_manifest_and_system_theme() {
+        for alias in ["hybrid", "HYBRID", "windows-plus", "windows-visual", "win-native"] {
+            assert_eq!(LookMode::parse(alias), Some(LookMode::Hybrid));
+        }
+        assert_eq!(LookMode::Hybrid.as_str(), "hybrid");
+        assert_eq!(LookMode::Hybrid.label(), "Windows Look · Full RustWin");
+        assert_eq!(target_ui_theme_for_look(LookMode::Hybrid, "solar-forge"), "system");
+        assert_eq!(target_ui_theme_for_look(LookMode::Hybrid, "nebula-glass"), "system");
+
+        let base = "mode = \"workstation\"\nactive_border = false\nstage_a_floating_wings = false\n[ai]\nlook_mode = \"untouched\"\n";
+        let hybrid = apply_look_to_manifest_str(base, LookMode::Hybrid);
+        assert_eq!(parse_look_mode_key(&hybrid), Some(LookMode::Hybrid));
+        assert_eq!(read_look_mode_from_toml(&hybrid), LookMode::Hybrid);
+        assert_eq!(read_existing_bool_key(&hybrid, "active_border"), Some(true));
+        assert_eq!(read_existing_bool_key(&hybrid, "stage_a_floating_wings"), Some(true));
+        assert!(hybrid.contains("[ai]\nlook_mode = \"untouched\""));
+
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<String>>();
+        assert_eq!(
+            parse_look_args(&s(&["hybrid"])).unwrap(),
+            LookCliArgs { action: LookAction::Set(LookMode::Hybrid), no_theme: false, want_json: false }
+        );
+        assert_eq!(
+            parse_look_args(&s(&["windows-visual", "--no-theme"])).unwrap(),
+            LookCliArgs { action: LookAction::Set(LookMode::Hybrid), no_theme: true, want_json: false }
+        );
+
+        let j = format_look_status_json(&LookStatus {
+            look_mode: LookMode::Hybrid,
+            active_border: true,
+            stage_a_floating_wings: true,
+            ui_theme: "system".into(),
+            manifest: PathBuf::from(r"C:\Users\Test\AppData\Local\RustWin\data\rustwin-os.toml"),
+        });
+        assert!(j.contains("\"look_mode\":\"hybrid\""));
+        assert!(j.contains("\"active_border\":true"));
+        assert!(j.contains("\"stage_a_floating_wings\":true"));
         assert!(j.contains("\"ui_theme\":\"system\""));
     }
 }

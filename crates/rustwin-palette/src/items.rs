@@ -585,6 +585,15 @@ fn collect_curated_actions_core(ru: bool) -> Vec<PaletteItem> {
     );
     push_cmd(
         ItemKind::OsAction,
+        "Тема оформления: Windows Native (Системная тема Windows)",
+        ">style system · Нативные цвета и шрифт Windows",
+        "UI Theme: Windows Native (System Theme)",
+        ">style system · Native Windows Light/Dark colors & accent",
+        &["style", "system"],
+        633,
+    );
+    push_cmd(
+        ItemKind::OsAction,
         "Тема оформления: Solar Forge (Обсидиан + Янтарь)",
         ">style solar-forge · Скульптурный карбон и золотые акценты",
         "UI Theme: Solar Forge (Obsidian + Amber)",
@@ -3348,6 +3357,14 @@ mod tests {
         let ru = collect_curated_actions_core(true);
         assert!(ru.iter().any(|i| i.title.contains("Ночной режим")));
         assert!(en.iter().any(|i| i.title.contains("Night Light")));
+        assert!(ru.iter().any(|i| {
+            i.subtitle == ">style system · Нативные цвета и шрифт Windows"
+                && matches!(&i.action, ItemAction::RunRustwin(args) if args == &["style", "system"])
+        }));
+        assert!(en.iter().any(|i| {
+            i.subtitle == ">style system · Native Windows Light/Dark colors & accent"
+                && matches!(&i.action, ItemAction::RunRustwin(args) if args == &["style", "system"])
+        }));
     }
 
     #[test]

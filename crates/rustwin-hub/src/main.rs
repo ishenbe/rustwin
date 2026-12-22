@@ -158,6 +158,7 @@ const SWP_FRAMECHANGED: u32 = 0x0020;
 const IDC_ARROW: usize = 32512;
 const IDC_HAND: usize = 32649;
 const IMAGE_ICON: u32 = 1;
+const DI_NORMAL: u32 = 0x0003;
 const LR_LOADFROMFILE: u32 = 0x0010;
 const LR_DEFAULTSIZE: u32 = 0x0040;
 const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
@@ -290,6 +291,17 @@ unsafe extern "system" {
     fn GetDpiForSystem() -> u32;
     fn GetDpiForWindow(hwnd: isize) -> u32;
     fn DestroyIcon(hicon: isize) -> i32;
+    fn DrawIconEx(
+        hdc: isize,
+        x_left: i32,
+        y_top: i32,
+        h_icon: isize,
+        cx_width: i32,
+        cy_width: i32,
+        i_step_if_ani_cur: u32,
+        hbr_flicker_free_draw: isize,
+        di_flags: u32,
+    ) -> i32;
     fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, winini: u32) -> i32;
     fn FindWindowW(class: *const u16, title: *const u16) -> isize;
     fn SendMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
@@ -1186,7 +1198,9 @@ struct SharedWorkerData {
     history: TelemetryHistory,
     settings: SettingsState,
     audio: audio::AudioSnapshot,
-    startup: Vec<StartupRow>,
+    /// Fresh startup list delivered once per explicit scan (consumed via `.take()` in
+    /// `apply_shared_data` so 1s telemetry ticks NEVER overwrite toggles/deletions with stale rows).
+    startup: Option<Vec<StartupRow>>,
     paused: AtomicBool,
     stop: AtomicBool,
     force_refresh: AtomicBool,
@@ -1211,9 +1225,126 @@ struct LaunchOptions {
     just_updated: bool,
 }
 
+/// Normalizes a 3-way Desktop Look identifier (`"classic"`, `"hybrid"`, `"full"`).
+pub(crate) fn parse_look_mode_3way_str(val: &str) -> Option<&'static str> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "classic" | "windows" | "native" => Some("classic"),
+        "hybrid" | "win-all" | "win+all" | "windows-all" | "native-full" => Some("hybrid"),
+        "full" | "rustwin" | "cosmic" => Some("full"),
+        _ => None,
+    }
+}
+
+/// Parses root-level 3-way Desktop Look (`"classic"`, `"hybrid"`, or `"full"`) from `rustwin-os.toml`.
+pub(crate) fn parse_look_mode_3way_manifest(raw: &str) -> String {
+    let mut explicit: Option<&'static str> = None;
+    let mut active_border: Option<bool> = None;
+    let mut floating_wings: Option<bool> = None;
+    for line in raw.lines() {
+        let clean = line.split('#').next().unwrap_or("").trim();
+        if clean.starts_with('[') && clean.ends_with(']') {
+            break;
+        }
+        if let Some((k, v)) = clean.split_once('=') {
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            match k.trim() {
+                "look_mode" => {
+                    if let Some(m) = parse_look_mode_3way_str(val) {
+                        explicit = Some(m);
+                    }
+                }
+                "active_border" => {
+                    if val.eq_ignore_ascii_case("true") {
+                        active_border = Some(true);
+                    } else if val.eq_ignore_ascii_case("false") {
+                        active_border = Some(false);
+                    }
+                }
+                "stage_a_floating_wings" => {
+                    if val.eq_ignore_ascii_case("true") {
+                        floating_wings = Some(true);
+                    } else if val.eq_ignore_ascii_case("false") {
+                        floating_wings = Some(false);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(mode) = explicit {
+        return mode.to_string();
+    }
+    if active_border.unwrap_or(true) && floating_wings.unwrap_or(false) {
+        "full".to_string()
+    } else {
+        "classic".to_string()
+    }
+}
+
+/// Parses `"look_mode"` (`"classic"`, `"hybrid"`, or `"full"`) from daemon `ping` / `status` JSON.
+pub(crate) fn parse_look_mode_3way_ping_json(raw_json: &str) -> Option<String> {
+    rustwin_vram::ipc::ipc_get_str(raw_json, "look_mode")
+        .as_deref()
+        .and_then(parse_look_mode_3way_str)
+        .map(str::to_string)
+}
+
+/// Resolves the live 3-way Desktop Look mode from daemon `ping` JSON (when online) with clean
+/// fallback to `rustwin-os.toml`. Runs off the UI thread.
+fn read_effective_look_mode_3way(ipc_online: bool) -> String {
+    if ipc_online
+        && let Ok(ping_json) = rustwin_vram::ipc::send_request("{\"cmd\":\"ping\"}", 45)
+        && let Some(mode) = parse_look_mode_3way_ping_json(&ping_json)
+    {
+        return mode;
+    }
+    let manifest = data::read_effective_manifest_raw();
+    parse_look_mode_3way_manifest(&manifest)
+}
+
+/// Computes non-overlapping 3-way Desktop Look button rects aligned cleanly inside `rc4`.
+fn compute_look_button_rects(card: Rect, ip: i32, y: i32, gap: i32, h: i32) -> [Rect; 3] {
+    let inner_w = (card.width() - ip * 2).max(180);
+    let col_w = ((inner_w - gap * 2) / 3).max(48);
+    let x0 = card.left + ip;
+    let x1 = x0 + col_w + gap;
+    let x2 = x1 + col_w + gap;
+    let w2 = (card.right - ip - x2).max(col_w);
+    [
+        Rect::new(x0, y, col_w, h),
+        Rect::new(x1, y, col_w, h),
+        Rect::new(x2, y, w2, h),
+    ]
+}
+
+/// Applies the native Win10/Win11 DWM immersive dark/light titlebar attribute (`0.0 MiB VRAM`).
+fn apply_titlebar_dark_mode(hwnd: isize, is_dark: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    let dark: i32 = i32::from(is_dark);
+    unsafe {
+        let hr = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            size_of::<i32>() as u32,
+        );
+        if hr < 0 {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                (&raw const dark).cast(),
+                size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
 struct HubApp {
     hwnd: isize,
     window_icon: isize,
+    win_pc_icon: rustwin_vram::win_visual::OwnedStockIcon,
     dpi: u32,
     width: i32,
     height: i32,
@@ -1408,23 +1539,12 @@ impl HubApp {
     }
 
     fn apply_dwm_chrome(&self) {
-        let dark: i32 = i32::from(self.theme.is_dark());
+        if self.hwnd == 0 {
+            return;
+        }
+        apply_titlebar_dark_mode(self.hwnd, self.theme.is_dark());
         let p = self.theme.palette();
         unsafe {
-            let hr = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&raw const dark).cast(),
-                size_of::<i32>() as u32,
-            );
-            if hr < 0 {
-                let _ = DwmSetWindowAttribute(
-                    self.hwnd,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
-                    (&raw const dark).cast(),
-                    size_of::<i32>() as u32,
-                );
-            }
             // Match Win11 titlebar & border seamlessly to the active RustWin theme (0.0 MiB VRAM!)
             let _ = DwmSetWindowAttribute(
                 self.hwnd,
@@ -3295,10 +3415,35 @@ impl HubApp {
                 ),
                 false,
             );
+        } else if mode.eq_ignore_ascii_case("hybrid") {
+            self.cancel_look_revert_timer();
+            self.settings.look_mode = "hybrid".into();
+            self.look_switch_until = Some(Instant::now() + Duration::from_secs(4));
+            let _ = rustwin_vram::win_visual::refresh_win_visual();
+            self.theme = UiTheme::System;
+            self.theme_locked = false;
+            persist_hub_theme(UiTheme::System);
+            self.theme_stamp = Some(current_theme_file_stamp());
+            self.apply_dwm_chrome();
+            self.run_look_cli_async("hybrid");
+            self.set_toast(
+                tr(
+                    lang,
+                    "Внешний вид → Визуал Win + всё наше · сброс: Ctrl+Win+Esc",
+                    "Desktop Look → Win + All · reset: Ctrl+Win+Esc",
+                ),
+                false,
+            );
         } else {
             self.cancel_look_revert_timer();
             self.settings.look_mode = "classic".into();
             self.look_switch_until = Some(Instant::now() + Duration::from_secs(4));
+            let _ = rustwin_vram::win_visual::refresh_win_visual();
+            self.theme = UiTheme::System;
+            self.theme_locked = false;
+            persist_hub_theme(UiTheme::System);
+            self.theme_stamp = Some(current_theme_file_stamp());
+            self.apply_dwm_chrome();
             self.run_look_cli_async("classic");
             self.set_toast(
                 tr(
@@ -4040,7 +4185,7 @@ impl HubApp {
     }
 
     fn sync_from_worker(&mut self) {
-        if let Ok(g) = self.shared.lock() {
+        if let Ok(mut g) = self.shared.lock() {
             if let Some(ref s) = g.snapshot {
                 self.snap = Some(s.clone());
                 self.proc_cache_dirty = true;
@@ -4072,7 +4217,9 @@ impl HubApp {
                 self.settings.volume_pct = self.audio.master_pct;
                 self.settings.muted = self.audio.master_muted;
             }
-            self.startup = g.startup.clone();
+            if let Some(fresh_startup) = g.startup.take() {
+                self.startup = fresh_startup;
+            }
         }
         if !self.theme_locked {
             let stamp = current_theme_file_stamp();
@@ -6672,10 +6819,28 @@ impl HubApp {
 
         let pad = self.dip(14);
         let ico_sz = self.dip(24).max(16);
-        if !self
-            .icon_cache
-            .draw_brand_icon(mem_dc, pad, (hdr_h - ico_sz) / 2, ico_sz)
-        {
+        let drew_header_icon = if self.theme == UiTheme::System && self.win_pc_icon.handle() != 0 {
+            let win_ico_sz = self.dip(20).max(16);
+            let win_ico_x = pad + (ico_sz - win_ico_sz) / 2;
+            let win_ico_y = (hdr_h - win_ico_sz) / 2;
+            unsafe {
+                DrawIconEx(
+                    mem_dc,
+                    win_ico_x,
+                    win_ico_y,
+                    self.win_pc_icon.handle(),
+                    win_ico_sz,
+                    win_ico_sz,
+                    0,
+                    0,
+                    DI_NORMAL,
+                ) != 0
+            }
+        } else {
+            self.icon_cache
+                .draw_brand_icon(mem_dc, pad, (hdr_h - ico_sz) / 2, ico_sz)
+        };
+        if !drew_header_icon {
             let dot = Rect::new(
                 pad + self.dip(4),
                 (hdr_h - self.dip(12)) / 2,
@@ -6879,7 +7044,7 @@ impl HubApp {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
             if active {
-                // Crisp 2 DIP bottom amber accent bar
+                // Crisp 2 DIP bottom accent bar
                 let ind_w = (rc.width() - self.dip(12)).max(self.dip(20));
                 let ind_x = rc.left + (rc.width() - ind_w) / 2;
                 let ind_h = self.dip(2).max(2);
@@ -10712,7 +10877,7 @@ impl HubApp {
             + if has_cli_err { self.dip(30) } else { 0 };
         let c2_h = self.dip(244);
         let c3_h = self.dip(240) + if has_hz_confirm { self.dip(42) } else { 0 };
-        let c4_h = self.dip(274);
+        let c4_h = self.dip(292);
         let bot_h = self.dip(48);
 
         let row1_h = c1_h.max(c2_h);
@@ -11396,7 +11561,7 @@ impl HubApp {
         draw_top_specular(hdc, rc4, p.specular, self.dip(10));
         let mut ay = rc4.top + self.dip(12);
 
-        // 4.1 Dual-Look 2-segment selector + ⓘ
+        // 4.1 3-Way Desktop Look selector (`Familiar` | `Win + All` | `Full RustWin`) + ⓘ
         let look_lbl = tr(lang, "Внешний вид Windows", "Windows Desktop Look");
         let look_tw = measure_text_width(hdc, f_sub, look_lbl);
         draw_text(
@@ -11417,22 +11582,31 @@ impl HubApp {
         );
         ay += self.dip(25);
 
-        let look_w = (rc4.width() - ip * 2 - self.dip(8)) / 2;
-        let look_h = self.dip(48);
+        let look_gap = self.dip(6);
+        let look_h = self.dip(66);
+        let look_rects = compute_look_button_rects(rc4, ip, ay, look_gap, look_h);
         let look_opts = [
             (
                 "classic",
-                tr(lang, "Привычный Windows", "Familiar Windows"),
-                tr(lang, "0 виджетов поверх экрана", "Standard taskbar, 0 widgets"),
+                tr(lang, "Привычный", "Familiar"),
+                tr(lang, "Обычный Windows, без виджетов", "Standard taskbar, 0 widgets"),
+                TipKey::DualLook,
+            ),
+            (
+                "hybrid",
+                tr(lang, "Визуал Win", "Win + All"),
+                tr(lang, "Цвета/иконки Win + всё наше", "Windows colors & icons + all RustWin"),
+                TipKey::LookHybrid,
             ),
             (
                 "full",
-                tr(lang, "Полный RustWin", "Full RustWin"),
-                tr(lang, "Виджеты + рамка · Ctrl+Win+Esc", "Widgets + border · Ctrl+Win+Esc"),
+                tr(lang, "Полный", "Full RustWin"),
+                tr(lang, "Solar Forge + виджеты", "Solar Forge + widgets · Ctrl+Win+Esc"),
+                TipKey::DualLook,
             ),
         ];
-        for (i, (id, title, sub)) in look_opts.iter().enumerate() {
-            let lrc = Rect::new(rc4.left + ip + i as i32 * (look_w + self.dip(8)), ay, look_w, look_h);
+        for (i, (id, title, sub, tip_key)) in look_opts.iter().enumerate() {
+            let lrc = look_rects[i];
             let active = self.settings.look_mode.eq_ignore_ascii_case(id);
             let hov = lrc.contains(self.hover_pt.0, self.hover_pt.1);
             if active {
@@ -11451,20 +11625,34 @@ impl HubApp {
                 f_sub,
                 if active { p.accent } else { p.text },
                 title,
-                Rect::new(lrc.left + self.dip(10), lrc.top + self.dip(6), lrc.width() - self.dip(16), self.dip(18)),
+                Rect::new(
+                    lrc.left + self.dip(9),
+                    lrc.top + self.dip(5),
+                    (lrc.width() - self.dip(16)).max(20),
+                    self.dip(18),
+                ),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
-            draw_text(
+            draw_text_wrapped(
                 hdc,
                 f_small,
                 p.muted,
                 sub,
-                Rect::new(lrc.left + self.dip(10), lrc.top + self.dip(25), lrc.width() - self.dip(16), self.dip(16)),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                Rect::new(
+                    lrc.left + self.dip(9),
+                    lrc.top + self.dip(24),
+                    (lrc.width() - self.dip(16)).max(20),
+                    (lrc.height() - self.dip(28)).max(16),
+                ),
             );
             self.hits.push(HitZone {
                 rect: lrc,
                 action: HitAction::SetLookMode(id),
+            });
+            self.tips.push(TipZone {
+                rect: lrc,
+                key: *tip_key,
+                is_icon: false,
             });
         }
         ay += look_h + self.dip(12);
@@ -17265,6 +17453,11 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                     19 => {
                         if let Some(rows) = app.startup_bg.lock().ok().and_then(|mut g| g.take()) {
                             app.startup = rows;
+                            // Drop any older queued background startup snapshot so the next
+                            // 1s telemetry tick cannot revert the freshly toggled/deleted list.
+                            if let Ok(mut sh) = app.shared.lock() {
+                                sh.startup = None;
+                            }
                         }
                     }
                     _ => {}
@@ -17393,10 +17586,12 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             0
         }
         WM_DWMCOLORIZATIONCOLORCHANGED | WM_SETTINGCHANGE => {
+            let _ = rustwin_vram::win_visual::refresh_win_visual();
             refresh_windows_dwm_accent();
             if let Ok(app) = cell.try_borrow()
                 && app.theme == UiTheme::System
             {
+                apply_titlebar_dark_mode(hwnd, app.theme.is_dark());
                 app.apply_dwm_chrome();
             }
             unsafe {
@@ -19222,12 +19417,15 @@ fn maybe_run_diagnostic_cli() -> bool {
         "--test-render" => {
             attach_parent_console_if_needed();
             if args.len() < 3 {
-                eprintln!("Usage: rustwin-hub --test-render <apps|apps-suite|notifications|settings|settings-clean|settings-tooltip|processes|system|system-overview|system-services|system-tasks|system-netdisk|system-crashes|system-doctor|system-tools|system-tools-privacy|system-tools-privacy-demo|system-tools-diag|onboarding|about|audio|startup> <out.png> [--dpi <96|216>] [--lang <ru|en>] [--theme <name>] [--width <dip>] [--height <dip>]");
+                eprintln!("Usage: rustwin-hub --test-render <apps|apps-suite|notifications|settings|settings-clean|settings-win-dark|settings-win-light|settings-tooltip|processes|system|system-overview|system-services|system-tasks|system-netdisk|system-crashes|system-doctor|system-tools|system-tools-privacy|system-tools-privacy-demo|system-tools-diag|onboarding|about|audio|startup> <out.png> [--dpi <96|216>] [--lang <ru|en>] [--theme <name>] [--width <dip>] [--height <dip>]");
                 std::process::exit(2);
             }
             let tab_arg = args[1].trim().to_ascii_lowercase();
             let is_privacy_demo = tab_arg == "system-tools-privacy-demo";
-            let is_settings_clean = tab_arg == "settings-clean";
+            let is_settings_win_dark = tab_arg == "settings-win-dark";
+            let is_settings_win_light = tab_arg == "settings-win-light";
+            let is_settings_clean =
+                tab_arg == "settings-clean" || is_settings_win_dark || is_settings_win_light;
             let onboarding_active = matches!(tab_arg.as_str(), "onboarding" | "wizard");
             let net_ports_mode = tab_arg == "system-netdisk-ports";
             let tools_render_section = match tab_arg.as_str() {
@@ -19244,7 +19442,11 @@ fn maybe_run_diagnostic_cli() -> bool {
                 "apps-suite" | "apps-suite-heavy" | "apps-suite-queue" => {
                     (HubTab::Apps, AppsSubTab::DreamSuite, SystemSubTab::Overview)
                 }
-                "settings-look-revert" | "settings-tooltip" | "settings-clean" => {
+                "settings-look-revert"
+                | "settings-tooltip"
+                | "settings-clean"
+                | "settings-win-dark"
+                | "settings-win-light" => {
                     (HubTab::Settings, AppsSubTab::Modules, SystemSubTab::Overview)
                 }
                 "system-overview" => (HubTab::System, AppsSubTab::Modules, SystemSubTab::Overview),
@@ -19325,9 +19527,18 @@ fn maybe_run_diagnostic_cli() -> bool {
                 let _ = SetProcessDpiAwarenessContext(-4isize);
             }
             let _com_guard = icons::ComStaGuard::init();
-            let fonts_pair = load_private_fonts();
+            let mut fonts_pair = load_private_fonts();
+            if is_settings_win_dark || is_settings_win_light {
+                let sys_ui = rustwin_vram::nt_basis::ui_font_fallback();
+                fonts_pair.display = sys_ui.into();
+                fonts_pair.ui = sys_ui.into();
+            }
             let lang = lang_override.unwrap_or_else(Lang::load);
-            let theme = theme_override.unwrap_or_else(read_active_theme);
+            let theme = if is_settings_win_dark || is_settings_win_light {
+                UiTheme::System
+            } else {
+                theme_override.unwrap_or_else(read_active_theme)
+            };
 
             let width = ((width_dip * i64::from(dpi)) / 96).clamp(640, 3840) as i32;
             let height = ((height_dip * i64::from(dpi)) / 96).clamp(480, 2400) as i32;
@@ -19352,12 +19563,17 @@ fn maybe_run_diagnostic_cli() -> bool {
                 audio::AudioSnapshot::default()
             };
             let mut live_settings = if is_settings_clean {
-                build_clean_demo_settings()
+                let mut s = build_clean_demo_settings();
+                if is_settings_win_dark || is_settings_win_light {
+                    s.look_mode = "hybrid".into();
+                }
+                s
             } else if is_privacy_demo {
                 SettingsState::default()
             } else {
                 let live_hz = rustwin_vram::display_mode::list_refresh_rates_for_current_res();
                 let mut s = read_settings_snapshot(&live_audio, false, (true, 80), &live_hz);
+                s.look_mode = read_effective_look_mode_3way(false);
                 s.dnd_on = !live_notifs.banners_enabled;
                 s
             };
@@ -19485,7 +19701,7 @@ fn maybe_run_diagnostic_cli() -> bool {
                 history: history.clone(),
                 settings: live_settings.clone(),
                 audio: live_audio.clone(),
-                startup: live_startup.clone(),
+                startup: None,
                 paused: AtomicBool::new(false),
                 stop: AtomicBool::new(true),
                 force_refresh: AtomicBool::new(false),
@@ -19558,6 +19774,10 @@ fn maybe_run_diagnostic_cli() -> bool {
             let mut app = HubApp {
                 hwnd: 0,
                 window_icon: 0,
+                win_pc_icon: rustwin_vram::win_visual::OwnedStockIcon::load(
+                    rustwin_vram::win_visual::SIID_DESKTOPPC,
+                    true,
+                ),
                 dpi,
                 width,
                 height,
@@ -19740,6 +19960,30 @@ fn maybe_run_diagnostic_cli() -> bool {
                 install_scope: rustwin_vram::updater::detect_current_install_scope(),
             };
 
+            struct RenderVisualOverrideGuard;
+            impl Drop for RenderVisualOverrideGuard {
+                fn drop(&mut self) {
+                    rustwin_vram::win_visual::set_test_visual_override(None);
+                }
+            }
+            let _visual_override_guard = if is_settings_win_dark {
+                rustwin_vram::win_visual::set_test_visual_override(Some((
+                    false,
+                    false,
+                    rustwin_vram::win_visual::WIN_DEFAULT_ACCENT,
+                )));
+                Some(RenderVisualOverrideGuard)
+            } else if is_settings_win_light {
+                rustwin_vram::win_visual::set_test_visual_override(Some((
+                    true,
+                    true,
+                    rustwin_vram::win_visual::WIN_DEFAULT_ACCENT,
+                )));
+                Some(RenderVisualOverrideGuard)
+            } else {
+                None
+            };
+
             app.paint_offscreen();
             if tab_arg == "settings-tooltip"
                 && let Some(tz) = app
@@ -19754,6 +19998,8 @@ fn maybe_run_diagnostic_cli() -> bool {
                 app.tip_visible = true;
                 app.paint_offscreen();
             }
+            drop(_visual_override_guard);
+            rustwin_vram::win_visual::set_test_visual_override(None);
             match app.surface.encode_png() {
                 Ok(png_bytes) => {
                     if let Some(parent) = out_path.parent()
@@ -19841,7 +20087,7 @@ fn main() {
         history: TelemetryHistory::default(),
         settings: SettingsState::default(),
         audio: initial_audio.clone(),
-        startup: initial_startup.clone(),
+        startup: None,
         paused: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         force_refresh: AtomicBool::new(false),
@@ -19920,21 +20166,7 @@ fn main() {
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, null_mut());
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, null_mut());
         DragAcceptFiles(hwnd, 1);
-        let dark: i32 = i32::from(initial_theme.is_dark());
-        let hr = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const dark).cast(),
-            size_of::<i32>() as u32,
-        );
-        if hr < 0 {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
-                (&raw const dark).cast(),
-                size_of::<i32>() as u32,
-            );
-        }
+        apply_titlebar_dark_mode(hwnd, initial_theme.is_dark());
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -19973,6 +20205,10 @@ fn main() {
     let app = Box::new(RefCell::new(HubApp {
         hwnd,
         window_icon,
+        win_pc_icon: rustwin_vram::win_visual::OwnedStockIcon::load(
+            rustwin_vram::win_visual::SIID_DESKTOPPC,
+            true,
+        ),
         dpi,
         width: cr.width(),
         height: cr.height(),
@@ -20243,6 +20479,7 @@ fn main() {
                     // Stage 1: fast process snapshot posted IMMEDIATELY so rows appear with zero startup latency!
                     last_sys_capture = Instant::now();
                     let snap = tracker.capture(cur_tab == HubTab::System);
+                    let snap_ipc_online = snap.ipc_online;
                     let vram_pct = if snap.vram_total_mb > 0.0 {
                         (snap.vram_used_mb / snap.vram_total_mb * 100.0) as f32
                     } else {
@@ -20263,14 +20500,15 @@ fn main() {
                         ddc_probed_once = true;
                     }
                     last_audio_snap = audio::query_audio_snapshot();
-                    let hw = read_settings_snapshot(&last_audio_snap, probe_ddc, cached_br, &cached_hz);
+                    let mut hw = read_settings_snapshot(&last_audio_snap, probe_ddc, cached_br, &cached_hz);
+                    hw.look_mode = read_effective_look_mode_3way(snap_ipc_online);
                     cached_br = (hw.brightness_supported, hw.brightness_pct);
                     cached_hz = hw.available_hz.clone();
                     let st = collect_startup_rows();
                     if let Ok(mut g) = bg_shared.lock() {
                         g.audio = last_audio_snap.clone();
                         g.settings = hw;
-                        g.startup = st;
+                        g.startup = Some(st);
                     }
                     unsafe {
                         let _ = PostMessageW(bg_hwnd, WM_APP_DATA, 0, 0);
@@ -20308,7 +20546,8 @@ fn main() {
                         ddc_probed_once = true;
                     }
                     let hw = if probe_ddc || force || entered_settings || cur_tab == HubTab::Settings {
-                        let s = read_settings_snapshot(&last_audio_snap, probe_ddc, cached_br, &cached_hz);
+                        let mut s = read_settings_snapshot(&last_audio_snap, probe_ddc, cached_br, &cached_hz);
+                        s.look_mode = read_effective_look_mode_3way(snap.ipc_online);
                         cached_br = (s.brightness_supported, s.brightness_pct);
                         cached_hz = s.available_hz.clone();
                         Some(s)
@@ -20328,7 +20567,7 @@ fn main() {
                             g.settings = h;
                         }
                         if let Some(s) = st {
-                            g.startup = s;
+                            g.startup = Some(s);
                         }
                     }
                     updated = true;
@@ -20789,6 +21028,64 @@ mod tests {
                 !combined.contains(forbidden),
                 "demo render state must never contain `{forbidden}`"
             );
+        }
+    }
+
+    #[test]
+    fn three_way_look_mode_parses_manifest_ping_json_and_non_overlapping_buttons() {
+        assert_eq!(parse_look_mode_3way_manifest(""), "classic");
+        assert_eq!(parse_look_mode_3way_manifest("look_mode = \"classic\"\n"), "classic");
+        assert_eq!(parse_look_mode_3way_manifest("look_mode = \"hybrid\"\n"), "hybrid");
+        assert_eq!(parse_look_mode_3way_manifest("look_mode = \"win+all\"\n"), "hybrid");
+        assert_eq!(parse_look_mode_3way_manifest("look_mode = \"full\"\n"), "full");
+        // Section-scoped look_mode must never override root-level setting
+        assert_eq!(
+            parse_look_mode_3way_manifest("look_mode = \"hybrid\"\n[nested]\nlook_mode = \"full\"\n"),
+            "hybrid"
+        );
+        // Legacy fallback without explicit look_mode
+        assert_eq!(
+            parse_look_mode_3way_manifest("active_border = true\nstage_a_floating_wings = true\n"),
+            "full"
+        );
+        assert_eq!(
+            parse_look_mode_3way_manifest("active_border = false\nstage_a_floating_wings = true\n"),
+            "classic"
+        );
+
+        // Daemon ping JSON parsing
+        assert_eq!(
+            parse_look_mode_3way_ping_json(r#"{"ok":true,"pong":true,"look_mode":"hybrid"}"#).as_deref(),
+            Some("hybrid")
+        );
+        assert_eq!(
+            parse_look_mode_3way_ping_json(r#"{"ok":true,"pong":true,"look_mode":"classic"}"#).as_deref(),
+            Some("classic")
+        );
+        assert_eq!(
+            parse_look_mode_3way_ping_json(r#"{"ok":true,"pong":true,"look_mode":"full"}"#).as_deref(),
+            Some("full")
+        );
+        assert_eq!(
+            parse_look_mode_3way_ping_json(r#"{"ok":true,"pong":true,"look_mode":"unknown"}"#),
+            None
+        );
+
+        // 3-way buttons must NEVER overlap or overflow card bounds across widths & DPIs
+        for (card_w, dpi) in [(410, 96u32), (552, 96), (720, 144), (1240, 216)] {
+            let ip = dip_px(dpi, 14);
+            let gap = dip_px(dpi, 6);
+            let h = dip_px(dpi, 66);
+            let card = Rect::new(20, 100, card_w, dip_px(dpi, 292));
+            let rects = compute_look_button_rects(card, ip, card.top + dip_px(dpi, 37), gap, h);
+            assert!(rects[0].left >= card.left + ip);
+            assert!(rects[0].right + gap <= rects[1].left);
+            assert!(rects[1].right + gap <= rects[2].left);
+            assert!(rects[2].right <= card.right - ip);
+            for r in rects {
+                assert!(r.width() >= 48, "button too narrow at card_w={card_w}, dpi={dpi}");
+                assert_eq!(r.height(), h);
+            }
         }
     }
 }

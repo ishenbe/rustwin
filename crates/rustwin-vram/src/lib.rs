@@ -51,6 +51,7 @@ pub mod unattend;
 pub mod undo;
 pub mod updater;
 pub mod vdesk;
+pub mod win_visual;
 pub mod window_identity;
 pub mod winrt_ocr;
 pub mod wpn_toast;

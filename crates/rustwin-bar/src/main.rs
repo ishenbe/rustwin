@@ -55,6 +55,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const HWND_TOPMOST: isize = -1;
 const SWP_NOACTIVATE: u32 = 0x0010;
+const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWA_BORDER_COLOR: u32 = 34;
 const DWMWCP_DONOTROUND: u32 = 1;
@@ -72,6 +74,7 @@ const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_ENDSESSION: u32 = 0x0016;
+const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_TIMER: u32 = 0x0113;
 const WM_MOUSEMOVE: u32 = 0x0200;
@@ -79,6 +82,7 @@ const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 const WM_TOGGLE_QS: u32 = 0x8004; // WM_APP + 4
 const WM_RELOAD_LOOK: u32 = 0x8005; // WM_APP + 5 (instant Dual-Look / Panic Rescue sync)
 const WM_APP_OSD_READY: u32 = 0x8006; // WM_APP + 6 (push-driven OSD wake from Local\RustWinOsdEvent)
@@ -697,6 +701,9 @@ fn compute_wing_fingerprint(
     }
     fnv1a_u64(&mut h, &[u8::from(dock_attached)]);
     fnv1a_u64(&mut h, &dock_bg_col.to_le_bytes());
+    let pal = ui_theme.palette();
+    fnv1a_u64(&mut h, &pal.bg.to_le_bytes());
+    fnv1a_u64(&mut h, &pal.accent.to_le_bytes());
     fnv1a_u64(&mut h, ui_theme.label().as_bytes());
     fnv1a_u64(&mut h, ui_font.as_bytes());
     fnv1a_u64(&mut h, &dpi.to_le_bytes());
@@ -833,6 +840,7 @@ struct BarState {
     font_mono: isize,
     font_brand: isize,
     brand_icon: isize,
+    win_stock_icon: rustwin_vram::win_visual::OwnedStockIcon,
     osd_tick: u32,
 }
 
@@ -867,25 +875,46 @@ impl BarState {
         }
     }
 
-    fn apply_theme_and_font(&mut self, theme: UiTheme, font_pack: String) {
-        if self.ui_theme == theme && self.ui_font == font_pack {
-            return;
+    fn sync_border_policy(&mut self) {
+        let show_border = !self.tel.mode.eq_ignore_ascii_case("stock")
+            && self.tel.active_border_enabled
+            && !self.fullscreen_yielded;
+        let mode_s = self.tel.mode.clone();
+        let theme = self.ui_theme;
+        let accent = self.pal.accent;
+        if let Some(ref mut brd) = self.border {
+            brd.update_policy(show_border, &mode_s, theme, accent);
         }
-        self.ui_theme = theme;
-        self.pal = theme.palette();
-        self.ui_font = font_pack;
-        self.faces = resolve_fonts(&self.ui_font, self.loaded_fonts);
-        let dpi = self.dpi;
-        self.rebuild_fonts(dpi);
+    }
+
+    fn apply_visual_state(&mut self) {
+        self.pal = self.ui_theme.palette();
+        let next_faces = resolve_fonts(self.ui_theme, &self.ui_font, self.loaded_fonts);
+        if next_faces != self.faces {
+            self.faces = next_faces;
+            let dpi = self.dpi;
+            self.rebuild_fonts(dpi);
+        }
         if let Some(ref mut osd) = self.osd {
             osd.update_style(self.ui_theme, self.faces);
         }
         if let Some(ref mut qs) = self.qs {
             qs.update_style(self.ui_theme, self.faces);
         }
+        self.sync_border_policy();
         let docked = self.dock_attached;
-        apply_wing_dwm(self.hwnd_right, self.pal.border, docked);
-        apply_wing_dwm(self.hwnd_left, self.pal.border, docked);
+        let dark = self.ui_theme.is_dark();
+        apply_wing_dwm(self.hwnd_right, self.pal.border, docked, dark);
+        apply_wing_dwm(self.hwnd_left, self.pal.border, docked, dark);
+    }
+
+    fn apply_theme_and_font(&mut self, theme: UiTheme, font_pack: String) {
+        if self.ui_theme == theme && self.ui_font == font_pack {
+            return;
+        }
+        self.ui_theme = theme;
+        self.ui_font = font_pack;
+        self.apply_visual_state();
     }
 
     fn build_left_layout(&mut self, width: i32, height: i32) {
@@ -1168,11 +1197,39 @@ fn load_brand_icon(px: i32) -> isize {
     unsafe { LoadImageW(0, w.as_ptr(), IMAGE_ICON, px, px, LR_LOADFROMFILE) }
 }
 
-fn apply_wing_dwm(hwnd: isize, border_col: u32, docked: bool) {
+fn wing_backdrop_color(
+    ui_theme: UiTheme,
+    dock_attached: bool,
+    dock_bg_col: u32,
+    pal_bg: u32,
+) -> u32 {
+    if ui_theme == UiTheme::System || !dock_attached {
+        pal_bg
+    } else {
+        dock_bg_col
+    }
+}
+
+fn apply_wing_dwm(hwnd: isize, border_col: u32, docked: bool, dark: bool) {
     if hwnd == 0 {
         return;
     }
     unsafe {
+        let dark_flag: i32 = i32::from(dark);
+        let hr = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark_flag).cast(),
+            size_of::<i32>() as u32,
+        );
+        if hr < 0 {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                (&raw const dark_flag).cast(),
+                size_of::<i32>() as u32,
+            );
+        }
         // When docked inside rustyfiles's solid flat taskbar band, use square borderless edges
         // so both wings fuse seamlessly into one continuous opaque taskbar.
         let corner = if docked { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
@@ -1218,6 +1275,7 @@ unsafe fn sync_bottom_wings(cell: &RefCell<BarState>, force_apply: bool) {
             yielded,
             prev_docked,
             border_col,
+            is_dark,
             stage_a_wings,
             look_classic,
             net_active,
@@ -1231,6 +1289,7 @@ unsafe fn sync_bottom_wings(cell: &RefCell<BarState>, force_apply: bool) {
                 st.fullscreen_yielded,
                 st.dock_attached,
                 st.pal.border,
+                st.ui_theme.is_dark(),
                 st.tel.stage_a_floating_wings,
                 st.tel.look_mode == LookMode::Classic,
                 hw_worker::format_net_speed_compact(st.net_down_kbps, st.net_up_kbps).is_some(),
@@ -1280,8 +1339,8 @@ unsafe fn sync_bottom_wings(cell: &RefCell<BarState>, force_apply: bool) {
             st.rebuild_layouts();
         }
         if prev_docked != lay.dock_detected {
-            apply_wing_dwm(hwnd_r, border_col, lay.dock_detected);
-            apply_wing_dwm(hwnd_l, border_col, lay.dock_detected);
+            apply_wing_dwm(hwnd_r, border_col, lay.dock_detected, is_dark);
+            apply_wing_dwm(hwnd_l, border_col, lay.dock_detected, is_dark);
         }
 
         if eff_yielded {
@@ -1416,10 +1475,12 @@ fn compute_fullscreen_yield(hwnd_r: isize, hwnd_l: isize, state: &mut BarState) 
 fn paint_wing(hwnd: isize, state: &mut BarState, is_left: bool) {
     let rect_opt = if is_left { state.left_rect } else { state.right_rect };
     let hover = if is_left { state.hover_left } else { state.hover_right };
+    let ui_theme = state.ui_theme;
     let pal = state.pal;
     let dock_attached = state.dock_attached;
     let dock_bg_col = state.dock_bg_col;
     let brand_icon = state.brand_icon;
+    let win_stock_icon = state.win_stock_icon.handle();
     let font_mono = state.font_mono;
     let font_ui = state.font_ui;
     let sc10 = state.scale(10);
@@ -1451,12 +1512,8 @@ fn paint_wing(hwnd: isize, state: &mut BarState, is_left: bool) {
         }
         let pills = if is_left { &state.left_pills } else { &state.right_pills };
 
-        // Match rustyfiles.DockBackdropLayered exact solid fill (0 delta-E seam fusion).
-        let bg_col = if dock_attached {
-            dock_bg_col
-        } else {
-            pal.bg
-        };
+        // Match Windows Fluent backdrop in `UiTheme::System`, or rustyfiles.DockBackdropLayered when docked.
+        let bg_col = wing_backdrop_color(ui_theme, dock_attached, dock_bg_col, pal.bg);
         let br_bg = CreateSolidBrush(bg_col);
         let br_pill = CreateSolidBrush(pal.surface);
         let br_hov = CreateSolidBrush(pal.hover);
@@ -1504,10 +1561,15 @@ fn paint_wing(hwnd: isize, state: &mut BarState, is_left: bool) {
             let _ = RoundRect(mem_dc, p.rc.left, p.rc.top, p.rc.right, p.rc.bottom, rad, rad);
 
             if p.id == PillId::Brand {
-                if brand_icon != 0 {
+                let emblem_icon = if ui_theme == UiTheme::System && win_stock_icon != 0 {
+                    win_stock_icon
+                } else {
+                    brand_icon
+                };
+                if emblem_icon != 0 {
                     let ix = (p.rc.left + p.rc.right - isz) / 2;
                     let iy = (p.rc.top + p.rc.bottom - isz) / 2;
-                    let _ = DrawIconEx(mem_dc, ix, iy, brand_icon, isz, isz, 0, 0, DI_NORMAL);
+                    let _ = DrawIconEx(mem_dc, ix, iy, emblem_icon, isz, isz, 0, 0, DI_NORMAL);
                 } else {
                     let cx = (p.rc.left + p.rc.right) / 2;
                     let cy = (p.rc.top + p.rc.bottom) / 2;
@@ -1692,18 +1754,14 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                         }
                         state.active_desk = read_active_vdesk();
                         let yz = compute_fullscreen_yield(state.hwnd_right, state.hwnd_left, &mut state);
-                        let show_border = !state.tel.mode.eq_ignore_ascii_case("stock")
-                            && state.tel.active_border_enabled
-                            && !state.fullscreen_yielded;
-                        let mode_s = state.tel.mode.clone();
-                        if let Some(ref mut brd) = state.border {
-                            brd.update_policy(show_border, &mode_s);
-                        }
+                        state.sync_border_policy();
                         let comfort_changed = state.refresh_comfort_cache();
-                        if comfort_changed
-                            && let Some(ref mut qs) = state.qs
-                        {
-                            let (next_theme, next_font) = qs.sync_external_comfort();
+                        if comfort_changed {
+                            let (next_theme, next_font) = if let Some(ref mut qs) = state.qs {
+                                qs.sync_external_comfort()
+                            } else {
+                                (state.cached_comfort.ui_theme, state.cached_comfort.ui_font.clone())
+                            };
                             state.apply_theme_and_font(next_theme, next_font);
                         }
                         let mut cfg = state.cached_comfort.clone();
@@ -1809,13 +1867,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                             if let Some(ref mut osd) = state.osd {
                                 osd.set_fullscreen_suppressed(is_fs);
                             }
-                            let show_border = !state.tel.mode.eq_ignore_ascii_case("stock")
-                                && state.tel.active_border_enabled
-                                && !is_fs;
-                            let mode_s = state.tel.mode.clone();
-                            if let Some(ref mut brd) = state.border {
-                                brd.update_policy(show_border, &mode_s);
-                            }
+                            state.sync_border_policy();
                         }
                         let fs_yielded = state.fullscreen_yielded;
                         if let Some(ref mut osd) = state.osd {
@@ -1923,13 +1975,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                     }
                     let look_changed = refresh_look_from_disk(&mut state.tel, false);
                     if look_changed || fs_changed.is_some() {
-                        let show_border = !state.tel.mode.eq_ignore_ascii_case("stock")
-                            && state.tel.active_border_enabled
-                            && !state.fullscreen_yielded;
-                        let mode_s = state.tel.mode.clone();
-                        if let Some(ref mut brd) = state.border {
-                            brd.update_policy(show_border, &mode_s);
-                        }
+                        state.sync_border_policy();
                     }
                     state.active_desk = read_active_vdesk();
                     state.rebuild_layouts();
@@ -1945,6 +1991,20 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                     let _ = InvalidateRect(hwnd, null(), 0);
                 }
                 if hl != 0 && (l_dirty || do_sync) {
+                    let _ = InvalidateRect(hl, null(), 0);
+                }
+                0
+            }
+            WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED if !is_left => {
+                let _ = rustwin_vram::win_visual::refresh_win_visual();
+                let hl = cell.try_borrow_mut().map_or(0, |mut state| {
+                    state.apply_visual_state();
+                    state.rebuild_layouts();
+                    state.invalidate_wing_fingerprints();
+                    state.hwnd_left
+                });
+                let _ = InvalidateRect(hwnd, null(), 0);
+                if hl != 0 {
                     let _ = InvalidateRect(hl, null(), 0);
                 }
                 0
@@ -1999,13 +2059,15 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
             WM_RELOAD_LOOK if !is_left => {
                 let hl = cell.try_borrow_mut().map_or(0, |mut state| {
                     let _ = refresh_look_from_disk(&mut state.tel, true);
-                    let show_border = !state.tel.mode.eq_ignore_ascii_case("stock")
-                        && state.tel.active_border_enabled
-                        && !state.fullscreen_yielded;
-                    let mode_s = state.tel.mode.clone();
-                    if let Some(ref mut brd) = state.border {
-                        brd.update_policy(show_border, &mode_s);
+                    if state.refresh_comfort_cache() {
+                        let (next_theme, next_font) = if let Some(ref mut qs) = state.qs {
+                            qs.sync_external_comfort()
+                        } else {
+                            (state.cached_comfort.ui_theme, state.cached_comfort.ui_font.clone())
+                        };
+                        state.apply_theme_and_font(next_theme, next_font);
                     }
+                    state.sync_border_policy();
                     state.invalidate_wing_fingerprints();
                     state.hwnd_left
                 });
@@ -2276,7 +2338,7 @@ fn main() {
 
         let loaded_fonts = register_private_fonts();
         let init_cfg = comfort::load_comfort_config();
-        let init_faces = resolve_fonts(&init_cfg.ui_font, loaded_fonts);
+        let init_faces = resolve_fonts(init_cfg.ui_theme, &init_cfg.ui_font, loaded_fonts);
         let init_pal = init_cfg.ui_theme.palette();
         let init_comfort_mtime = std::fs::metadata(data_dir().join("display-comfort.toml"))
             .and_then(|m| m.modified())
@@ -2286,6 +2348,7 @@ fn main() {
         tel.audio = init_audio;
         let initial_border_enabled =
             !tel.mode.eq_ignore_ascii_case("stock") && tel.active_border_enabled;
+        let init_mode = tel.mode.clone();
         let mut state = Box::new(BarState {
             hwnd_right: hwnd_r,
             hwnd_left: hwnd_l,
@@ -2294,7 +2357,12 @@ fn main() {
             hw: Arc::clone(&hw),
             osd_watcher: Some(OsdPushWatcher::spawn(hwnd_r)),
             osd: osd::FloatingOsd::create(init_cfg.ui_theme, init_faces),
-            border: border::ActiveWindowBorder::create(initial_border_enabled),
+            border: border::ActiveWindowBorder::create(
+                initial_border_enabled,
+                &init_mode,
+                init_cfg.ui_theme,
+                init_pal.accent,
+            ),
             qs: quick_settings::QuickSettingsFlyout::create(init_faces, Arc::clone(&hw)),
             loaded_fonts,
             ui_theme: init_cfg.ui_theme,
@@ -2331,13 +2399,18 @@ fn main() {
             font_mono: 0,
             font_brand: 0,
             brand_icon: 0,
+            win_stock_icon: rustwin_vram::win_visual::OwnedStockIcon::load(
+                rustwin_vram::win_visual::SIID_DESKTOPPC,
+                true,
+            ),
             osd_tick: 0,
         });
         let dpi = (GetDpiForWindow(hwnd_r) as i32).max(96);
         state.rebuild_fonts(dpi);
         state.brand_icon = load_brand_icon(state.scale(20).max(16));
-        apply_wing_dwm(hwnd_r, init_pal.border, false);
-        apply_wing_dwm(hwnd_l, init_pal.border, false);
+        let init_dark = state.ui_theme.is_dark();
+        apply_wing_dwm(hwnd_r, init_pal.border, false, init_dark);
+        apply_wing_dwm(hwnd_l, init_pal.border, false, init_dark);
 
         let state_raw = Box::into_raw(Box::new(RefCell::new(*state)));
         let _ = SetWindowLongPtrW(hwnd_r, GWLP_USERDATA, state_raw as isize);
@@ -2453,6 +2526,38 @@ mod tests {
             full.stage_a_floating_wings,
         );
         assert!(lay_full.left_slot.is_some() && lay_full.right_slot.is_some());
+
+        let hybrid = telemetry::parse_look_settings("mode = \"workstation\"\nlook_mode = \"hybrid\"\n");
+        assert_eq!(hybrid.look_mode, LookMode::Hybrid);
+        assert!(hybrid.stage_a_floating_wings);
+        assert!(hybrid.active_border);
+        let lay_hybrid = dock_slots::solve_bottom_slots(
+            1920,
+            1080,
+            work,
+            96,
+            &[],
+            hybrid.stage_a_floating_wings,
+        );
+        assert!(lay_hybrid.left_slot.is_some() && lay_hybrid.right_slot.is_some());
+    }
+
+    #[test]
+    fn system_theme_wing_backdrop_always_uses_pal_bg_not_forced_dark() {
+        let light_bg = rustwin_vram::win_visual::WIN_LIGHT_BG;
+        let dark_bg = rustwin_vram::win_visual::WIN_DARK_BG;
+        assert_eq!(
+            wing_backdrop_color(UiTheme::System, true, DOCK_SOLID_DARK_BG, light_bg),
+            light_bg
+        );
+        assert_eq!(
+            wing_backdrop_color(UiTheme::System, false, DOCK_SOLID_DARK_BG, dark_bg),
+            dark_bg
+        );
+        assert_eq!(
+            wing_backdrop_color(UiTheme::SolarForge, true, DOCK_SOLID_DARK_BG, dark_bg),
+            DOCK_SOLID_DARK_BG
+        );
     }
 
     #[test]

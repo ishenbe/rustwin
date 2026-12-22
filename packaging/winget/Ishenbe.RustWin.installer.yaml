@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
 # Note: Before submitting PR to microsoft/winget-pkgs, refresh InstallerSha256 from the signed GitHub Release SHA256SUMS.txt.
 PackageIdentifier: Ishenbe.RustWin
-PackageVersion: 2.3.0
+PackageVersion: 2.3.1
 Platform:
   - Windows.Desktop
 MinimumOSVersion: 10.0.19045.0
@@ -14,10 +14,10 @@ UpgradeBehavior: install
 AppsAndFeaturesEntries:
   - DisplayName: RustWin OS (Stage A Core)
     Publisher: Ishenbe / RustWin OS
-    DisplayVersion: 2.3.0
+    DisplayVersion: 2.3.1
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/ishenbe/rustwin/releases/download/v2.3.0/RustWin-Setup-v2.3.0-win64.exe
+    InstallerUrl: https://github.com/ishenbe/rustwin/releases/download/v2.3.1/RustWin-Setup-v2.3.1-win64.exe
     InstallerSha256: E1E10DBD3126D60AC05A70E16F6E5078C291749AB51E531F70603515D1D24599
 ManifestType: installer
 ManifestVersion: 1.9.0

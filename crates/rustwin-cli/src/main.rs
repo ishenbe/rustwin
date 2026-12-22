@@ -91,7 +91,7 @@ USAGE:
   rustwin run --lease [--priority game|compute] [--yield-ai] -- <cmd> [args...]
                                          Run any game or LLM inside a Win32 Job Object with live gpu-lease/1 heartbeat
   rustwin mode [workstation|compute|gaming|stock] Show or switch declarative OS mode (rustwin-os.toml)
-  rustwin look [status|classic|full] [--no-theme] Switch visual shell look (classic Windows vs full RustWin OS)
+  rustwin look [status|classic|hybrid|full] [--no-theme] Switch visual shell look (classic Windows, Windows Look + Full RustWin, or Full RustWin OS)
   rustwin theme [--apply|--rollback]     Apply or rollback OS-wide Cosmic Carbon (wallpaper, DWM, Terminal)
   rustwin shell [--enable-primary|--disable-primary|--status] Set RustWin as primary Winlogon Shell (Stage B)
   rustwin daemon <start|stop|status|install-startup|uninstall-startup> Control always-on EcoQoS+VRAM+IPC daemon

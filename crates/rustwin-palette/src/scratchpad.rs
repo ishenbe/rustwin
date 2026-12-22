@@ -71,6 +71,7 @@ const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
 const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWA_BORDER_COLOR: u32 = 34;
 const DWMWCP_ROUND: u32 = 2;
@@ -86,6 +87,7 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_ENDSESSION: u32 = 0x0016;
+const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_SETCURSOR: u32 = 0x0020;
 const WM_SETFONT: u32 = 0x0030;
 const WM_NCHITTEST: u32 = 0x0084;
@@ -98,6 +100,7 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
+const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 
 const HTCLIENT: isize = 1;
 const HTCAPTION: isize = 2;
@@ -141,7 +144,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ScratchPalette {
     is_light: bool,
     bg: u32,
@@ -156,8 +159,48 @@ struct ScratchPalette {
     pill_hover: u32,
 }
 
+fn is_system_theme(theme_name: &str) -> bool {
+    matches!(
+        theme_name.trim().to_ascii_lowercase().as_str(),
+        "system" | "native" | "windows" | "slate"
+    )
+}
+
 fn scratch_palette_for_theme(theme_name: &str) -> ScratchPalette {
     match theme_name.trim().to_ascii_lowercase().as_str() {
+        "system" | "native" | "windows" | "slate" => {
+            use rustwin_vram::win_visual::*;
+            let vis = cached_win_visual();
+            if vis.apps_light {
+                ScratchPalette {
+                    is_light: true,
+                    bg: WIN_LIGHT_SURFACE,
+                    header: WIN_LIGHT_BG,
+                    border: WIN_LIGHT_BORDER,
+                    text: WIN_LIGHT_TEXT,
+                    muted: WIN_LIGHT_MUTED,
+                    accent: vis.accent_on_light,
+                    green: rgb(15, 123, 15),
+                    coral: rgb(196, 43, 28),
+                    pill: WIN_LIGHT_SURFACE_ALT,
+                    pill_hover: WIN_LIGHT_HOVER,
+                }
+            } else {
+                ScratchPalette {
+                    is_light: false,
+                    bg: WIN_DARK_BG,
+                    header: WIN_DARK_SURFACE,
+                    border: WIN_DARK_BORDER,
+                    text: WIN_DARK_TEXT,
+                    muted: WIN_DARK_MUTED,
+                    accent: vis.accent_on_dark,
+                    green: rgb(108, 203, 95),
+                    coral: rgb(255, 153, 164),
+                    pill: WIN_DARK_SURFACE_ALT,
+                    pill_hover: WIN_DARK_HOVER,
+                }
+            }
+        }
         "daylight-studio" | "daylight" | "light" => ScratchPalette {
             is_light: true,
             bg: rgb(246, 247, 251),
@@ -226,18 +269,21 @@ fn scratch_palette_for_theme(theme_name: &str) -> ScratchPalette {
     }
 }
 
-fn load_scratch_palette() -> ScratchPalette {
+fn read_scratch_theme_name() -> String {
     let raw = fs::read_to_string(rustwin_vram::paths::data_dir().join("display-comfort.toml"))
         .unwrap_or_default();
-    let theme_name = raw
-        .lines()
+    raw.lines()
         .find_map(|l| {
             let t = l.split('#').next().unwrap_or("").trim();
             let (k, v) = t.split_once('=')?;
             (k.trim() == "ui_theme").then(|| v.trim().trim_matches('"').to_string())
         })
-        .unwrap_or_else(|| "solar-forge".into());
-    scratch_palette_for_theme(&theme_name)
+        .unwrap_or_else(|| "solar-forge".into())
+}
+
+fn load_scratch_palette() -> (ScratchPalette, bool) {
+    let theme_name = read_scratch_theme_name();
+    (scratch_palette_for_theme(&theme_name), is_system_theme(&theme_name))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -572,6 +618,7 @@ struct ScratchState {
     is_richedit: bool,
     dpi: i32,
     pal: ScratchPalette,
+    is_system_theme: bool,
     ru: bool,
     topmost: bool,
     dirty: bool,
@@ -1283,6 +1330,54 @@ unsafe extern "system" fn scratch_wnd_proc(
                 let _ = flush_if_dirty(hwnd, cell, true);
                 0
             }
+            WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                let _ = rustwin_vram::win_visual::refresh_win_visual();
+                let updated = if let Ok(mut st) = cell.try_borrow_mut()
+                    && st.is_system_theme
+                {
+                    let new_pal = scratch_palette_for_theme("system");
+                    if new_pal != st.pal {
+                        st.pal = new_pal;
+                        let new_br = CreateSolidBrush(new_pal.bg);
+                        let old_br = std::mem::replace(&mut st.brush_bg, new_br);
+                        let prev_loading = st.loading;
+                        st.loading = true;
+                        Some((st.editor, st.is_richedit, st.font_editor, new_pal, old_br, prev_loading))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((editor, is_richedit, font_editor, new_pal, old_br, prev_loading)) = updated {
+                    if old_br != 0 {
+                        let _ = DeleteObject(old_br);
+                    }
+                    let dark: i32 = i32::from(!new_pal.is_light);
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE,
+                        (&raw const dark).cast(),
+                        size_of::<i32>() as u32,
+                    );
+                    let border = new_pal.accent;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_BORDER_COLOR,
+                        (&raw const border).cast(),
+                        size_of::<u32>() as u32,
+                    );
+                    configure_editor_style(editor, is_richedit, font_editor, new_pal);
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        st.loading = prev_loading;
+                    }
+                    let _ = InvalidateRect(hwnd, null(), 1);
+                    if editor != 0 {
+                        let _ = InvalidateRect(editor, null(), 1);
+                    }
+                }
+                0
+            }
             WM_DPICHANGED => {
                 let new_dpi = ((wparam & 0xFFFF) as i32).max(96);
                 let changed = if let Ok(mut st) = cell.try_borrow_mut() {
@@ -1421,7 +1516,7 @@ pub fn run_floating_scratchpad() {
         let x0 = work.right - BASE_W - 36;
         let y0 = work.top + 48;
 
-        let pal = load_scratch_palette();
+        let (pal, is_system_theme) = load_scratch_palette();
         let ru = rustwin_vram::paths::is_ui_russian();
         let title_w = to_wide_nul(if ru {
             "RustWin Быстрые заметки"
@@ -1456,6 +1551,13 @@ pub fn run_floating_scratchpad() {
         let sy = (work.top + (48 * dpi / 96)).max(work.top + 8);
         let _ = MoveWindow(hwnd, sx, sy, scaled_w, scaled_h, 0);
 
+        let dark: i32 = i32::from(!pal.is_light);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            size_of::<i32>() as u32,
+        );
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -1478,6 +1580,7 @@ pub fn run_floating_scratchpad() {
             is_richedit: true,
             dpi,
             pal,
+            is_system_theme,
             ru,
             topmost: true,
             dirty: false,
@@ -1713,5 +1816,27 @@ mod tests {
         let dark = scratch_palette_for_theme("solar-forge");
         assert!(!dark.is_light);
         assert_ne!(dark.bg, light.bg);
+    }
+
+    #[test]
+    fn system_scratch_palette_tracks_windows_light_dark_and_live_accent() {
+        use rustwin_vram::win_visual::*;
+        let guard = crate::WinVisualOverrideGuard::acquire(Some((true, true, rgb(0, 120, 212))));
+        let vis_light = cached_win_visual();
+        for alias in ["system", "native", "windows", "slate"] {
+            let p = scratch_palette_for_theme(alias);
+            assert!(p.is_light, "expected light flag for {alias}");
+            assert_eq!(p.bg, WIN_LIGHT_SURFACE);
+            assert_eq!(p.header, WIN_LIGHT_BG);
+            assert_eq!(p.accent, vis_light.accent_on_light);
+        }
+
+        guard.set(Some((false, false, rgb(16, 124, 16))));
+        let vis_dark = cached_win_visual();
+        let p_dark = scratch_palette_for_theme("system");
+        assert!(!p_dark.is_light);
+        assert_eq!(p_dark.bg, WIN_DARK_BG);
+        assert_eq!(p_dark.header, WIN_DARK_SURFACE);
+        assert_eq!(p_dark.accent, vis_dark.accent_on_dark);
     }
 }

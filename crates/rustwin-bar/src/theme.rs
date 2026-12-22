@@ -1,12 +1,18 @@
 //! Multi-Theme Visual Palette & Private Win32 Font Loader for `rustwin-bar`.
 //!
-//! Synchronizes all 4 Nano Banana 3-derived RustWin OS themes (`solar-forge`, `nebula-glass`,
-//! `orbital-cockpit`, `luminous-studio`) and 4 OFL Cyrillic+Latin font packs (`unbounded`,
-//! `exo2`, `manrope`, `geologica`) directly with `dashboard.html` via `display-comfort.toml`.
+//! Synchronizes native Windows (`system`), all 4 Cosmic dark themes (`solar-forge`, `nebula-glass`,
+//! `orbital-cockpit`, `luminous-studio`), `daylight-studio`, and 4 OFL Cyrillic+Latin font packs
+//! (`unbounded`, `exo2`, `manrope`, `geologica`) via `display-comfort.toml` + live Windows visual state.
 
 use std::ffi::{OsStr, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
+
+use rustwin_vram::win_visual::{
+    WIN_DARK_BG, WIN_DARK_BORDER, WIN_DARK_HOVER, WIN_DARK_MUTED, WIN_DARK_SURFACE, WIN_DARK_TEXT,
+    WIN_LIGHT_BG, WIN_LIGHT_BORDER, WIN_LIGHT_HOVER, WIN_LIGHT_MUTED, WIN_LIGHT_SURFACE,
+    WIN_LIGHT_TEXT, WinSystemVisual, blend_rgb, cached_win_visual,
+};
 
 const FR_PRIVATE: u32 = 0x10;
 
@@ -21,6 +27,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiTheme {
+    System,
     SolarForge,
     NebulaGlass,
     OrbitalCockpit,
@@ -31,6 +38,7 @@ pub enum UiTheme {
 impl UiTheme {
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "system" | "native" | "windows" | "slate" => Self::System,
             "nebula-glass" => Self::NebulaGlass,
             "orbital-cockpit" => Self::OrbitalCockpit,
             "luminous-studio" => Self::LuminousStudio,
@@ -41,6 +49,7 @@ impl UiTheme {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::System => "system",
             Self::SolarForge => "solar-forge",
             Self::NebulaGlass => "nebula-glass",
             Self::OrbitalCockpit => "orbital-cockpit",
@@ -51,6 +60,7 @@ impl UiTheme {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::System => "Windows",
             Self::SolarForge => "Forge",
             Self::NebulaGlass => "Nebula",
             Self::OrbitalCockpit => "Orbital",
@@ -61,6 +71,7 @@ impl UiTheme {
 
     pub fn display_name(self) -> &'static str {
         match self {
+            Self::System => "WINDOWS NATIVE",
             Self::SolarForge => "SOLAR FORGE",
             Self::NebulaGlass => "NEBULA GLASS",
             Self::OrbitalCockpit => "ORBITAL COCKPIT",
@@ -69,8 +80,20 @@ impl UiTheme {
         }
     }
 
+    pub fn is_dark(self) -> bool {
+        match self {
+            Self::System => !cached_win_visual().system_light,
+            Self::DaylightStudio => false,
+            Self::SolarForge
+            | Self::NebulaGlass
+            | Self::OrbitalCockpit
+            | Self::LuminousStudio => true,
+        }
+    }
+
     pub fn palette(self) -> ThemePalette {
         match self {
+            Self::System => system_palette_for_visual(cached_win_visual()),
             Self::SolarForge => ThemePalette {
                 bg: rgb(10, 13, 18),           // #0A0D12 Deep Obsidian Slate
                 surface: rgb(19, 24, 32),      // #131820 Sculpted Card
@@ -210,7 +233,79 @@ impl UiTheme {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+pub fn system_palette_for_visual(vis: WinSystemVisual) -> ThemePalette {
+    let accent = vis.shell_accent();
+    let accent_ink = vis.shell_accent_ink();
+    if vis.system_light {
+        let secondary = rgb(0, 103, 192); // #0067C0 WinUI 3 Light Accent Blue
+        let warm = rgb(157, 93, 0); // #9D5D00 WinUI 3 Light Caution
+        let green = rgb(15, 123, 15); // #0F7B0F WinUI 3 Light Success
+        let coral = rgb(196, 43, 28); // #C42B1C WinUI 3 Light Critical
+        let violet = rgb(107, 47, 179); // #6B2FB3 Fluent Light Violet
+        ThemePalette {
+            bg: WIN_LIGHT_BG,
+            surface: WIN_LIGHT_SURFACE,
+            hover: WIN_LIGHT_HOVER,
+            track: rgb(229, 229, 229),
+            border: WIN_LIGHT_BORDER,
+            specular: WIN_LIGHT_SURFACE,
+            text: WIN_LIGHT_TEXT,
+            muted: WIN_LIGHT_MUTED,
+            accent,
+            accent_ink,
+            secondary,
+            warm,
+            green,
+            coral,
+            violet,
+            tile_accent: blend_rgb(WIN_LIGHT_SURFACE, accent, 34),
+            tile_sec: blend_rgb(WIN_LIGHT_SURFACE, secondary, 28),
+            tile_warm: blend_rgb(WIN_LIGHT_SURFACE, warm, 30),
+            tile_ai: blend_rgb(WIN_LIGHT_SURFACE, violet, 28),
+            fill_sec: blend_rgb(WIN_LIGHT_SURFACE, secondary, 56),
+            fill_accent: blend_rgb(WIN_LIGHT_SURFACE, accent, 64),
+            fill_warm: blend_rgb(WIN_LIGHT_SURFACE, warm, 56),
+            val_sec: rgb(0, 66, 128),
+            val_accent: blend_rgb(WIN_LIGHT_TEXT, accent, 128),
+            val_warm: rgb(118, 66, 0),
+        }
+    } else {
+        let secondary = rgb(96, 205, 255); // #60CDFF WinUI 3 Dark Fluent Blue
+        let warm = rgb(249, 168, 37); // #F9A825 Fluent Dark Warm Amber
+        let green = rgb(108, 203, 95); // #6CCB5F WinUI 3 Dark Success
+        let coral = rgb(255, 153, 164); // #FF99A4 WinUI 3 Dark Critical
+        let violet = rgb(180, 160, 255); // #B4A0FF Fluent Dark Violet
+        ThemePalette {
+            bg: WIN_DARK_BG,
+            surface: WIN_DARK_SURFACE,
+            hover: WIN_DARK_HOVER,
+            track: rgb(25, 25, 25),
+            border: WIN_DARK_BORDER,
+            specular: rgb(82, 82, 82),
+            text: WIN_DARK_TEXT,
+            muted: WIN_DARK_MUTED,
+            accent,
+            accent_ink,
+            secondary,
+            warm,
+            green,
+            coral,
+            violet,
+            tile_accent: blend_rgb(WIN_DARK_SURFACE, accent, 38),
+            tile_sec: blend_rgb(WIN_DARK_SURFACE, secondary, 34),
+            tile_warm: blend_rgb(WIN_DARK_SURFACE, warm, 36),
+            tile_ai: blend_rgb(WIN_DARK_SURFACE, violet, 36),
+            fill_sec: blend_rgb(WIN_DARK_SURFACE, secondary, 64),
+            fill_accent: blend_rgb(WIN_DARK_SURFACE, accent, 64),
+            fill_warm: blend_rgb(WIN_DARK_SURFACE, warm, 64),
+            val_sec: rgb(216, 244, 255),
+            val_accent: blend_rgb(WIN_DARK_TEXT, accent, 40),
+            val_warm: rgb(255, 242, 204),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePalette {
     pub bg: u32,
     pub surface: u32,
@@ -247,7 +342,7 @@ pub struct LoadedFonts {
     pub jetbrains_mono: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FontFaces {
     pub display: &'static str,
     pub ui: &'static str,
@@ -282,10 +377,22 @@ pub fn register_private_fonts() -> LoadedFonts {
     }
 }
 
-pub fn resolve_fonts(pack: &str, loaded: LoadedFonts) -> FontFaces {
+pub fn resolve_fonts(theme: UiTheme, pack: &str, loaded: LoadedFonts) -> FontFaces {
     let fallback_ui = rustwin_vram::nt_basis::ui_font_fallback();
     let fallback_mono = rustwin_vram::nt_basis::mono_font_fallback();
+    if theme == UiTheme::System {
+        return FontFaces {
+            display: fallback_ui,
+            ui: fallback_ui,
+            mono: fallback_mono,
+        };
+    }
     match pack.trim().to_ascii_lowercase().as_str() {
+        "system" | "segoe" | "geologica" => FontFaces {
+            display: fallback_ui,
+            ui: fallback_ui,
+            mono: fallback_mono,
+        },
         "exo2" => FontFaces {
             display: if loaded.exo2 { "Exo 2" } else { fallback_ui },
             ui: if loaded.onest { "Onest" } else { fallback_ui },
@@ -295,11 +402,6 @@ pub fn resolve_fonts(pack: &str, loaded: LoadedFonts) -> FontFaces {
             display: if loaded.onest { "Onest" } else { fallback_ui },
             ui: if loaded.onest { "Onest" } else { fallback_ui },
             mono: if loaded.jetbrains_mono { "JetBrains Mono" } else { fallback_mono },
-        },
-        "geologica" => FontFaces {
-            display: fallback_ui,
-            ui: fallback_ui,
-            mono: fallback_mono,
         },
         _ => FontFaces {
             display: if loaded.unbounded { "Unbounded" } else { fallback_ui },
@@ -312,10 +414,21 @@ pub fn resolve_fonts(pack: &str, loaded: LoadedFonts) -> FontFaces {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustwin_vram::win_visual::{
+        WIN_DEFAULT_ACCENT, contrast_ratio, set_test_visual_override,
+    };
+
+    struct VisualOverrideGuard;
+    impl Drop for VisualOverrideGuard {
+        fn drop(&mut self) {
+            set_test_visual_override(None);
+        }
+    }
 
     #[test]
     fn theme_enum_roundtrips_and_distinct_palettes() {
         for t in [
+            UiTheme::System,
             UiTheme::SolarForge,
             UiTheme::NebulaGlass,
             UiTheme::OrbitalCockpit,
@@ -327,6 +440,86 @@ mod tests {
             assert_ne!(p.bg, p.surface);
             assert_ne!(p.accent, p.bg);
         }
+        assert_eq!(UiTheme::parse("system"), UiTheme::System);
+        assert_eq!(UiTheme::parse("native"), UiTheme::System);
+        assert_eq!(UiTheme::parse("windows"), UiTheme::System);
+        assert_eq!(UiTheme::parse("slate"), UiTheme::System);
+        assert_eq!(UiTheme::System.as_str(), "system");
+        assert_eq!(UiTheme::System.label(), "Windows");
+        assert_eq!(UiTheme::System.display_name(), "WINDOWS NATIVE");
         assert_eq!(UiTheme::parse("unknown"), UiTheme::SolarForge);
+    }
+
+    #[test]
+    fn system_theme_tracks_windows_dark_and_light_palettes_with_wcag_contrast() {
+        let _guard = VisualOverrideGuard;
+
+        // Live cached override: Windows Dark shell
+        set_test_visual_override(Some((false, false, WIN_DEFAULT_ACCENT)));
+        assert!(UiTheme::System.is_dark());
+        let dark_p = UiTheme::System.palette();
+        assert_eq!(dark_p.bg, WIN_DARK_BG);
+        assert_eq!(dark_p.surface, WIN_DARK_SURFACE);
+        assert_eq!(dark_p.text, WIN_DARK_TEXT);
+
+        // Live cached override: Windows Light shell
+        set_test_visual_override(Some((true, true, WIN_DEFAULT_ACCENT)));
+        assert!(!UiTheme::System.is_dark());
+        let light_p = UiTheme::System.palette();
+        assert_eq!(light_p.bg, WIN_LIGHT_BG);
+        assert_eq!(light_p.surface, WIN_LIGHT_SURFACE);
+        assert_eq!(light_p.text, WIN_LIGHT_TEXT);
+        assert_ne!(dark_p.bg, light_p.bg);
+
+        // WCAG AA contrast holds for both Dark and Light Windows palettes across extreme DWM accents
+        for system_light in [false, true] {
+            for raw_accent in [
+                rgb(0, 0, 0),
+                rgb(0, 40, 120),
+                WIN_DEFAULT_ACCENT,
+                rgb(16, 124, 16),
+                rgb(232, 17, 35),
+                rgb(255, 185, 0),
+                rgb(96, 205, 255),
+                rgb(255, 255, 255),
+            ] {
+                let vis = WinSystemVisual::from_raw(system_light, system_light, raw_accent);
+                let p = system_palette_for_visual(vis);
+                assert!(contrast_ratio(p.text, p.bg) >= 4.5);
+                assert!(contrast_ratio(p.text, p.surface) >= 4.5);
+                assert!(contrast_ratio(p.accent, p.surface) >= 4.5);
+                assert!(contrast_ratio(p.accent_ink, p.accent) >= 4.5);
+                assert!(contrast_ratio(p.val_accent, p.track) >= 4.5);
+                assert!(contrast_ratio(p.val_accent, p.fill_accent) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_fonts_uses_native_windows_segoe_for_system_theme_and_pack() {
+        let all_loaded = LoadedFonts {
+            onest: true,
+            unbounded: true,
+            exo2: true,
+            jetbrains_mono: true,
+        };
+        let expected_ui = rustwin_vram::nt_basis::ui_font_fallback();
+        let expected_mono = rustwin_vram::nt_basis::mono_font_fallback();
+
+        let sys_faces = resolve_fonts(UiTheme::System, "unbounded", all_loaded);
+        assert_eq!(sys_faces.display, expected_ui);
+        assert_eq!(sys_faces.ui, expected_ui);
+        assert_eq!(sys_faces.mono, expected_mono);
+
+        for pack in ["system", "segoe"] {
+            let f = resolve_fonts(UiTheme::SolarForge, pack, all_loaded);
+            assert_eq!(f.display, expected_ui);
+            assert_eq!(f.ui, expected_ui);
+            assert_eq!(f.mono, expected_mono);
+        }
+
+        let cosmic_faces = resolve_fonts(UiTheme::SolarForge, "unbounded", all_loaded);
+        assert_eq!(cosmic_faces.display, "Unbounded");
+        assert_eq!(cosmic_faces.ui, "Onest");
     }
 }

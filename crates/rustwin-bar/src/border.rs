@@ -18,6 +18,8 @@ use rustwin_vram::gpu_prio::is_anticheat_exe_name;
 use rustwin_vram::telemetry::list_processes_with_parent;
 use rustwin_vram::{exe_basename_lower, is_compute_app, is_protected_app};
 
+use crate::theme::UiTheme;
+
 const CS_HREDRAW: u32 = 0x0002;
 const CS_VREDRAW: u32 = 0x0001;
 const WS_POPUP: u32 = 0x8000_0000;
@@ -703,6 +705,16 @@ unsafe extern "system" fn border_wnd_proc(
     }
 }
 
+pub fn border_accent_for_policy(mode: &str, theme: UiTheme, pal_accent: u32) -> u32 {
+    if theme == UiTheme::System {
+        pal_accent
+    } else if mode.eq_ignore_ascii_case("compute") {
+        COL_CYAN
+    } else {
+        COL_AMBER
+    }
+}
+
 pub struct ActiveWindowBorder {
     hwnd: isize,
     inner: *mut RefCell<BorderInner>,
@@ -710,7 +722,13 @@ pub struct ActiveWindowBorder {
 }
 
 impl ActiveWindowBorder {
-    pub fn create(initial_enabled: bool) -> Option<Self> {
+    pub fn create(
+        initial_enabled: bool,
+        initial_mode: &str,
+        initial_theme: UiTheme,
+        initial_pal_accent: u32,
+    ) -> Option<Self> {
+        let initial_accent = border_accent_for_policy(initial_mode, initial_theme, initial_pal_accent);
         unsafe {
             let hinst = GetModuleHandleW(null());
             let cls_w = to_wide_nul(BORDER_CLASS);
@@ -754,7 +772,7 @@ impl ActiveWindowBorder {
                 width: 100,
                 height: 100,
                 dpi: 96,
-                accent: COL_AMBER,
+                accent: initial_accent,
                 enabled: initial_enabled,
                 dragging: false,
                 visible: false,
@@ -786,12 +804,14 @@ impl ActiveWindowBorder {
         }
     }
 
-    pub fn update_policy(&mut self, enabled: bool, mode: &str) {
-        let next_accent = if mode.eq_ignore_ascii_case("compute") {
-            COL_CYAN
-        } else {
-            COL_AMBER
-        };
+    pub fn update_policy(
+        &mut self,
+        enabled: bool,
+        mode: &str,
+        theme: UiTheme,
+        pal_accent: u32,
+    ) {
+        let next_accent = border_accent_for_policy(mode, theme, pal_accent);
         unsafe {
             let cell = &*self.inner;
             if let Ok(mut st) = cell.try_borrow_mut()
@@ -911,5 +931,26 @@ mod tests {
         assert_eq!(border_corner_radius(168, false), 0);
         assert_eq!(border_corner_radius(96, true), 16);
         assert_eq!(border_corner_radius(168, true), 28);
+    }
+
+    #[test]
+    fn border_uses_live_windows_accent_in_system_theme_and_mode_colors_in_cosmic() {
+        let win_blue = rgb(0, 120, 212);
+        assert_eq!(
+            border_accent_for_policy("workstation", UiTheme::System, win_blue),
+            win_blue
+        );
+        assert_eq!(
+            border_accent_for_policy("compute", UiTheme::System, win_blue),
+            win_blue
+        );
+        assert_eq!(
+            border_accent_for_policy("workstation", UiTheme::SolarForge, win_blue),
+            COL_AMBER
+        );
+        assert_eq!(
+            border_accent_for_policy("compute", UiTheme::SolarForge, win_blue),
+            COL_CYAN
+        );
     }
 }

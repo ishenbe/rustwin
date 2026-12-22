@@ -2,6 +2,26 @@
 
 All notable changes to **RustWin** are documented in this file.
 
+## [2.3.1] - 2026-12-22
+
+> **Status:** Authentic **Windows Native Visual Mode (`Windows + All RustWin` / `hybrid`)**, **3-Card Setup Wizard**, and **Hub Startup Snap-Back Fix**. Keeps your exact Windows 10/11 Light/Dark theme, live DWM Accent Color, native Windows Shell Stock Icons, taskbar, and wallpaper 100% untouched — while optionally turning ALL RustWin widgets, active border, and tools ON.
+
+### Added
+- **Shared Authentic Windows Visual Module (`crates/rustwin-vram/src/win_visual.rs`):**
+  - 0 external crates, 0.0 MiB UI VRAM, Win10 22H2+ & Win11 compatible: reads live `AppsUseLightTheme` / `SystemUsesLightTheme` (`#202020`/`#2B2B2B` Fluent Dark vs `#F3F3F3`/`#FFFFFF` Fluent Light), live `HKCU\...\DWM\AccentColor` / `ColorizationColor` with automatic WCAG `>= 4.6:1` Dark/Light contrast adaptation, and official Windows Shell Stock Icons (`SHGetStockIconInfo`, RAII `OwnedStockIcon`).
+- **3rd Desktop Visual Mode — `Windows + All RustWin` (`LookMode::Hybrid` / `rustwin look hybrid`):**
+  - Added directly to **Screen 1 of `rustwin-setup.exe`** (3 balanced side-by-side cards: `Familiar Windows`, `Windows + All RustWin`, `Full RustWin OS`, zero truncation across 96/144/173/216 DPI in RU & EN), **`Hub → Control`** (3-way look selector + bilingual `TipKey::LookHybrid` tooltip), **`rustwin look [status|classic|hybrid|full]`**, and **`rustwind`** manifest/overlay/ping JSON.
+  - Preserves Windows taskbar, wallpaper, desktop/Explorer icons, Light/Dark setting, and Windows Terminal untouched while enabling floating telemetry wings (in live Windows Fluent colors & `SIID_DESKTOPPC` icon), active window border (in live Windows DWM accent), Quick Settings, Push-OSD, Palette, Snip, Hub, Governor, and MCP.
+- **True `Windows` (`System`) Theme Across All 5 GUI Binaries (`rustwin-hub`, `rustwin-bar`, `rustwin-palette`, `rustwin-pad`):**
+  - Replaced hardcoded Solar Forge amber in `rustwin-hub/src/theme.rs` `UiTheme::System`, added `UiTheme::System` to `rustwin-bar` (wings, Quick Settings, Push-OSD, Active Window Border) and `rustwin-pad`, upgraded `rustwin-palette` (including `>style system`, Snip Editor toolbar, and Scratchpad) to track live Windows Light/Dark + DWM accent + native `Segoe UI`, wired live `WM_SETTINGCHANGE` / `WM_DWMCOLORIZATIONCOLORCHANGED` refresh, and rendered native `SIID_DESKTOPPC` in Hub header & Bar Left Wing.
+
+### Fixed
+- **Fixed `Hub → Startup` 1-Second Snap-Back Bug (`crates/rustwin-hub/src/{main.rs, data.rs}`):**
+  - Root cause: `SharedWorkerData.startup` held a frozen startup `Vec<StartupRow>` cloned over `self.startup` on every 1-second `WM_APP_DATA` tick, wiping freshly toggled/deleted rows within 1 second. Converted `SharedWorkerData.startup` to `Option<Vec<StartupRow>>` consumed once via `.take()`, cleared pending stale snapshots on `WM_APP_SUBSYSTEM_DONE (19)`, added a monotonic `generation` guard to `ScheduledTaskCache` so older in-flight `schtasks /Query` threads cannot overwrite newer toggles, added live post-toggle Task Scheduler XML verification, and surfaced real `schtasks.exe` stderr on rejection.
+- **Plain-Language GitHub Storefront (`README.md`, `llms.txt`):** Replaced opaque `"Dual-Look"` jargon with clear plain-language descriptions of all 3 Desktop Visual Modes.
+
+---
+
 ## [2.3.0] - 2026-12-22
 
 > **Status:** Major Quality, Performance, Hardware Compatibility & Security Release (`v2.3.0`). Driven by a 6-angle adversarial review covering GitHub adoption, latency/zero-idle churn, everyday UX, MCP/plugin security, AMD/Intel/UMA/laptop hardware, and CI/test coverage — shipping **15 Amazon Kani symbolic proofs**, **push-driven OSD & zero-polling keyboard hook**, **instant Show-First Command Palette with file search & countdown timers**, **async Hub icon extraction**, **EXE SHA-256-pinned local plugins**, and **multi-adapter/UMA GPU & idle anti-cheat tray helper fixes**.

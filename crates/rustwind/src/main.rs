@@ -1163,7 +1163,7 @@ fn parse_manifest_str(text: &str) -> ManifestConfig {
             "mode" if !val.is_empty() => cfg.mode = val.to_ascii_lowercase(),
             "look_mode" => {
                 let low = val.to_ascii_lowercase();
-                if matches!(low.as_str(), "classic" | "full") {
+                if matches!(low.as_str(), "classic" | "hybrid" | "full") {
                     cfg.look_mode = Some(low);
                 }
             }
@@ -1271,7 +1271,7 @@ fn parse_manifest_str(text: &str) -> ManifestConfig {
             cfg.stage_a_floating_wings = false;
             cfg.active_border = false;
         }
-        Some("full") => {
+        Some("hybrid" | "full") => {
             cfg.stage_a_floating_wings = explicit_wings.unwrap_or(true);
             cfg.active_border = explicit_border.unwrap_or(true);
         }
@@ -1318,7 +1318,7 @@ fn overlay_user_manifest_str(base: &mut ManifestConfig, user_text: &str) {
             }
             "look_mode" => {
                 let low = val.to_ascii_lowercase();
-                if matches!(low.as_str(), "classic" | "full") {
+                if matches!(low.as_str(), "classic" | "hybrid" | "full") {
                     user_look_mode = Some(low);
                 }
             }
@@ -1392,8 +1392,8 @@ fn overlay_user_manifest_str(base: &mut ManifestConfig, user_text: &str) {
             base.stage_a_floating_wings = false;
             base.active_border = false;
         }
-        Some("full") => {
-            base.look_mode = Some("full".into());
+        Some(mode @ ("hybrid" | "full")) => {
+            base.look_mode = Some(mode.into());
             base.stage_a_floating_wings = user_explicit_wings.unwrap_or(true);
             base.active_border = user_explicit_border.unwrap_or(true);
         }
@@ -5694,6 +5694,54 @@ vram_threshold_pct = 50
         assert_eq!(full_override.look_mode.as_deref(), Some("full"));
         assert!(!full_override.stage_a_floating_wings);
         assert!(!full_override.active_border);
+    }
+
+    #[test]
+    fn hybrid_look_mode_enables_wings_and_border_propagates_overlay_and_ping_json() {
+        let hybrid = parse_manifest_str("mode = \"workstation\"\nlook_mode = \"hybrid\"\n");
+        assert_eq!(hybrid.look_mode.as_deref(), Some("hybrid"));
+        assert!(hybrid.stage_a_floating_wings);
+        assert!(hybrid.active_border);
+
+        // Explicit false overrides remain respected in hybrid mode
+        let hybrid_override = parse_manifest_str(
+            "look_mode = \"hybrid\"\nstage_a_floating_wings = false\nactive_border = false\n",
+        );
+        assert_eq!(hybrid_override.look_mode.as_deref(), Some("hybrid"));
+        assert!(!hybrid_override.stage_a_floating_wings);
+        assert!(!hybrid_override.active_border);
+
+        // Overlay from classic machine baseline -> per-user hybrid enables wings & border
+        let mut overlaid = parse_manifest_str("mode = \"workstation\"\nlook_mode = \"classic\"\n");
+        assert!(!overlaid.stage_a_floating_wings);
+        assert!(!overlaid.active_border);
+        overlay_user_manifest_str(&mut overlaid, "look_mode = \"hybrid\"\n");
+        assert_eq!(overlaid.look_mode.as_deref(), Some("hybrid"));
+        assert!(overlaid.stage_a_floating_wings);
+        assert!(overlaid.active_border);
+
+        // Ping JSON surfaces `"look_mode":"hybrid"` and `"active_border":true`
+        let ping = format_daemon_status_json(
+            &overlaid,
+            1337,
+            env!("CARGO_PKG_VERSION"),
+            false,
+            false,
+            None,
+            true,
+        );
+        assert_eq!(
+            rustwin_vram::ipc::ipc_get_str(&ping, "look_mode").as_deref(),
+            Some("hybrid")
+        );
+        assert!(ping.contains("\"active_border\":true"));
+
+        // Panic rescue cleanly reverts hybrid back to classic
+        let rescued = rewrite_manifest_for_classic_look("mode = \"workstation\"\nlook_mode = \"hybrid\"\n");
+        let parsed_rescued = parse_manifest_str(&rescued);
+        assert_eq!(parsed_rescued.look_mode.as_deref(), Some("classic"));
+        assert!(!parsed_rescued.stage_a_floating_wings);
+        assert!(!parsed_rescued.active_border);
     }
 
     #[test]

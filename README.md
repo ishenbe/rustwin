@@ -1,10 +1,10 @@
 <div align="center">
 
-# RustWin OS (`v2.3.0`)
+# RustWin OS (`v2.3.1`)
 
-Lightweight Windows 10 & 11 control plane — keep your familiar Windows look or switch to Full RustWin OS, with 0.0 MiB process-dedicated UI VRAM, zero external dependencies, and 1-click rollback.
+Lightweight Windows 10 & 11 control plane — choose **Familiar Windows**, **Windows Look + All RustWin Tools** (native Windows icons, colors & wallpaper with every RustWin feature ON), or **Full RustWin OS**, with `0.0 MiB` process-dedicated UI VRAM, zero external dependencies, and 1-click rollback.
 
-[![Download Latest Installer](https://img.shields.io/badge/Download-RustWin--Setup--v2.3.0--win64.exe_(~6_MB)-F6AD35?style=for-the-badge)](https://github.com/ishenbe/rustwin/releases/latest)
+[![Download Latest Installer](https://img.shields.io/badge/Download-RustWin--Setup--v2.3.1--win64.exe_(~6_MB)-F6AD35?style=for-the-badge)](https://github.com/ishenbe/rustwin/releases/latest)
 
 Windows 10 (22H2+) & Windows 11 · No Admin required (User scope) · Apache-2.0 · 0 telemetry
 
@@ -15,8 +15,8 @@ Windows 10 (22H2+) & Windows 11 · No Admin required (User scope) · Apache-2.0 
 
 <br/>
 
-<img src="assets/screenshots/setup-wizard.png" alt="RustWin OS 1-Click Dual-Look Setup Wizard (Familiar Windows vs Full RustWin OS)" width="49%" />
-<img src="assets/screenshots/hub-settings.png" alt="RustWin OS Control Panel — Dual-Look Switcher, Profiles, Themes & Hover Tooltips" width="49%" />
+<img src="assets/screenshots/setup-wizard.png" alt="RustWin OS 1-Click Setup Wizard — 3 Desktop Visual Modes (Familiar Windows, Windows + All RustWin, Full RustWin OS)" width="49%" />
+<img src="assets/screenshots/hub-settings.png" alt="RustWin OS Control Panel in Authentic Windows Native Theme — Live DWM Accent, 3 Visual Modes & Hover Tooltips" width="49%" />
 <br/>
 <img src="assets/screenshots/hub-packs.png" alt="RustWin OS Unified Plugins & Built-in Modules Hub" width="49%" />
 <img src="assets/screenshots/hub-privacy.png" alt="RustWin OS High-Confidentiality Filesystem Privacy & USB Guard" width="49%" />
@@ -31,7 +31,10 @@ Modern Windows 10 & 11 workstations juggle **games, IDEs/compilers, local LLMs, 
 
 **RustWin OS** is a **pure-Win32 Rust control plane** (`0` external crates in `Cargo.lock`, `0.0 MiB` process-dedicated UI VRAM via GDI — Windows DWM still composites windows as normal, `+crt-static` zero-DLL binaries, `0` kernel drivers, `0` DLL injection, `0` telemetry) built around **three clear doors**:
 
-1. **Familiar Windows by Default (`Dual-Look`):** Keep your exact Windows taskbar and theme untouched while RustWin handles GPU/VRAM governance, IDE/compiler protection, and native system utilities — or switch live to **Full RustWin OS** (floating telemetry wings + Solar Forge theme + active border) with a **15-second auto-revert timer** and instant **`Ctrl+Win+Esc`** panic rescue.
+1. **3 Desktop Visual Modes (Switchable Anytime — Pick in Installer or `Hub → Control`):**
+   - **Familiar Windows (`classic`, default):** Keeps your exact Windows taskbar, icons, wallpaper, and Light/Dark theme untouched with zero overlays; RustWin speeds up GPU/RAM/CPU quietly in the background and every RustWin window adapts to your live Windows Light/Dark Fluent palette, DWM accent color, and native Windows stock icons (`SHGetStockIconInfo`).
+   - **Windows Look + All RustWin (`hybrid`):** Keeps your exact Windows icons, colors, Light/Dark mode, taskbar, and wallpaper **100% Windows** — while turning **ALL RustWin features ON** (floating telemetry wings & active window border rendered in your live Windows Fluent colors & DWM accent, Quick Settings `Win+Alt+Q`, Push-OSD, Command Palette, Snip & Annotate, Hub, GPU/VRAM governor, and 18-tool MCP server).
+   - **Full RustWin OS (`full`):** Custom Solar Forge dark theme, Cosmic Carbon wallpaper, floating widgets, and warm amber window border — with a **15-second auto-revert timer** and instant **`Ctrl+Win+Esc`** panic rescue back to Familiar Windows.
 2. **All-in-One Native Workstation & Privacy Suite:** Control Panel with **plain-language hover tooltips everywhere**, per-process VRAM Task Manager, per-app WASAPI audio/mic mixer, **Unified Modules & Safe Local Plugins Hub (`Hub → Plugins`)** with 91 optional curated WinGet apps (all unchecked by default), **Command Palette with file search, countdown timer, Snip & Annotate, and WinRT OCR**, **push-driven OSD**, 1-Click Self-Healing Doctor, NVMe SMART/TRIM, BSOD parser, and High-Confidentiality FS/USB Privacy Guard.
 3. **Agent-Native Local Control Plane (`rustwin-mcp.exe`):** **18 typed JSON-RPC 2.0 MCP tools** over local stdio, **OS-enforced Win32 AppContainer sandbox** (`CapabilityCount = 0`), **HMAC Capability Leases (`cap-lease/1`)**, **cross-runtime GPU arbitration (`gpu-lease/1`)**, **OS-level AI `Diff / Receipt / Undo` (`ai-receipt/1`)**, and **`atlas/1` mechanical verification**.
 
@@ -41,27 +44,28 @@ Modern Windows 10 & 11 workstations juggle **games, IDEs/compilers, local LLMs, 
 
 ### 1. Download & Verify Before Installing
 
-1. Download **`RustWin-Setup-v2.3.0-win64.exe`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/ishenbe/rustwin/releases/latest) (no ZIP extraction, no VC++ Redistributable, no Admin required for User scope).
+1. Download **`RustWin-Setup-v2.3.1-win64.exe`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/ishenbe/rustwin/releases/latest) (no ZIP extraction, no VC++ Redistributable, no Admin required for User scope).
 2. Verify the installer SHA-256 hash using built-in Windows PowerShell **before** running it:
 
 ```powershell
-Get-FileHash .\RustWin-Setup-v2.3.0-win64.exe -Algorithm SHA256
+Get-FileHash .\RustWin-Setup-v2.3.1-win64.exe -Algorithm SHA256
 ```
 
-Compare the printed hash against the `RustWin-Setup-v2.3.0-win64.exe` line in `SHA256SUMS.txt`.
+Compare the printed hash against the `RustWin-Setup-v2.3.1-win64.exe` line in `SHA256SUMS.txt`.
 
 > **Windows SmartScreen Notice:** Community release binaries are currently unsigned while free open-source Authenticode signing via the **SignPath Foundation** is pending onboarding ([CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)). After verifying the SHA-256 hash above, if SmartScreen shows *"Windows protected your PC"*, click **More info → Run anyway** — or compile directly from source with **0 external crates**.
 
-3. Double-click `RustWin-Setup-v2.3.0-win64.exe` and choose **Familiar Windows** (default) or **Full RustWin OS**.
+3. Double-click `RustWin-Setup-v2.3.1-win64.exe` and pick one of the 3 visual modes: **Familiar Windows** (default), **Windows + All RustWin**, or **Full RustWin OS**.
 
 ### 2. Everyday CLI Shortcuts
 
 ```powershell
-# Switch visual look anytime (or press Ctrl+Win+Esc for instant Familiar Windows rescue):
-rustwin look classic
-rustwin look full
+# Switch visual mode anytime (or press Ctrl+Win+Esc for instant Familiar Windows rescue):
+rustwin look classic   # Native Windows look, zero overlays, background engine
+rustwin look hybrid    # Native Windows icons/colors/wallpaper + ALL RustWin widgets & border
+rustwin look full      # Full Solar Forge RustWin OS look
 
-# Register all 18 local RustWin MCP tools into Claude Code / Codex / Cursor / Antigravity:
+# Register all 18 local RustWin MCP tools into Claude Code / Codex / Cursor / VS Code / Gemini / Antigravity:
 rustwin mcp-setup --apply
 ```
 
@@ -87,11 +91,11 @@ Or click the **`↻ Updates`** pill in the RustWin Hub header (`Hub → About �
 
 ## How RustWin Compares (By Mechanism)
 
-| Capability | Stock Windows 10/11 | Microsoft PowerToys | Third-Party Debloat Scripts | **RustWin OS `v2.3.0`** |
+| Capability | Stock Windows 10/11 | Microsoft PowerToys | Third-Party Debloat Scripts | **RustWin OS `v2.3.1`** |
 |---|---|---|---|---|
 | **UI rendering & GPU VRAM** | WebView2 / WinUI / XAML surfaces | .NET / WinUI 3 / XAML | CLI / PowerShell scripts | **`0.0 MiB` process-dedicated UI VRAM** (Pure Win32 GDI + 32bpp DIBs; DWM still composites windows) |
 | **Runtime & dependency chain** | Proprietary OS stack | .NET runtime, WinAppSDK & NuGet packages | External scripts / registry files | **`0` external Rust crates** (`Cargo.lock`), `+crt-static` (`0` `VCRUNTIME140.dll`), `DependentLoadFlags = 0x0800` |
-| **Desktop visual safety** | Stock shell only | Modular utilities; stock shell untouched | Often strip shell/Appx permanently | **Dual-Look** (`Familiar` default / `Full` opt-in), `15s` auto-revert, `Ctrl+Win+Esc`, owned-manifest `0-diff` uninstall |
+| **Desktop visual safety** | Stock shell only | Modular utilities; stock shell untouched | Often strip shell/Appx permanently | **3 Visual Modes** (`Familiar` / `Windows + All RustWin` / `Full`), live Windows Light/Dark + DWM accent, `Ctrl+Win+Esc`, owned-manifest `0-diff` uninstall |
 | **IDE / Local AI GPU arbitration** | Basic per-app GPU preference | Not in scope | Not in scope | **37 IDEs/compilers shielded**, `gpu-lease/1` named-pipe broker, 0-crate GGUF VRAM fit checker |
 | **Local AI agent safety & MCP** | No zero-crate local MCP server | Not in scope | Not in scope | **18 typed MCP tools**, Win32 AppContainer (`0` caps), SHA-256 `ai-receipt/1` Undo |
 | **Anti-cheat & Defender hygiene** | Stock OS | Stock OS; user-mode utilities | Often disable Defender or Windows Update | **`0` kernel drivers, `0` DLL injection, `1` audited `OpenProcess`**; Defender & WU untouched |
@@ -99,19 +103,14 @@ Or click the **`↻ Updates`** pill in the RustWin Hub header (`Hub → About �
 
 ---
 
-## What's New & Highlights in `v2.3.0`
+## What's New & Highlights in `v2.3.1`
 
-- **Zero-Freeze UI, Async Icons & Everyday Ergonomics (`rustwin-hub`, `rustwin-palette`, `rustwin-bar`):**
-  - Fixed Hub's Snip launch action (now spawns `rustwin-palette.exe --snip` directly), moved icon extraction (`SHGetFileInfoW`), startup toggles, onboarding checks, DDC/CI probes, and standby-list purge off the UI thread, and added `Ctrl+F` search focus + `Ctrl+V` paste + privacy-clean demo rendering.
-  - **Show-First-Fill-After Command Palette:** opens immediately while loading apps off-thread, adds bounded local file search (`Desktop`/`Documents`/`Downloads`), frequency learning, and inline countdown timers (`timer 10m tea` / `таймер 5м чай`).
-  - **Upgraded Snip Editor & Push-Driven Bar/OSD:** real `S/M/L` text font sizing (`16/24/36 px`), full UTF-16 inline text editing (`Ctrl+V`, caret nav, `Shift+Enter`), click-to-select/delete annotations, clean PNG save without clobbering clipboard, right-click delay cycle (`3s → 5s → 10s`), push-driven OSD via `Local\RustWinOsdEvent` (eliminating 500k+ daily pipe spawns), dirty-only wing repaints, and live `↓ / ↑` network throughput.
-- **Smarter GPU, Anti-Cheat & Laptop Engine (`rustwind`, `rustwin-vram`):**
-  - Separates idle anti-cheat tray helpers (`vgtray.exe`, `riotclientservices.exe`, `faceitservice.exe`) from active protected games and surfaces live `"anti_cheat_paused_by"` telemetry + calm amber Hub banner.
-  - Multi-adapter DXGI & true UMA detection (including 4 GB carve-out AMD 780M/890M/Strix Halo & Intel Arc iGPUs) with `ForceWARP` disabled on UMA-only systems, EcoQoS (`BELOW_NORMAL_PRIORITY_CLASS`) instead of hard CPU affinity pinning for interactive hogs, exclusion of browsers/IDEs/OBS/chat from game detection, Modern Standby `PowerRequestExecutionRequired` for `AwakeGuard`, HDR guard on daemon Night Light fallback, and zero-polling `kbd_hook` (`0` idle wakeups/s).
-- **Hardened MCP Interop, 15th Kani Proof & EXE-Pinned Plugins (`rustwin-mcp`, `plugins.rs`, `rustwin-cli`):**
-  - Added **15th Amazon Kani CBMC proof** protecting `~/.claude.json`, `.cursor`, `.codex`, `.mei`, `.vscode`, `.cargo`, `.git/config`, PowerShell profiles, and `plugins-consent.tsv`; local-only `validate_local_gguf_path` guard; 3-state `TaintVerdict` (read-only `dry_run: true` ergonomics without weakening live `dry_run: false` protection); `lease_id`/`broker_mac` + sandbox stdout/stderr emitted directly in `content[0].text`; blocked unsandboxed `python-script` over MCP `atlas_oracle`; expanded `mcp-setup` to 9 AI clients (`CLAUDE_CONFIG_DIR` + stale-path repair).
-  - Pinned approved local plugin target `.exe` SHA-256 hashes (re-verified before spawn), hardened LOLBin/8.3 denylist (`GetLongPathNameW`), added `+ Create Example` plugin button with full command/SHA-256 confirmation, fixed `rustwin restore` exit-code aggregation, and replaced PS 5.1 `Start-Process -Wait` hangs in install/uninstall scripts.
-- **Full Windows 10 (22H2+) & Windows 11 Support + Clean Storefront:** Zero Win11-only PE imports, parallel `windows-2022` CI smoke (`--all-features`), 49+ plain-language hover tooltips, and verified 1-click opt-in auto-restarting updates.
+- **Authentic Windows Native Visual Mode & 3-Card Setup Picker (`win_visual.rs`, `LookMode::Hybrid`):**
+  - Added **Windows + All RustWin (`hybrid`)** as a 3rd side-by-side visual option right on Screen 1 of `rustwin-setup.exe`, in `Hub → Control`, and via `rustwin look hybrid`: keeps Windows taskbar, wallpaper, desktop icons, Light/Dark mode, and accent color **100% untouched** while turning **ALL RustWin features, widgets, and Windows-accent active border ON**.
+  - Rebuilt `UiTheme::System` (`Windows`) across **all 5 GUI binaries** (`rustwin-hub`, `rustwin-bar` wings/Quick Settings/OSD/border, `rustwin-palette`/Snip/Scratchpad, `rustwin-pad`) to genuinely track live Windows `AppsUseLightTheme`/`SystemUsesLightTheme` (Fluent Dark `#202020` / Fluent Light `#F3F3F3`), live DWM `AccentColor` with WCAG `>= 4.6:1` auto-contrast, native `Segoe UI`, `WM_SETTINGCHANGE`/`WM_DWMCOLORIZATIONCOLORCHANGED` live sync, and official Windows Shell Stock Icons (`SHGetStockIconInfo` `SIID_DESKTOPPC`).
+- **Fixed `Hub → Startup` Task Scheduler / Autorun Snap-Back Bug (`rustwin-hub`):**
+  - Converted `SharedWorkerData.startup` to `Option<Vec<StartupRow>>` consumed via `.take()` so 1-second telemetry ticks never clobber freshly toggled/deleted Startup entries with stale cached lists; added monotonic `generation` protection to `ScheduledTaskCache`, live post-toggle Task Scheduler XML verification, and real `schtasks.exe` stderr reporting.
+- **Everything from `v2.3.0` Included:** 15 Amazon Kani CBMC proofs, zero-freeze async Hub icons, Show-First Command Palette with file search & countdown timers, upgraded Snip Editor (`S/M/L` fonts, UTF-16 text, select/delete), push-driven OSD (`Local\RustWinOsdEvent`), physical NIC `↓ / ↑` throughput, multi-adapter/UMA GPU & anti-cheat tray-helper separation, EXE SHA-256-pinned plugins, 9-client `mcp-setup`, and full Windows 10 (22H2+) & Windows 11 support.
 
 <details>
 <summary><strong>The 8 Zero-VRAM Native Binaries (Apache-2.0 · +crt-static · 0 external crates)</strong></summary>
@@ -120,8 +119,8 @@ Or click the **`↻ Updates`** pill in the RustWin Hub header (`Hub → About �
 
 | Binary | Process UI VRAM | Role |
 |---|---:|---|
-| `rustwin-setup.exe` | **0.0 MiB** | 1-File Dual-Look Setup Wizard (`Familiar Windows` vs `Full RustWin OS`), 6 optional WinGet packs, in-setup `Restore Windows`, owned-manifest `0-diff` uninstaller |
-| `rustwin-hub.exe` | **0.0 MiB** | 8-Tab Native Win32 Hub (TaskMgr+VRAM, **Plugins** — 8 built-in module toggles, Safe Local Plugins & 91-Package 6-Pack Store, Notifications, WASAPI Mixer, Control Panel + Dual-Look `15s` revert + hover tooltips, Startup, System + Doctor v2 + FS/USB Privacy, About + Updater) |
+| `rustwin-setup.exe` | **0.0 MiB** | 1-File 3-Mode Setup Wizard (`Familiar Windows` · `Windows + All RustWin` · `Full RustWin OS`), 6 optional WinGet packs, in-setup `Restore Windows`, owned-manifest `0-diff` uninstaller |
+| `rustwin-hub.exe` | **0.0 MiB** | 8-Tab Native Win32 Hub (TaskMgr+VRAM, **Plugins** — 8 built-in module toggles, Safe Local Plugins & 91-Package 6-Pack Store, Notifications, WASAPI Mixer, Control Panel with 3 visual modes, live Windows Light/Dark + DWM accent & 50 hover tooltips, Startup, System + Doctor v2 + FS/USB Privacy, About + Updater) |
 | `rustwind.exe` | **0.0 MiB** | Background VRAM & P/E-Core Governor, 37-App IDE/Compiler Shield, Anti-Stutter GPU-Starvation Shield, Auto-Scenes v0 (`build`/`call`), `gpu-lease/1` Pipe Broker, Single-Daemon-Per-Session takeover, single audited `OpenProcess`, `Ctrl+Win+Esc` Panic Rescue |
 | `rustwin-mcp.exe` | **0.0 MiB** | 18-Tool Zero-Crate MCP Server (`stdio` JSON-RPC 2.0, Taint-Barrier, Immutable Control Plane Guard, AppContainer, AI Undo, Doctor, Radar, `atlas/1` verification, `--print-manifest`) |
 | `rustwin-palette.exe` | **0.0 MiB** | Command Palette (app + file search & countdown timer), ShareX-grade Snip & Annotate Editor (`--snip`, `Ctrl+Shift+S`), DWM Window Switcher, DPAPI Clipboard, WinRT OCR, GGUF Fit |

@@ -60,6 +60,7 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
+const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_SETCURSOR: u32 = 0x0020;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -69,6 +70,7 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 const WM_APP_AI_INTENT: u32 = 0x8011;
 const WM_APP_ITEMS_READY: u32 = 0x8013;
 const TIMER_AI_DEBOUNCE: usize = 9;
@@ -115,8 +117,9 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PalTheme {
+    is_system: bool,
     bg: u32,
     header: u32,
     row_sel: u32,
@@ -135,42 +138,58 @@ struct PalTheme {
     col_os: u32,
 }
 
-fn load_palette_style() -> (PalTheme, String) {
-    let dir = rustwin_vram::paths::data_dir();
-    let raw = std::fs::read_to_string(dir.join("display-comfort.toml")).unwrap_or_default();
-    let mut theme = "solar-forge".to_string();
-    let mut font = "unbounded".to_string();
-    for line in raw.lines() {
-        let t = line.split('#').next().unwrap_or("").trim();
-        if let Some((k, v)) = t.split_once('=') {
-            let val = v.trim().trim_matches('"').to_ascii_lowercase();
-            if k.trim() == "ui_theme" {
-                theme = val;
-            } else if k.trim() == "ui_font" {
-                font = val;
+fn palette_style_for(theme: &str, font: &str) -> (PalTheme, String) {
+    let norm_theme = theme.trim().to_ascii_lowercase();
+    let mut norm_font = font.trim().to_ascii_lowercase();
+    let pal = match norm_theme.as_str() {
+        "system" | "native" | "windows" | "slate" => {
+            use rustwin_vram::win_visual::*;
+            norm_font = "system".to_string();
+            let vis = cached_win_visual();
+            if vis.apps_light {
+                PalTheme {
+                    is_system: true,
+                    bg: WIN_LIGHT_BG,
+                    header: WIN_LIGHT_SURFACE,
+                    row_sel: vis.selected_light,
+                    row_hover: WIN_LIGHT_HOVER,
+                    border: WIN_LIGHT_BORDER,
+                    text: WIN_LIGHT_TEXT,
+                    text_row: WIN_LIGHT_TEXT,
+                    muted: WIN_LIGHT_MUTED,
+                    accent: vis.accent_on_light,
+                    pill_bg: WIN_LIGHT_SURFACE_ALT,
+                    col_cyan: rgb(0, 95, 184),
+                    col_amber: rgb(157, 93, 0),
+                    col_violet: rgb(107, 63, 160),
+                    col_green: rgb(15, 123, 15),
+                    col_coral: rgb(196, 43, 28),
+                    col_os: WIN_LIGHT_TEXT_SEC,
+                }
+            } else {
+                PalTheme {
+                    is_system: true,
+                    bg: WIN_DARK_BG,
+                    header: WIN_DARK_SURFACE,
+                    row_sel: vis.selected_dark,
+                    row_hover: WIN_DARK_HOVER,
+                    border: WIN_DARK_BORDER,
+                    text: WIN_DARK_TEXT,
+                    text_row: WIN_DARK_TEXT_SEC,
+                    muted: WIN_DARK_MUTED,
+                    accent: vis.accent_on_dark,
+                    pill_bg: WIN_DARK_SURFACE_ALT,
+                    col_cyan: rgb(96, 205, 255),
+                    col_amber: rgb(247, 178, 59),
+                    col_violet: rgb(192, 154, 255),
+                    col_green: rgb(108, 203, 95),
+                    col_coral: rgb(255, 153, 164),
+                    col_os: WIN_DARK_TEXT_SEC,
+                }
             }
         }
-    }
-    let pal = match theme.as_str() {
-        "system" | "native" | "slate" => PalTheme {
-            bg: rgb(15, 17, 21),
-            header: rgb(22, 25, 31),
-            row_sel: rgb(30, 41, 59),
-            row_hover: rgb(35, 40, 49),
-            border: rgb(46, 53, 66),
-            text: rgb(241, 245, 249),
-            text_row: rgb(220, 228, 238),
-            muted: rgb(148, 163, 184),
-            accent: rgb(76, 154, 255),
-            pill_bg: rgb(28, 33, 42),
-            col_cyan: rgb(56, 189, 248),
-            col_amber: rgb(251, 146, 60),
-            col_violet: rgb(167, 139, 250),
-            col_green: rgb(52, 211, 153),
-            col_coral: rgb(248, 113, 113),
-            col_os: rgb(220, 228, 238),
-        },
         "nebula-glass" => PalTheme {
+            is_system: false,
             bg: rgb(9, 11, 26),
             header: rgb(19, 23, 43),
             row_sel: rgb(42, 30, 74),
@@ -189,6 +208,7 @@ fn load_palette_style() -> (PalTheme, String) {
             col_os: rgb(218, 224, 244),
         },
         "orbital-cockpit" => PalTheme {
+            is_system: false,
             bg: rgb(11, 16, 24),
             header: rgb(18, 26, 38),
             row_sel: rgb(18, 44, 68),
@@ -207,6 +227,7 @@ fn load_palette_style() -> (PalTheme, String) {
             col_os: rgb(214, 226, 242),
         },
         "luminous-studio" => PalTheme {
+            is_system: false,
             bg: rgb(6, 7, 10),
             header: rgb(18, 20, 27),
             row_sel: rgb(52, 30, 18),
@@ -225,6 +246,7 @@ fn load_palette_style() -> (PalTheme, String) {
             col_os: rgb(220, 226, 236),
         },
         "daylight-studio" | "daylight" | "light" => PalTheme {
+            is_system: false,
             bg: rgb(246, 247, 251),
             header: rgb(255, 255, 255),
             row_sel: rgb(254, 243, 199),
@@ -243,6 +265,7 @@ fn load_palette_style() -> (PalTheme, String) {
             col_os: rgb(51, 65, 85),       // #334155 WCAG 9.8:1
         },
         _ => PalTheme {
+            is_system: false,
             bg: rgb(10, 13, 18),
             header: rgb(19, 24, 32),
             row_sel: rgb(46, 34, 16),
@@ -261,7 +284,66 @@ fn load_palette_style() -> (PalTheme, String) {
             col_os: rgb(215, 224, 236),
         },
     };
-    (pal, font)
+    (pal, norm_font)
+}
+
+fn load_palette_style() -> (PalTheme, String) {
+    let dir = rustwin_vram::paths::data_dir();
+    let raw = std::fs::read_to_string(dir.join("display-comfort.toml")).unwrap_or_default();
+    let mut theme = "solar-forge".to_string();
+    let mut font = "unbounded".to_string();
+    for line in raw.lines() {
+        let t = line.split('#').next().unwrap_or("").trim();
+        if let Some((k, v)) = t.split_once('=') {
+            let val = v.trim().trim_matches('"').to_ascii_lowercase();
+            if k.trim() == "ui_theme" {
+                theme = val;
+            } else if k.trim() == "ui_font" {
+                font = val;
+            }
+        }
+    }
+    palette_style_for(&theme, &font)
+}
+
+fn resolve_font_pack_faces(
+    font_pack: &str,
+    mut try_ttf: impl FnMut(&str) -> bool,
+) -> (&'static str, &'static str, &'static str) {
+    let fallback_ui = rustwin_vram::nt_basis::ui_font_fallback();
+    let fallback_mono = rustwin_vram::nt_basis::mono_font_fallback();
+    match font_pack.trim().to_ascii_lowercase().as_str() {
+        "system" | "native" | "windows" | "geologica" => (fallback_ui, fallback_ui, fallback_mono),
+        "exo2" => {
+            let has_exo2 = try_ttf("Exo2-SemiBold.ttf");
+            let has_onest = !has_exo2 && try_ttf("Onest-SemiBold.ttf");
+            let has_jb = try_ttf("JetBrainsMono-Medium.ttf");
+            (
+                if has_exo2 { "Exo 2" } else { fallback_ui },
+                if has_exo2 { "Exo 2" } else if has_onest { "Onest" } else { fallback_ui },
+                if has_jb { "JetBrains Mono" } else { fallback_mono },
+            )
+        }
+        "manrope" => {
+            let has_onest = try_ttf("Onest-SemiBold.ttf");
+            let has_jb = try_ttf("JetBrainsMono-Medium.ttf");
+            (
+                if has_onest { "Onest" } else { fallback_ui },
+                if has_onest { "Onest" } else { fallback_ui },
+                if has_jb { "JetBrains Mono" } else { fallback_mono },
+            )
+        }
+        _ => {
+            let has_unbounded = try_ttf("Unbounded-Bold.ttf");
+            let has_onest = try_ttf("Onest-SemiBold.ttf");
+            let has_jb = try_ttf("JetBrainsMono-Medium.ttf");
+            (
+                if has_unbounded { "Unbounded" } else { fallback_ui },
+                if has_onest { "Onest" } else { fallback_ui },
+                if has_jb { "JetBrains Mono" } else { fallback_mono },
+            )
+        }
+    }
 }
 
 const BASE_W: i32 = 760;
@@ -1728,6 +1810,28 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                 }
                 0
             }
+            WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                let _ = rustwin_vram::win_visual::refresh_win_visual();
+                let new_border = if let Ok(mut state) = cell.try_borrow_mut()
+                    && state.pal.is_system
+                {
+                    let (new_pal, _) = palette_style_for("system", "system");
+                    state.pal = new_pal;
+                    Some(new_pal.accent)
+                } else {
+                    None
+                };
+                if let Some(border) = new_border {
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_BORDER_COLOR,
+                        (&raw const border).cast(),
+                        size_of::<u32>() as u32,
+                    );
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
             0x02E0 /* WM_DPICHANGED */ => {
                 let new_dpi = ((wparam & 0xFFFF) as i32).max(96);
                 let resized = if let Ok(mut state) = cell.try_borrow_mut()
@@ -2056,41 +2160,8 @@ fn main() {
             }
             false
         };
-        let fallback_ui = rustwin_vram::nt_basis::ui_font_fallback();
-        let fallback_mono = rustwin_vram::nt_basis::mono_font_fallback();
         // Load ONLY the TTF files needed by the active font pack (cuts cold-start GDI font parsing!)
-        let (display_face, ui_face, mono_face) = match font_pack.trim().to_ascii_lowercase().as_str() {
-            "exo2" => {
-                let has_exo2 = try_ttf("Exo2-SemiBold.ttf");
-                let has_onest = !has_exo2 && try_ttf("Onest-SemiBold.ttf");
-                let has_jb = try_ttf("JetBrainsMono-Medium.ttf");
-                (
-                    if has_exo2 { "Exo 2" } else { fallback_ui },
-                    if has_exo2 { "Exo 2" } else if has_onest { "Onest" } else { fallback_ui },
-                    if has_jb { "JetBrains Mono" } else { fallback_mono },
-                )
-            }
-            "manrope" => {
-                let has_onest = try_ttf("Onest-SemiBold.ttf");
-                let has_jb = try_ttf("JetBrainsMono-Medium.ttf");
-                (
-                    if has_onest { "Onest" } else { fallback_ui },
-                    if has_onest { "Onest" } else { fallback_ui },
-                    if has_jb { "JetBrains Mono" } else { fallback_mono },
-                )
-            }
-            "geologica" => (fallback_ui, fallback_ui, fallback_mono),
-            _ => {
-                let has_unbounded = try_ttf("Unbounded-Bold.ttf");
-                let has_onest = try_ttf("Onest-SemiBold.ttf");
-                let has_jb = try_ttf("JetBrainsMono-Medium.ttf");
-                (
-                    if has_unbounded { "Unbounded" } else { fallback_ui },
-                    if has_onest { "Onest" } else { fallback_ui },
-                    if has_jb { "JetBrains Mono" } else { fallback_mono },
-                )
-            }
-        };
+        let (display_face, ui_face, mono_face) = resolve_font_pack_faces(&font_pack, try_ttf);
 
         let mut all_items = windows;
         all_items.extend(fast_curated);
@@ -2325,8 +2396,70 @@ fn main() {
 }
 
 #[cfg(test)]
+pub(crate) static WIN_VISUAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct WinVisualOverrideGuard<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, ()>);
+
+#[cfg(test)]
+impl<'a> WinVisualOverrideGuard<'a> {
+    pub(crate) fn acquire(override_vis: Option<(bool, bool, u32)>) -> Self {
+        let g = WIN_VISUAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rustwin_vram::win_visual::set_test_visual_override(override_vis);
+        Self(g)
+    }
+
+    pub(crate) fn set(&self, override_vis: Option<(bool, bool, u32)>) {
+        rustwin_vram::win_visual::set_test_visual_override(override_vis);
+    }
+}
+
+#[cfg(test)]
+impl Drop for WinVisualOverrideGuard<'_> {
+    fn drop(&mut self) {
+        rustwin_vram::win_visual::set_test_visual_override(None);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_theme_dynamically_switches_windows_light_and_dark_with_native_fonts() {
+        use rustwin_vram::win_visual::*;
+        let guard = WinVisualOverrideGuard::acquire(Some((true, true, rgb(0, 120, 212))));
+        let vis_light = cached_win_visual();
+        for name in ["system", "native", "windows", "slate"] {
+            let (pal, font) = palette_style_for(name, "unbounded");
+            assert_eq!(pal.bg, WIN_LIGHT_BG, "light bg mismatch for {name}");
+            assert_eq!(pal.header, WIN_LIGHT_SURFACE, "light surface mismatch for {name}");
+            assert_eq!(pal.row_sel, vis_light.selected_light);
+            assert_eq!(pal.accent, vis_light.accent_on_light);
+            assert_eq!(pal.text, WIN_LIGHT_TEXT);
+            assert_eq!(font, "system");
+            let mut loaded_custom_ttf = false;
+            let (disp, ui, mono) = resolve_font_pack_faces(&font, |_| {
+                loaded_custom_ttf = true;
+                true
+            });
+            assert!(!loaded_custom_ttf, "system theme must never load bundled TTFs");
+            assert_eq!(disp, rustwin_vram::nt_basis::ui_font_fallback());
+            assert_eq!(ui, rustwin_vram::nt_basis::ui_font_fallback());
+            assert_eq!(mono, rustwin_vram::nt_basis::mono_font_fallback());
+        }
+
+        guard.set(Some((false, false, rgb(232, 17, 35))));
+        let vis_dark = cached_win_visual();
+        let (pal_dark, font_dark) = palette_style_for("system", "exo2");
+        assert_eq!(pal_dark.bg, WIN_DARK_BG);
+        assert_eq!(pal_dark.header, WIN_DARK_SURFACE);
+        assert_eq!(pal_dark.row_sel, vis_dark.selected_dark);
+        assert_eq!(pal_dark.accent, vis_dark.accent_on_dark);
+        assert_eq!(pal_dark.text, WIN_DARK_TEXT);
+        assert_eq!(font_dark, "system");
+        assert_ne!(pal_dark.bg, WIN_LIGHT_BG);
+    }
 
     #[test]
     fn win32_colorref_and_struct_layouts_are_valid() {

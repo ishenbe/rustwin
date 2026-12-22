@@ -21,9 +21,10 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-// Palette struct supporting both Cosmic Carbon dark mode and Daylight Studio light mode
-#[derive(Clone, Copy)]
+// Palette struct supporting Cosmic Carbon dark mode, Daylight Studio light mode, and Windows Native (`system`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PadPalette {
+    is_system: bool,
     is_light: bool,
     bg_void: u32,
     bg_bar: u32,
@@ -37,18 +38,45 @@ struct PadPalette {
     caption_text: u32,
 }
 
-fn active_pad_palette() -> PadPalette {
-    let raw = fs::read_to_string(rustwin_vram::data_dir().join("display-comfort.toml"))
-        .unwrap_or_default();
-    let theme_name = raw
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once('=')?;
-            (k.trim() == "ui_theme").then(|| v.trim().trim_matches('"').to_ascii_lowercase())
-        })
-        .unwrap_or_else(|| "solar-forge".into());
-    match theme_name.as_str() {
-        "daylight-studio" => PadPalette {
+fn pad_palette_for_theme(theme_name: &str) -> PadPalette {
+    match theme_name.trim().to_ascii_lowercase().as_str() {
+        "system" | "native" | "windows" | "slate" => {
+            use rustwin_vram::win_visual::*;
+            let vis = cached_win_visual();
+            if vis.apps_light {
+                PadPalette {
+                    is_system: true,
+                    is_light: true,
+                    bg_void: WIN_LIGHT_SURFACE,
+                    bg_bar: WIN_LIGHT_BG,
+                    border: WIN_LIGHT_BORDER,
+                    amber: vis.accent_on_light,
+                    gold: WIN_LIGHT_TEXT,
+                    text: WIN_LIGHT_TEXT,
+                    muted: WIN_LIGHT_MUTED,
+                    cyan: WIN_LIGHT_TEXT_SEC,
+                    caption: WIN_LIGHT_BG,
+                    caption_text: WIN_LIGHT_TEXT,
+                }
+            } else {
+                PadPalette {
+                    is_system: true,
+                    is_light: false,
+                    bg_void: WIN_DARK_BG,
+                    bg_bar: WIN_DARK_SURFACE,
+                    border: WIN_DARK_BORDER,
+                    amber: vis.accent_on_dark,
+                    gold: WIN_DARK_TEXT,
+                    text: WIN_DARK_TEXT,
+                    muted: WIN_DARK_MUTED,
+                    cyan: WIN_DARK_TEXT_SEC,
+                    caption: WIN_DARK_BG,
+                    caption_text: WIN_DARK_TEXT,
+                }
+            }
+        }
+        "daylight-studio" | "daylight" | "light" => PadPalette {
+            is_system: false,
             is_light: true,
             bg_void: 0x00FB_F7F6,      // #F6F7FB crisp studio paper
             bg_bar: 0x00F1_ECEA,       // #EAECE1 soft chrome bar
@@ -62,6 +90,7 @@ fn active_pad_palette() -> PadPalette {
             caption_text: 0x002A_1E18, // #181E2A dark title
         },
         "nebula-glass" => PadPalette {
+            is_system: false,
             is_light: false,
             bg_void: 0x0015_0E0B,
             bg_bar: 0x0020_1712,
@@ -75,6 +104,7 @@ fn active_pad_palette() -> PadPalette {
             caption_text: 0x00FA_F2EE,
         },
         "orbital-cockpit" => PadPalette {
+            is_system: false,
             is_light: false,
             bg_void: 0x0012_0E08,
             bg_bar: 0x001B_150E,
@@ -88,6 +118,7 @@ fn active_pad_palette() -> PadPalette {
             caption_text: 0x00F8_F4ED,
         },
         "luminous-studio" => PadPalette {
+            is_system: false,
             is_light: false,
             bg_void: 0x0012_1114,
             bg_bar: 0x001C_1A1E,
@@ -101,6 +132,7 @@ fn active_pad_palette() -> PadPalette {
             caption_text: 0x00F5_F3F8,
         },
         _ => PadPalette {
+            is_system: false,
             is_light: false,
             bg_void: 0x0007_080A,
             bg_bar: 0x0011_1417,
@@ -116,12 +148,28 @@ fn active_pad_palette() -> PadPalette {
     }
 }
 
+fn active_pad_palette() -> PadPalette {
+    let raw = fs::read_to_string(rustwin_vram::data_dir().join("display-comfort.toml"))
+        .unwrap_or_default();
+    let theme_name = raw
+        .lines()
+        .find_map(|l| {
+            let t = l.split('#').next().unwrap_or("").trim();
+            let (k, v) = t.split_once('=')?;
+            (k.trim() == "ui_theme").then(|| v.trim().trim_matches('"').to_ascii_lowercase())
+        })
+        .unwrap_or_else(|| "solar-forge".into());
+    pad_palette_for_theme(&theme_name)
+}
+
 const STATUS_H: i32 = 28;
 const BAR_H: i32 = 34;
 const WM_ACTIVATE: u32 = 0x0006;
+const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_SETCURSOR: u32 = 0x0020;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_DPICHANGED: u32 = 0x02E0;
+const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
@@ -2131,6 +2179,10 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
             layout_children();
             0
         }
+        WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+            refresh_system_theme(hwnd);
+            0
+        }
         WM_SETFOCUS => {
             let target = STATE.with(|c| {
                 c.borrow().as_ref().map(|st| {
@@ -2548,6 +2600,62 @@ fn apply_dwm_cosmic_frame(hwnd: isize, pal: PadPalette) {
     }
 }
 
+fn refresh_system_theme(hwnd: isize) {
+    let _ = rustwin_vram::win_visual::refresh_win_visual();
+    let updated = STATE.with(|c| {
+        let mut borrow = c.borrow_mut();
+        let st = borrow.as_mut()?;
+        if !st.pal.is_system {
+            return None;
+        }
+        let new_pal = pad_palette_for_theme("system");
+        if new_pal == st.pal {
+            return None;
+        }
+        let (nv, nb, nbd, na) = unsafe {
+            (
+                CreateSolidBrush(new_pal.bg_void),
+                CreateSolidBrush(new_pal.bg_bar),
+                CreateSolidBrush(new_pal.border),
+                CreateSolidBrush(new_pal.amber),
+            )
+        };
+        let old = [
+            std::mem::replace(&mut st.brush_void, nv),
+            std::mem::replace(&mut st.brush_bar, nb),
+            std::mem::replace(&mut st.brush_border, nbd),
+            std::mem::replace(&mut st.brush_amber, na),
+        ];
+        st.pal = new_pal;
+        Some((st.h, new_pal, old))
+    });
+    if let Some((h, new_pal, old_brushes)) = updated {
+        unsafe {
+            for b in old_brushes {
+                if b != 0 {
+                    let _ = DeleteObject(b);
+                }
+            }
+            let scroll_theme = wide(if new_pal.is_light {
+                "Explorer"
+            } else {
+                "DarkMode_Explorer"
+            });
+            let _ = SetWindowTheme(h.edit, scroll_theme.as_ptr(), std::ptr::null());
+            let _ = SetWindowTheme(h.bar, scroll_theme.as_ptr(), std::ptr::null());
+        }
+        apply_dwm_cosmic_frame(hwnd, new_pal);
+        let prev_sup = SUPPRESS_CHANGE.with(|f| f.replace(true));
+        apply_editor_style();
+        SUPPRESS_CHANGE.with(|f| f.set(prev_sup));
+        unsafe {
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 1);
+            let _ = InvalidateRect(h.edit, std::ptr::null(), 1);
+            let _ = InvalidateRect(h.bar, std::ptr::null(), 1);
+        }
+    }
+}
+
 fn main() {
     rustwin_vram::crash_guard::install("rustwin-pad");
     let pal = active_pad_palette();
@@ -2823,5 +2931,45 @@ mod tests {
         assert_eq!(classify_save_shortcut('S' as usize, false, true, false, false), None);
         assert_eq!(classify_save_shortcut('S' as usize, true, true, true, false), None);
         assert_eq!(classify_save_shortcut('F' as usize, true, false, true, false), None);
+    }
+
+    #[test]
+    fn system_pad_palette_dynamically_switches_windows_light_and_dark() {
+        use rustwin_vram::win_visual::*;
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                set_test_visual_override(None);
+            }
+        }
+        let _guard = ResetGuard;
+
+        set_test_visual_override(Some((true, true, rgb(0, 120, 212))));
+        let vis_light = cached_win_visual();
+        for alias in ["system", "native", "windows", "slate"] {
+            let p = pad_palette_for_theme(alias);
+            assert!(p.is_light, "expected light pad palette for {alias}");
+            assert_eq!(p.bg_void, WIN_LIGHT_SURFACE);
+            assert_eq!(p.bg_bar, WIN_LIGHT_BG);
+            assert_eq!(p.border, WIN_LIGHT_BORDER);
+            assert_eq!(p.amber, vis_light.accent_on_light);
+            assert_eq!(p.text, WIN_LIGHT_TEXT);
+            assert_eq!(p.muted, WIN_LIGHT_MUTED);
+            assert_eq!(p.caption, WIN_LIGHT_BG);
+            assert_eq!(p.caption_text, WIN_LIGHT_TEXT);
+        }
+
+        set_test_visual_override(Some((false, false, rgb(232, 17, 35))));
+        let vis_dark = cached_win_visual();
+        let p_dark = pad_palette_for_theme("system");
+        assert!(!p_dark.is_light);
+        assert_eq!(p_dark.bg_void, WIN_DARK_BG);
+        assert_eq!(p_dark.bg_bar, WIN_DARK_SURFACE);
+        assert_eq!(p_dark.border, WIN_DARK_BORDER);
+        assert_eq!(p_dark.amber, vis_dark.accent_on_dark);
+        assert_eq!(p_dark.text, WIN_DARK_TEXT);
+        assert_eq!(p_dark.muted, WIN_DARK_MUTED);
+        assert_eq!(p_dark.caption, WIN_DARK_BG);
+        assert_eq!(p_dark.caption_text, WIN_DARK_TEXT);
     }
 }

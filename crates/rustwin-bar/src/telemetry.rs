@@ -418,14 +418,16 @@ pub struct AudioInfo {
 pub enum LookMode {
     Default,
     Classic,
+    Hybrid,
     Full,
 }
 
 impl LookMode {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "classic" => Some(Self::Classic),
-            "full" => Some(Self::Full),
+            "classic" | "windows" | "native" => Some(Self::Classic),
+            "hybrid" | "windows-plus" | "windows-visual" | "win-native" => Some(Self::Hybrid),
+            "full" | "rustwin" | "cosmic" => Some(Self::Full),
             _ => None,
         }
     }
@@ -435,6 +437,7 @@ impl LookMode {
         match self {
             Self::Default => "default",
             Self::Classic => "classic",
+            Self::Hybrid => "hybrid",
             Self::Full => "full",
         }
     }
@@ -451,8 +454,8 @@ pub struct LookSettings {
 /// of `rustwin-os.toml`:
 /// - `look_mode = "classic"`: forces BOTH `stage_a_floating_wings = false` and `active_border = false`
 ///   so stock Windows 11 taskbar, Start, and window borders stay 100% untouched.
-/// - `look_mode = "full"`: enables BOTH `stage_a_floating_wings = true` and `active_border = true`
-///   unless explicitly overridden to `false`.
+/// - `look_mode = "hybrid"` / `"full"`: enables BOTH `stage_a_floating_wings = true` and
+///   `active_border = true` unless explicitly overridden to `false`.
 /// - Unset `look_mode`: preserves existing behavior (`stage_a_floating_wings = false`,
 ///   `active_border = true`, honoring explicit overrides).
 pub fn parse_look_settings(toml: &str) -> LookSettings {
@@ -504,7 +507,7 @@ pub fn parse_look_settings(toml: &str) -> LookSettings {
 
     let (stage_a_floating_wings, active_border) = match look_mode {
         LookMode::Classic => (false, false),
-        LookMode::Full => (
+        LookMode::Hybrid | LookMode::Full => (
             explicit_wings.unwrap_or(true),
             explicit_border.unwrap_or(true),
         ),
@@ -918,5 +921,22 @@ mod tests {
         assert_eq!(full_override.look_mode, LookMode::Full);
         assert!(full_override.stage_a_floating_wings);
         assert!(!full_override.active_border);
+
+        // Hybrid enables floating wings & active border by default across all aliases
+        for alias in ["hybrid", "windows-plus", "windows-visual", "win-native"] {
+            let hyb = parse_look_settings(&format!("mode = \"workstation\"\nlook_mode = \"{alias}\"\n"));
+            assert_eq!(hyb.look_mode, LookMode::Hybrid);
+            assert!(hyb.stage_a_floating_wings);
+            assert!(hyb.active_border);
+        }
+        assert_eq!(LookMode::Hybrid.as_str(), "hybrid");
+
+        // Hybrid respects explicit false overrides
+        let hyb_override = parse_look_settings(
+            "look_mode = \"hybrid\"\nstage_a_floating_wings = false\nactive_border = false\n",
+        );
+        assert_eq!(hyb_override.look_mode, LookMode::Hybrid);
+        assert!(!hyb_override.stage_a_floating_wings);
+        assert!(!hyb_override.active_border);
     }
 }

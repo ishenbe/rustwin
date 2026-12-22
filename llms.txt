@@ -2,7 +2,7 @@
 
 > Lightweight Windows 10 (22H2+) & Windows 11 workstation control plane: `0.0 MiB` process-dedicated UI VRAM (pure Win32 GDI; DWM still composites windows), `0` external Rust crates, static CRT (`+crt-static`), `0` kernel drivers, `0` telemetry, `Apache-2.0`.
 > Repository: https://github.com/ishenbe/rustwin
-> Current release: `v2.3.0` (`Apache-2.0`, 8 native Win32 binaries, Windows 10 22H2+ & Windows 11 support, Dual-Look Familiar/Full setup & live switcher, plain-language hover tooltips everywhere, Unified Modules & Safe Local Plugins Hub, 91 optional WinGet packages in 6 packs, Command Palette file search + countdown timer + Snip & Annotate, push-driven OSD, 1-click opt-in auto-restarting updater with single-daemon takeover, 18-tool local `rustwin-mcp`, native Win32 AppContainer sandbox, OS-level AI Undo, Waves 1–2.5 OS & FS/USB privacy tools, 15 Amazon Kani CBMC proofs, `windows-2022` CI smoke)
+> Current release: `v2.3.1` (`Apache-2.0`, 8 native Win32 binaries, Windows 10 22H2+ & Windows 11 support, 3 Desktop Visual Modes — Familiar Windows / Windows Look + All RustWin `hybrid` / Full RustWin OS — with live Windows Light/Dark + DWM accent + native Windows stock icons, 50 plain-language hover tooltips, Unified Modules & Safe Local Plugins Hub, 91 optional WinGet packages in 6 packs, Command Palette file search + countdown timer + Snip & Annotate, push-driven OSD, 1-click opt-in auto-restarting updater with single-daemon takeover, 18-tool local `rustwin-mcp`, native Win32 AppContainer sandbox, OS-level AI Undo, Waves 1–2.5 OS & FS/USB privacy tools, 15 Amazon Kani CBMC proofs, `windows-2022` CI smoke)
 
 ## Problems RustWin Solves
 - **1-Click Dual-Look Setup & Unified Plugins Hub (`rustwin-setup.exe`, `rustwin-hub.exe`, `plugins.rs`, `suite_catalog.rs`):** Choose Familiar Windows (default, zero taskbar/theme changes) or Full RustWin OS (`15s` auto-revert + `Ctrl+Win+Esc` panic rescue); manage 8 built-in module toggles, Medium-IL SHA-256-pinned Safe Local Plugins, and **91 optional curated WinGet packages** across 6 packs (all unchecked by default), with owned-manifest `0-diff` uninstall and in-setup `Restore Windows`.
@@ -16,7 +16,7 @@
 ## Verification & Supply-Chain Summary
 - **15 Amazon Kani CBMC proofs** across 4 suites (`crates/rustwin-mcp/kani_verify.rs` + `src/security.rs`: 6, `crates/rustwin-vram/src/lease.rs`: 4, `crates/rustwin-vram/src/display.rs`: 1, `crates/rustwin-vram/src/atlas.rs`: 4).
 - **CI Gates:** Gate G1 (`0` external crates, `1` audited `OpenProcess`), Gate G2 (`/Brepro` bit-for-bit reproducibility on `rustwind.exe`), Gate G6 (binary hygiene across all 8 EXEs), Gate G7 (`+crt-static` + PE LoadConfig `DependentLoadFlags == 0x0800` across all 8 EXEs), `win10-compat-smoke` (`windows-2022` Build `20348 < 22000`), and `0-diff` install → upgrade → uninstall E2E.
-- **Code Signing Status:** Community builds are currently unsigned while SignPath Foundation OSS signing is applied / pending onboarding; verify downloads via `Get-FileHash .\RustWin-Setup-v2.3.0-win64.exe -Algorithm SHA256` against `SHA256SUMS.txt`.
+- **Code Signing Status:** Community builds are currently unsigned while SignPath Foundation OSS signing is applied / pending onboarding; verify downloads via `Get-FileHash .\RustWin-Setup-v2.3.1-win64.exe -Algorithm SHA256` against `SHA256SUMS.txt`.
 
 ## Key Documentation
 - [README.md](README.md): Overview, Quick Start with SmartScreen & SHA-256 verification, 8-binary table, formal verification scope (15 Kani proofs), build from source.

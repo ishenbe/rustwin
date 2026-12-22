@@ -37,6 +37,8 @@ const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
 const HWND_TOPMOST: isize = -1;
 const SWP_NOACTIVATE: u32 = 0x0010;
+const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWA_BORDER_COLOR: u32 = 34;
 const DWMWCP_ROUND: u32 = 2;
@@ -299,6 +301,26 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
+unsafe fn apply_immersive_dark_mode(hwnd: isize, dark: bool) {
+    let flag: i32 = i32::from(dark);
+    unsafe {
+        let hr = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const flag).cast(),
+            size_of::<i32>() as u32,
+        );
+        if hr < 0 {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                (&raw const flag).cast(),
+                size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
 fn sibling_exe(name: &str) -> PathBuf {
     rustwin_vram::paths::sibling_exe(name)
 }
@@ -528,7 +550,7 @@ enum HitZone {
     FootLock,
 }
 
-const FOCUS_ORDER: [HitZone; 23] = [
+const FOCUS_ORDER: [HitZone; 24] = [
     HitZone::TileNight,
     HitZone::TileMode,
     HitZone::TileBorder,
@@ -540,6 +562,7 @@ const FOCUS_ORDER: [HitZone; 23] = [
     HitZone::SliderTrack(SliderKind::Volume),
     HitZone::SliderTrack(SliderKind::Brightness),
     HitZone::SliderTrack(SliderKind::Night),
+    HitZone::ThemePick(UiTheme::System),
     HitZone::ThemePick(UiTheme::SolarForge),
     HitZone::ThemePick(UiTheme::NebulaGlass),
     HitZone::ThemePick(UiTheme::OrbitalCockpit),
@@ -752,12 +775,13 @@ impl QsInner {
             sy += sl_h + sl_gap;
         }
 
-        // 5 Live Theme Swatch Capsules (4 Dark + Daylight Studio)
+        // 6 Live Theme Swatch Capsules (Windows Native + 4 Dark + Daylight Studio)
         let ty = sy + self.scale(2);
         let th = self.scale(34);
-        let t_gap = self.scale(6);
-        let tw = (inner_w - t_gap * 4) / 5;
+        let t_gap = self.scale(4);
+        let tw = (inner_w - t_gap * 5) / 6;
         for (i, theme) in [
+            UiTheme::System,
             UiTheme::SolarForge,
             UiTheme::NebulaGlass,
             UiTheme::OrbitalCockpit,
@@ -768,7 +792,7 @@ impl QsInner {
         .enumerate()
         {
             let x0 = pad + (i as i32) * (tw + t_gap);
-            let x1 = if i == 4 { pad + inner_w } else { x0 + tw };
+            let x1 = if i == 5 { pad + inner_w } else { x0 + tw };
             self.zones.push(ZoneRect {
                 zone: HitZone::ThemePick(theme),
                 rc: Rect { left: x0, top: ty, right: x1, bottom: ty + th },
@@ -1598,8 +1622,9 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             }
         }
 
-        // 5 Live Theme Swatch Pills (including Daylight Studio!)
+        // 6 Live Theme Swatch Pills (Windows Native + 4 Dark + Daylight Studio)
         for theme in [
+            UiTheme::System,
             UiTheme::SolarForge,
             UiTheme::NebulaGlass,
             UiTheme::OrbitalCockpit,
@@ -1617,8 +1642,8 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             let _ = RoundRect(mem_dc, trc.left, trc.top, trc.right, trc.bottom, st.scale(9), st.scale(9));
 
             // Theme accent swatch dot (strictly deselect before DeleteObject)
-            let dr = st.scale(4).max(3);
-            let dcx = trc.left + st.scale(10);
+            let dr = st.scale(3).max(3);
+            let dcx = trc.left + st.scale(8);
             let dcy = (trc.top + trc.bottom) / 2;
             let br_dot = CreateSolidBrush(tp.accent);
             let _ = SelectObject(mem_dc, br_dot);
@@ -1630,6 +1655,7 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             let _ = DeleteObject(pen_t);
 
             let short_lbl = match theme {
+                UiTheme::System => "Win",
                 UiTheme::DaylightStudio => "Light",
                 other => other.label(),
             };
@@ -1638,7 +1664,7 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 st.font_sub,
                 if active { tp.text } else { p.muted },
                 short_lbl,
-                Rect { left: trc.left + st.scale(18), top: trc.top, right: trc.right - st.scale(3), bottom: trc.bottom },
+                Rect { left: trc.left + st.scale(15), top: trc.top, right: trc.right - st.scale(2), bottom: trc.bottom },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         }
@@ -1837,7 +1863,7 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
         let mut hide_after = false;
         let mut lock_after = false;
         let mut screen_off_after = false;
-        let mut new_border_col: Option<u32> = None;
+        let mut new_border_col: Option<(u32, bool)> = None;
         let mut audio_menu_req = None;
         let mut ms_settings_uri: Option<&'static str> = None;
         if let Ok(mut st) = cell.try_borrow_mut() {
@@ -1907,7 +1933,7 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
                     st.comfort.cfg.ui_theme = theme;
                     st.pal = theme.palette();
                     save_comfort_config(&st.comfort.cfg);
-                    new_border_col = Some(st.pal.accent);
+                    new_border_col = Some((st.pal.accent, theme.is_dark()));
                     st.pending_toast = Some((
                         if ru { "ТЕМА RUSTWIN OS" } else { "RUSTWIN OS THEME" }.into(),
                         theme.display_name().into(),
@@ -2030,7 +2056,8 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
                 st.opened_at = Instant::now();
             }
         }
-        if let Some(bc) = new_border_col {
+        if let Some((bc, is_dark)) = new_border_col {
+            apply_immersive_dark_mode(hwnd, is_dark);
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR,
@@ -2425,6 +2452,7 @@ impl QuickSettingsFlyout {
             if hwnd == 0 {
                 return None;
             }
+            apply_immersive_dark_mode(hwnd, cfg.ui_theme.is_dark());
             let corner = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -2500,14 +2528,17 @@ impl QuickSettingsFlyout {
             if let Ok(mut st) = (*self.inner).try_borrow_mut() {
                 st.pal = pal;
                 st.comfort.cfg.ui_theme = theme;
-                let dpi = st.dpi;
-                st.rebuild_fonts(dpi, faces);
+                if st.faces != faces {
+                    let dpi = st.dpi;
+                    st.rebuild_fonts(dpi, faces);
+                }
                 st.visible
             } else {
                 false
             }
         };
         unsafe {
+            apply_immersive_dark_mode(self.hwnd, theme.is_dark());
             let border = pal.accent;
             let _ = DwmSetWindowAttribute(
                 self.hwnd,
@@ -2627,7 +2658,7 @@ impl QuickSettingsFlyout {
         }) else {
             return;
         };
-        let Ok((w, h, margin, border_col)) = (unsafe {
+        let Ok((w, h, margin, border_col, is_dark)) = (unsafe {
             (*self.inner).try_borrow_mut().map(|mut st| {
                 let dpi = (GetDpiForWindow(self.hwnd) as i32).max(96);
                 if dpi != st.dpi {
@@ -2647,6 +2678,7 @@ impl QuickSettingsFlyout {
                 st.vpn_label = snap.vpn_label;
                 st.net_down_kbps = snap.net_down_kbps;
                 st.net_up_kbps = snap.net_up_kbps;
+                let is_dark = cfg.ui_theme.is_dark();
                 st.pal = cfg.ui_theme.palette();
                 st.comfort.cfg = cfg;
                 if let Some(b) = snap.ddc_brightness {
@@ -2663,13 +2695,14 @@ impl QuickSettingsFlyout {
                 st.opened_at = Instant::now();
                 st.visible = true;
                 st.build_zones();
-                (st.width, st.height, st.scale(10), st.pal.accent)
+                (st.width, st.height, st.scale(10), st.pal.accent, is_dark)
             })
         }) else {
             return;
         };
 
         unsafe {
+            apply_immersive_dark_mode(self.hwnd, is_dark);
             let _ = DwmSetWindowAttribute(
                 self.hwnd,
                 DWMWA_BORDER_COLOR,

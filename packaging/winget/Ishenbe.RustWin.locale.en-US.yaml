@@ -1,13 +1,13 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
 PackageIdentifier: Ishenbe.RustWin
-PackageVersion: 2.3.0
+PackageVersion: 2.3.1
 PackageLocale: en-US
 Publisher: Ishenbe
 PublisherUrl: https://github.com/ishenbe/rustwin
 PackageName: RustWin
 License: Apache-2.0
 LicenseUrl: https://github.com/ishenbe/rustwin/blob/main/LICENSE
-ShortDescription: Lightweight Windows 10 & 11 control plane with 0.0 MiB UI VRAM, zero external crates, Dual-Look switcher, VRAM/GPU governor, Task Manager, WASAPI mixer, Unified Plugins Hub, privacy tools, and 18-tool local MCP server.
+ShortDescription: Lightweight Windows 10 & 11 control plane with 0.0 MiB UI VRAM, zero external crates, 3 visual modes (Familiar Windows, Windows Look + All RustWin, Full), VRAM/GPU governor, Task Manager, WASAPI mixer, Unified Plugins Hub, privacy tools, and 18-tool local MCP server.
 Tags:
   - windows-10
   - windows-11

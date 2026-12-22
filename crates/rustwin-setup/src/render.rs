@@ -19,7 +19,7 @@ use crate::{
     VERSION, is_safe_non_reparse_path,
 };
 
-pub const DEFAULT_W_DIP: i32 = 860;
+pub const DEFAULT_W_DIP: i32 = 960;
 pub const DEFAULT_H_DIP: i32 = 640;
 
 const PS_SOLID: i32 = 0;
@@ -216,6 +216,8 @@ struct Palette {
     coral_bg: u32,
     warn_bg: u32,
     blue_win: u32,
+    blue_win_bg: u32,
+    blue_win_dim: u32,
 }
 
 const PAL: Palette = Palette {
@@ -242,11 +244,14 @@ const PAL: Palette = Palette {
     coral_bg: rgb(44, 24, 26),
     warn_bg: rgb(42, 33, 18),
     blue_win: rgb(76, 160, 245),
+    blue_win_bg: rgb(20, 34, 52),
+    blue_win_dim: rgb(54, 114, 176),
 };
 
 struct Fonts {
     title: isize,
     h2: isize,
+    card_title: isize,
     sub: isize,
     body: isize,
     small: isize,
@@ -262,6 +267,7 @@ impl Fonts {
         Self {
             title: make_font("Segoe UI", d(19), 700),
             h2: make_font("Segoe UI", d(15), 700),
+            card_title: make_font("Segoe UI", d(13), 700),
             sub: make_font("Segoe UI", d(13), 600),
             body: make_font("Segoe UI", d(12), 400),
             small: make_font("Segoe UI", d(11), 500),
@@ -278,6 +284,7 @@ impl Drop for Fonts {
         for f in [
             self.title,
             self.h2,
+            self.card_title,
             self.sub,
             self.body,
             self.small,
@@ -420,22 +427,22 @@ fn draw_checkbox(hdc: isize, rc: Rect, checked: bool, partial: bool, dpi: u32) {
     }
 }
 
-fn draw_radio(hdc: isize, rc: Rect, selected: bool, dpi: u32) {
+fn draw_radio_accent(hdc: isize, rc: Rect, selected: bool, accent: u32, fill_bg: u32, dpi: u32) {
     unsafe {
         let _ = SelectObject(hdc, GetStockObject(DC_BRUSH));
         let _ = SelectObject(hdc, GetStockObject(DC_PEN));
         if selected {
-            let pen = CreatePen(PS_SOLID, dip(dpi, 2).max(2), PAL.accent);
+            let pen = CreatePen(PS_SOLID, dip(dpi, 2).max(2), accent);
             let old = SelectObject(hdc, pen);
-            let _ = SetDCBrushColor(hdc, PAL.selected_bg);
+            let _ = SetDCBrushColor(hdc, fill_bg);
             let _ = Ellipse(hdc, rc.left, rc.top, rc.right, rc.bottom);
             let _ = SelectObject(hdc, old);
             let _ = DeleteObject(pen);
             let _ = SelectObject(hdc, GetStockObject(DC_PEN));
 
             let ins = (rc.width() * 27 / 100).max(3);
-            let _ = SetDCBrushColor(hdc, PAL.accent);
-            let _ = SetDCPenColor(hdc, PAL.accent);
+            let _ = SetDCBrushColor(hdc, accent);
+            let _ = SetDCPenColor(hdc, accent);
             let _ = Ellipse(hdc, rc.left + ins, rc.top + ins, rc.right - ins, rc.bottom - ins);
         } else {
             let pen = CreatePen(PS_SOLID, (dpi / 144).max(1) as i32, rgb(92, 108, 134));
@@ -447,6 +454,10 @@ fn draw_radio(hdc: isize, rc: Rect, selected: bool, dpi: u32) {
             let _ = SelectObject(hdc, GetStockObject(DC_PEN));
         }
     }
+}
+
+fn draw_radio(hdc: isize, rc: Rect, selected: bool, dpi: u32) {
+    draw_radio_accent(hdc, rc, selected, PAL.accent, PAL.selected_bg, dpi);
 }
 
 fn draw_chevron(hdc: isize, rc: Rect, expanded: bool, col: u32, stroke: i32) {
@@ -820,14 +831,20 @@ fn hover_hint_for_action(app: &SetupApp, act: BtnAction) -> String {
             .to_string(),
         BtnAction::SelectLook(SetupLook::Classic) => app
             .t(
-                "Панель задач и тема Windows не меняются — работает только фоновое ускорение и RustWin Hub",
-                "Keeps your Windows taskbar & theme untouched — enables background speedups and RustWin Hub",
+                "Панель задач, иконки и цвета Windows не меняются — работает фоновое ускорение и RustWin Hub в теме Windows",
+                "Keeps your Windows taskbar, icons & colors untouched — enables background speedups and native-styled RustWin Hub",
+            )
+            .to_string(),
+        BtnAction::SelectLook(SetupLook::Hybrid) => app
+            .t(
+                "Сохраняет ваши иконки, светлую/тёмную тему, акцент и обои Windows — включает все виджеты RustWin, рамку окна, Пульт, Палитру и Скриншот",
+                "Keeps your Windows icons, Light/Dark theme, accent color & wallpaper untouched — turns on all RustWin widgets, active border, Quick Settings, Palette & Snip",
             )
             .to_string(),
         BtnAction::SelectLook(SetupLook::Full) => app
             .t(
-                "Тёмная тема Solar Forge, плавающие виджеты и рамка активного окна (мгновенный откат: Ctrl+Win+Esc)",
-                "Solar Forge dark theme, floating widgets & active window border (instant rollback: Ctrl+Win+Esc)",
+                "Тёмная тема Solar Forge, плавающие виджеты и янтарная рамка активного окна (мгновенный откат: Ctrl+Win+Esc)",
+                "Solar Forge dark theme, floating widgets & amber active window border (instant rollback: Ctrl+Win+Esc)",
             )
             .to_string(),
         BtnAction::ScopeUser => app
@@ -1024,206 +1041,312 @@ fn draw_button(
 }
 
 /// Mini GDI Desktop Schematic inside Screen 1 Look Cards (0.0 MiB VRAM).
-fn draw_desktop_schematic(dc: isize, f: &Fonts, rc: Rect, full_look: bool, dpi: u32) {
+fn draw_desktop_schematic(dc: isize, f: &Fonts, rc: Rect, look: SetupLook, dpi: u32) {
     let d = |v: i32| dip(dpi, v);
     let rad = d(6);
 
-    if !full_look {
-        // ---- CARD A: Familiar Windows Desktop ----
-        draw_round(dc, rc, rgb(15, 22, 33), PAL.border, rad);
-        // Subtle layered Windows blue-slate wallpaper bands inside frame (clear of bottom corners)
-        let bar_h = d(22);
-        let band_bot = rc.bottom - bar_h - 1;
-        let band1_top = rc.top + rc.height() * 44 / 100;
-        let band2_top = rc.top + rc.height() * 64 / 100;
-        fill_solid(
-            dc,
-            Rect::new(rc.left + 2, band1_top, rc.width() - 4, (band_bot - band1_top).max(0)),
-            rgb(19, 28, 42),
-        );
-        fill_solid(
-            dc,
-            Rect::new(rc.left + 2, band2_top, rc.width() - 4, (band_bot - band2_top).max(0)),
-            rgb(23, 34, 51),
-        );
+    match look {
+        SetupLook::Classic => {
+            // ---- CARD 1: Familiar Windows Desktop ----
+            draw_round(dc, rc, rgb(15, 22, 33), PAL.border, rad);
+            let bar_h = d(22);
+            let band_bot = rc.bottom - bar_h - 1;
+            let band1_top = rc.top + rc.height() * 44 / 100;
+            let band2_top = rc.top + rc.height() * 64 / 100;
+            fill_solid(
+                dc,
+                Rect::new(rc.left + 2, band1_top, rc.width() - 4, (band_bot - band1_top).max(0)),
+                rgb(19, 28, 42),
+            );
+            fill_solid(
+                dc,
+                Rect::new(rc.left + 2, band2_top, rc.width() - 4, (band_bot - band2_top).max(0)),
+                rgb(23, 34, 51),
+            );
 
-        // Standard neutral Windows app window (NO amber border, NO floating wings)
-        let win_w = (rc.width() * 62) / 100;
-        let win_h = (rc.height() * 58) / 100;
-        let win_x = rc.left + (rc.width() - win_w) / 2;
-        let win_y = rc.top + d(14);
-        let win_rc = Rect::new(win_x, win_y, win_w, win_h);
-        draw_round(dc, win_rc, rgb(25, 32, 44), rgb(70, 85, 110), d(5));
-        // Titlebar
-        let tb_h = d(16);
-        fill_solid(
-            dc,
-            Rect::new(win_rc.left + 2, win_rc.top + 2, win_rc.width() - 4, tb_h),
-            rgb(33, 42, 58),
-        );
-        fill_solid(
-            dc,
-            Rect::new(win_rc.left + d(8), win_rc.top + d(7), d(46), d(5)),
-            rgb(88, 104, 128),
-        );
-        for idx in 0..3 {
-            let bx = win_rc.right - d(12) - idx * d(11);
-            fill_solid(dc, Rect::new(bx, win_rc.top + d(7), d(5), d(5)), rgb(96, 112, 136));
-        }
-        // Clean app body content lines
-        fill_solid(
-            dc,
-            Rect::new(win_rc.left + d(12), win_rc.top + tb_h + d(10), win_rc.width() - d(52), d(5)),
-            rgb(52, 66, 88),
-        );
-        fill_solid(
-            dc,
-            Rect::new(win_rc.left + d(12), win_rc.top + tb_h + d(21), win_rc.width() - d(84), d(5)),
-            rgb(42, 54, 74),
-        );
-        fill_solid(
-            dc,
-            Rect::new(win_rc.left + d(12), win_rc.top + tb_h + d(32), win_rc.width() - d(66), d(5)),
-            rgb(42, 54, 74),
-        );
+            // Standard neutral Windows app window (0 extra overlays)
+            let win_w = (rc.width() * 66) / 100;
+            let win_h = (rc.height() * 58) / 100;
+            let win_x = rc.left + (rc.width() - win_w) / 2;
+            let win_y = rc.top + d(14);
+            let win_rc = Rect::new(win_x, win_y, win_w, win_h);
+            draw_round(dc, win_rc, rgb(25, 32, 44), rgb(70, 85, 110), d(5));
+            let tb_h = d(15);
+            fill_solid(
+                dc,
+                Rect::new(win_rc.left + 2, win_rc.top + 2, win_rc.width() - 4, tb_h),
+                rgb(33, 42, 58),
+            );
+            fill_solid(
+                dc,
+                Rect::new(win_rc.left + d(8), win_rc.top + d(7), d(38), d(4)),
+                rgb(88, 104, 128),
+            );
+            for idx in 0..3 {
+                let bx = win_rc.right - d(11) - idx * d(10);
+                fill_solid(dc, Rect::new(bx, win_rc.top + d(6), d(5), d(5)), rgb(96, 112, 136));
+            }
+            fill_solid(
+                dc,
+                Rect::new(win_rc.left + d(10), win_rc.top + tb_h + d(9), (win_rc.width() - d(36)).max(d(20)), d(5)),
+                rgb(52, 66, 88),
+            );
+            fill_solid(
+                dc,
+                Rect::new(win_rc.left + d(10), win_rc.top + tb_h + d(19), (win_rc.width() - d(62)).max(d(20)), d(5)),
+                rgb(42, 54, 74),
+            );
+            fill_solid(
+                dc,
+                Rect::new(win_rc.left + d(10), win_rc.top + tb_h + d(29), (win_rc.width() - d(48)).max(d(20)), d(5)),
+                rgb(42, 54, 74),
+            );
 
-        // Standard Windows 11 bottom taskbar (rounded bottom edges inset cleanly inside frame)
-        let bar_rc = Rect::new(rc.left + 2, rc.bottom - bar_h - 1, rc.width() - 4, bar_h - 1);
-        draw_round(dc, bar_rc, rgb(22, 28, 39), rgb(22, 28, 39), d(4));
-        fill_solid(dc, Rect::new(bar_rc.left, bar_rc.top, bar_rc.width(), 1), rgb(52, 64, 84));
+            // Standard Windows 11 bottom taskbar
+            let bar_rc = Rect::new(rc.left + 2, rc.bottom - bar_h - 1, rc.width() - 4, bar_h - 1);
+            draw_round(dc, bar_rc, rgb(22, 28, 39), rgb(22, 28, 39), d(4));
+            fill_solid(dc, Rect::new(bar_rc.left, bar_rc.top, bar_rc.width(), 1), rgb(52, 64, 84));
 
-        // Centered Start icon (blue 4-pane square) + 4 app tiles
-        let icon_s = d(11);
-        let icon_gap = d(7);
-        let total_icons_w = 5 * icon_s + 4 * icon_gap;
-        let mut ix = bar_rc.left + (bar_rc.width() - total_icons_w) / 2;
-        let iy = bar_rc.top + (bar_h - icon_s) / 2;
-        draw_round(dc, Rect::new(ix, iy, icon_s, icon_s), PAL.blue_win, PAL.blue_win, d(2));
-        ix += icon_s + icon_gap;
-        for col in [rgb(72, 86, 110), rgb(88, 106, 134), rgb(64, 78, 102), rgb(94, 110, 138)] {
-            draw_round(dc, Rect::new(ix, iy, icon_s, icon_s), col, col, d(2));
+            let icon_s = d(10);
+            let icon_gap = d(6);
+            let total_icons_w = 5 * icon_s + 4 * icon_gap;
+            let mut ix = bar_rc.left + (bar_rc.width() - total_icons_w) / 2;
+            let iy = bar_rc.top + (bar_h - icon_s) / 2;
+            draw_round(dc, Rect::new(ix, iy, icon_s, icon_s), PAL.blue_win, PAL.blue_win, d(2));
             ix += icon_s + icon_gap;
+            for col in [rgb(72, 86, 110), rgb(88, 106, 134), rgb(64, 78, 102), rgb(94, 110, 138)] {
+                draw_round(dc, Rect::new(ix, iy, icon_s, icon_s), col, col, d(2));
+                ix += icon_s + icon_gap;
+            }
+
+            // Right system tray: tiny amber RustWin tray dot + clock bars
+            let clock_x = bar_rc.right - d(28);
+            fill_solid(dc, Rect::new(clock_x, bar_rc.top + d(6), d(20), d(4)), rgb(104, 118, 140));
+            fill_solid(dc, Rect::new(clock_x + d(4), bar_rc.top + d(12), d(16), d(3)), rgb(72, 84, 104));
+            draw_round(
+                dc,
+                Rect::new(clock_x - d(11), bar_rc.top + d(8), d(6), d(6)),
+                PAL.accent,
+                PAL.accent,
+                d(3),
+            );
         }
+        SetupLook::Hybrid => {
+            // ---- CARD 2: Windows Visual + All RustWin (Windows Fluent Blue Active Border + Wings) ----
+            draw_round(dc, rc, rgb(15, 22, 33), PAL.blue_win_dim, rad);
+            let wing_h = d(19);
+            let wing_y = rc.bottom - wing_h - d(5);
+            let band_bot = wing_y - 2;
+            let band1_top = rc.top + rc.height() * 44 / 100;
+            let band2_top = rc.top + rc.height() * 64 / 100;
+            fill_solid(
+                dc,
+                Rect::new(rc.left + 2, band1_top, rc.width() - 4, (band_bot - band1_top).max(0)),
+                rgb(19, 28, 42),
+            );
+            fill_solid(
+                dc,
+                Rect::new(rc.left + 2, band2_top, rc.width() - 4, (band_bot - band2_top).max(0)),
+                rgb(23, 35, 53),
+            );
 
-        // Right system tray: tiny amber RustWin tray icon + clock bars
-        let clock_x = bar_rc.right - d(32);
-        fill_solid(dc, Rect::new(clock_x, bar_rc.top + d(6), d(22), d(4)), rgb(104, 118, 140));
-        fill_solid(dc, Rect::new(clock_x + d(4), bar_rc.top + d(12), d(18), d(3)), rgb(72, 84, 104));
-        draw_round(
-            dc,
-            Rect::new(clock_x - d(13), bar_rc.top + d(8), d(6), d(6)),
-            PAL.accent,
-            PAL.accent,
-            d(3),
-        );
-    } else {
-        // ---- CARD B: Full RustWin OS (Solar Forge + Active Amber Border + Floating Wings) ----
-        draw_round(dc, rc, rgb(11, 14, 20), PAL.accent_dim, rad);
-        // Subtle warm solar forge horizon layers
-        fill_solid(
-            dc,
-            Rect::new(rc.left + 2, rc.top + rc.height() * 48 / 100, rc.width() - 4, rc.height() * 34 / 100),
-            rgb(23, 18, 15),
-        );
-        fill_solid(
-            dc,
-            Rect::new(rc.left + 2, rc.top + rc.height() * 68 / 100, rc.width() - 4, rc.height() * 14 / 100),
-            rgb(30, 22, 14),
-        );
+            // Top-right emergency rollback micro-badge in Windows Fluent blue
+            let hk_w = d(82);
+            let hk_rc = Rect::new(rc.right - hk_w - d(6), rc.top + d(5), hk_w, d(15));
+            draw_round(dc, hk_rc, PAL.blue_win_bg, PAL.blue_win_dim, d(5));
+            draw_txt(dc, f.mono_xs, PAL.blue_win, "Ctrl+Win+Esc", hk_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-        // Top-right emergency hotkey micro-badge (strictly clear of the active window below!)
-        let hk_w = d(86);
-        let hk_rc = Rect::new(rc.right - hk_w - d(8), rc.top + d(6), hk_w, d(16));
-        draw_round(dc, hk_rc, rgb(32, 25, 14), PAL.accent_dim, d(5));
-        draw_txt(dc, f.mono_xs, PAL.accent, "Ctrl+Win+Esc", hk_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            // Standard Windows window enhanced with crisp 2px Windows-Blue active border
+            let win_w = (rc.width() * 64) / 100;
+            let win_h = (wing_y - hk_rc.bottom - d(10)).max(d(44));
+            let win_x = rc.left + (rc.width() - win_w) / 2;
+            let win_y = hk_rc.bottom + d(5);
+            let win_rc = Rect::new(win_x, win_y, win_w, win_h);
+            draw_round_thick(dc, win_rc, rgb(25, 33, 46), PAL.blue_win, d(6), d(2).max(2));
+            let tb_h = d(14);
+            fill_solid(
+                dc,
+                Rect::new(win_rc.left + d(2), win_rc.top + d(2), win_rc.width() - d(4), tb_h),
+                rgb(33, 44, 62),
+            );
+            // Windows-blue active indicator dot on titlebar
+            draw_round(
+                dc,
+                Rect::new(win_rc.left + d(7), win_rc.top + d(6), d(6), d(6)),
+                PAL.blue_win,
+                PAL.blue_win,
+                d(3),
+            );
+            fill_solid(
+                dc,
+                Rect::new(win_rc.left + d(17), win_rc.top + d(7), d(38), d(4)),
+                rgb(142, 164, 194),
+            );
+            for idx in 0..3 {
+                let bx = win_rc.right - d(11) - idx * d(10);
+                fill_solid(dc, Rect::new(bx, win_rc.top + d(6), d(5), d(5)), rgb(104, 124, 152));
+            }
+            fill_solid(
+                dc,
+                Rect::new(win_rc.left + d(10), win_rc.top + tb_h + d(8), (win_rc.width() - d(34)).max(d(20)), d(5)),
+                rgb(46, 86, 134),
+            );
+            fill_solid(
+                dc,
+                Rect::new(win_rc.left + d(10), win_rc.top + tb_h + d(18), (win_rc.width() - d(60)).max(d(20)), d(5)),
+                rgb(44, 58, 80),
+            );
+            fill_solid(
+                dc,
+                Rect::new(win_rc.left + d(10), win_rc.top + tb_h + d(28), (win_rc.width() - d(46)).max(d(20)), d(5)),
+                rgb(44, 58, 80),
+            );
 
-        // Active application window with crisp 2px Solar Amber active border (zero overlap with hotkey pill)
-        let win_w = (rc.width() * 58) / 100;
-        let win_h = (rc.height() * 50) / 100;
-        let win_x = rc.left + (rc.width() - win_w) / 2;
-        let win_y = hk_rc.bottom + d(6);
-        let win_rc = Rect::new(win_x, win_y, win_w, win_h);
-        draw_round_thick(dc, win_rc, rgb(19, 24, 34), PAL.accent, d(6), d(2).max(2));
-        let tb_h = d(15);
-        fill_solid(
-            dc,
-            Rect::new(win_rc.left + d(2), win_rc.top + d(2), win_rc.width() - d(4), tb_h),
-            rgb(28, 33, 45),
-        );
-        // Amber active indicator dot on titlebar
-        draw_round(
-            dc,
-            Rect::new(win_rc.left + d(8), win_rc.top + d(6), d(6), d(6)),
-            PAL.accent,
-            PAL.accent,
-            d(3),
-        );
-        fill_solid(
-            dc,
-            Rect::new(win_rc.left + d(18), win_rc.top + d(7), d(48), d(4)),
-            rgb(154, 166, 188),
-        );
-        // Dark UI bars inside active window
-        fill_solid(
-            dc,
-            Rect::new(win_rc.left + d(12), win_rc.top + tb_h + d(9), win_rc.width() - d(46), d(5)),
-            rgb(72, 58, 34),
-        );
-        fill_solid(
-            dc,
-            Rect::new(win_rc.left + d(12), win_rc.top + tb_h + d(20), win_rc.width() - d(76), d(5)),
-            rgb(44, 54, 72),
-        );
-        fill_solid(
-            dc,
-            Rect::new(win_rc.left + d(12), win_rc.top + tb_h + d(31), win_rc.width() - d(58), d(5)),
-            rgb(44, 54, 72),
-        );
+            // Bottom: standard Windows taskbar pill flanked by subtle Windows-Fluent telemetry wings
+            let margin = d(6);
+            let wgap = d(5);
+            let mid_w = d(86);
+            let wing_w = ((rc.width() - margin * 2 - mid_w - wgap * 2) / 2).max(d(58));
 
-        // Bottom: Windows Taskbar flanked by glowing Solar Amber Floating Telemetry Wings
-        let wing_y = rc.bottom - d(25);
-        let wing_h = d(19);
-        let margin = d(8);
-        let mid_w = d(110);
-        let wing_w = ((rc.width() - margin * 2 - mid_w - d(14)) / 2).max(d(72));
+            let lw_rc = Rect::new(rc.left + margin, wing_y, wing_w, wing_h);
+            draw_round(dc, lw_rc, PAL.blue_win_bg, PAL.blue_win, d(6));
+            draw_txt(
+                dc,
+                f.mono_xs,
+                PAL.blue_win,
+                "CPU 12%",
+                Rect::new(lw_rc.left + d(3), lw_rc.top, lw_rc.width() - d(6), lw_rc.height()),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
 
-        // Left Telemetry Wing (CPU / GPU)
-        let lw_rc = Rect::new(rc.left + margin, wing_y, wing_w, wing_h);
-        draw_round(dc, lw_rc, rgb(24, 21, 16), PAL.accent, d(7));
-        draw_txt(
-            dc,
-            f.mono_xs,
-            PAL.accent,
-            "CPU 12% · GPU",
-            Rect::new(lw_rc.left + d(4), lw_rc.top, lw_rc.width() - d(8), lw_rc.height()),
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-
-        // Center Windows Taskbar pill
-        let tb_rc = Rect::new(rc.left + (rc.width() - mid_w) / 2, wing_y, mid_w, wing_h);
-        draw_round(dc, tb_rc, rgb(22, 28, 40), PAL.border, d(7));
-        let icon_s = d(10);
-        let icon_gap = d(6);
-        let mut ix = tb_rc.left + (tb_rc.width() - (4 * icon_s + 3 * icon_gap)) / 2;
-        let iy = tb_rc.top + (wing_h - icon_s) / 2;
-        draw_round(dc, Rect::new(ix, iy, icon_s, icon_s), PAL.blue_win, PAL.blue_win, d(2));
-        ix += icon_s + icon_gap;
-        for col in [PAL.accent, rgb(84, 98, 122), rgb(68, 82, 106)] {
-            draw_round(dc, Rect::new(ix, iy, icon_s, icon_s), col, col, d(2));
+            let tb_rc = Rect::new(rc.left + (rc.width() - mid_w) / 2, wing_y, mid_w, wing_h);
+            draw_round(dc, tb_rc, rgb(22, 29, 41), rgb(56, 72, 96), d(6));
+            let icon_s = d(9);
+            let icon_gap = d(5);
+            let mut ix = tb_rc.left + (tb_rc.width() - (4 * icon_s + 3 * icon_gap)) / 2;
+            let iy = tb_rc.top + (wing_h - icon_s) / 2;
+            draw_round(dc, Rect::new(ix, iy, icon_s, icon_s), PAL.blue_win, PAL.blue_win, d(2));
             ix += icon_s + icon_gap;
-        }
+            for col in [rgb(78, 96, 124), rgb(92, 112, 142), rgb(68, 84, 110)] {
+                draw_round(dc, Rect::new(ix, iy, icon_s, icon_s), col, col, d(2));
+                ix += icon_s + icon_gap;
+            }
 
-        // Right Telemetry Wing (Audio / Timer / 0.0 VRAM)
-        let rw_rc = Rect::new(rc.right - margin - wing_w, wing_y, wing_w, wing_h);
-        draw_round(dc, rw_rc, rgb(24, 21, 16), PAL.accent, d(7));
-        draw_txt(
-            dc,
-            f.mono_xs,
-            PAL.green,
-            "VOL · 0.0 MiB",
-            Rect::new(rw_rc.left + d(4), rw_rc.top, rw_rc.width() - d(8), rw_rc.height()),
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
+            let rw_rc = Rect::new(rc.right - margin - wing_w, wing_y, wing_w, wing_h);
+            draw_round(dc, rw_rc, PAL.blue_win_bg, PAL.blue_win, d(6));
+            draw_txt(
+                dc,
+                f.mono_xs,
+                PAL.green,
+                "VOL · QS",
+                Rect::new(rw_rc.left + d(3), rw_rc.top, rw_rc.width() - d(6), rw_rc.height()),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        SetupLook::Full => {
+            // ---- CARD 3: Full RustWin OS (Solar Forge + Active Amber Border + Floating Wings) ----
+            draw_round(dc, rc, rgb(11, 14, 20), PAL.accent_dim, rad);
+            let wing_h = d(19);
+            let wing_y = rc.bottom - wing_h - d(5);
+            fill_solid(
+                dc,
+                Rect::new(rc.left + 2, rc.top + rc.height() * 46 / 100, rc.width() - 4, (wing_y - rc.top - rc.height() * 46 / 100 - 2).max(0)),
+                rgb(23, 18, 15),
+            );
+            fill_solid(
+                dc,
+                Rect::new(rc.left + 2, rc.top + rc.height() * 64 / 100, rc.width() - 4, (wing_y - rc.top - rc.height() * 64 / 100 - 2).max(0)),
+                rgb(30, 22, 14),
+            );
+
+            // Top-right emergency hotkey micro-badge (strictly clear of the active window below!)
+            let hk_w = d(82);
+            let hk_rc = Rect::new(rc.right - hk_w - d(6), rc.top + d(5), hk_w, d(15));
+            draw_round(dc, hk_rc, rgb(32, 25, 14), PAL.accent_dim, d(5));
+            draw_txt(dc, f.mono_xs, PAL.accent, "Ctrl+Win+Esc", hk_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            // Active application window with crisp 2px Solar Amber active border
+            let win_w = (rc.width() * 64) / 100;
+            let win_h = (wing_y - hk_rc.bottom - d(10)).max(d(44));
+            let win_x = rc.left + (rc.width() - win_w) / 2;
+            let win_y = hk_rc.bottom + d(5);
+            let win_rc = Rect::new(win_x, win_y, win_w, win_h);
+            draw_round_thick(dc, win_rc, rgb(19, 24, 34), PAL.accent, d(6), d(2).max(2));
+            let tb_h = d(14);
+            fill_solid(
+                dc,
+                Rect::new(win_rc.left + d(2), win_rc.top + d(2), win_rc.width() - d(4), tb_h),
+                rgb(28, 33, 45),
+            );
+            draw_round(
+                dc,
+                Rect::new(win_rc.left + d(7), win_rc.top + d(6), d(6), d(6)),
+                PAL.accent,
+                PAL.accent,
+                d(3),
+            );
+            fill_solid(
+                dc,
+                Rect::new(win_rc.left + d(17), win_rc.top + d(7), d(38), d(4)),
+                rgb(154, 166, 188),
+            );
+            fill_solid(
+                dc,
+                Rect::new(win_rc.left + d(10), win_rc.top + tb_h + d(8), (win_rc.width() - d(34)).max(d(20)), d(5)),
+                rgb(72, 58, 34),
+            );
+            fill_solid(
+                dc,
+                Rect::new(win_rc.left + d(10), win_rc.top + tb_h + d(18), (win_rc.width() - d(60)).max(d(20)), d(5)),
+                rgb(44, 54, 72),
+            );
+            fill_solid(
+                dc,
+                Rect::new(win_rc.left + d(10), win_rc.top + tb_h + d(28), (win_rc.width() - d(46)).max(d(20)), d(5)),
+                rgb(44, 54, 72),
+            );
+
+            // Bottom: Windows Taskbar flanked by glowing Solar Amber Floating Telemetry Wings
+            let margin = d(6);
+            let wgap = d(5);
+            let mid_w = d(86);
+            let wing_w = ((rc.width() - margin * 2 - mid_w - wgap * 2) / 2).max(d(58));
+
+            let lw_rc = Rect::new(rc.left + margin, wing_y, wing_w, wing_h);
+            draw_round(dc, lw_rc, rgb(24, 21, 16), PAL.accent, d(6));
+            draw_txt(
+                dc,
+                f.mono_xs,
+                PAL.accent,
+                "CPU 12%",
+                Rect::new(lw_rc.left + d(3), lw_rc.top, lw_rc.width() - d(6), lw_rc.height()),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            let tb_rc = Rect::new(rc.left + (rc.width() - mid_w) / 2, wing_y, mid_w, wing_h);
+            draw_round(dc, tb_rc, rgb(22, 28, 40), PAL.border, d(6));
+            let icon_s = d(9);
+            let icon_gap = d(5);
+            let mut ix = tb_rc.left + (tb_rc.width() - (4 * icon_s + 3 * icon_gap)) / 2;
+            let iy = tb_rc.top + (wing_h - icon_s) / 2;
+            draw_round(dc, Rect::new(ix, iy, icon_s, icon_s), PAL.blue_win, PAL.blue_win, d(2));
+            ix += icon_s + icon_gap;
+            for col in [PAL.accent, rgb(84, 98, 122), rgb(68, 82, 106)] {
+                draw_round(dc, Rect::new(ix, iy, icon_s, icon_s), col, col, d(2));
+                ix += icon_s + icon_gap;
+            }
+
+            let rw_rc = Rect::new(rc.right - margin - wing_w, wing_y, wing_w, wing_h);
+            draw_round(dc, rw_rc, rgb(24, 21, 16), PAL.accent, d(6));
+            draw_txt(
+                dc,
+                f.mono_xs,
+                PAL.green,
+                "VOL · 0M",
+                Rect::new(rw_rc.left + d(3), rw_rc.top, rw_rc.width() - d(6), rw_rc.height()),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
     }
 }
 
@@ -1231,6 +1354,7 @@ fn paint_screen1(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
     let d = |v: i32| dip(dpi, v);
     let pad = d(24);
     let gap = d(16);
+    let card_gap = d(12);
     let content_w = w - pad * 2;
     let hdr_h = draw_brand_header(app, dc, f, w, dpi);
 
@@ -1249,11 +1373,17 @@ fn paint_screen1(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
     );
     y += d(26);
 
-    // 2. Two Side-by-Side Interactive Look Cards
-    let card_w = (content_w - gap) / 2;
+    // 2. Three Balanced Side-by-Side Interactive Look Cards
+    let card_w = (content_w - card_gap * 2) / 3;
     let card_h = d(262);
     let classic_rc = Rect::new(pad, y, card_w, card_h);
-    let full_rc = Rect::new(pad + card_w + gap, y, content_w - card_w - gap, card_h);
+    let hybrid_rc = Rect::new(classic_rc.right + card_gap, y, card_w, card_h);
+    let full_rc = Rect::new(
+        hybrid_rc.right + card_gap,
+        y,
+        content_w - card_w * 2 - card_gap * 2,
+        card_h,
+    );
 
     let cards = [
         (
@@ -1261,22 +1391,42 @@ fn paint_screen1(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
             SetupLook::Classic,
             BtnAction::SelectLook(SetupLook::Classic),
             app.t("Привычный Windows", "Familiar Windows"),
-            app.t("ПО УМОЛЧАНИЮ", "DEFAULT"),
+            app.t("БАЗОВЫЙ", "DEFAULT"),
             [
                 app.t(
-                    "Обычная панель задач и меню «Пуск» без изменений",
-                    "Standard Windows taskbar & Start menu untouched",
+                    "Панель задач, иконки и цвета Windows",
+                    "Windows taskbar, icons & colors untouched",
                 ),
                 app.t(
-                    "Фоновая оптимизация памяти, процессора и дисков",
-                    "Background memory, CPU & disk optimization",
+                    "Ускорение GPU, памяти и диска в фоне",
+                    "Background GPU, RAM & CPU speedups",
                 ),
                 app.t(
-                    "Спокойный интерфейс в стиле вашей темы Windows",
-                    "Clean native UI matching your Windows theme",
+                    "Окна RustWin в системных цветах Win",
+                    "All RustWin apps match Windows theme",
                 ),
             ],
-            false,
+        ),
+        (
+            hybrid_rc,
+            SetupLook::Hybrid,
+            BtnAction::SelectLook(SetupLook::Hybrid),
+            app.t("Визуал Win · Всё наше", "Windows + All RustWin"),
+            app.t("WIN + ВСЁ", "WIN + ALL"),
+            [
+                app.t(
+                    "Точные иконки, цвета и обои Windows",
+                    "Exact Windows icons, colors & wallpaper",
+                ),
+                app.t(
+                    "Все виджеты, рамка и утилиты RustWin",
+                    "ALL RustWin widgets, border & tools ON",
+                ),
+                app.t(
+                    "Мгновенный возврат: Ctrl+Win+Esc",
+                    "Instant rollback anytime: Ctrl+Win+Esc",
+                ),
+            ],
         ),
         (
             full_rc,
@@ -1286,91 +1436,95 @@ fn paint_screen1(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
             "SOLAR FORGE",
             [
                 app.t(
-                    "Плавающие виджеты (CPU, GPU, звук, таймер)",
-                    "Floating widgets (CPU, GPU, volume, timer)",
+                    "Тёмная тема Solar Forge и обои",
+                    "Solar Forge dark theme & wallpaper",
                 ),
                 app.t(
-                    "Тёмная тема Solar Forge и рамка активного окна",
-                    "Solar Forge dark theme & active window border",
+                    "Плавающие виджеты и янтарная рамка",
+                    "Floating widgets & amber window border",
                 ),
                 app.t(
-                    "Мгновенный возврат в любой момент: Ctrl+Win+Esc",
+                    "Мгновенный возврат: Ctrl+Win+Esc",
                     "Instant rollback anytime: Ctrl+Win+Esc",
                 ),
             ],
-            true,
         ),
     ];
 
-    for (rc, look_kind, act, title, badge, bullets, is_full) in cards {
+    for (rc, look_kind, act, title, badge, bullets) in cards {
         let selected = app.look == look_kind;
         let hov = rc.contains(app.hover.0, app.hover.1);
+        let is_hybrid = look_kind == SetupLook::Hybrid;
+        let sel_accent = if is_hybrid { PAL.blue_win } else { PAL.accent };
+        let sel_dim = if is_hybrid { PAL.blue_win_dim } else { PAL.accent_dim };
+        let sel_bg = if is_hybrid { PAL.blue_win_bg } else { PAL.selected_bg };
         let fill = if selected {
-            PAL.selected_bg
+            sel_bg
         } else if hov {
             PAL.hover
         } else {
             PAL.surface
         };
         if selected {
-            draw_round_thick(dc, rc, fill, PAL.accent, d(10), d(2).max(2));
+            draw_round_thick(dc, rc, fill, sel_accent, d(10), d(2).max(2));
         } else {
             draw_round(dc, rc, fill, if hov { PAL.specular } else { PAL.border }, d(10));
         }
-        draw_top_specular(dc, rc, if selected { PAL.accent_dim } else { PAL.specular }, d(12));
+        draw_top_specular(dc, rc, if selected { sel_dim } else { PAL.specular }, d(12));
 
-        // Radio + Title + Badge row
-        let radio_rc = Rect::new(rc.left + d(14), rc.top + d(13), d(18), d(18));
-        draw_radio(dc, radio_rc, selected, dpi);
+        // Radio + Title + Badge row (dynamically sized badge pill so zero title truncation!)
+        let radio_rc = Rect::new(rc.left + d(12), rc.top + d(14), d(16), d(16));
+        draw_radio_accent(dc, radio_rc, selected, sel_accent, sel_bg, dpi);
 
-        let badge_w = d(104);
-        let badge_rc = Rect::new(rc.right - d(14) - badge_w, rc.top + d(11), badge_w, d(22));
-        draw_round(
-            dc,
-            badge_rc,
-            if selected { PAL.accent } else { PAL.pill },
-            if selected { PAL.accent } else { PAL.border },
-            d(6),
-        );
+        let badge_w = (measure_txt_w(dc, f.badge, badge) + d(14)).clamp(d(62), d(96));
+        let badge_rc = Rect::new(rc.right - d(12) - badge_w, rc.top + d(11), badge_w, d(21));
+        let (badge_bg, badge_bdr, badge_fg) = if selected {
+            (sel_accent, sel_accent, PAL.ink)
+        } else if is_hybrid {
+            (PAL.blue_win_bg, PAL.blue_win, PAL.blue_win)
+        } else {
+            (PAL.pill, PAL.border, PAL.muted)
+        };
+        draw_round(dc, badge_rc, badge_bg, badge_bdr, d(6));
         draw_txt(
             dc,
             f.badge,
-            if selected { PAL.ink } else { PAL.muted },
+            badge_fg,
             badge,
             badge_rc,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
-        let title_x = radio_rc.right + d(10);
+        let title_x = radio_rc.right + d(8);
         draw_txt(
             dc,
-            f.h2,
-            if selected { PAL.accent } else { PAL.text },
+            f.card_title,
+            if selected { sel_accent } else { PAL.text },
             title,
-            Rect::new(title_x, rc.top + d(10), (badge_rc.left - title_x - d(8)).max(d(40)), d(24)),
+            Rect::new(title_x, rc.top + d(10), (badge_rc.left - title_x - d(6)).max(d(40)), d(24)),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
         // Mini GDI Desktop Schematic
-        let schem_rc = Rect::new(rc.left + d(14), rc.top + d(42), rc.width() - d(28), d(128));
-        draw_desktop_schematic(dc, f, schem_rc, is_full, dpi);
+        let schem_rc = Rect::new(rc.left + d(12), rc.top + d(42), rc.width() - d(24), d(128));
+        draw_desktop_schematic(dc, f, schem_rc, look_kind, dpi);
 
         // 3 Crisp Bullets
         let mut by = schem_rc.bottom + d(10);
         for line in bullets {
             draw_round(
                 dc,
-                Rect::new(rc.left + d(16), by + d(7), d(5), d(5)),
-                if selected { PAL.accent } else { PAL.muted },
-                if selected { PAL.accent } else { PAL.muted },
+                Rect::new(rc.left + d(12), by + d(7), d(5), d(5)),
+                if selected { sel_accent } else if is_hybrid { PAL.blue_win_dim } else { PAL.muted },
+                if selected { sel_accent } else if is_hybrid { PAL.blue_win_dim } else { PAL.muted },
                 d(2),
             );
             draw_txt(
                 dc,
-                f.body,
+                f.small,
                 if selected { PAL.text } else { PAL.text_sec },
                 line,
-                Rect::new(rc.left + d(28), by, rc.width() - d(42), d(20)),
+                Rect::new(rc.left + d(22), by, rc.width() - d(32), d(20)),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
             by += d(24);
@@ -1380,10 +1534,11 @@ fn paint_screen1(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
     }
     y += card_h + d(12);
 
-    // 3. Install Scope Row (plain human labels)
+    // 3. Install Scope Row (plain human labels — evenly split 50/50 across content width)
     let scope_h = d(34);
-    let user_rc = Rect::new(pad, y, card_w, scope_h);
-    let mach_rc = Rect::new(pad + card_w + gap, y, content_w - card_w - gap, scope_h);
+    let scope_w = (content_w - gap) / 2;
+    let user_rc = Rect::new(pad, y, scope_w, scope_h);
+    let mach_rc = Rect::new(pad + scope_w + gap, y, content_w - scope_w - gap, scope_h);
     for (rc, sc, label, act) in [
         (
             user_rc,
@@ -2255,12 +2410,16 @@ fn paint_screen3(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
             };
             let row_look = match rep.look {
                 SetupLook::Classic => app.t(
-                    "Привычный Windows — панель задач и тема Windows не менялись",
-                    "Familiar Windows — taskbar & Windows theme preserved",
+                    "Привычный Windows — панель задач, иконки и тема Windows не менялись",
+                    "Familiar Windows — taskbar, icons & Windows theme preserved",
+                ),
+                SetupLook::Hybrid => app.t(
+                    "Визуал Windows · Всё наше — цвета, иконки и обои Windows сохранены; все виджеты и утилиты RustWin включены",
+                    "Windows Look · All RustWin — Windows colors, icons & wallpaper preserved; all RustWin widgets & tools ON",
                 ),
                 SetupLook::Full => app.t(
-                    "Полный RustWin OS — тёмная тема Solar Forge, виджеты и рамка активного окна",
-                    "Full RustWin OS — Solar Forge dark theme, widgets & active window border",
+                    "Полный RustWin OS — тёмная тема Solar Forge, виджеты и янтарная рамка активного окна",
+                    "Full RustWin OS — Solar Forge dark theme, widgets & amber active window border",
                 ),
             }
             .to_string();
@@ -2300,8 +2459,15 @@ fn paint_screen3(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
                 (app.t("ФАЙЛЫ", "FILES"), PAL.accent, PAL.selected_bg, row_files),
                 (
                     app.t("ВИД", "LOOK"),
-                    if rep.look == SetupLook::Classic { PAL.blue_win } else { PAL.accent },
-                    PAL.pill,
+                    match rep.look {
+                        SetupLook::Classic | SetupLook::Hybrid => PAL.blue_win,
+                        SetupLook::Full => PAL.accent,
+                    },
+                    match rep.look {
+                        SetupLook::Classic => PAL.pill,
+                        SetupLook::Hybrid => PAL.blue_win_bg,
+                        SetupLook::Full => PAL.selected_bg,
+                    },
                     row_look,
                 ),
                 (
@@ -2563,5 +2729,108 @@ mod tests {
             &png[png.len() - 12..],
             &[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]
         );
+    }
+
+    #[test]
+    fn screen1_three_cards_zero_truncation_across_dpis_and_languages() {
+        for dpi in [96u32, 144u32, 173u32, 216u32] {
+            let d = |v: i32| dip(dpi, v);
+            let w = d(DEFAULT_W_DIP);
+            let h = d(DEFAULT_H_DIP);
+            let dib = OffscreenDib::new(0, w, h).expect("dib");
+            let dc = dib.hdc();
+            let f = Fonts::create(dpi);
+
+            let content_w = w - d(24) * 2;
+            let card_gap = d(12);
+            let card_w = (content_w - card_gap * 2) / 3;
+            let bullet_avail_w = card_w - d(32);
+
+            for ru in [true, false] {
+                let specs: [(&str, &str, [&str; 3]); 3] = if ru {
+                    [
+                        (
+                            "Привычный Windows",
+                            "БАЗОВЫЙ",
+                            [
+                                "Панель задач, иконки и цвета Windows",
+                                "Ускорение GPU, памяти и диска в фоне",
+                                "Окна RustWin в системных цветах Win",
+                            ],
+                        ),
+                        (
+                            "Визуал Win · Всё наше",
+                            "WIN + ВСЁ",
+                            [
+                                "Точные иконки, цвета и обои Windows",
+                                "Все виджеты, рамка и утилиты RustWin",
+                                "Мгновенный возврат: Ctrl+Win+Esc",
+                            ],
+                        ),
+                        (
+                            "Полный RustWin OS",
+                            "SOLAR FORGE",
+                            [
+                                "Тёмная тема Solar Forge и обои",
+                                "Плавающие виджеты и янтарная рамка",
+                                "Мгновенный возврат: Ctrl+Win+Esc",
+                            ],
+                        ),
+                    ]
+                } else {
+                    [
+                        (
+                            "Familiar Windows",
+                            "DEFAULT",
+                            [
+                                "Windows taskbar, icons & colors untouched",
+                                "Background GPU, RAM & CPU speedups",
+                                "All RustWin apps match Windows theme",
+                            ],
+                        ),
+                        (
+                            "Windows + All RustWin",
+                            "WIN + ALL",
+                            [
+                                "Exact Windows icons, colors & wallpaper",
+                                "ALL RustWin widgets, border & tools ON",
+                                "Instant rollback anytime: Ctrl+Win+Esc",
+                            ],
+                        ),
+                        (
+                            "Full RustWin OS",
+                            "SOLAR FORGE",
+                            [
+                                "Solar Forge dark theme & wallpaper",
+                                "Floating widgets & amber window border",
+                                "Instant rollback anytime: Ctrl+Win+Esc",
+                            ],
+                        ),
+                    ]
+                };
+
+                for (title, badge, bullets) in specs {
+                    let badge_txt_w = measure_txt_w(dc, f.badge, badge);
+                    let badge_w = (badge_txt_w + d(14)).clamp(d(62), d(96));
+                    assert!(
+                        badge_txt_w + d(6) <= badge_w,
+                        "badge '{badge}' ({badge_txt_w}px) overflows pill ({badge_w}px) @ {dpi} DPI"
+                    );
+                    let title_avail_w = card_w - d(12) - d(16) - d(8) - d(6) - badge_w - d(12);
+                    let title_w = measure_txt_w(dc, f.card_title, title);
+                    assert!(
+                        title_w <= title_avail_w,
+                        "title '{title}' ({title_w}px) overflows avail ({title_avail_w}px) @ {dpi} DPI (ru={ru})"
+                    );
+                    for line in bullets {
+                        let bw = measure_txt_w(dc, f.small, line);
+                        assert!(
+                            bw <= bullet_avail_w,
+                            "bullet '{line}' ({bw}px) overflows avail ({bullet_avail_w}px) @ {dpi} DPI (ru={ru})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

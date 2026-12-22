@@ -76,6 +76,7 @@ pub enum TipKey {
     Dnd,
     RefreshRate,
     DualLook,
+    LookHybrid,
     HotkeyProfile,
     VramAutopilot,
     ProfileWorkstation,
@@ -123,13 +124,14 @@ pub enum TipKey {
 
 impl TipKey {
     #[cfg(test)]
-    pub const ALL: [TipKey; 49] = [
+    pub const ALL: [TipKey; 50] = [
         Self::Volume,
         Self::Brightness,
         Self::NightLight,
         Self::Dnd,
         Self::RefreshRate,
         Self::DualLook,
+        Self::LookHybrid,
         Self::HotkeyProfile,
         Self::VramAutopilot,
         Self::ProfileWorkstation,
@@ -258,11 +260,20 @@ pub fn tip_spec(key: TipKey, lang: Lang) -> TipSpec {
             safety: TipSafety::Reversible,
         },
         TipKey::DualLook => TipSpec {
-            title: tr(lang, "Внешний вид Windows", "Desktop Look Mode"),
+            title: tr(lang, "Внешний вид Windows", "Windows Desktop Look"),
             body: tr(
                 lang,
-                "«Привычный Windows» оставляет стандартную панель задач без виджетов поверх экрана. «Полный RustWin» включает верхнюю панель и рамку активного окна с автооткатом за 15 сек (экстренный сброс: Ctrl+Win+Esc).",
-                "Familiar Windows keeps the stock taskbar with zero overlays. Full RustWin enables the top bar and active window border with a 15s auto-revert safety guard (emergency reset: Ctrl+Win+Esc).",
+                "«Привычный» оставляет стандартную панель задач без виджетов. «Визуал Win» сохраняет цвета и иконки Windows, но включает все функции RustWin. «Полный» включает Solar Forge и виджеты с автооткатом за 15с (экстренный сброс: Ctrl+Win+Esc).",
+                "Familiar keeps the stock taskbar with zero widgets. Win + All matches native Windows colors and icons while keeping every RustWin feature active. Full RustWin enables Solar Forge and widgets with a 15s auto-revert guard (emergency reset: Ctrl+Win+Esc).",
+            ),
+            safety: TipSafety::Reversible,
+        },
+        TipKey::LookHybrid => TipSpec {
+            title: tr(lang, "Визуал Win + всё наше", "Win + All (Windows Native Visual)"),
+            body: tr(
+                lang,
+                "Подстраивается под светлую/тёмную тему Windows, живой цвет акцента DWM и стандартные иконки Windows, сохраняя все возможности RustWin OS (палитра, скриншотер, хоткеи, автопилот VRAM). Обои Windows не трогает; экстренный сброс: Ctrl+Win+Esc.",
+                "Matches live Windows light/dark surfaces, DWM accent color, and native Windows stock icons while keeping every RustWin OS feature active (palette, snip, hotkeys, VRAM autopilot). Never overrides Windows wallpaper; emergency reset: Ctrl+Win+Esc.",
             ),
             safety: TipSafety::Reversible,
         },
@@ -816,6 +827,8 @@ mod tests {
 
         // Honest safety classification invariants:
         assert_eq!(tip_spec(TipKey::VramAutopilot, Lang::Ru).safety, TipSafety::Reversible);
+        assert_eq!(tip_spec(TipKey::LookHybrid, Lang::Ru).safety, TipSafety::Reversible);
+        assert_eq!(tip_spec(TipKey::LookHybrid, Lang::En).safety, TipSafety::Reversible);
         assert_eq!(tip_spec(TipKey::CacheCleaner, Lang::Ru).safety, TipSafety::Irreversible);
         assert_eq!(tip_spec(TipKey::FileShredder, Lang::Ru).safety, TipSafety::Irreversible);
         assert_eq!(tip_spec(TipKey::PosixDelete, Lang::Ru).safety, TipSafety::Irreversible);

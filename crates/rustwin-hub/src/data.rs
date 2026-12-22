@@ -1958,6 +1958,7 @@ fn parse_schtasks_logon_xml(xml: &str) -> Vec<StartupRow> {
 struct ScheduledTaskCache {
     fetched_at: Option<Instant>,
     in_flight: bool,
+    generation: u64,
     rows: Vec<StartupRow>,
 }
 
@@ -1966,17 +1967,12 @@ fn task_scheduler_cache() -> &'static Mutex<ScheduledTaskCache> {
     CACHE.get_or_init(|| Mutex::new(ScheduledTaskCache::default()))
 }
 
-fn invalidate_task_scheduler_cache() {
-    if let Ok(mut g) = task_scheduler_cache().lock() {
-        g.fetched_at = None;
-    }
-}
-
 /// Non-blocking 60s-cached Task Scheduler Logon/Boot query.
 /// Never stalls the Win32 UI thread: spawns a background refresh when empty/stale and returns cached rows immediately.
+/// Uses a monotonic `generation` guard so an older in-flight `schtasks /Query` can NEVER overwrite a newer toggle.
 fn collect_scheduled_logon_tasks_cached() -> Vec<StartupRow> {
     let lock = task_scheduler_cache();
-    let (rows, need_spawn) = {
+    let (rows, spawn_gen) = {
         let Ok(mut g) = lock.lock() else {
             return Vec::new();
         };
@@ -1985,13 +1981,13 @@ fn collect_scheduled_logon_tasks_cached() -> Vec<StartupRow> {
             .is_some_and(|ts| ts.elapsed() < Duration::from_secs(60));
         let spawn = if !fresh && !g.in_flight {
             g.in_flight = true;
-            true
+            Some(g.generation)
         } else {
-            false
+            None
         };
         (g.rows.clone(), spawn)
     };
-    if need_spawn {
+    if let Some(expected_gen) = spawn_gen {
         std::thread::spawn(move || {
             let schtasks_exe = system32_exe("schtasks.exe");
             let parsed = Command::new(schtasks_exe)
@@ -2003,16 +1999,40 @@ fn collect_scheduled_logon_tasks_cached() -> Vec<StartupRow> {
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
-                .map(|o| parse_schtasks_logon_xml(&decode_console_xml_bytes(&o.stdout)))
-                .unwrap_or_default();
+                .map(|o| parse_schtasks_logon_xml(&decode_console_xml_bytes(&o.stdout)));
             if let Ok(mut g) = task_scheduler_cache().lock() {
-                g.rows = parsed;
-                g.fetched_at = Some(Instant::now());
                 g.in_flight = false;
+                // Only commit if no newer toggle/invalidation bumped `generation` while we ran.
+                if g.generation == expected_gen
+                    && let Some(fresh_rows) = parsed
+                {
+                    g.rows = fresh_rows;
+                    g.fetched_at = Some(Instant::now());
+                }
             }
         });
     }
     rows
+}
+
+/// Verifies a single Task Scheduler task's live `<Settings><Enabled>` state after `/Change`.
+fn query_single_task_enabled(tn: &str) -> Option<bool> {
+    let out = Command::new(system32_exe("schtasks.exe"))
+        .args(["/Query", "/XML", "/TN", tn])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let xml = decode_console_xml_bytes(&out.stdout);
+    let settings_block = xml_tag_text(&xml, "Settings").unwrap_or("");
+    let enabled = !xml_tag_text(settings_block, "Enabled")
+        .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+    Some(enabled)
 }
 
 fn collect_uwp_startup_tasks(out: &mut Vec<StartupRow>) {
@@ -2300,7 +2320,8 @@ pub fn toggle_startup_row(row: &StartupRow, lang: Lang) -> Result<String, String
             return Err("Invalid scheduled task name".into());
         }
         let tn = format!("\\{}", row.name.trim_start_matches('\\'));
-        let flag = if row.enabled { "/DISABLE" } else { "/ENABLE" };
+        let want_enabled = !row.enabled;
+        let flag = if want_enabled { "/ENABLE" } else { "/DISABLE" };
         let status = Command::new(system32_exe("schtasks.exe"))
             .args(["/Change", "/TN", &tn, flag])
             .stdin(Stdio::null())
@@ -2310,32 +2331,64 @@ pub fn toggle_startup_row(row: &StartupRow, lang: Lang) -> Result<String, String
             .output()
             .map_err(|e| format!("schtasks.exe error: {e}"))?;
         if status.status.success() {
+            // Verify live Task Scheduler XML so we never claim DISABLED if Windows or a watchdog
+            // silently kept/reverted the task enabled.
+            let actual_enabled = query_single_task_enabled(&tn).unwrap_or(want_enabled);
             if let Ok(mut g) = task_scheduler_cache().lock() {
+                g.generation = g.generation.wrapping_add(1);
                 for r in &mut g.rows {
                     if r.name == row.name {
-                        r.enabled = !row.enabled;
+                        r.enabled = actual_enabled;
                     }
                 }
+                g.fetched_at = Some(Instant::now());
             }
-            invalidate_task_scheduler_cache();
+            if actual_enabled != want_enabled {
+                return Err(format!(
+                    "{}: {}",
+                    row.name,
+                    tr(
+                        lang,
+                        "Windows/служба не дала изменить состояние задачи (запустите Hub от Администратора или отключите службу автообновления)",
+                        "Windows or an updater service kept this task in its previous state (run Hub as Administrator or disable its updater service)",
+                    )
+                ));
+            }
             return Ok(format!(
                 "{} → {}",
                 row.name,
-                if row.enabled {
-                    tr(lang, "ОТКЛЮЧЕНО", "DISABLED")
-                } else {
+                if want_enabled {
                     tr(lang, "ВКЛЮЧЕНО", "ENABLED")
+                } else {
+                    tr(lang, "ОТКЛЮЧЕНО", "DISABLED")
                 }
             ));
         }
-        return Err(
+        let err_detail = decode_console_xml_bytes(&status.stderr)
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect::<String>();
+        return Err(if err_detail.is_empty() {
             tr(
                 lang,
                 "Для изменения этой задачи планировщика требуются права Администратора",
                 "Modifying this Task Scheduler entry requires Administrator rights",
             )
-            .into(),
-        );
+            .into()
+        } else {
+            format!(
+                "{}: {err_detail}",
+                tr(
+                    lang,
+                    "Планировщик отклонил изменение (нужны права Администратора)",
+                    "Task Scheduler rejected change (Administrator required)",
+                )
+            )
+        });
     }
     // Always toggle StartupFolder via Windows native `StartupApproved\StartupFolder` (NEVER moves/deletes user .lnk files!)
     let elevated = nt_basis::is_process_elevated();

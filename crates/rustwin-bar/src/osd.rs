@@ -30,6 +30,8 @@ const SW_SHOWNOACTIVATE: i32 = 4;
 const HWND_TOPMOST: isize = -1;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SPI_GETWORKAREA: u32 = 0x0030;
+const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWA_BORDER_COLOR: u32 = 34;
 const DWMWCP_ROUND: u32 = 2;
@@ -232,6 +234,26 @@ unsafe extern "system" {
 
 fn to_wide_nul(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+unsafe fn apply_immersive_dark_mode(hwnd: isize, dark: bool) {
+    let flag: i32 = i32::from(dark);
+    unsafe {
+        let hr = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const flag).cast(),
+            size_of::<i32>() as u32,
+        );
+        if hr < 0 {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                (&raw const flag).cast(),
+                size_of::<i32>() as u32,
+            );
+        }
+    }
 }
 
 struct OsdInner {
@@ -463,6 +485,7 @@ impl FloatingOsd {
                 return None;
             }
             let _ = SetLayeredWindowAttributes(hwnd, 0, 245, LWA_ALPHA);
+            apply_immersive_dark_mode(hwnd, theme.is_dark());
             let corner = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -541,11 +564,19 @@ impl FloatingOsd {
         unsafe {
             if let Ok(mut inner) = (*self.inner).try_borrow_mut() {
                 inner.pal = pal;
-                let dpi = inner.dpi;
-                inner.rebuild_fonts(dpi, faces);
+                if inner.faces != faces {
+                    let dpi = inner.dpi;
+                    inner.rebuild_fonts(dpi, faces);
+                }
             }
+            apply_immersive_dark_mode(self.hwnd, theme.is_dark());
         }
         self.apply_border_if_changed(pal.accent);
+        if self.hide_at.is_some() {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
     }
 
     pub fn show_volume(&mut self, pct: u32, muted: bool) {

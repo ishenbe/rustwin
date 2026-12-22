@@ -507,6 +507,7 @@ pub(crate) enum InstallScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SetupLook {
     Classic,
+    Hybrid,
     Full,
 }
 
@@ -514,9 +515,10 @@ impl SetupLook {
     fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "classic" | "windows" | "native" => Ok(Self::Classic),
+            "hybrid" | "windows-plus" | "windows-visual" | "win-native" => Ok(Self::Hybrid),
             "full" | "rustwin" | "cosmic" => Ok(Self::Full),
             other => Err(format!(
-                "invalid --look '{other}' (expected 'classic' or 'full')"
+                "invalid --look '{other}' (expected 'classic', 'hybrid', or 'full')"
             )),
         }
     }
@@ -524,7 +526,20 @@ impl SetupLook {
     fn as_str(self) -> &'static str {
         match self {
             Self::Classic => "classic",
+            Self::Hybrid => "hybrid",
             Self::Full => "full",
+        }
+    }
+
+    pub(crate) fn enables_wings(self) -> bool {
+        matches!(self, Self::Hybrid | Self::Full)
+    }
+
+    fn look_cli_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Classic => &["look", "classic", "--no-theme"],
+            Self::Hybrid => &["look", "hybrid", "--no-theme"],
+            Self::Full => &["look", "full"],
         }
     }
 }
@@ -1377,12 +1392,16 @@ fn resolve_autostart_action(
 /// `(start_daemon, start_bar, launch_hub, launch_onboarding)`.
 /// On upgrade, every component that was running before upgrade is restarted even under `--quiet`,
 /// and `--onboarding` is NEVER passed. Fresh `--install --quiet` stays clean (no background spawns).
+/// Interactive (`!quiet`) installs with `Hybrid` or `Full` launch `rustwin-bar.exe` cleanly.
+#[allow(clippy::too_many_arguments)]
 fn resolve_post_install_launches(
     is_upgrade: bool,
     quiet: bool,
     start_daemon_req: bool,
     launch_hub_req: bool,
     launch_onboarding_req: bool,
+    look_action: Option<SetupLook>,
+    effective_look: SetupLook,
     before: RunningSnapshot,
 ) -> (bool, bool, bool, bool) {
     let start_daemon = if is_upgrade {
@@ -1390,7 +1409,12 @@ fn resolve_post_install_launches(
     } else {
         start_daemon_req
     };
-    let start_bar = is_upgrade && before.bar;
+    let wants_bar_for_look = !quiet && start_daemon_req && effective_look.enables_wings();
+    let start_bar = if is_upgrade {
+        (before.bar && look_action != Some(SetupLook::Classic)) || wants_bar_for_look
+    } else {
+        wants_bar_for_look
+    };
     let launch_hub = if is_upgrade {
         launch_hub_req || before.hub
     } else {
@@ -1485,10 +1509,7 @@ fn write_machine_look_manifest(data_dir: &Path, look: SetupLook) -> Result<(), S
         return Err(format!("Refusing reparse manifest path: {}", path.display()));
     }
     let existing = fs::read_to_string(&path).unwrap_or_default();
-    let enabled = match look {
-        SetupLook::Classic => "false",
-        SetupLook::Full => "true",
-    };
+    let enabled = if look.enables_wings() { "true" } else { "false" };
     let s1 = upsert_toml_root_kv(&existing, "look_mode", &format!("\"{}\"", look.as_str()));
     let s2 = upsert_toml_root_kv(&s1, "active_border", enabled);
     let updated = upsert_toml_root_kv(&s2, "stage_a_floating_wings", enabled);
@@ -2872,18 +2893,17 @@ where
                 82,
                 match target_look {
                     SetupLook::Classic => "Применение вида: Привычный Windows (classic)...",
+                    SetupLook::Hybrid => "Применение вида: Визуал Windows · Всё наше (hybrid)...",
                     SetupLook::Full => "Применение вида: Полный RustWin OS (full)...",
                 },
                 match target_look {
                     SetupLook::Classic => "Applying look: Familiar Windows (classic)...",
+                    SetupLook::Hybrid => "Applying look: Windows Look · All RustWin (hybrid)...",
                     SetupLook::Full => "Applying look: Full RustWin OS (full)...",
                 },
             );
             let cli = target.join("rustwin.exe");
-            let look_args: &[&str] = match target_look {
-                SetupLook::Classic => &["look", "classic", "--no-theme"],
-                SetupLook::Full => &["look", "full"],
-            };
+            let look_args = target_look.look_cli_args();
             // Silent/unattended Machine-scope installs (WinGet / MSI / CI `--quiet`) persist the
             // requested look into `data\rustwin-os.toml` and skip cross-token `seclogon` spawns
             // (interactive installs apply immediately in the user's desktop session).
@@ -2920,8 +2940,13 @@ where
             );
         }
 
+        let reported_look = look_action
+            .or_else(|| read_existing_look(req.scope, &target))
+            .unwrap_or(SetupLook::Classic);
+
         // P0-2 + P1-2: Restart every previously-running component on upgrade (even under `--quiet`),
         // start elevated supervisor task on Machine scope when present (verified via IPC ping),
+        // launch `rustwin-bar.exe` cleanly for interactive `Hybrid` / `Full` installs,
         // and pass `--updated` (NEVER `--onboarding`) when relaunching Hub after an upgrade.
         let (start_daemon, start_bar, launch_hub, effective_onboarding) =
             resolve_post_install_launches(
@@ -2930,6 +2955,8 @@ where
                 req.start_daemon,
                 req.launch_hub_immediately,
                 req.launch_onboarding,
+                look_action,
+                reported_look,
                 running_before,
             );
 
@@ -2969,9 +2996,6 @@ where
             }
         }
 
-        let reported_look = look_action
-            .or_else(|| read_existing_look(req.scope, &target))
-            .unwrap_or(SetupLook::Classic);
         let sel_refs: Vec<&str> = req.selected_apps.iter().map(String::as_str).collect();
         let selected_est_mb = suite_catalog::estimate_total_mb(&sel_refs);
         on_progress(100, "Готово!", "Complete!");
@@ -4143,7 +4167,12 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
 }
 
 /// Constructs a realistic pre-populated `SetupApp` for headless `--test-render-setup` verification.
-fn build_test_render_app(screen_name: &str, dpi: u32, ru: bool) -> Result<SetupApp, String> {
+fn build_test_render_app(
+    screen_name: &str,
+    dpi: u32,
+    ru: bool,
+    look: SetupLook,
+) -> Result<SetupApp, String> {
     let dpi = dpi.clamp(96, 288);
     let w = dip(dpi, DEFAULT_W_DIP);
     let h = dip(dpi, DEFAULT_H_DIP);
@@ -4158,7 +4187,7 @@ fn build_test_render_app(screen_name: &str, dpi: u32, ru: bool) -> Result<SetupA
         h,
         ru,
         InstallScope::User,
-        SetupLook::Classic,
+        look,
         true,
         false,
         false,
@@ -4192,7 +4221,7 @@ fn build_test_render_app(screen_name: &str, dpi: u32, ru: bool) -> Result<SetupA
                 file_count: 17,
                 total_bytes: 5_540_000,
                 target_dir: PathBuf::from(r"%LOCALAPPDATA%\RustWin"),
-                look: SetupLook::Classic,
+                look,
                 scope: InstallScope::User,
                 selected_apps: sel,
                 selected_est_mb: est_mb,
@@ -4270,7 +4299,7 @@ fn main() {
             "--no-autostart" => autostart_explicit = Some(false),
             "--look" => {
                 let Some(v) = args.get(i + 1) else {
-                    cli_usage_err("--look requires <classic|full>");
+                    cli_usage_err("--look requires <classic|hybrid|full>");
                 };
                 match SetupLook::parse(v) {
                     Ok(l) => look_explicit = Some(l),
@@ -4358,8 +4387,14 @@ fn main() {
             std::process::exit(1);
         }
         let dpi = dpi_override.unwrap_or(96);
-        let code = match build_test_render_app(&screen_name, dpi, lang_override.unwrap_or(true))
-            .and_then(|mut app| render::render_app_to_png(&mut app, &out_png))
+        let render_look = look_explicit.unwrap_or(SetupLook::Classic);
+        let code = match build_test_render_app(
+            &screen_name,
+            dpi,
+            lang_override.unwrap_or(true),
+            render_look,
+        )
+        .and_then(|mut app| render::render_app_to_png(&mut app, &out_png))
         {
             Ok(()) => {
                 println!(
@@ -4676,8 +4711,34 @@ mod tests {
         assert!(InstallScope::parse("bogus").is_err());
 
         assert_eq!(SetupLook::parse("classic"), Ok(SetupLook::Classic));
+        assert_eq!(SetupLook::parse("windows"), Ok(SetupLook::Classic));
+        assert_eq!(SetupLook::parse("native"), Ok(SetupLook::Classic));
+        assert_eq!(SetupLook::parse("hybrid"), Ok(SetupLook::Hybrid));
+        assert_eq!(SetupLook::parse("windows-plus"), Ok(SetupLook::Hybrid));
+        assert_eq!(SetupLook::parse("windows-visual"), Ok(SetupLook::Hybrid));
+        assert_eq!(SetupLook::parse("win-native"), Ok(SetupLook::Hybrid));
+        assert_eq!(SetupLook::parse("  HYBRID  "), Ok(SetupLook::Hybrid));
         assert_eq!(SetupLook::parse("full"), Ok(SetupLook::Full));
+        assert_eq!(SetupLook::parse("rustwin"), Ok(SetupLook::Full));
+        assert_eq!(SetupLook::parse("cosmic"), Ok(SetupLook::Full));
         assert!(SetupLook::parse("neon").is_err());
+
+        assert_eq!(SetupLook::Classic.as_str(), "classic");
+        assert_eq!(SetupLook::Hybrid.as_str(), "hybrid");
+        assert_eq!(SetupLook::Full.as_str(), "full");
+
+        assert_eq!(
+            SetupLook::Classic.look_cli_args(),
+            &["look", "classic", "--no-theme"]
+        );
+        assert_eq!(
+            SetupLook::Hybrid.look_cli_args(),
+            &["look", "hybrid", "--no-theme"]
+        );
+        assert_eq!(SetupLook::Full.look_cli_args(), &["look", "full"]);
+        assert!(!SetupLook::Classic.enables_wings());
+        assert!(SetupLook::Hybrid.enables_wings());
+        assert!(SetupLook::Full.enables_wings());
 
         // Strict LPE separation: User requires unelevated, Machine requires elevated
         assert!(validate_scope_elevation(InstallScope::User, false).is_ok());
@@ -4916,10 +4977,11 @@ mod tests {
 
     #[test]
     fn all_three_screens_layout_bounds_and_disjoint_hit_rects_at_96_and_216_dpi() {
-        for dpi in [96u32, 216u32] {
+        for dpi in [96u32, 144u32, 173u32, 216u32] {
             for ru in [true, false] {
                 for screen_name in ["screen1", "screen2", "screen3"] {
-                    let mut app = build_test_render_app(screen_name, dpi, ru).unwrap();
+                    let mut app =
+                        build_test_render_app(screen_name, dpi, ru, SetupLook::Classic).unwrap();
                     let dib = render::OffscreenDib::new(0, app.w, app.h).expect("dib");
                     render::paint_app_into_dc(&mut app, dib.hdc());
 
@@ -4960,6 +5022,7 @@ mod tests {
                     match screen_name {
                         "screen1" => {
                             assert!(app.hits.iter().any(|h| h.act == BtnAction::SelectLook(SetupLook::Classic)));
+                            assert!(app.hits.iter().any(|h| h.act == BtnAction::SelectLook(SetupLook::Hybrid)));
                             assert!(app.hits.iter().any(|h| h.act == BtnAction::SelectLook(SetupLook::Full)));
                             assert!(app.hits.iter().any(|h| h.act == BtnAction::OpenPacks));
                             assert!(app.hits.iter().any(|h| h.act == BtnAction::DoInstall));
@@ -4994,12 +5057,15 @@ mod tests {
 
     #[test]
     fn wizard_click_state_machine_and_radio_groups_work_cleanly() {
-        let mut app = build_test_render_app("screen1", 96, true).unwrap();
+        let mut app = build_test_render_app("screen1", 96, true, SetupLook::Classic).unwrap();
         assert_eq!(app.screen, SetupScreen::Main);
         assert_eq!(app.look, SetupLook::Classic);
         assert!(app.autostart);
 
-        // Switch look to Full and open Packs screen
+        // Switch look Classic -> Hybrid -> Full and open Packs screen
+        app.click(BtnAction::SelectLook(SetupLook::Hybrid), 0);
+        assert_eq!(app.look, SetupLook::Hybrid);
+        assert!(app.look_user_changed);
         app.click(BtnAction::SelectLook(SetupLook::Full), 0);
         assert_eq!(app.look, SetupLook::Full);
         app.click(BtnAction::OpenPacks, 0);
@@ -5032,7 +5098,7 @@ mod tests {
         assert!(!app.busy, "DoRestoreWindows must wait for confirmation before entering busy state");
 
         // Scrollbar thumb dragging updates scroll offset smoothly and clamps cleanly
-        let mut s2 = build_test_render_app("screen2", 96, true).unwrap();
+        let mut s2 = build_test_render_app("screen2", 96, true, SetupLook::Classic).unwrap();
         let dib = render::OffscreenDib::new(0, s2.w, s2.h).expect("dib");
         render::paint_app_into_dc(&mut s2, dib.hdc());
         assert!(s2.pack_max_scroll > 0);
@@ -5064,11 +5130,13 @@ mod tests {
         assert!(detect_is_upgrade(&dir));
         let _ = fs::remove_dir_all(&dir);
 
-        // 2. Look preservation on upgrade vs fresh default
+        // 2. Look preservation on upgrade vs fresh default (including Hybrid!)
         assert_eq!(resolve_look_action(false, None), Some(SetupLook::Classic));
+        assert_eq!(resolve_look_action(false, Some(SetupLook::Hybrid)), Some(SetupLook::Hybrid));
         assert_eq!(resolve_look_action(false, Some(SetupLook::Full)), Some(SetupLook::Full));
         assert_eq!(resolve_look_action(true, None), None);
         assert_eq!(resolve_look_action(true, Some(SetupLook::Classic)), Some(SetupLook::Classic));
+        assert_eq!(resolve_look_action(true, Some(SetupLook::Hybrid)), Some(SetupLook::Hybrid));
 
         // 3. Autostart preservation + P1-2/N4 supervisor stale-Run cleanup
         assert_eq!(resolve_autostart_action(false, None, InstallScope::User, false), Some(true));
@@ -5079,35 +5147,137 @@ mod tests {
         assert_eq!(resolve_autostart_action(false, None, InstallScope::Machine, true), Some(false));
         assert_eq!(resolve_autostart_action(true, Some(false), InstallScope::Machine, true), Some(false));
 
-        // 4. Post-install launch matrix: quiet fresh stays clean; quiet upgrade restarts running components;
-        //    onboarding is NEVER launched on upgrade!
+        // 4. Post-install launch matrix: quiet fresh stays clean; interactive Hybrid & Full launch bar;
+        //    quiet upgrade restarts running components; onboarding is NEVER launched on upgrade!
         let none_running = RunningSnapshot::default();
         assert_eq!(
-            resolve_post_install_launches(false, true, false, false, false, none_running),
+            resolve_post_install_launches(
+                false,
+                true,
+                false,
+                false,
+                false,
+                Some(SetupLook::Hybrid),
+                SetupLook::Hybrid,
+                none_running,
+            ),
             (false, false, false, false)
         );
         assert_eq!(
-            resolve_post_install_launches(false, false, true, true, true, none_running),
+            resolve_post_install_launches(
+                false,
+                false,
+                true,
+                true,
+                true,
+                Some(SetupLook::Classic),
+                SetupLook::Classic,
+                none_running,
+            ),
             (true, false, true, true)
+        );
+        assert_eq!(
+            resolve_post_install_launches(
+                false,
+                false,
+                true,
+                false,
+                true,
+                Some(SetupLook::Hybrid),
+                SetupLook::Hybrid,
+                none_running,
+            ),
+            (true, true, false, true)
+        );
+        assert_eq!(
+            resolve_post_install_launches(
+                false,
+                false,
+                true,
+                false,
+                true,
+                Some(SetupLook::Full),
+                SetupLook::Full,
+                none_running,
+            ),
+            (true, true, false, true)
         );
         let running = RunningSnapshot { daemon: true, bar: true, hub: true };
         assert_eq!(
-            resolve_post_install_launches(true, true, false, false, false, running),
+            resolve_post_install_launches(
+                true,
+                true,
+                false,
+                false,
+                false,
+                None,
+                SetupLook::Hybrid,
+                running,
+            ),
             (true, true, true, false)
         );
         assert_eq!(
-            resolve_post_install_launches(true, false, true, true, true, none_running),
+            resolve_post_install_launches(
+                true,
+                false,
+                true,
+                true,
+                true,
+                None,
+                SetupLook::Classic,
+                none_running,
+            ),
+            (true, false, true, false)
+        );
+        // Switching explicitly to Classic during upgrade must not relaunch old bar
+        assert_eq!(
+            resolve_post_install_launches(
+                true,
+                true,
+                false,
+                false,
+                false,
+                Some(SetupLook::Classic),
+                SetupLook::Classic,
+                running,
+            ),
             (true, false, true, false)
         );
 
-        // 5. Machine look manifest roundtrip preserves existing keys and parses back cleanly
+        // 5. Machine look manifest roundtrip preserves existing keys and parses back cleanly (Hybrid + Full)
         let mdir = make_temp_dir("look-manifest");
         fs::write(mdir.join("rustwin-os.toml"), "mode = \"gaming\"\n[custom]\nfoo = 1\n").unwrap();
+        write_machine_look_manifest(&mdir, SetupLook::Hybrid).expect("write hybrid manifest");
+        let raw_hybrid = fs::read_to_string(mdir.join("rustwin-os.toml")).unwrap();
+        assert!(raw_hybrid.contains("mode = \"gaming\""));
+        assert!(raw_hybrid.contains("foo = 1"));
+        assert!(raw_hybrid.contains("look_mode = \"hybrid\""));
+        assert!(raw_hybrid.contains("active_border = true"));
+        assert!(raw_hybrid.contains("stage_a_floating_wings = true"));
+        assert_eq!(parse_look_from_toml(&raw_hybrid), Some(SetupLook::Hybrid));
+
         write_machine_look_manifest(&mdir, SetupLook::Full).expect("write full manifest");
         let raw = fs::read_to_string(mdir.join("rustwin-os.toml")).unwrap();
         assert!(raw.contains("mode = \"gaming\""));
         assert!(raw.contains("foo = 1"));
         assert_eq!(parse_look_from_toml(&raw), Some(SetupLook::Full));
         let _ = fs::remove_dir_all(&mdir);
+    }
+
+    #[test]
+    fn hybrid_look_screen3_renders_cleanly_at_all_dpis() {
+        for dpi in [96u32, 144u32, 173u32] {
+            for ru in [true, false] {
+                let mut s1 = build_test_render_app("screen1", dpi, ru, SetupLook::Hybrid).unwrap();
+                let dib1 = render::OffscreenDib::new(0, s1.w, s1.h).expect("dib s1");
+                render::paint_app_into_dc(&mut s1, dib1.hdc());
+                assert_eq!(s1.look, SetupLook::Hybrid);
+
+                let mut s3 = build_test_render_app("screen3", dpi, ru, SetupLook::Hybrid).unwrap();
+                let dib3 = render::OffscreenDib::new(0, s3.w, s3.h).expect("dib s3");
+                render::paint_app_into_dc(&mut s3, dib3.hdc());
+                assert!(s3.hits.iter().any(|h| h.act == BtnAction::LaunchHubAndClose));
+            }
+        }
     }
 }

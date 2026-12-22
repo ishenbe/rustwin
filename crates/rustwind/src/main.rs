@@ -88,6 +88,12 @@ static TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STANDBY_PURGES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static STANDBY_FREED_MIB_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LAST_IPC_STANDBY_PURGE_SECS: AtomicU64 = AtomicU64::new(0);
+static OOM_GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static OOM_RESCUES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static TRAY_RAM_RESCUE_BUSY: AtomicBool = AtomicBool::new(false);
+static GLOBAL_LEASE_BROKER: OnceLock<Arc<rustwin_vram::gpu_lease::SharedLeaseBroker>> =
+    OnceLock::new();
+static GLOBAL_OSD_QUEUE: OnceLock<Arc<rustwin_vram::ipc::OsdRingQueue>> = OnceLock::new();
 static BAR_RESTARTS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static PAGE_THROTTLED_LIVE: AtomicU64 = AtomicU64::new(0);
 /// Shared coalescing guard ensuring at most ONE local AI runtime yield pass runs at a time
@@ -646,6 +652,7 @@ unsafe extern "system" {
         lpTotalNumberOfBytes: *mut u64,
         lpTotalNumberOfFreeBytes: *mut u64,
     ) -> i32;
+    fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: u32) -> u32;
 }
 
 #[link(name = "advapi32")]
@@ -2332,6 +2339,500 @@ fn should_purge_standby_now(
         && mem.standby_mib >= STANDBY_PURGE_MIN_STANDBY_MIB
 }
 
+const OOM_STAGE1_COOLDOWN_SECS: u64 = 45;
+const OOM_STAGE2_COOLDOWN_SECS: u64 = 15;
+const OOM_MAX_TRIM_PROCS_PER_PASS: usize = 96;
+
+/// 2-stage Automatic Emergency OOM & Commit Survival Guard preventing `dwm.exe 0xc00001ad`
+/// (`STATUS_COMMITMENT_LIMIT`) crashes when Windows commit charge approaches exhaustion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OomGuardStage {
+    Healthy,
+    Stage1Relief,
+    Stage2Survival,
+}
+
+/// Pure, zero-syscall classifier evaluating physical RAM + commit charge pressure.
+fn evaluate_oom_guard_stage(st: &nt_basis::CommitMemoryStatus) -> OomGuardStage {
+    if st.commit_load_pct >= 95
+        || (st.total_commit_mib >= 4096 && st.avail_commit_mib < 1024)
+        || (st.total_phys_mib >= 4096 && st.avail_phys_mib < 768)
+    {
+        return OomGuardStage::Stage2Survival;
+    }
+    if st.commit_load_pct >= 90
+        || st.ram_load_pct >= 92
+        || (st.total_commit_mib >= 4096 && st.avail_commit_mib < 2048)
+    {
+        return OomGuardStage::Stage1Relief;
+    }
+    OomGuardStage::Healthy
+}
+
+fn should_trigger_oom_guard(
+    stage: OomGuardStage,
+    last_stage1: Option<Instant>,
+    last_stage2: Option<Instant>,
+    now: Instant,
+) -> bool {
+    match stage {
+        OomGuardStage::Healthy => false,
+        OomGuardStage::Stage1Relief => last_stage1
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(OOM_STAGE1_COOLDOWN_SECS)),
+        OomGuardStage::Stage2Survival => last_stage2
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(OOM_STAGE2_COOLDOWN_SECS)),
+    }
+}
+
+/// Strict working-set trim allowlist for Emergency OOM Rescue.
+/// NEVER matches core OS processes (`dwm`, `csrss`, `explorer`, `rustyfiles`, `rustwind`),
+/// active games, or anti-cheat processes.
+fn is_oom_trim_allowlisted(base_lower: &str, aggressive: bool) -> bool {
+    if is_anticheat_process_name(base_lower)
+        || is_known_game_indicator(base_lower, None)
+        || matches!(
+            base_lower,
+            "dwm.exe"
+                | "csrss.exe"
+                | "explorer.exe"
+                | "rustyfiles.exe"
+                | "rustyfiles-shellguard.exe"
+                | "rustwind.exe"
+                | "rustwin.exe"
+                | "rustwin-hub.exe"
+                | "rustwin-bar.exe"
+                | "rustwin-pad.exe"
+                | "rustwin-palette.exe"
+                | "audiodg.exe"
+                | "winlogon.exe"
+                | "lsass.exe"
+                | "services.exe"
+                | "smss.exe"
+                | "wininit.exe"
+                | "textinputhost.exe"
+                | "ctfmon.exe"
+        )
+    {
+        return false;
+    }
+    let stage1_ok = matches!(
+        base_lower,
+        "chrome.exe"
+            | "brave.exe"
+            | "msedge.exe"
+            | "msedgewebview2.exe"
+            | "firefox.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "arc.exe"
+            | "waterfox.exe"
+            | "zen.exe"
+            | "browser.exe"
+            | "discord.exe"
+            | "slack.exe"
+            | "teams.exe"
+            | "ms-teams.exe"
+            | "spotify.exe"
+            | "telegram.exe"
+            | "ayugram.exe"
+            | "whatsapp.exe"
+            | "notion.exe"
+            | "obsidian.exe"
+            | "figma.exe"
+            | "widgets.exe"
+            | "widgetservice.exe"
+            | "steamwebhelper.exe"
+            | "riotclientuxrender.exe"
+    );
+    if stage1_ok {
+        return true;
+    }
+    if !aggressive {
+        return false;
+    }
+    matches!(
+        base_lower,
+        "code.exe"
+            | "codium.exe"
+            | "vscodium.exe"
+            | "cursor.exe"
+            | "windsurf.exe"
+            | "antigravity.exe"
+            | "electron.exe"
+            | "node.exe"
+            | "deno.exe"
+            | "bun.exe"
+            | "rust-analyzer.exe"
+            | "clangd.exe"
+            | "pyright-langserver.exe"
+            | "tsserver.exe"
+            | "java.exe"
+            | "javaw.exe"
+            | "dotnet.exe"
+    )
+}
+
+struct EmergencyRamRescueResult {
+    freed_mib: u64,
+    ram_pct: u32,
+    commit_pct: u32,
+    avail_commit_mib: u64,
+    trimmed_procs: usize,
+}
+
+fn signal_oom_ai_yield(lease_broker: &Arc<rustwin_vram::gpu_lease::SharedLeaseBroker>) {
+    let self_pid = std::process::id();
+    let now_u = rustwin_vram::gpu_lease::LeaseBroker::now_mono();
+    if let Ok(mut b) = lease_broker.0.lock()
+        && let Ok(acq) = b.acquire(
+            self_pid,
+            "oom-guard",
+            self_pid,
+            None,
+            rustwin_vram::gpu_lease::LeasePriority::Game,
+            0,
+            20,
+            now_u,
+        )
+    {
+        // Releasing immediately keeps `yield_requested = true` on preempted AI leases and
+        // activates the 20s anti-flap cooldown without occupying a permanent lease slot.
+        let _ = b.release(acq.lease_id, self_pid, None, true, now_u);
+    }
+    if !ANTICHEAT_ACTIVE_FLAG.load(Ordering::Acquire)
+        && LEASE_YIELD_BUSY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        let spawned = std::thread::Builder::new()
+            .name("rustwind-oom-yield".into())
+            .spawn(|| {
+                let _guard = AtomicFlagClearGuard(&LEASE_YIELD_BUSY);
+                let _ = rustwin_vram::ai_adapters::yield_local_ai_runtimes(false);
+            });
+        if spawned.is_err() {
+            LEASE_YIELD_BUSY.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn run_emergency_ram_rescue(
+    stage: OomGuardStage,
+    lease_broker: &Arc<rustwin_vram::gpu_lease::SharedLeaseBroker>,
+    osd_queue: &Arc<rustwin_vram::ipc::OsdRingQueue>,
+    emit_osd: bool,
+) -> EmergencyRamRescueResult {
+    let before = nt_basis::query_commit_memory_status();
+    let aggressive = stage == OomGuardStage::Stage2Survival;
+    let mut standby_freed_mib = 0u64;
+
+    if nt_basis::is_process_elevated()
+        && let Ok(res) = nt_basis::purge_standby_list(!aggressive)
+    {
+        standby_freed_mib = res.freed_mib;
+        STANDBY_PURGES_TOTAL.fetch_add(1, Ordering::Relaxed);
+        STANDBY_FREED_MIB_TOTAL.fetch_add(res.freed_mib, Ordering::Relaxed);
+    }
+
+    signal_oom_ai_yield(lease_broker);
+
+    let mut trimmed_procs = 0usize;
+    if !ANTICHEAT_ACTIVE_FLAG.load(Ordering::Acquire) {
+        let fg_pid = foreground_pid();
+        let self_pid = std::process::id();
+        let procs = list_processes_with_parent();
+        let fg_exe = procs
+            .iter()
+            .find(|(pid, _, _)| *pid == fg_pid)
+            .map(|(_, _, name)| exe_basename_lower(name));
+
+        for (pid, _, name) in &procs {
+            if trimmed_procs >= OOM_MAX_TRIM_PROCS_PER_PASS {
+                break;
+            }
+            if *pid <= 4 || *pid == self_pid || *pid == fg_pid {
+                continue;
+            }
+            let base = exe_basename_lower(name);
+            if !aggressive && fg_exe.as_deref() == Some(base.as_str()) {
+                continue;
+            }
+            if !is_oom_trim_allowlisted(&base, aggressive) {
+                continue;
+            }
+            if *pid == foreground_pid() {
+                continue;
+            }
+            if trim_process_working_set(*pid) {
+                trimmed_procs += 1;
+            }
+        }
+    }
+
+    let after = nt_basis::query_commit_memory_status();
+    let phys_gain = after.avail_phys_mib.saturating_sub(before.avail_phys_mib);
+    let commit_gain = after.avail_commit_mib.saturating_sub(before.avail_commit_mib);
+    let freed_mib = standby_freed_mib.max(phys_gain).max(commit_gain);
+    OOM_RESCUES_TOTAL.fetch_add(1, Ordering::Relaxed);
+
+    if emit_osd {
+        let ru = rustwin_vram::paths::is_ui_russian();
+        osd_queue.push(rustwin_vram::ipc::OsdEvent {
+            title: if ru {
+                "АВАРИЙНЫЙ РЕЖИМ RAM".into()
+            } else {
+                "EMERGENCY RAM RESCUE".into()
+            },
+            value: if ru {
+                format!(
+                    "Аварийный режим RAM: освобождено {freed_mib} МБ (Commit {}%)",
+                    after.commit_load_pct
+                )
+            } else {
+                format!(
+                    "Emergency RAM Rescue: freed {freed_mib} MiB (Commit {}%)",
+                    after.commit_load_pct
+                )
+            },
+            pct: after.commit_load_pct.min(100),
+            tone: "amber".into(),
+        });
+    }
+
+    EmergencyRamRescueResult {
+        freed_mib,
+        ram_pct: after.ram_load_pct,
+        commit_pct: after.commit_load_pct,
+        avail_commit_mib: after.avail_commit_mib,
+        trimmed_procs,
+    }
+}
+
+fn step_automatic_oom_guard(
+    mode: &str,
+    anticheat_active: bool,
+    last_stage1: &mut Option<Instant>,
+    last_stage2: &mut Option<Instant>,
+    lease_broker: &Arc<rustwin_vram::gpu_lease::SharedLeaseBroker>,
+    osd_queue: &Arc<rustwin_vram::ipc::OsdRingQueue>,
+) {
+    if mode.eq_ignore_ascii_case("stock") || anticheat_active {
+        OOM_GUARD_ACTIVE.store(false, Ordering::Release);
+        return;
+    }
+    let mem = nt_basis::query_commit_memory_status();
+    let stage = evaluate_oom_guard_stage(&mem);
+    OOM_GUARD_ACTIVE.store(stage != OomGuardStage::Healthy, Ordering::Release);
+    let now = Instant::now();
+    if !should_trigger_oom_guard(stage, *last_stage1, *last_stage2, now) {
+        return;
+    }
+    match stage {
+        OomGuardStage::Healthy => {}
+        OomGuardStage::Stage1Relief => {
+            *last_stage1 = Some(now);
+            let _ = run_emergency_ram_rescue(stage, lease_broker, osd_queue, false);
+        }
+        OomGuardStage::Stage2Survival => {
+            *last_stage2 = Some(now);
+            *last_stage1 = Some(now);
+            let _ = run_emergency_ram_rescue(stage, lease_broker, osd_queue, true);
+        }
+    }
+}
+
+/// Invoked from the tray icon menu (`CMD_RAM_RESCUE`) to trigger an immediate in-process
+/// Stage 2 Emergency RAM Rescue without blocking the tray Win32 message loop.
+pub(crate) fn trigger_tray_ram_rescue() {
+    if TRAY_RAM_RESCUE_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("rustwind-tray-ram-rescue".into())
+        .spawn(|| {
+            let _guard = AtomicFlagClearGuard(&TRAY_RAM_RESCUE_BUSY);
+            if let (Some(leases), Some(osd)) = (GLOBAL_LEASE_BROKER.get(), GLOBAL_OSD_QUEUE.get()) {
+                let _ = run_emergency_ram_rescue(OomGuardStage::Stage2Survival, leases, osd, true);
+            } else {
+                let _ = rustwin_vram::ipc::send_request("{\"cmd\":\"ram.emergency_rescue\"}", 6000);
+            }
+        });
+    if spawned.is_err() {
+        TRAY_RAM_RESCUE_BUSY.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpcDnsPreset {
+    Dhcp,
+    Cloudflare,
+    Google,
+    Quad9,
+}
+
+impl IpcDnsPreset {
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dhcp" => Some(Self::Dhcp),
+            "cloudflare" => Some(Self::Cloudflare),
+            "google" => Some(Self::Google),
+            "quad9" => Some(Self::Quad9),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Dhcp => "dhcp",
+            Self::Cloudflare => "cloudflare",
+            Self::Google => "google",
+            Self::Quad9 => "quad9",
+        }
+    }
+
+    fn static_ips(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Dhcp => None,
+            Self::Cloudflare => Some(("1.1.1.1", "1.0.0.1")),
+            Self::Google => Some(("8.8.8.8", "8.8.4.4")),
+            Self::Quad9 => Some(("9.9.9.9", "149.112.112.112")),
+        }
+    }
+}
+
+fn validate_dns_adapter_name(raw: &str) -> Result<&str, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().count() > 128 {
+        return Err("invalid adapter name (must be 1..=128 chars)");
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '`' | '$' | '%' | '=' | '^' | '\\' | '/' | '!'
+            )
+    }) {
+        return Err("unsafe characters in adapter name");
+    }
+    Ok(trimmed)
+}
+
+fn system32_netsh_path() -> PathBuf {
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let sys32 = if len > 0 && len < buf.len() {
+        PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+    } else {
+        PathBuf::from(format!(
+            "{}:\\Windows\\System32",
+            rustwin_vram::paths::system_drive_letter()
+        ))
+    };
+    sys32.join("netsh.exe")
+}
+
+fn handle_sys_set_dns_ipc(req: &str, daemon_is_elevated: bool) -> String {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if !daemon_is_elevated {
+        return "{\"ok\":false,\"error\":\"Administrator privileges required to change DNS\"}"
+            .into();
+    }
+    let raw_adapter = rustwin_vram::ipc::ipc_get_str(req, "adapter").unwrap_or_default();
+    let adapter = match validate_dns_adapter_name(&raw_adapter) {
+        Ok(a) => a,
+        Err(e) => return format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(e)),
+    };
+    let raw_preset = rustwin_vram::ipc::ipc_get_str(req, "preset").unwrap_or_default();
+    let Some(preset) = IpcDnsPreset::parse(&raw_preset) else {
+        return format!(
+            "{{\"ok\":false,\"error\":\"invalid dns preset (allowed: dhcp|cloudflare|google|quad9): {}\"}}",
+            json_escape(&raw_preset)
+        );
+    };
+
+    let _ = rustwin_vram::journal::record_before_mutation(
+        "network",
+        "set_dns",
+        adapter,
+        "DNS",
+        "previous",
+        preset.as_str(),
+    );
+
+    let netsh = system32_netsh_path();
+    let name_arg = format!("name={adapter}");
+    let out = match preset.static_ips() {
+        None => Command::new(&netsh)
+            .args(["interface", "ip", "set", "dns", &name_arg, "source=dhcp"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output(),
+        Some((primary, secondary)) => {
+            let primary_res = Command::new(&netsh)
+                .args([
+                    "interface",
+                    "ip",
+                    "set",
+                    "dns",
+                    &name_arg,
+                    "static",
+                    primary,
+                    "primary",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            if let Ok(ref o1) = primary_res
+                && o1.status.success()
+            {
+                let _ = Command::new(&netsh)
+                    .args(["interface", "ip", "add", "dns", &name_arg, secondary, "index=2"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
+            primary_res
+        }
+    };
+
+    match out {
+        Ok(o) if o.status.success() => format!(
+            "{{\"ok\":true,\"adapter\":\"{}\",\"preset\":\"{}\",\"message\":\"DNS ({}) -> {}\"}}",
+            json_escape(adapter),
+            preset.as_str(),
+            json_escape(adapter),
+            preset.as_str(),
+        ),
+        Ok(o) => {
+            let err_txt = String::from_utf8_lossy(&o.stderr);
+            let out_txt = String::from_utf8_lossy(&o.stdout);
+            let detail = err_txt
+                .lines()
+                .chain(out_txt.lines())
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("netsh failed");
+            format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(detail))
+        }
+        Err(e) => format!(
+            "{{\"ok\":false,\"error\":\"{}\"}}",
+            json_escape(&format!("netsh spawn failed: {e}"))
+        ),
+    }
+}
+
 /// Process identity keyed by `(pid, creation_time_100ns)` so PID reuse can never cause
 /// restore/throttle operations to touch an unrelated or protected process.
 type ProcKey = (u32, u64);
@@ -3321,9 +3822,12 @@ fn format_telemetry_json(
     let gpu_pstate_json = thermals
         .pstate_label()
         .map_or_else(|| "null".into(), |p| format!("\"{p}\""));
+    let commit_mem = nt_basis::query_commit_memory_status();
+    let oom_guard_active = OOM_GUARD_ACTIVE.load(Ordering::Acquire);
+    let oom_rescues_total = OOM_RESCUES_TOTAL.load(Ordering::Relaxed);
 
     format!(
-        "{{\n  \"pid\": {},\n  \"timestamp_unix\": {now},\n  \"uptime_secs\": {uptime_secs},\n  \"mode\": \"{}\",\n  \"active_scene\": \"{active_scene}\",\n  \"vram_profile\": \"{profile}\",\n  \"active_desktop\": {active_desk},\n  \"foreground_pid\": {fg_pid},\n  \"hybrid_cpu\": {},\n  \"p_threads\": {},\n  \"e_threads\": {},\n  \"pcore_shielded_procs\": {},\n  \"ecore_quarantined_procs\": {},\n  \"io_throttled_procs\": {},\n  \"eco_throttled_procs\": {},\n  \"gpu_demoted_procs\": {},\n  \"gpu_boosted_procs\": {},\n  \"occluded_minimized_total\": {},\n  \"reaped_xaml_total\": {},\n  \"c_free_gb\": {c_free_gb:.2},\n  \"gpu_temp_c\": {gpu_temp_json},\n  \"gpu_util_pct\": {gpu_util_json},\n  \"gpu_power_w\": {gpu_power_json},\n  \"gpu_power_limit_w\": {gpu_power_limit_json},\n  \"gpu_gfx_mhz\": {gpu_gfx_mhz_json},\n  \"gpu_mem_mhz\": {gpu_mem_mhz_json},\n  \"gpu_pstate\": {gpu_pstate_json},\n  \"vram_adapter\": \"{}\",\n  \"vram_used_mib\": {},\n  \"vram_total_mib\": {},\n  \"vram_budget_mib\": {budget_mib},\n  \"vram_pct\": {},\n  \"desktop_vram_mib\": {:.1},\n  \"compositor_vram_mib\": {:.1},\n  \"shell_vram_mib\": {:.1},\n  \"compute_vram_mib\": {:.1},\n  \"active_leases\": [{}],\n  \"top_vram_procs\": {}\n}}\n",
+        "{{\n  \"pid\": {},\n  \"timestamp_unix\": {now},\n  \"uptime_secs\": {uptime_secs},\n  \"mode\": \"{}\",\n  \"active_scene\": \"{active_scene}\",\n  \"vram_profile\": \"{profile}\",\n  \"active_desktop\": {active_desk},\n  \"foreground_pid\": {fg_pid},\n  \"hybrid_cpu\": {},\n  \"p_threads\": {},\n  \"e_threads\": {},\n  \"pcore_shielded_procs\": {},\n  \"ecore_quarantined_procs\": {},\n  \"io_throttled_procs\": {},\n  \"eco_throttled_procs\": {},\n  \"gpu_demoted_procs\": {},\n  \"gpu_boosted_procs\": {},\n  \"occluded_minimized_total\": {},\n  \"reaped_xaml_total\": {},\n  \"c_free_gb\": {c_free_gb:.2},\n  \"commit_pct\": {},\n  \"avail_commit_mib\": {},\n  \"oom_guard_active\": {oom_guard_active},\n  \"oom_rescues_total\": {oom_rescues_total},\n  \"gpu_temp_c\": {gpu_temp_json},\n  \"gpu_util_pct\": {gpu_util_json},\n  \"gpu_power_w\": {gpu_power_json},\n  \"gpu_power_limit_w\": {gpu_power_limit_json},\n  \"gpu_gfx_mhz\": {gpu_gfx_mhz_json},\n  \"gpu_mem_mhz\": {gpu_mem_mhz_json},\n  \"gpu_pstate\": {gpu_pstate_json},\n  \"vram_adapter\": \"{}\",\n  \"vram_used_mib\": {},\n  \"vram_total_mib\": {},\n  \"vram_budget_mib\": {budget_mib},\n  \"vram_pct\": {},\n  \"desktop_vram_mib\": {:.1},\n  \"compositor_vram_mib\": {:.1},\n  \"shell_vram_mib\": {:.1},\n  \"compute_vram_mib\": {:.1},\n  \"active_leases\": [{}],\n  \"top_vram_procs\": {}\n}}\n",
         std::process::id(),
         json_escape(mode),
         topo.is_hybrid,
@@ -3337,6 +3841,8 @@ fn format_telemetry_json(
         state.gpu_boosted.len(),
         state.occluded_minimized_total,
         state.reaped_xaml_total,
+        commit_mem.commit_load_pct,
+        commit_mem.avail_commit_mib,
         json_escape(adapter_name),
         vram.used_mib(),
         vram.total_mib(),
@@ -3511,7 +4017,7 @@ impl CachedShellSnapshot {
 
 fn format_os_hello_json(epoch: &str) -> String {
     format!(
-        "{{\"ok\":true,\"v\":1,\"protocol\":\"{}\",\"epoch\":\"{}\",\"caps\":[\"os.snapshot\",\"intent.resolve\",\"win.unpin_all\",\"gpu.lease.yield\",\"palette.snip\",\"hotkey.status\",\"night.status\",\"night.toggle\",\"drift.status\",\"drift.save_baseline\",\"autopilot.status\",\"autopilot.set\",\"profile.status\",\"profile.apply\"],\"max_frame\":{}}}",
+        "{{\"ok\":true,\"v\":1,\"protocol\":\"{}\",\"epoch\":\"{}\",\"caps\":[\"os.snapshot\",\"intent.resolve\",\"win.unpin_all\",\"gpu.lease.yield\",\"palette.snip\",\"hotkey.status\",\"night.status\",\"night.toggle\",\"drift.status\",\"drift.save_baseline\",\"autopilot.status\",\"autopilot.set\",\"profile.status\",\"profile.apply\",\"doctor.repair\",\"ram.emergency_rescue\",\"sys.set_dns\",\"sys.power_reboot\"],\"max_frame\":{}}}",
         rustwin_vram::ipc::OS_PROTOCOL,
         json_escape(epoch),
         rustwin_vram::ipc::MAX_IPC_MSG_BYTES,
@@ -3928,6 +4434,8 @@ fn main() {
         on_panic_classic,
     );
     let lease_broker = Arc::new(rustwin_vram::gpu_lease::SharedLeaseBroker::new());
+    let _ = GLOBAL_OSD_QUEUE.set(Arc::clone(&osd_queue));
+    let _ = GLOBAL_LEASE_BROKER.set(Arc::clone(&lease_broker));
     let ipc_fg = Arc::clone(&fg_hook.shared);
     let ipc_osd = Arc::clone(&osd_queue);
     let ipc_toast_stats = Arc::clone(&toast_stats);
@@ -4568,6 +5076,46 @@ fn main() {
             | "ecosystem.launch_universe" => {
                 "{\"ok\":false,\"error\":\"ai-ecosystem feature not enabled in clean Core\"}".into()
             }
+            "doctor.repair" => {
+                let card = rustwin_vram::ipc::ipc_get_str(req, "card").unwrap_or_default();
+                let Some(id) = rustwin_vram::doctor::DoctorCardId::parse(&card) else {
+                    return format!(
+                        "{{\"ok\":false,\"error\":\"unknown doctor card: {}\"}}",
+                        json_escape(&card)
+                    );
+                };
+                let dry_run = rustwin_vram::ipc::ipc_get_bool(req, "dry_run") == Some(true);
+                rustwin_vram::doctor::repair_card(id, dry_run).to_json()
+            }
+            "ram.emergency_rescue" => {
+                let res = run_emergency_ram_rescue(
+                    OomGuardStage::Stage2Survival,
+                    &ipc_leases,
+                    &ipc_osd,
+                    true,
+                );
+                format!(
+                    "{{\"ok\":true,\"freed_mib\":{},\"ram_pct\":{},\"commit_pct\":{},\"avail_commit_mib\":{},\"trimmed_procs\":{}}}",
+                    res.freed_mib,
+                    res.ram_pct,
+                    res.commit_pct,
+                    res.avail_commit_mib,
+                    res.trimmed_procs,
+                )
+            }
+            "sys.set_dns" => handle_sys_set_dns_ipc(req, daemon_is_elevated),
+            "sys.power_reboot" => {
+                if rustwin_vram::ipc::ipc_get_bool(req, "confirm") != Some(true) {
+                    return "{\"ok\":false,\"error\":\"confirm:true required for sys.power_reboot\"}"
+                        .into();
+                }
+                match rustwin_vram::os_native::execute_power_action(
+                    rustwin_vram::os_native::PowerAction::Reboot,
+                ) {
+                    Ok(msg) => format!("{{\"ok\":true,\"message\":\"{}\"}}", json_escape(&msg)),
+                    Err(e) => format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
+                }
+            }
             "daemon.stop" => {
                 // Security (P0-3): an unprivileged Medium-IL process must NOT be able to stop
                 // the elevated OS Core Supervisor.
@@ -4623,6 +5171,8 @@ fn main() {
     let mut universe_backoff = ChildBackoff::default();
     let mut max_refit_attempts: nt_basis::RefitAttemptMap = HashMap::new();
     let mut last_auto_standby_purge: Option<Instant> = None;
+    let mut last_oom_stage1: Option<Instant> = None;
+    let mut last_oom_stage2: Option<Instant> = None;
     let mut last_auto_disk_clean: Option<Instant> = None;
     let mut last_starvation_osd: Option<Instant> = None;
     let mut clip = clip_watch::ClipWatcher::new();
@@ -4739,6 +5289,17 @@ fn main() {
                 }
             }
         }
+
+        // Automatic 2-Stage Emergency OOM / Commit Survival Guard (prevents dwm.exe 0xc00001ad).
+        // Zero OpenProcess calls while Healthy; also polled every ~2s inside the 1s sleep slices.
+        step_automatic_oom_guard(
+            &cfg.mode,
+            last_anticheat,
+            &mut last_oom_stage1,
+            &mut last_oom_stage2,
+            &lease_broker,
+            &osd_queue,
+        );
 
         // On battery: skip NVML thermal polling so Optimus dGPUs stay asleep in D3cold AND reset
         // any active GPU-Starvation shield cleanly, while keeping lightweight DXGI/PDH VRAM
@@ -5085,7 +5646,7 @@ fn main() {
         // Sleep 5s in 1s slices (waking in < 1ms on WM_CLOSE / daemon.stop / WM_ENDSESSION via Condvar)
         // so graceful shutdown completes well inside rustwin-setup's 2.5s window while clipboard polls every 1s.
         let mut stop = false;
-        for _ in 0..5 {
+        for slice_idx in 0..5 {
             // Security: when elevated, ignore untrusted user-writable `data\rustwind.stop` file;
             // elevated callers stop cleanly via authorized IPC (`daemon.stop`), `WM_CLOSE`, or `WM_ENDSESSION`.
             let file_stop = !daemon_is_elevated && stop_file.exists();
@@ -5108,6 +5669,16 @@ fn main() {
             if wait_for_shutdown_or_timeout(Duration::from_secs(1)) {
                 stop = true;
                 break;
+            }
+            if slice_idx == 1 || slice_idx == 3 {
+                step_automatic_oom_guard(
+                    &cfg.mode,
+                    last_anticheat,
+                    &mut last_oom_stage1,
+                    &mut last_oom_stage2,
+                    &lease_broker,
+                    &osd_queue,
+                );
             }
             if MANIFEST_RELOAD_REQUESTED.load(Ordering::Acquire) || manifest_cache.has_changed(&dir) {
                 break;
@@ -6467,5 +7038,212 @@ top_bar = true
         assert!(!cfg.snip_ctrl_shift_s);
         overlay_user_manifest_str(&mut cfg, "snip_ctrl_shift_s = true\n");
         assert!(cfg.snip_ctrl_shift_s);
+    }
+
+    #[test]
+    fn oom_guard_stage_catches_dwm_commit_exhaustion_and_respects_boundaries() {
+        use nt_basis::CommitMemoryStatus;
+
+        // Failed/zero GlobalMemoryStatusEx must NEVER false-trigger!
+        assert_eq!(
+            evaluate_oom_guard_stage(&CommitMemoryStatus::default()),
+            OomGuardStage::Healthy
+        );
+
+        // Normal healthy desktop
+        let healthy = CommitMemoryStatus {
+            ram_load_pct: 70,
+            avail_phys_mib: 9800,
+            total_phys_mib: 32768,
+            commit_load_pct: 78,
+            avail_commit_mib: 10000,
+            total_commit_mib: 48000,
+        };
+        assert_eq!(evaluate_oom_guard_stage(&healthy), OomGuardStage::Healthy);
+
+        // Exact boundary right below Stage 1
+        let below_s1 = CommitMemoryStatus {
+            ram_load_pct: 91,
+            avail_phys_mib: 2949,
+            total_phys_mib: 32768,
+            commit_load_pct: 89,
+            avail_commit_mib: 2048,
+            total_commit_mib: 32768,
+        };
+        assert_eq!(evaluate_oom_guard_stage(&below_s1), OomGuardStage::Healthy);
+
+        // Stage 1 triggers: commit >= 90, ram >= 92, or avail_commit < 2048
+        assert_eq!(
+            evaluate_oom_guard_stage(&CommitMemoryStatus {
+                commit_load_pct: 90,
+                ..below_s1
+            }),
+            OomGuardStage::Stage1Relief
+        );
+        assert_eq!(
+            evaluate_oom_guard_stage(&CommitMemoryStatus {
+                ram_load_pct: 92,
+                ..below_s1
+            }),
+            OomGuardStage::Stage1Relief
+        );
+        assert_eq!(
+            evaluate_oom_guard_stage(&CommitMemoryStatus {
+                avail_commit_mib: 2047,
+                ..below_s1
+            }),
+            OomGuardStage::Stage1Relief
+        );
+
+        // Exact dwm.exe 0xc00001ad counterexample: physical RAM only 75%, commit 96% -> Stage2Survival!
+        let dwm_oom = CommitMemoryStatus {
+            ram_load_pct: 75,
+            avail_phys_mib: 8192,
+            total_phys_mib: 32768,
+            commit_load_pct: 96,
+            avail_commit_mib: 1966,
+            total_commit_mib: 49152,
+        };
+        assert_eq!(
+            evaluate_oom_guard_stage(&dwm_oom),
+            OomGuardStage::Stage2Survival
+        );
+
+        // Stage 2 triggers on avail_commit < 1024 or avail_phys < 768
+        assert_eq!(
+            evaluate_oom_guard_stage(&CommitMemoryStatus {
+                avail_commit_mib: 1023,
+                ..healthy
+            }),
+            OomGuardStage::Stage2Survival
+        );
+        assert_eq!(
+            evaluate_oom_guard_stage(&CommitMemoryStatus {
+                avail_phys_mib: 767,
+                ..healthy
+            }),
+            OomGuardStage::Stage2Survival
+        );
+
+        // Cooldown enforcement (45s Stage 1, 15s Stage 2)
+        let now = Instant::now();
+        assert!(!should_trigger_oom_guard(OomGuardStage::Healthy, None, None, now));
+        assert!(should_trigger_oom_guard(OomGuardStage::Stage1Relief, None, None, now));
+        assert!(!should_trigger_oom_guard(
+            OomGuardStage::Stage1Relief,
+            Some(now),
+            None,
+            now + Duration::from_secs(44)
+        ));
+        assert!(should_trigger_oom_guard(
+            OomGuardStage::Stage1Relief,
+            Some(now),
+            None,
+            now + Duration::from_secs(45)
+        ));
+        assert!(!should_trigger_oom_guard(
+            OomGuardStage::Stage2Survival,
+            Some(now),
+            Some(now),
+            now + Duration::from_secs(14)
+        ));
+        assert!(should_trigger_oom_guard(
+            OomGuardStage::Stage2Survival,
+            Some(now),
+            Some(now),
+            now + Duration::from_secs(15)
+        ));
+    }
+
+    #[test]
+    fn oom_trim_allowlist_and_sys_dns_validation_are_strict_and_safe() {
+        // Browsers / WebView2 / Electron hogs allowed in both Stage 1 & Stage 2
+        for bg in ["brave.exe", "chrome.exe", "msedgewebview2.exe", "discord.exe"] {
+            assert!(is_oom_trim_allowlisted(bg, false));
+            assert!(is_oom_trim_allowlisted(bg, true));
+        }
+        // IDE helpers ONLY allowed in Stage 2 survival
+        for ide in ["code.exe", "rust-analyzer.exe", "node.exe"] {
+            assert!(!is_oom_trim_allowlisted(ide, false));
+            assert!(is_oom_trim_allowlisted(ide, true));
+        }
+        // Core OS, shell, RustWin, games, and anti-cheat NEVER trimmed even in Stage 2!
+        for protected in [
+            "dwm.exe",
+            "csrss.exe",
+            "explorer.exe",
+            "rustyfiles.exe",
+            "rustwind.exe",
+            "dota2.exe",
+            "valorant-win64-shipping.exe",
+            "vgc.exe",
+            "beservice.exe",
+            "ctfmon.exe",
+            "textinputhost.exe",
+        ] {
+            assert!(!is_oom_trim_allowlisted(protected, false));
+            assert!(!is_oom_trim_allowlisted(protected, true));
+        }
+
+        // Strict DNS preset allowlist
+        assert_eq!(IpcDnsPreset::parse("dhcp"), Some(IpcDnsPreset::Dhcp));
+        assert_eq!(IpcDnsPreset::parse("Cloudflare"), Some(IpcDnsPreset::Cloudflare));
+        assert_eq!(IpcDnsPreset::parse("google"), Some(IpcDnsPreset::Google));
+        assert_eq!(IpcDnsPreset::parse("quad9"), Some(IpcDnsPreset::Quad9));
+        assert_eq!(IpcDnsPreset::parse("1.1.1.1"), None);
+        assert_eq!(IpcDnsPreset::parse("dhcp & calc"), None);
+        assert_eq!(IpcDnsPreset::parse(""), None);
+
+        // Adapter name validation accepts real names (EN/RU) and rejects metacharacters/overflow
+        assert_eq!(validate_dns_adapter_name("Wi-Fi"), Ok("Wi-Fi"));
+        assert_eq!(validate_dns_adapter_name("Ethernet 2"), Ok("Ethernet 2"));
+        assert_eq!(
+            validate_dns_adapter_name("Беспроводная сеть"),
+            Ok("Беспроводная сеть")
+        );
+        assert!(validate_dns_adapter_name("").is_err());
+        assert!(validate_dns_adapter_name("   ").is_err());
+        assert!(validate_dns_adapter_name(&"a".repeat(129)).is_err());
+        for evil in [
+            "Wi-Fi & calc.exe",
+            "Wi-Fi | whoami",
+            "Wi-Fi;dir",
+            "Wi-Fi\" source=static",
+            "Wi-Fi=evil",
+            "Wi-Fi%COMSPEC%",
+            "Wi-Fi\0nul",
+            "Wi-Fi\nnewline",
+        ] {
+            assert!(
+                validate_dns_adapter_name(evil).is_err(),
+                "must reject unsafe adapter name: {evil:?}"
+            );
+        }
+
+        // Telemetry JSON exposes commit_pct, avail_commit_mib, oom_guard_active, oom_rescues_total
+        let topo = HybridTopology {
+            is_hybrid: false,
+            p_threads: 8,
+            e_threads: 0,
+            p_core_mask: 0xFF,
+            e_core_mask: 0xFF,
+            full_mask: 0xFF,
+        };
+        let snap = make_discrete_vram_snapshot(4096, 16384, 14000);
+        let j = format_telemetry_json(
+            10,
+            "workstation",
+            "idle",
+            0,
+            &GovernorState::default(),
+            &topo,
+            50.0,
+            &snap,
+            nvml::GpuThermals::default(),
+        );
+        assert!(j.contains("\"commit_pct\":"));
+        assert!(j.contains("\"avail_commit_mib\":"));
+        assert!(j.contains("\"oom_guard_active\":"));
+        assert!(j.contains("\"oom_rescues_total\":"));
     }
 }

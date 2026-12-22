@@ -48,7 +48,9 @@ const SPI_GETWORKAREA: u32 = 0x0030;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const WM_PAINT: u32 = 0x000F;
+const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ERASEBKGND: u32 = 0x0014;
+const WM_ENDSESSION: u32 = 0x0016;
 const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_SETCURSOR: u32 = 0x0020;
@@ -437,6 +439,12 @@ fn zone_hint_text(zone: Option<HitZone>, ddc_supported: bool, ru: bool) -> Strin
             "Mute or unmute system audio immediately"
         }
         .into(),
+        Some(HitZone::SliderMic) => if ru {
+            "Индикатор микрофона · 1 клик — выключить или включить микрофон"
+        } else {
+            "Microphone status badge · 1-click mute or unmute mic globally"
+        }
+        .into(),
         Some(
             HitZone::SliderTrack(SliderKind::Volume)
             | HitZone::SliderMinus(SliderKind::Volume)
@@ -500,6 +508,12 @@ fn zone_hint_text(zone: Option<HitZone>, ddc_supported: bool, ru: bool) -> Strin
             "Opens RustWin Hub tools and utilities"
         }
         .into(),
+        Some(HitZone::UtilRamRescue) => if ru {
+            "Аварийная очистка RAM / Standby и сжатие памяти в 1 клик"
+        } else {
+            "1-click emergency RAM / Standby purge & working-set trim"
+        }
+        .into(),
         Some(HitZone::FootPalette) => if ru {
             "Командная палитра (Win+Alt+Space)"
         } else {
@@ -560,9 +574,11 @@ enum HitZone {
     SliderMinus(SliderKind),
     SliderPlus(SliderKind),
     SliderMute,
+    SliderMic,
     ThemePick(UiTheme),
     UtilAwake,
     UtilScreenOff,
+    UtilRamRescue,
     UtilTools,
     FootPalette,
     FootTaskMgr,
@@ -571,7 +587,7 @@ enum HitZone {
     FootUpdate,
 }
 
-const FOCUS_ORDER: [HitZone; 25] = [
+const FOCUS_ORDER: [HitZone; 27] = [
     HitZone::TileNight,
     HitZone::TileMode,
     HitZone::TileBorder,
@@ -580,6 +596,7 @@ const FOCUS_ORDER: [HitZone; 25] = [
     HitZone::ConnBt,
     HitZone::ConnVpn,
     HitZone::ConnMic,
+    HitZone::SliderMic,
     HitZone::SliderTrack(SliderKind::Volume),
     HitZone::SliderTrack(SliderKind::Brightness),
     HitZone::SliderTrack(SliderKind::Night),
@@ -591,6 +608,7 @@ const FOCUS_ORDER: [HitZone; 25] = [
     HitZone::ThemePick(UiTheme::DaylightStudio),
     HitZone::UtilAwake,
     HitZone::UtilScreenOff,
+    HitZone::UtilRamRescue,
     HitZone::UtilTools,
     HitZone::FootPalette,
     HitZone::FootTaskMgr,
@@ -775,26 +793,49 @@ impl QsInner {
         for kind in [SliderKind::Volume, SliderKind::Brightness, SliderKind::Night] {
             let mut left_x = pad;
             if kind == SliderKind::Volume {
+                let vol_btn_w = self.scale(32);
+                let vol_step_w = self.scale(30);
+                let vol_gap = self.scale(5);
                 self.zones.push(ZoneRect {
                     zone: HitZone::SliderMute,
+                    rc: Rect { left: left_x, top: sy, right: left_x + vol_btn_w, bottom: sy + sl_h },
+                });
+                left_x += vol_btn_w + vol_gap;
+                self.zones.push(ZoneRect {
+                    zone: HitZone::SliderMic,
+                    rc: Rect { left: left_x, top: sy, right: left_x + vol_btn_w, bottom: sy + sl_h },
+                });
+                left_x += vol_btn_w + vol_gap;
+                self.zones.push(ZoneRect {
+                    zone: HitZone::SliderMinus(kind),
+                    rc: Rect { left: left_x, top: sy, right: left_x + vol_step_w, bottom: sy + sl_h },
+                });
+                let track_l = left_x + vol_step_w + vol_gap;
+                let track_r = pad + inner_w - vol_step_w - vol_gap;
+                self.zones.push(ZoneRect {
+                    zone: HitZone::SliderTrack(kind),
+                    rc: Rect { left: track_l, top: sy, right: track_r, bottom: sy + sl_h },
+                });
+                self.zones.push(ZoneRect {
+                    zone: HitZone::SliderPlus(kind),
+                    rc: Rect { left: track_r + vol_gap, top: sy, right: pad + inner_w, bottom: sy + sl_h },
+                });
+            } else {
+                self.zones.push(ZoneRect {
+                    zone: HitZone::SliderMinus(kind),
                     rc: Rect { left: left_x, top: sy, right: left_x + btn_w, bottom: sy + sl_h },
                 });
-                left_x += btn_w + b_gap;
+                let track_l = left_x + btn_w + b_gap;
+                let track_r = pad + inner_w - btn_w - b_gap;
+                self.zones.push(ZoneRect {
+                    zone: HitZone::SliderTrack(kind),
+                    rc: Rect { left: track_l, top: sy, right: track_r, bottom: sy + sl_h },
+                });
+                self.zones.push(ZoneRect {
+                    zone: HitZone::SliderPlus(kind),
+                    rc: Rect { left: track_r + b_gap, top: sy, right: pad + inner_w, bottom: sy + sl_h },
+                });
             }
-            self.zones.push(ZoneRect {
-                zone: HitZone::SliderMinus(kind),
-                rc: Rect { left: left_x, top: sy, right: left_x + btn_w, bottom: sy + sl_h },
-            });
-            let track_l = left_x + btn_w + b_gap;
-            let track_r = pad + inner_w - btn_w - b_gap;
-            self.zones.push(ZoneRect {
-                zone: HitZone::SliderTrack(kind),
-                rc: Rect { left: track_l, top: sy, right: track_r, bottom: sy + sl_h },
-            });
-            self.zones.push(ZoneRect {
-                zone: HitZone::SliderPlus(kind),
-                rc: Rect { left: track_r + b_gap, top: sy, right: pad + inner_w, bottom: sy + sl_h },
-            });
             sy += sl_h + sl_gap;
         }
 
@@ -822,25 +863,12 @@ impl QsInner {
             });
         }
 
-        // 3 Sculpted Utility Pills (Awake keep-alive, 1-Click Monitor Off, Hub Tools)
+        // 4 Sculpted Utility Pills (Awake keep-alive, 1-Click Monitor Off, 1-Click RAM Rescue, Hub Tools)
         let uy = ty + th + self.scale(8);
         let uh = self.scale(34);
         let u_gap = self.scale(6);
-        let uw = (inner_w - u_gap * 2) / 3;
-        for (i, zone) in [
-            HitZone::UtilAwake,
-            HitZone::UtilScreenOff,
-            HitZone::UtilTools,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x0 = pad + (i as i32) * (uw + u_gap);
-            let x1 = if i == 2 { pad + inner_w } else { x0 + uw };
-            self.zones.push(ZoneRect {
-                zone,
-                rc: Rect { left: x0, top: uy, right: x1, bottom: uy + uh },
-            });
+        for zr in layout_utility_zones(pad, inner_w, uy, uh, u_gap, self.scale(76)) {
+            self.zones.push(zr);
         }
 
         // 5 Sculpted Footer Quick-Action Pills (4 standard + wider `↻ Обновить` / `↻ Update` pill)
@@ -995,6 +1023,32 @@ unsafe fn draw_specular_edge(hdc: isize, rc: Rect, inset: i32, pen: isize) {
     }
 }
 
+/// Computes non-overlapping, DPI-exact rects for the 4 utility pills (`Awake`, `Screen Off`,
+/// `RAM` emergency rescue, `Tools`) spanning `[pad, pad + inner_w]` with exact `u_gap` spacing.
+fn layout_utility_zones(pad: i32, inner_w: i32, uy: i32, uh: i32, u_gap: i32, ram_w: i32) -> [ZoneRect; 4] {
+    let std_w = ((inner_w - ram_w - u_gap * 3) / 3).max(1);
+    let zones = [
+        (HitZone::UtilAwake, std_w),
+        (HitZone::UtilScreenOff, std_w),
+        (HitZone::UtilRamRescue, ram_w),
+        (HitZone::UtilTools, 0), // remainder aligns flush with right edge
+    ];
+    let mut out = [ZoneRect {
+        zone: HitZone::UtilAwake,
+        rc: Rect { left: pad, top: uy, right: pad + std_w, bottom: uy + uh },
+    }; 4];
+    let mut x = pad;
+    for (i, (zone, w)) in zones.into_iter().enumerate() {
+        let right = if i == 3 { pad + inner_w } else { x + w };
+        out[i] = ZoneRect {
+            zone,
+            rc: Rect { left: x, top: uy, right, bottom: uy + uh },
+        };
+        x = right + u_gap;
+    }
+    out
+}
+
 /// Computes non-overlapping, DPI-exact rects for the 5 footer pills (`Palette`, `Tasks`, `Snip`,
 /// `Lock`, and wider `↻ Update`) spanning `[pad, pad + inner_w]` with exact `f_gap` spacing.
 fn layout_footer_zones(pad: i32, inner_w: i32, fy: i32, fh: i32, f_gap: i32, upd_w: i32) -> [ZoneRect; 5] {
@@ -1054,6 +1108,41 @@ unsafe fn draw_refresh_icon(hdc: isize, cx: i32, cy: i32, r: i32, color: u32) {
         let _ = LineTo(hdc, tip_x, tip_y);
         let _ = LineTo(hdc, tip_x, tip_y - wing);
         let _ = SelectObject(hdc, old_p);
+        let _ = DeleteObject(pen);
+    }
+}
+
+/// Draws a crisp GDI vector microphone icon with optional muted slash (zero missing font glyphs).
+unsafe fn draw_mic_icon(hdc: isize, cx: i32, cy: i32, s: i32, color: u32, muted: bool) {
+    unsafe {
+        let stroke = (s / 6).max(2);
+        let pen = CreatePen(PS_SOLID, stroke, color);
+        let br = CreateSolidBrush(color);
+        let old_p = SelectObject(hdc, pen);
+        let old_b = SelectObject(hdc, br);
+        // Mic capsule
+        let cap_w = (s / 4).max(2);
+        let cap_top = cy - s / 2;
+        let cap_bot = cy + s / 10;
+        let _ = RoundRect(hdc, cx - cap_w, cap_top, cx + cap_w, cap_bot, cap_w, cap_w);
+        // U-cradle & stand stem
+        let cradle_w = (s * 2 / 5).max(cap_w + 2);
+        let cradle_y = cy + s / 5;
+        let _ = MoveToEx(hdc, cx - cradle_w, cy - s / 10, null_mut());
+        let _ = LineTo(hdc, cx - cradle_w, cradle_y);
+        let _ = LineTo(hdc, cx + cradle_w, cradle_y);
+        let _ = LineTo(hdc, cx + cradle_w, cy - s / 10);
+        let _ = MoveToEx(hdc, cx, cradle_y, null_mut());
+        let _ = LineTo(hdc, cx, cy + s / 2);
+        let _ = MoveToEx(hdc, cx - cradle_w * 3 / 4, cy + s / 2, null_mut());
+        let _ = LineTo(hdc, cx + cradle_w * 3 / 4, cy + s / 2);
+        if muted {
+            let _ = MoveToEx(hdc, cx - s / 2, cy - s / 2, null_mut());
+            let _ = LineTo(hdc, cx + s / 2, cy + s / 2);
+        }
+        let _ = SelectObject(hdc, old_b);
+        let _ = SelectObject(hdc, old_p);
+        let _ = DeleteObject(br);
         let _ = DeleteObject(pen);
     }
 }
@@ -1196,6 +1285,8 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
         let pen_acc = CreatePen(PS_SOLID, 1, p.accent);
         let pen_sec = CreatePen(PS_SOLID, 1, p.secondary);
         let pen_warm = CreatePen(PS_SOLID, 1, p.warm);
+        let pen_coral = CreatePen(PS_SOLID, 1, p.coral);
+        let pen_green = CreatePen(PS_SOLID, 1, p.green);
         let pen_ai = CreatePen(PS_SOLID, 1, p.violet);
 
         let full = Rect { left: 0, top: 0, right: w, bottom: h };
@@ -1467,10 +1558,10 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
         let mic_muted = st.mic_muted.unwrap_or(false);
         let mic_label = match (ru, st.mic_muted) {
             (true, Some(true)) => "МИК: ВЫКЛ",
-            (true, Some(false)) => "МИК: ВКЛ",
+            (true, Some(false)) => "МИК: ВКЛ ●",
             (true, None) => "МИК: --",
             (false, Some(true)) => "MIC: MUTE",
-            (false, Some(false)) => "MIC: LIVE",
+            (false, Some(false)) => "MIC: LIVE ●",
             (false, None) => "MIC: --",
         };
         for (zone, label, active, accent, is_warn) in [
@@ -1480,11 +1571,23 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
         ] {
             let Some(nrc) = st.zone_rect(zone) else { continue };
             let hov = st.hover == Some(zone) || st.focused == Some(zone);
-            let _ = SelectObject(mem_dc, if is_warn { pen_warm } else if active || hov { pen_sec } else { pen_b });
+            let is_mic_live = zone == HitZone::ConnMic && st.mic_muted == Some(false);
+            let _ = SelectObject(
+                mem_dc,
+                if is_warn {
+                    pen_coral
+                } else if is_mic_live {
+                    pen_green
+                } else if active || hov {
+                    pen_sec
+                } else {
+                    pen_b
+                },
+            );
             let _ = SelectObject(mem_dc, if is_warn { br_warm_t } else if active { br_sec_t } else if hov { br_hov } else { br_tile });
             let _ = RoundRect(mem_dc, nrc.left, nrc.top, nrc.right, nrc.bottom, small_rad, small_rad);
             if !is_win_native {
-                draw_specular_edge(mem_dc, nrc, st.scale(8), if is_warn { pen_warm } else if active || hov { pen_sec } else { pen_spec });
+                draw_specular_edge(mem_dc, nrc, st.scale(8), if is_warn { pen_coral } else if is_mic_live { pen_green } else if active || hov { pen_sec } else { pen_spec });
             }
             let dot_r = st.scale(3).max(2);
             let dot_x = nrc.left + st.scale(11);
@@ -1580,7 +1683,7 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 && let Some(mrc) = st.zone_rect(HitZone::SliderMute)
             {
                 let hov = st.hover == Some(HitZone::SliderMute);
-                let _ = SelectObject(mem_dc, if st.audio.muted || hov { pen_warm } else { pen_b });
+                let _ = SelectObject(mem_dc, if st.audio.muted || hov { pen_coral } else { pen_b });
                 let _ = SelectObject(mem_dc, if st.audio.muted { br_warm_t } else if hov { br_hov } else { br_tile });
                 let _ = RoundRect(mem_dc, mrc.left, mrc.top, mrc.right, mrc.bottom, pill_rad, pill_rad);
                 draw_speaker_icon(
@@ -1591,6 +1694,62 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                     if st.audio.muted { p.coral } else { p.secondary },
                     st.audio.muted,
                 );
+            }
+            if kind == SliderKind::Volume
+                && let Some(mic_rc) = st.zone_rect(HitZone::SliderMic)
+            {
+                let hov = st.hover == Some(HitZone::SliderMic) || st.focused == Some(HitZone::SliderMic);
+                let is_muted = st.mic_muted == Some(true);
+                let is_live = st.mic_muted == Some(false);
+                let _ = SelectObject(
+                    mem_dc,
+                    if is_muted {
+                        pen_coral
+                    } else if is_live {
+                        pen_green
+                    } else if hov {
+                        pen_acc
+                    } else {
+                        pen_b
+                    },
+                );
+                let _ = SelectObject(
+                    mem_dc,
+                    if is_muted {
+                        br_warm_t
+                    } else if is_live {
+                        br_sec_t
+                    } else if hov {
+                        br_hov
+                    } else {
+                        br_tile
+                    },
+                );
+                let _ = RoundRect(mem_dc, mic_rc.left, mic_rc.top, mic_rc.right, mic_rc.bottom, pill_rad, pill_rad);
+                draw_mic_icon(
+                    mem_dc,
+                    (mic_rc.left + mic_rc.right) / 2,
+                    (mic_rc.top + mic_rc.bottom) / 2,
+                    st.scale(12),
+                    if is_muted { p.coral } else if is_live { p.green } else { p.muted },
+                    is_muted,
+                );
+                // Crisp coral/green status badge pip at top-right corner of Mic button
+                if st.mic_muted.is_some() {
+                    let pip_r = st.scale(3).max(2);
+                    let pip_x = mic_rc.right - st.scale(6);
+                    let pip_y = mic_rc.top + st.scale(6);
+                    let pip_col = if is_muted { p.coral } else { p.green };
+                    let br_pip = CreateSolidBrush(pip_col);
+                    let pen_pip = CreatePen(PS_SOLID, 1, pip_col);
+                    let old_pp = SelectObject(mem_dc, pen_pip);
+                    let old_pb = SelectObject(mem_dc, br_pip);
+                    let _ = Ellipse(mem_dc, pip_x - pip_r, pip_y - pip_r, pip_x + pip_r, pip_y + pip_r);
+                    let _ = SelectObject(mem_dc, old_pb);
+                    let _ = SelectObject(mem_dc, old_pp);
+                    let _ = DeleteObject(br_pip);
+                    let _ = DeleteObject(pen_pip);
+                }
             }
 
             for (btn_zone, sym) in [(HitZone::SliderMinus(kind), "−"), (HitZone::SliderPlus(kind), "+")] {
@@ -1867,32 +2026,56 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             );
         }
 
-        // Restrained neutral/amber utility pills (no competing rainbow accents)
-        for (zone, label) in [
-            (HitZone::UtilScreenOff, if ru { "Погасить экран" } else { "Screen Off" }),
-            (HitZone::UtilTools, if ru { "Инструменты" } else { "Tools" }),
+        // Restrained neutral/accent utility pills (`Screen Off`, 1-click `RAM` rescue, `Tools`)
+        for (zone, label, is_ram) in [
+            (HitZone::UtilScreenOff, if ru { "Экран OFF" } else { "Screen Off" }, false),
+            (HitZone::UtilRamRescue, "RAM", true),
+            (HitZone::UtilTools, if ru { "Инструменты" } else { "Tools" }, false),
         ] {
             let Some(urc) = st.zone_rect(zone) else { continue };
             let hov = st.hover == Some(zone) || st.focused == Some(zone);
-            let _ = SelectObject(mem_dc, if hov { pen_acc } else { pen_b });
+            let _ = SelectObject(mem_dc, if is_ram && hov { pen_green } else if hov { pen_acc } else if is_ram { pen_green } else { pen_b });
             let _ = SelectObject(mem_dc, if hov { br_hov } else { br_tile });
             let _ = RoundRect(mem_dc, urc.left, urc.top, urc.right, urc.bottom, small_rad, small_rad);
             if !is_win_native {
-                draw_specular_edge(mem_dc, urc, st.scale(8), if hov { pen_acc } else { pen_spec });
+                draw_specular_edge(mem_dc, urc, st.scale(8), if is_ram { pen_green } else if hov { pen_acc } else { pen_spec });
             }
-            draw_txt(
-                mem_dc,
-                st.font_foot,
-                p.text,
-                label,
-                Rect {
-                    left: urc.left + st.scale(5),
-                    top: urc.top,
-                    right: urc.right - st.scale(5),
-                    bottom: urc.bottom,
-                },
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
+            if is_ram {
+                draw_refresh_icon(
+                    mem_dc,
+                    urc.left + st.scale(14),
+                    (urc.top + urc.bottom) / 2,
+                    st.scale(5).max(4),
+                    p.green,
+                );
+                draw_txt(
+                    mem_dc,
+                    st.font_foot,
+                    p.green,
+                    label,
+                    Rect {
+                        left: urc.left + st.scale(23),
+                        top: urc.top,
+                        right: urc.right - st.scale(5),
+                        bottom: urc.bottom,
+                    },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            } else {
+                draw_txt(
+                    mem_dc,
+                    st.font_foot,
+                    p.text,
+                    label,
+                    Rect {
+                        left: urc.left + st.scale(5),
+                        top: urc.top,
+                        right: urc.right - st.scale(5),
+                        bottom: urc.bottom,
+                    },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
         }
 
         // 5 Neutral Footer Quick Actions (`Palette`, `Tasks`, `Snip`, `Lock`, `↻ Update`)
@@ -2004,6 +2187,8 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
         let _ = DeleteObject(pen_acc);
         let _ = DeleteObject(pen_sec);
         let _ = DeleteObject(pen_warm);
+        let _ = DeleteObject(pen_coral);
+        let _ = DeleteObject(pen_green);
         let _ = DeleteObject(pen_ai);
         let _ = EndPaint(hwnd, &ps);
     }
@@ -2074,11 +2259,24 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
                     ms_settings_uri = Some("ms-settings:network-vpn");
                     hide_after = true;
                 }
-                HitZone::ConnMic => {
-                    if let Some(m) = st.mic_muted {
-                        st.mic_muted = Some(!m);
+                HitZone::ConnMic | HitZone::SliderMic => {
+                    let ru = rustwin_vram::paths::is_ui_russian();
+                    let next_muted = !st.mic_muted.unwrap_or(false);
+                    if st.mic_muted.is_some() {
+                        st.mic_muted = Some(next_muted);
                     }
                     st.hw.toggle_mic_mute_async();
+                    st.pending_toast = Some((
+                        if ru { "МИКРОФОН" } else { "MICROPHONE" }.into(),
+                        match (ru, next_muted) {
+                            (true, true) => "ВЫКЛЮЧЕН (MUTE)",
+                            (true, false) => "ВКЛЮЧЁН (LIVE)",
+                            (false, true) => "MUTED",
+                            (false, false) => "LIVE",
+                        }
+                        .into(),
+                        if next_muted { st.pal.coral } else { st.pal.green },
+                    ));
                 }
                 HitZone::ThemePick(theme) => {
                     let ru = rustwin_vram::paths::is_ui_russian();
@@ -2149,6 +2347,26 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
                 HitZone::UtilScreenOff => {
                     hide_after = true;
                     screen_off_after = true;
+                }
+                HitZone::UtilRamRescue => {
+                    let ru = rustwin_vram::paths::is_ui_russian();
+                    st.pending_toast = Some((
+                        if ru { "ОЧИСТКА RAM" } else { "RAM RESCUE" }.into(),
+                        if ru { "Запущена..." } else { "Running..." }.into(),
+                        st.pal.green,
+                    ));
+                    let _ = std::thread::Builder::new()
+                        .name("rustwin-qs-ram-rescue".into())
+                        .spawn(move || {
+                            let ok = rustwin_vram::ipc::send_request(
+                                "{\"cmd\":\"ram.emergency_rescue\"}",
+                                10_000,
+                            )
+                            .is_ok_and(|j| j.contains("\"ok\":true"));
+                            if !ok {
+                                spawn_helper("rustwin.exe", &["ram-rescue"], true);
+                            }
+                        });
                 }
                 HitZone::UtilTools => {
                     spawn_helper("rustwin-hub.exe", &["--tools"], false);
@@ -2264,6 +2482,13 @@ unsafe extern "system" fn qs_wnd_proc(
         }
         let cell = &*ptr;
         match msg {
+            WM_QUERYENDSESSION => 1,
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                0
+            }
             WM_ERASEBKGND => 1,
             WM_PAINT => {
                 if let Ok(st) = cell.try_borrow() {
@@ -2996,6 +3221,7 @@ mod tests {
     fn utility_row_zones_are_in_focus_order() {
         let awake_idx = FOCUS_ORDER.iter().position(|&z| z == HitZone::UtilAwake);
         let screen_off_idx = FOCUS_ORDER.iter().position(|&z| z == HitZone::UtilScreenOff);
+        let ram_idx = FOCUS_ORDER.iter().position(|&z| z == HitZone::UtilRamRescue);
         let tools_idx = FOCUS_ORDER.iter().position(|&z| z == HitZone::UtilTools);
         let theme_last_idx = FOCUS_ORDER
             .iter()
@@ -3004,8 +3230,36 @@ mod tests {
 
         assert_eq!(awake_idx, theme_last_idx.map(|i| i + 1));
         assert_eq!(screen_off_idx, awake_idx.map(|i| i + 1));
-        assert_eq!(tools_idx, screen_off_idx.map(|i| i + 1));
+        assert_eq!(ram_idx, screen_off_idx.map(|i| i + 1));
+        assert_eq!(tools_idx, ram_idx.map(|i| i + 1));
         assert_eq!(foot_first_idx, tools_idx.map(|i| i + 1));
+        assert!(FOCUS_ORDER.contains(&HitZone::SliderMic));
+        assert!(!zone_hint_text(Some(HitZone::SliderMic), false, true).is_empty());
+        assert!(!zone_hint_text(Some(HitZone::UtilRamRescue), false, true).is_empty());
+        assert!(!zone_hint_text(Some(HitZone::UtilRamRescue), false, false).is_empty());
+    }
+
+    #[test]
+    fn utility_row_with_ram_rescue_fits_without_overlap_at_96_144_173_dpi() {
+        for dpi in [96i32, 144, 173] {
+            let sc = |px: i32| (px * dpi + 48) / 96;
+            let w = sc(BASE_W);
+            let pad = sc(14);
+            let inner_w = w - pad * 2;
+            let uy = sc(520);
+            let uh = sc(34);
+            let u_gap = sc(6);
+            let ram_w = sc(76);
+            let rects = layout_utility_zones(pad, inner_w, uy, uh, u_gap, ram_w);
+            assert_eq!(rects[0].rc.left, pad);
+            assert_eq!(rects[2].zone, HitZone::UtilRamRescue);
+            assert_eq!(rects[3].rc.right, pad + inner_w);
+            for i in 0..3 {
+                assert!(rects[i].rc.right - rects[i].rc.left >= sc(74), "dpi={dpi}: pill {i} too narrow");
+                assert_eq!(rects[i].rc.right + u_gap, rects[i + 1].rc.left, "dpi={dpi}: gap mismatch");
+            }
+            assert!(rects[3].rc.right - rects[3].rc.left >= sc(84), "dpi={dpi}: tools pill too narrow");
+        }
     }
 
     #[test]

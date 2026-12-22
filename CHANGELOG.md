@@ -2,6 +2,24 @@
 
 All notable changes to **RustWin** are documented in this file.
 
+## [2.4.0-beta.3] - 2026-12-22 (Public Beta)
+
+> **Status:** **Public Beta (`v2.4.0-beta.3`).** Major emergency resilience release: adds an automatic **2-Stage RAM & Commit OOM Survival Guard** in `rustwind` (prevents `dwm.exe 0xc00001ad` freezes), **2 zero-admin Emergency Doctor v2 cards** (**Keyboard/Input Rescue** & **GPU/WARP/RAM Rescue**), seamless **1-click Medium-IL repairs** via elevated `rustwind` IPC + automatic UAC fallback, **never-block Windows reboot** across Hub/Bar/Pad, prominent **Mic** status next to Volume, and removes accidental **"Exit RustWin"** from the System Tray menu.
+
+### Added & Fixed
+- **Automatic Emergency RAM / Commit Survival Guard (`nt_basis.rs`, `rustwind/src/main.rs`, `rustwin-cli`):**
+  - Added `query_commit_memory_status()` (`ullAvailPageFile` / `ullTotalPageFile` + physical RAM) and a 2-stage automatic guard (`Stage1Relief` at >=90% commit / >=92% RAM; `Stage2Survival` at >=95% commit / <1024 MiB commit / <768 MiB RAM) that purges Standby & Modified lists, yields active local AI `gpu-lease/1` leases, trims allowlisted background browser/Electron/WebView2 working sets, emits urgent OSD warnings, and exposes `rustwin ram-rescue` + `"ram.emergency_rescue"` IPC.
+- **Zero-Admin Emergency Doctor v2 & Medium-IL Click Fixes (`doctor.rs`, `rustwind`, `rustwin-hub`, `subsystems.rs`):**
+  - Added **`Keyboard, Input & Focus Rescue` (`input`)** (releases stuck Shift/Ctrl/Alt/Win modifiers via `SendInput`, resets FilterKeys/StickyKeys, restarts `ctfmon.exe`, clears classic `AltTabSettings=1`, reloads `rustwind` hotkeys) and **`GPU / WARP & Emergency RAM` (`gpu_ram`)** at the top of Doctor v2 (8 cards total).
+  - Routed `doctor.repair`, `ram.emergency_rescue`, `sys.set_dns`, and `sys.power_reboot` over strictly-allowlisted elevated `rustwind` IPC with automatic 1-click UAC `runas` fallback when Supervisor is User-scope — eliminating *"Administrator required"* dead-ends from Medium-IL Hub.
+  - Added `look_sync_in_flight` click debounce on `QuickToggleWinTheme` / `switch_look_mode` so rapid theme clicks never queue competing processes.
+- **Never-Block Reboot, Tray Hardening & Prominent Mic Controls (`rustwin-pad`, `rustwin-hub`, `rustwin-bar`, `tray_icon.rs`, `os_native.rs`, `rustwin-palette`):**
+  - `rustwin-pad` atomically auto-saves unsaved text to `%LOCALAPPDATA%\RustWin\data\pad-recovery.txt` on `WM_QUERYENDSESSION` and always returns `1`; Hub & Bar explicitly handle `WM_QUERYENDSESSION => 1`; `os_native::execute_power_action` adds `System32\shutdown.exe /r /t 0 /f` fallback.
+  - Removed accidental **"Exit RustWin"** (`CMD_EXIT`) from System Tray menu (stop intentionally via Task Manager `Ctrl+Alt+Del` or `rustwin daemon stop`); added mouse-only **Emergency Doctor & Keyboard Fix**, **Emergency RAM Rescue**, and **Restart PC...** at the top of the tray menu.
+  - Added prominent **Mic** status buttons right next to Volume in `rustwin-bar` wings & Quick Settings, 1-click **`RAM`** rescue in Quick Settings, and `>fix-keyboard` / `>ram-rescue` / `>reboot` in Command Palette.
+
+---
+
 ## [2.4.0-beta.2] - 2026-12-22 (Public Beta)
 
 > **Status:** **Public Beta (`v2.4.0-beta.2`).** Upgrades the 1-click **Original Windows ↔ RustWin** switch so Windows DWM accent/titlebars, wallpaper, desktop panels, classic Windows Shell Stock Icons (`SHGetStockIconInfo`), and companion file managers all transform together in 1 click.

@@ -2,8 +2,9 @@
 //!
 //! Ensures Stage A users always have a visible, reliable entry point in the Windows taskbar tray:
 //! - Left-click / double-click opens `rustwin-hub.exe` (Medium-IL).
-//! - Right-click opens a native Win32 popup menu (RU/EN): Open Hub, Audio Mixer, Settings & Hotkeys,
-//!   OS Modes (`Workstation` / `Compute` / `Gaming` / `Stock`), and Clean Exit.
+//! - Right-click opens a native Win32 popup menu (RU/EN): Mouse-Only Emergency Rescue (Doctor,
+//!   RAM Rescue, Restart PC), Command Palette, Hub, Audio Mixer, Settings & Hotkeys, and OS Modes
+//!   (`Workstation` / `Compute` / `Gaming` / `Stock`). Clean daemon stop stays in Task Manager / `daemon.stop`.
 //! - Auto-restores itself on Explorer restart (`TaskbarCreated` registered message).
 //! - Handles `WM_POWERBROADCAST` (`PBT_APMRESUMEAUTOMATIC`) to notify `rustwin-bar` / re-apply comfort
 //!   gamma ramps after Modern Standby / Sleep wakeups.
@@ -69,11 +70,21 @@ const CMD_MODE_STOCK: usize = 1013;
 const CMD_TOGGLE_AUDIO: usize = 1014;
 const CMD_CHECK_UPDATES: usize = 1015;
 const CMD_TOGGLE_WIN_THEME: usize = 1016;
-const CMD_EXIT: usize = 1099;
+const CMD_OPEN_DOCTOR: usize = 1017;
+const CMD_RAM_RESCUE: usize = 1018;
+const CMD_REBOOT_PC: usize = 1019;
+
+const MB_YESNO: u32 = 0x0000_0004;
+const MB_ICONQUESTION: u32 = 0x0000_0020;
+const MB_DEFBUTTON2: u32 = 0x0000_0100;
+const MB_SETFOREGROUND: u32 = 0x0001_0000;
+const MB_TOPMOST: u32 = 0x0004_0000;
+const IDYES: i32 = 6;
 
 const MSGFLT_ALLOW: u32 = 1;
 
 static ACTIVE_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static REBOOT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -188,6 +199,7 @@ unsafe extern "system" {
     fn SetTimer(hwnd: isize, id: usize, elapse: u32, func: *const c_void) -> usize;
     fn KillTimer(hwnd: isize, id: usize) -> i32;
     fn GetSystemMetrics(n_index: i32) -> i32;
+    fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, u_type: u32) -> i32;
     fn ChangeWindowMessageFilterEx(
         hwnd: isize,
         message: u32,
@@ -283,6 +295,213 @@ fn next_toggled_look_args(current: &str) -> [&'static str; 2] {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrayMenuEntry {
+    Item {
+        id: usize,
+        text: &'static str,
+        checked: bool,
+    },
+    Separator,
+}
+
+fn build_tray_menu_items(
+    ru: bool,
+    active_mode: &str,
+    night_on: bool,
+    win_native: bool,
+) -> Vec<TrayMenuEntry> {
+    let tr = |r: &'static str, e: &'static str| if ru { r } else { e };
+    vec![
+        // Mouse-only Emergency Rescue right at the top (accessible even when keyboard fails!)
+        TrayMenuEntry::Item {
+            id: CMD_OPEN_DOCTOR,
+            text: tr(
+                "Доктор и починка клавиатуры",
+                "Emergency Doctor & Keyboard Fix",
+            ),
+            checked: false,
+        },
+        TrayMenuEntry::Item {
+            id: CMD_RAM_RESCUE,
+            text: tr("Аварийная очистка RAM", "Emergency RAM Rescue"),
+            checked: false,
+        },
+        TrayMenuEntry::Item {
+            id: CMD_REBOOT_PC,
+            text: tr("Перезагрузить ПК...", "Restart PC..."),
+            checked: false,
+        },
+        TrayMenuEntry::Separator,
+        TrayMenuEntry::Item {
+            id: CMD_OPEN_PALETTE,
+            text: tr(
+                "Палитра команд (Поиск / Окна)",
+                "Command Palette (Apps / Math)",
+            ),
+            checked: false,
+        },
+        TrayMenuEntry::Item {
+            id: CMD_OPEN_QS,
+            text: tr("Быстрый пульт (Quick Settings)", "Quick Settings Panel"),
+            checked: false,
+        },
+        TrayMenuEntry::Item {
+            id: CMD_OPEN_CLIP,
+            text: tr("История буфера обмена", "Clipboard History"),
+            checked: false,
+        },
+        TrayMenuEntry::Item {
+            id: CMD_OPEN_PAD,
+            text: tr("RustWin Pad (Быстрый блокнот)", "RustWin Pad (Fast Editor)"),
+            checked: false,
+        },
+        TrayMenuEntry::Separator,
+        TrayMenuEntry::Item {
+            id: CMD_OPEN_HUB,
+            text: tr(
+                "RustWin Hub (Диспетчер задач)",
+                "RustWin Hub (Task Manager)",
+            ),
+            checked: false,
+        },
+        TrayMenuEntry::Item {
+            id: CMD_OPEN_AUDIO,
+            text: tr("Аудио-микшер (WASAPI)", "Audio Mixer (WASAPI)"),
+            checked: false,
+        },
+        TrayMenuEntry::Item {
+            id: CMD_OPEN_SETTINGS,
+            text: tr("Настройки и Система", "Settings & System"),
+            checked: false,
+        },
+        TrayMenuEntry::Item {
+            id: CMD_OPEN_ABOUT,
+            text: tr("Хоткеи и О программе", "Hotkeys & About"),
+            checked: false,
+        },
+        TrayMenuEntry::Item {
+            id: CMD_CHECK_UPDATES,
+            text: tr("Проверить обновления...", "Check for Updates..."),
+            checked: false,
+        },
+        TrayMenuEntry::Item {
+            id: CMD_TOGGLE_WIN_THEME,
+            text: if win_native {
+                tr(
+                    "Переключить вид: RustWin (Solar Forge)",
+                    "Switch Look: RustWin (Solar Forge)",
+                )
+            } else {
+                tr(
+                    "Переключить вид: Обычная Windows",
+                    "Switch Look: Classic Windows",
+                )
+            },
+            checked: false,
+        },
+        TrayMenuEntry::Separator,
+        TrayMenuEntry::Item {
+            id: CMD_TOGGLE_NIGHT,
+            text: tr("Ночной свет (Вкл/Выкл)", "Night Light (Toggle)"),
+            checked: night_on,
+        },
+        TrayMenuEntry::Item {
+            id: CMD_TOGGLE_MIC,
+            text: tr("Микрофон (Мьют/Вкл)", "Microphone (Mute/Unmute)"),
+            checked: false,
+        },
+        TrayMenuEntry::Item {
+            id: CMD_TOGGLE_AUDIO,
+            text: tr("Звук (Мьют/Вкл)", "Master Audio (Mute/Unmute)"),
+            checked: false,
+        },
+        TrayMenuEntry::Separator,
+        TrayMenuEntry::Item {
+            id: CMD_MODE_WORKSTATION,
+            text: tr(
+                "Режим: Workstation (Баланс)",
+                "Mode: Workstation (Balanced)",
+            ),
+            checked: active_mode == "workstation",
+        },
+        TrayMenuEntry::Item {
+            id: CMD_MODE_COMPUTE,
+            text: tr(
+                "Режим: Compute (0 VRAM для ИИ)",
+                "Mode: Compute (0 VRAM for AI)",
+            ),
+            checked: active_mode == "compute",
+        },
+        TrayMenuEntry::Item {
+            id: CMD_MODE_GAMING,
+            text: tr(
+                "Режим: Gaming (Античит-safe)",
+                "Mode: Gaming (Anti-Cheat Safe)",
+            ),
+            checked: active_mode == "gaming",
+        },
+        TrayMenuEntry::Item {
+            id: CMD_MODE_STOCK,
+            text: tr(
+                "Режим: Stock (Сброс Windows)",
+                "Mode: Stock (Reset Windows)",
+            ),
+            checked: active_mode == "stock",
+        },
+    ]
+}
+
+fn confirm_and_reboot_pc_async() {
+    if REBOOT_PROMPT_OPEN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let ru = is_ru_locale();
+    let spawned = std::thread::Builder::new()
+        .name("rustwind-tray-reboot".into())
+        .spawn(move || {
+            struct ClearGuard;
+            impl Drop for ClearGuard {
+                fn drop(&mut self) {
+                    REBOOT_PROMPT_OPEN.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ClearGuard;
+            let text = if ru {
+                "Перезагрузить компьютер прямо сейчас?\nВсе несохранённые данные в открытых приложениях могут быть потеряны."
+            } else {
+                "Restart this PC right now?\nUnsaved work in open applications may be lost."
+            };
+            let caption = if ru {
+                "RustWin OS — Перезагрузка ПК"
+            } else {
+                "RustWin OS — Restart PC"
+            };
+            let text_w = to_wide_nul(text);
+            let cap_w = to_wide_nul(caption);
+            // SAFETY: Valid NUL-terminated UTF-16 strings; default button is NO (MB_DEFBUTTON2).
+            let ans = unsafe {
+                MessageBoxW(
+                    0,
+                    text_w.as_ptr(),
+                    cap_w.as_ptr(),
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
+                )
+            };
+            if ans == IDYES {
+                let _ = rustwin_vram::os_native::execute_power_action(
+                    rustwin_vram::os_native::PowerAction::Reboot,
+                );
+            }
+        });
+    if spawned.is_err() {
+        REBOOT_PROMPT_OPEN.store(false, Ordering::Release);
+    }
+}
+
 /// Immediately posts `WM_CLOSE` to the active tray window so `NIM_DELETE` removes the tray icon
 /// without waiting for the main governor loop cleanup.
 pub fn close_active_tray_window() {
@@ -347,76 +566,27 @@ impl TrayState {
 
     fn show_context_menu(&self) {
         let ru = is_ru_locale();
-        let tr = |r: &'static str, e: &'static str| if ru { r } else { e };
         let active_mode = read_active_mode();
         let night_on = read_night_enabled();
+        let win_native = is_windows_native_theme(&read_active_ui_theme());
+        let entries = build_tray_menu_items(ru, &active_mode, night_on, win_native);
         unsafe {
             let hmenu = CreatePopupMenu();
             if hmenu == 0 {
                 return;
             }
-            let add = |id: usize, text: &str, checked: bool| {
-                let w = to_wide_nul(text);
-                let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
-                let _ = AppendMenuW(hmenu, flags, id, w.as_ptr());
-            };
-            add(CMD_OPEN_PALETTE, tr("Палитра команд (Поиск / Окна)", "Command Palette (Apps / Math)"), false);
-            add(CMD_OPEN_QS, tr("Быстрый пульт (Quick Settings)", "Quick Settings Panel"), false);
-            add(CMD_OPEN_CLIP, tr("История буфера обмена", "Clipboard History"), false);
-            add(CMD_OPEN_PAD, tr("RustWin Pad (Быстрый блокнот)", "RustWin Pad (Fast Editor)"), false);
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-            add(CMD_OPEN_HUB, tr("RustWin Hub (Диспетчер задач)", "RustWin Hub (Task Manager)"), false);
-            add(CMD_OPEN_AUDIO, tr("Аудио-микшер (WASAPI)", "Audio Mixer (WASAPI)"), false);
-            add(CMD_OPEN_SETTINGS, tr("Настройки и Система", "Settings & System"), false);
-            add(CMD_OPEN_ABOUT, tr("Хоткеи и О программе", "Hotkeys & About"), false);
-            add(
-                CMD_CHECK_UPDATES,
-                tr("Проверить обновления...", "Check for Updates..."),
-                false,
-            );
-            let win_native = is_windows_native_theme(&read_active_ui_theme());
-            add(
-                CMD_TOGGLE_WIN_THEME,
-                if win_native {
-                    tr(
-                        "Переключить вид: RustWin (Solar Forge)",
-                        "Switch Look: RustWin (Solar Forge)",
-                    )
-                } else {
-                    tr(
-                        "Переключить вид: Обычная Windows",
-                        "Switch Look: Classic Windows",
-                    )
-                },
-                false,
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-            add(CMD_TOGGLE_NIGHT, tr("Ночной свет (Вкл/Выкл)", "Night Light (Toggle)"), night_on);
-            add(CMD_TOGGLE_MIC, tr("Микрофон (Мьют/Вкл)", "Microphone (Mute/Unmute)"), false);
-            add(CMD_TOGGLE_AUDIO, tr("Звук (Мьют/Вкл)", "Master Audio (Mute/Unmute)"), false);
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-            add(
-                CMD_MODE_WORKSTATION,
-                tr("Режим: Workstation (Баланс)", "Mode: Workstation (Balanced)"),
-                active_mode == "workstation",
-            );
-            add(
-                CMD_MODE_COMPUTE,
-                tr("Режим: Compute (0 VRAM для ИИ)", "Mode: Compute (0 VRAM for AI)"),
-                active_mode == "compute",
-            );
-            add(
-                CMD_MODE_GAMING,
-                tr("Режим: Gaming (Античит-safe)", "Mode: Gaming (Anti-Cheat Safe)"),
-                active_mode == "gaming",
-            );
-            add(
-                CMD_MODE_STOCK,
-                tr("Режим: Stock (Сброс Windows)", "Mode: Stock (Reset Windows)"),
-                active_mode == "stock",
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-            add(CMD_EXIT, tr("Выход из RustWin", "Exit RustWin"), false);
+            for entry in entries {
+                match entry {
+                    TrayMenuEntry::Separator => {
+                        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+                    }
+                    TrayMenuEntry::Item { id, text, checked } => {
+                        let w = to_wide_nul(text);
+                        let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+                        let _ = AppendMenuW(hmenu, flags, id, w.as_ptr());
+                    }
+                }
+            }
 
             let mut pt = Point::default();
             let _ = GetCursorPos(&mut pt);
@@ -485,6 +655,9 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: is
         WM_COMMAND => {
             let id = wp & 0xFFFF;
             match id {
+                CMD_OPEN_DOCTOR => spawn_sibling_medium("rustwin-hub.exe", &["--doctor"], false),
+                CMD_RAM_RESCUE => crate::trigger_tray_ram_rescue(),
+                CMD_REBOOT_PC => confirm_and_reboot_pc_async(),
                 CMD_OPEN_PALETTE => spawn_sibling_medium("rustwin-palette.exe", &[], false),
                 CMD_OPEN_QS => spawn_sibling_medium("rustwin-bar.exe", &["--toggle-qs"], false),
                 CMD_OPEN_CLIP => spawn_sibling_medium("rustwin-palette.exe", &["--clip"], false),
@@ -507,11 +680,6 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: is
                 CMD_MODE_COMPUTE => spawn_sibling_medium("rustwin.exe", &["mode", "compute"], true),
                 CMD_MODE_GAMING => spawn_sibling_medium("rustwin.exe", &["mode", "gaming"], true),
                 CMD_MODE_STOCK => spawn_sibling_medium("rustwin.exe", &["mode", "stock"], true),
-                CMD_EXIT => {
-                    request_tray_shutdown(st.shutdown_flag);
-                    st.delete_icon();
-                    let _ = unsafe { DestroyWindow(hwnd) };
-                }
                 _ => {}
             }
             0
@@ -801,30 +969,34 @@ mod tests {
     }
 
     #[test]
-    fn tray_check_updates_cmd_unique_and_taskbar_created_uipi_filter_valid() {
+    fn tray_menu_omits_exit_and_wires_emergency_rescue_at_top() {
         assert_eq!(MSGFLT_ALLOW, 1);
-        let cmds = [
-            CMD_OPEN_PALETTE,
-            CMD_OPEN_HUB,
-            CMD_OPEN_AUDIO,
-            CMD_OPEN_SETTINGS,
-            CMD_OPEN_ABOUT,
-            CMD_OPEN_QS,
-            CMD_OPEN_CLIP,
-            CMD_OPEN_PAD,
-            CMD_TOGGLE_NIGHT,
-            CMD_TOGGLE_MIC,
-            CMD_MODE_WORKSTATION,
-            CMD_MODE_COMPUTE,
-            CMD_MODE_GAMING,
-            CMD_MODE_STOCK,
-            CMD_TOGGLE_AUDIO,
-            CMD_CHECK_UPDATES,
-            CMD_TOGGLE_WIN_THEME,
-            CMD_EXIT,
-        ];
-        let unique: std::collections::HashSet<usize> = cmds.into_iter().collect();
-        assert_eq!(unique.len(), cmds.len(), "tray menu command IDs must be unique");
+        for ru in [true, false] {
+            let items = build_tray_menu_items(ru, "workstation", true, false);
+            assert!(
+                !matches!(items.last(), Some(TrayMenuEntry::Separator)),
+                "tray menu must not end with a trailing separator"
+            );
+            let mut ids = Vec::new();
+            for entry in &items {
+                if let TrayMenuEntry::Item { id, text, .. } = entry {
+                    assert_ne!(*id, 1099, "CMD_EXIT (1099) must be removed from tray menu");
+                    assert!(
+                        !text.contains("Выход из RustWin") && !text.contains("Exit RustWin"),
+                        "Exit RustWin item must not appear in tray menu: {text}"
+                    );
+                    ids.push(*id);
+                }
+            }
+            let unique: std::collections::HashSet<usize> = ids.iter().copied().collect();
+            assert_eq!(unique.len(), ids.len(), "tray menu command IDs must be unique");
+
+            // Emergency rescue items must appear right at the top of the tray menu
+            assert_eq!(ids[0], CMD_OPEN_DOCTOR);
+            assert_eq!(ids[1], CMD_RAM_RESCUE);
+            assert_eq!(ids[2], CMD_REBOOT_PC);
+            assert_eq!(items[3], TrayMenuEntry::Separator);
+        }
 
         let tbc_w = to_wide_nul("TaskbarCreated");
         let tbc = unsafe { RegisterWindowMessageW(tbc_w.as_ptr()) };

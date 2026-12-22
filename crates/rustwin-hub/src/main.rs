@@ -43,11 +43,11 @@ use data::{
     ProcItem, RustWinModulesState, SettingsState, SortCol, StartupRow, SystemSnapshot,
     TelemetryHistory, collect_rustwin_modules_state, collect_startup_rows, copy_text_to_clipboard,
     delete_hkcu_startup_row, ensure_rustwind_running, is_onboarding_needed, is_protected_process,
-    kill_process_safe, kill_process_tree, lock_workstation, mark_onboarding_done,
-    open_file_location, open_folder_path, open_nvidia_app, open_shell_target, parse_dnd_policy,
-    persist_manifest_bool_keys, read_settings_snapshot, relaunch_as_admin, run_cli_bg,
-    run_cli_bg_checked, run_new_task, save_hotkeys_profile, set_process_priority_class,
-    to_wide_nul, toggle_process_eco, toggle_startup_row,
+    kill_process_safe, kill_process_tree, launch_cli_elevated_hidden, lock_workstation,
+    mark_onboarding_done, open_file_location, open_folder_path, open_nvidia_app, open_shell_target,
+    parse_dnd_policy, persist_manifest_bool_keys, read_settings_snapshot, relaunch_as_admin,
+    run_cli_bg, run_cli_bg_checked, run_new_task, save_hotkeys_profile,
+    set_process_priority_class, to_wide_nul, toggle_process_eco, toggle_startup_row,
 };
 use gdi::{
     GdiSurface, PixelCanvas, Rect, dip_px, draw_clipped_table_header, draw_info_icon,
@@ -77,7 +77,9 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_PAINT: u32 = 0x000F;
+const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ERASEBKGND: u32 = 0x0014;
+const WM_ENDSESSION: u32 = 0x0016;
 const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_SETCURSOR: u32 = 0x0020;
 const WM_GETMINMAXINFO: u32 = 0x0024;
@@ -112,6 +114,8 @@ const WM_APP_PACK_QUEUE_UPDATE: u32 = 0x8009;
 const WM_APP_UPDATE_STATE: u32 = 0x800A;
 const WM_APP_ICONS_READY: u32 = 0x800B;
 const WM_APP_LOOK_SYNC_DONE: u32 = 0x800C;
+/// Message posted to `RustWinBarRightClass` to toggle Quick Settings flyout.
+const BAR_WM_TOGGLE_QS: u32 = 0x8004;
 /// Message posted to `RustWinBarRightClass` to trigger instant look/theme reload.
 const BAR_WM_RELOAD_LOOK: u32 = 0x8005;
 const RUSTWIN_CORE_KEY_PREFIX: &str = "__rustwin_core__:";
@@ -572,6 +576,99 @@ fn notify_bar_reload_look() {
             let _ = PostMessageW(hwnd, BAR_WM_RELOAD_LOOK, 0, 0);
         }
     }
+}
+
+/// If `rustwin-bar.exe` is already active, posts `BAR_WM_TOGGLE_QS` to bring up Quick Settings
+/// instead of silently exiting on the bar's single-instance mutex.
+fn try_wake_running_bar() -> bool {
+    let cls = to_wide_nul("RustWinBarRightClass");
+    unsafe {
+        let hwnd = FindWindowW(cls.as_ptr(), null());
+        if hwnd != 0 {
+            let _ = PostMessageW(hwnd, BAR_WM_TOGGLE_QS, 0, 0);
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts a JSON array of strings (e.g. `"actions_taken":["..."]`) safely without external crates.
+fn parse_ipc_str_array(json: &str, key: &str) -> Vec<String> {
+    let needle = format!("\"{key}\"");
+    let Some(pos) = json.find(&needle) else {
+        return Vec::new();
+    };
+    let rest = &json[pos + needle.len()..];
+    let Some(colon) = rest.find(':') else {
+        return Vec::new();
+    };
+    let after_colon = rest[colon + 1..].trim_start();
+    if !after_colon.starts_with('[') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut chars = after_colon[1..].chars().peekable();
+    while let Some(&c) = chars.peek() {
+        match c {
+            ']' => break,
+            '"' => {
+                chars.next();
+                let mut item = String::new();
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        '"' => break,
+                        '\\' => match chars.next() {
+                            Some('n') => item.push('\n'),
+                            Some('r') => item.push('\r'),
+                            Some('t') => item.push('\t'),
+                            Some('"') => item.push('"'),
+                            Some('\\') => item.push('\\'),
+                            Some(other) => item.push(other),
+                            None => break,
+                        },
+                        other => item.push(other),
+                    }
+                }
+                if !item.is_empty() {
+                    out.push(item);
+                }
+            }
+            _ => {
+                chars.next();
+            }
+        }
+    }
+    out
+}
+
+fn doctor_card_fallback_title(id: rustwin_vram::doctor::DoctorCardId, lang: Lang) -> &'static str {
+    use rustwin_vram::doctor::DoctorCardId;
+    match id {
+        DoctorCardId::KeyboardInput => tr(
+            lang,
+            "Клавиатура, ввод и мышь (Экстренно)",
+            "Keyboard, Input & Mouse (Emergency)",
+        ),
+        DoctorCardId::GpuWarpRam => tr(
+            lang,
+            "GPU, WARP и аварийная RAM",
+            "GPU, WARP & Emergency RAM",
+        ),
+        DoctorCardId::StoreWinGet => tr(lang, "Store / WinGet", "Store / WinGet"),
+        DoctorCardId::WindowsUpdate => tr(lang, "Windows Update", "Windows Update"),
+        DoctorCardId::AudioBtSpooler => tr(lang, "Звук / BT / Принтер", "Audio / BT / Spooler"),
+        DoctorCardId::NetworkDnsSmb => tr(lang, "Сеть / DNS / SMB", "Network / DNS / SMB"),
+        DoctorCardId::WslVmmem => tr(lang, "WSL2 / Docker", "WSL2 / Docker"),
+        DoctorCardId::GamingFocus => tr(lang, "Игры / MPO / Кэш", "Gaming / MPO / Cache"),
+    }
+}
+
+fn doctor_card_requires_admin(id: rustwin_vram::doctor::DoctorCardId) -> bool {
+    use rustwin_vram::doctor::DoctorCardId;
+    matches!(
+        id,
+        DoctorCardId::StoreWinGet | DoctorCardId::WindowsUpdate | DoctorCardId::AudioBtSpooler
+    )
 }
 
 /// Pure state transition for the 1-click `Win ↔ RustWin` header theme toggle.
@@ -1371,6 +1468,7 @@ enum ConfirmAction {
     PruneDrivers { infs: Vec<String> },
     PosixDeleteFile { path: String },
     RebootFirmware { uefi: bool },
+    RebootPc,
     KillPortOwner { pid: u32, port: u16, name: String },
     ShredFile { path: String },
     CleanFsTraces,
@@ -1549,6 +1647,8 @@ pub(crate) enum HitAction {
     ToggleAutopilot,
     RefreshDoctor,
     RunDoctorRepair(rustwin_vram::doctor::DoctorCardId),
+    EmergencyRamRescue,
+    RequestRebootPc,
     SetMonitorBrightness(usize, u32),
     SaveWindowLayout,
     RestoreWindowLayout,
@@ -2105,6 +2205,7 @@ struct HubApp {
     hz_seq: u64,
     look_revert_secs_left: Option<u8>,
     look_switch_until: Option<Instant>,
+    look_sync_in_flight: Arc<AtomicBool>,
     apps: Vec<apps::InstalledApp>,
     installed_catalog_ids: HashSet<&'static str>,
     paid_incumbents: rustwin_vram::suite_catalog::PaidIncumbents,
@@ -2643,13 +2744,36 @@ impl HubApp {
         let lang = self.lang;
         let hwnd = self.hwnd;
         let slot = Arc::clone(&self.subsystem_mutation_result);
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("rustwin-hub-purge-standby".into())
             .spawn(move || {
-                let (msg, is_err, refresh_kind) =
-                    match rustwin_vram::ipc::send_request("{\"cmd\":\"basis.purge_standby\"}", 1200)
-                    {
-                        Ok(j) if j.contains("\"ok\":true") => {
+                let (msg, is_err, refresh_kind) = match rustwin_vram::ipc::send_request(
+                    "{\"cmd\":\"ram.emergency_rescue\"}",
+                    15_000,
+                ) {
+                    Ok(j) if rustwin_vram::ipc::ipc_get_bool(&j, "ok") == Some(true) => {
+                        let mb = rustwin_vram::ipc::ipc_get_u64(&j, "freed_mib").unwrap_or(0);
+                        let trimmed = rustwin_vram::ipc::ipc_get_u64(&j, "trimmed_procs").unwrap_or(0);
+                        let commit = rustwin_vram::ipc::ipc_get_u64(&j, "commit_pct");
+                        let text = if let Some(c) = commit {
+                            format!(
+                                "{}: +{mb} MiB · {} {trimmed} · Commit {c}%",
+                                tr(lang, "Аварийная очистка RAM", "Emergency RAM Rescue"),
+                                tr(lang, "ужато проц.:", "trimmed:")
+                            )
+                        } else {
+                            format!(
+                                "{}: +{mb} MiB",
+                                tr(lang, "Аварийная очистка RAM", "Emergency RAM Rescue")
+                            )
+                        };
+                        (text, false, 17)
+                    }
+                    _ => match rustwin_vram::ipc::send_request(
+                        "{\"cmd\":\"basis.purge_standby\"}",
+                        2000,
+                    ) {
+                        Ok(j) if rustwin_vram::ipc::ipc_get_bool(&j, "ok") == Some(true) => {
                             let mb = rustwin_vram::ipc::ipc_get_u64(&j, "freed_mib").unwrap_or(0);
                             (
                                 format!(
@@ -2660,16 +2784,15 @@ impl HubApp {
                                 17,
                             )
                         }
-                        Ok(j) => {
-                            let err =
-                                rustwin_vram::ipc::ipc_get_str(&j, "error").unwrap_or_else(|| {
-                                    tr(lang, "ограничение частоты (60 с)", "cooldown active (60s)")
-                                        .into()
-                                });
-                            (err, true, 0)
+                        _ => {
+                            let res = rustwin_vram::doctor::repair_card(
+                                rustwin_vram::doctor::DoctorCardId::GpuWarpRam,
+                                false,
+                            );
+                            (res.message, !res.ok, if res.ok { 17 } else { 0 })
                         }
-                        Err(e) => (e, true, 0),
-                    };
+                    },
+                };
                 if let Ok(mut g) = slot.lock() {
                     g.push_back((msg, is_err, refresh_kind));
                 }
@@ -2678,9 +2801,17 @@ impl HubApp {
                         let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
                     }
                 }
-            });
+            })
+            .is_err()
+        {
+            self.set_toast(
+                tr(lang, "Не удалось запустить очистку RAM", "Failed to start RAM rescue worker"),
+                true,
+            );
+            return;
+        }
         self.set_toast(
-            tr(lang, "Очистка Standby RAM...", "Purging Standby RAM..."),
+            tr(lang, "Аварийная очистка RAM / Standby...", "Running emergency RAM rescue..."),
             false,
         );
     }
@@ -4108,14 +4239,41 @@ impl HubApp {
         }
     }
 
+    fn try_begin_look_sync(&mut self) -> bool {
+        if self
+            .look_sync_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.set_toast(
+                tr(
+                    self.lang,
+                    "Переключение вида уже выполняется...",
+                    "Look switch already in progress...",
+                ),
+                false,
+            );
+            return false;
+        }
+        true
+    }
+
     fn run_look_cli_async(&self, mode: &'static str) {
         self.run_look_cli_async_with_theme(mode, None);
     }
 
     fn run_look_cli_async_with_theme(&self, mode: &'static str, preserve_daylight: Option<UiTheme>) {
+        struct FlagGuard(Arc<AtomicBool>);
+        impl Drop for FlagGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
         let hwnd = self.hwnd;
         let shared = Arc::clone(&self.shared);
+        let guard = FlagGuard(Arc::clone(&self.look_sync_in_flight));
         run_cli_bg_checked(vec!["look".into(), mode.into()], move |ok| {
+            drop(guard);
             if let Ok(g) = shared.lock() {
                 g.force_refresh.store(true, Ordering::Release);
             }
@@ -4134,20 +4292,24 @@ impl HubApp {
 
     fn switch_look_mode(&mut self, mode: &'static str) {
         let lang = self.lang;
+        if mode.eq_ignore_ascii_case("full")
+            && self.settings.look_mode.eq_ignore_ascii_case("full")
+            && self.look_revert_secs_left.is_none()
+        {
+            self.set_toast(
+                tr(
+                    lang,
+                    "Режим уже «Полный RustWin OS»",
+                    "Already using Full RustWin OS look",
+                ),
+                false,
+            );
+            return;
+        }
+        if !self.try_begin_look_sync() {
+            return;
+        }
         if mode.eq_ignore_ascii_case("full") {
-            if self.settings.look_mode.eq_ignore_ascii_case("full")
-                && self.look_revert_secs_left.is_none()
-            {
-                self.set_toast(
-                    tr(
-                        lang,
-                        "Режим уже «Полный RustWin OS»",
-                        "Already using Full RustWin OS look",
-                    ),
-                    false,
-                );
-                return;
-            }
             self.settings.look_mode = "full".into();
             self.look_switch_until = Some(Instant::now() + Duration::from_secs(4));
             self.look_revert_secs_left = Some(LOOK_REVERT_COUNTDOWN_SECS);
@@ -4216,6 +4378,7 @@ impl HubApp {
         self.cancel_look_revert_timer();
         self.settings.look_mode = "classic".into();
         self.look_switch_until = Some(Instant::now() + Duration::from_secs(4));
+        self.look_sync_in_flight.store(true, Ordering::Release);
         self.run_look_cli_async("classic");
         let lang = self.lang;
         self.set_toast(
@@ -4500,10 +4663,104 @@ impl HubApp {
         self.doctor_busy_card = Some(id);
         let slot = Arc::clone(&self.doctor_repair_bg);
         let hwnd = self.hwnd;
+        let lang = self.lang;
+        let requires_admin = self
+            .doctor_v2
+            .cards
+            .iter()
+            .find(|c| c.id == id)
+            .map_or_else(|| doctor_card_requires_admin(id), |c| c.requires_admin);
         if std::thread::Builder::new()
             .name("rustwin-hub-doctor-repair".into())
             .spawn(move || {
-                let res = rustwin_vram::doctor::repair_card(id, false);
+                let res = if !rustwin_vram::nt_basis::is_process_elevated() {
+                    let req = format!(
+                        "{{\"cmd\":\"doctor.repair\",\"card\":\"{}\"}}",
+                        rustwin_vram::json_escape(id.as_str())
+                    );
+                    let mut ipc_handled: Option<rustwin_vram::doctor::DoctorRepairResult> = None;
+                    if let Ok(reply) = rustwin_vram::ipc::send_request(&req, 20_000) {
+                        if rustwin_vram::ipc::ipc_get_bool(&reply, "ok") == Some(true) {
+                            let message = rustwin_vram::ipc::ipc_get_str(&reply, "message")
+                                .unwrap_or_else(|| {
+                                    tr(
+                                        lang,
+                                        "Ремонт успешно выполнен через Supervisor",
+                                        "Repair completed via Supervisor",
+                                    )
+                                    .to_string()
+                                });
+                            let actions_taken = parse_ipc_str_array(&reply, "actions_taken");
+                            let backup_paths = parse_ipc_str_array(&reply, "backup_paths");
+                            ipc_handled = Some(rustwin_vram::doctor::DoctorRepairResult {
+                                ok: true,
+                                card_id: id.as_str().to_string(),
+                                dry_run: false,
+                                actions_taken,
+                                backup_paths,
+                                message,
+                            });
+                        } else if let Some(err) = rustwin_vram::ipc::ipc_get_str(&reply, "error")
+                            .or_else(|| rustwin_vram::ipc::ipc_get_str(&reply, "message"))
+                        {
+                            let low = err.to_ascii_lowercase();
+                            let is_elev_or_missing = low.contains("admin")
+                                || low.contains("elevat")
+                                || low.contains("unknown")
+                                || low.contains("privilege");
+                            if !is_elev_or_missing && reply.contains("\"card_id\"") {
+                                ipc_handled = Some(rustwin_vram::doctor::DoctorRepairResult {
+                                    ok: false,
+                                    card_id: id.as_str().to_string(),
+                                    dry_run: false,
+                                    actions_taken: parse_ipc_str_array(&reply, "actions_taken"),
+                                    backup_paths: parse_ipc_str_array(&reply, "backup_paths"),
+                                    message: err,
+                                });
+                            }
+                        }
+                    }
+
+                    if let Some(done) = ipc_handled {
+                        done
+                    } else if requires_admin {
+                        let params = format!("fix --card {} --apply", id.as_str());
+                        if launch_cli_elevated_hidden(&params) {
+                            std::thread::sleep(Duration::from_millis(1600));
+                            rustwin_vram::doctor::DoctorRepairResult {
+                                ok: true,
+                                card_id: id.as_str().to_string(),
+                                dry_run: false,
+                                actions_taken: vec![format!("UAC elevated: rustwin {params}")],
+                                backup_paths: Vec::new(),
+                                message: tr(
+                                    lang,
+                                    "Запущен ремонт с правами администратора (UAC) — обновляем диагностику...",
+                                    "Elevated repair launched via UAC — refreshing diagnostics...",
+                                )
+                                .to_string(),
+                            }
+                        } else {
+                            rustwin_vram::doctor::DoctorRepairResult {
+                                ok: false,
+                                card_id: id.as_str().to_string(),
+                                dry_run: false,
+                                actions_taken: Vec::new(),
+                                backup_paths: Vec::new(),
+                                message: tr(
+                                    lang,
+                                    "Запрос UAC отменён пользователем",
+                                    "UAC elevation cancelled by user",
+                                )
+                                .to_string(),
+                            }
+                        }
+                    } else {
+                        rustwin_vram::doctor::repair_card(id, false)
+                    }
+                } else {
+                    rustwin_vram::doctor::repair_card(id, false)
+                };
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(res);
                 }
@@ -5665,6 +5922,53 @@ impl HubApp {
                     } else {
                         tr(lang, "Запрос перезагрузки в WinRE...", "Initiating WinRE reboot...")
                     },
+                    false,
+                );
+            }
+            ConfirmAction::RebootPc => {
+                let lang = self.lang;
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                if std::thread::Builder::new()
+                    .name("rustwin-hub-reboot-pc".into())
+                    .spawn(move || {
+                        let (msg, is_err) = match rustwin_vram::ipc::send_request(
+                            "{\"cmd\":\"sys.power_reboot\",\"confirm\":true}",
+                            5000,
+                        ) {
+                            Ok(j) if rustwin_vram::ipc::ipc_get_bool(&j, "ok") == Some(true) => (
+                                rustwin_vram::ipc::ipc_get_str(&j, "message").unwrap_or_else(|| {
+                                    tr(lang, "Перезагрузка Windows запущена", "Windows reboot initiated")
+                                        .to_string()
+                                }),
+                                false,
+                            ),
+                            _ => match rustwin_vram::os_native::execute_power_action(
+                                rustwin_vram::os_native::PowerAction::Reboot,
+                            ) {
+                                Ok(m) => (m, false),
+                                Err(e) => (e, true),
+                            },
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 0));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    self.set_toast(
+                        tr(lang, "Не удалось запустить поток перезагрузки", "Failed to spawn reboot worker"),
+                        true,
+                    );
+                    return;
+                }
+                self.set_toast(
+                    tr(lang, "Инициирована перезагрузка ПК...", "Initiating PC reboot..."),
                     false,
                 );
             }
@@ -7241,6 +7545,12 @@ impl HubApp {
             HitAction::RunDoctorRepair(id) => {
                 self.run_doctor_repair_bg(id);
             }
+            HitAction::EmergencyRamRescue => {
+                self.start_purge_standby_bg();
+            }
+            HitAction::RequestRebootPc => {
+                self.confirm = Some(ConfirmAction::RebootPc);
+            }
             HitAction::SetMonitorBrightness(idx, pct) => {
                 self.set_monitor_brightness_bg(idx, pct);
             }
@@ -7325,6 +7635,9 @@ impl HubApp {
                 }
             }
             HitAction::QuickToggleWinTheme => {
+                if !self.try_begin_look_sync() {
+                    return;
+                }
                 let next = compute_quick_win_theme_toggle(self.theme, &mut self.last_rustwin_theme);
                 let look_arg = quick_win_theme_look_arg(next);
                 self.cancel_look_revert_timer();
@@ -7418,15 +7731,28 @@ impl HubApp {
                     );
                     return;
                 }
+                if exe_name == "rustwin-bar.exe" && args.is_empty() && try_wake_running_bar() {
+                    self.set_toast(
+                        tr(
+                            self.lang,
+                            "RustWin Bar уже активен — открыт Пульт управления",
+                            "RustWin Bar already running — opened Quick Settings",
+                        ),
+                        false,
+                    );
+                    return;
+                }
                 let exe = rustwin_vram::paths::sibling_exe(exe_name);
                 if exe.is_file() {
-                    match Command::new(&exe)
-                        .args(args)
+                    let mut cmd = Command::new(&exe);
+                    cmd.args(args)
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                    {
+                        .stderr(Stdio::null());
+                    if exe_name == "rustwin.exe" {
+                        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                    }
+                    match cmd.spawn() {
                         Ok(_) => {
                             let label = if args.is_empty() {
                                 exe_name.to_string()
@@ -7454,7 +7780,7 @@ impl HubApp {
                 let lang = self.lang;
                 let hwnd = self.hwnd;
                 let slot = Arc::clone(&self.subsystem_mutation_result);
-                let _ = std::thread::Builder::new()
+                if std::thread::Builder::new()
                     .name("rustwin-hub-mcp-setup".into())
                     .spawn(move || {
                         let mcp_exe = rustwin_vram::paths::sibling_exe("rustwin-mcp.exe");
@@ -7498,7 +7824,15 @@ impl HubApp {
                                 let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
                             }
                         }
-                    });
+                    })
+                    .is_err()
+                {
+                    self.set_toast(
+                        tr(lang, "Не удалось запустить поток настройки MCP", "Failed to spawn MCP setup worker"),
+                        true,
+                    );
+                    return;
+                }
                 self.set_toast(
                     tr(self.lang, "Настройка ИИ-моста (MCP)...", "Configuring AI Bridge (MCP)..."),
                     false,
@@ -7519,7 +7853,7 @@ impl HubApp {
                     return;
                 }
                 let slot = Arc::clone(&self.subsystem_mutation_result);
-                let _ = std::thread::Builder::new()
+                if std::thread::Builder::new()
                     .name("rustwin-hub-toolchain-probe".into())
                     .spawn(move || {
                         let report = rustwin_vram::builder::detect_toolchains();
@@ -7531,7 +7865,15 @@ impl HubApp {
                         unsafe {
                             let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
                         }
-                    });
+                    })
+                    .is_err()
+                {
+                    self.set_toast(
+                        tr(lang, "Не удалось запустить поиск компиляторов", "Failed to spawn toolchain probe"),
+                        true,
+                    );
+                    return;
+                }
                 self.set_toast(
                     tr(
                         lang,
@@ -12110,7 +12452,12 @@ impl HubApp {
                 row1_h + gap + row2_h + gap + bot_h + self.dip(4)
             };
 
-        let vp_h = area.height().max(160);
+        let reboot_confirm_h = if matches!(self.confirm, Some(ConfirmAction::RebootPc)) {
+            self.dip(48)
+        } else {
+            0
+        };
+        let vp_h = (area.height() - reboot_confirm_h).max(160);
         let max_scroll = (total_nat_h - vp_h).max(0);
         self.settings_max_scroll = max_scroll;
         self.settings_scroll = self.settings_scroll.clamp(0, max_scroll);
@@ -13007,24 +13354,27 @@ impl HubApp {
         let util_y = rc_bot.top + (bot_h - self.dip(30)) / 2;
         let util_h = self.dip(30);
         let util_specs = [
-            (tr(lang, "Очистить кэш памяти", "Purge Standby RAM"), HitAction::PurgeStandby, TipKey::StandbyRam, p.green),
-            (tr(lang, "Резервные копии", "Backup Folder"), HitAction::OpenRecovery, TipKey::RecoveryFolder, p.text),
-            (tr(lang, "Заблокировать ПК", "Lock PC"), HitAction::LockPc, TipKey::LockPc, p.text),
-            (tr(lang, "Мастер настройки", "Setup Wizard"), HitAction::OpenOnboarding, TipKey::SetupWizard, p.accent),
+            (tr(lang, "Аварийная очистка RAM", "Emergency RAM Rescue"), HitAction::EmergencyRamRescue, Some(TipKey::StandbyRam), p.green),
+            (tr(lang, "Перезагрузить ПК", "Reboot PC"), HitAction::RequestRebootPc, None, p.coral),
+            (tr(lang, "Заблокировать ПК", "Lock PC"), HitAction::LockPc, Some(TipKey::LockPc), p.text),
+            (tr(lang, "Резервные копии", "Backup Folder"), HitAction::OpenRecovery, Some(TipKey::RecoveryFolder), p.text),
+            (tr(lang, "Мастер настройки", "Setup Wizard"), HitAction::OpenOnboarding, Some(TipKey::SetupWizard), p.accent),
         ];
         let mut ux = rc_bot.left + ip;
         for (lbl, act, tip_key, fg) in util_specs {
-            let uw = (measure_text_width(hdc, f_small, lbl) + self.dip(22)).max(self.dip(106));
+            let uw = (measure_text_width(hdc, f_small, lbl) + self.dip(20)).max(self.dip(102));
             if ux + uw > rc_bot.right - ip {
                 break;
             }
             let urc = Rect::new(ux, util_y, uw, util_h);
             self.draw_btn(hdc, f_small, p, urc, lbl, p.pill_bg, fg, act);
-            self.tips.push(TipZone {
-                rect: urc,
-                key: tip_key,
-                is_icon: false,
-            });
+            if let Some(tk) = tip_key {
+                self.tips.push(TipZone {
+                    rect: urc,
+                    key: tk,
+                    is_icon: false,
+                });
+            }
             ux += uw + self.dip(8);
         }
 
@@ -13083,6 +13433,15 @@ impl HubApp {
                 p.track,
                 p.border,
             );
+        }
+        if reboot_confirm_h > 0 {
+            let act_y = area.bottom - reboot_confirm_h + self.dip(4);
+            let prompt = tr(
+                lang,
+                "Перезагрузить компьютер прямо сейчас?",
+                "Reboot this computer immediately?",
+            );
+            self.paint_confirm_bar(hdc, p, f_sub, f_small, area, act_y, prompt);
         }
     }
 
@@ -14192,13 +14551,26 @@ impl HubApp {
         let busy_card = self.doctor_busy_card;
         let loading = self.doctor_v2_loading;
 
+        let all_ids = rustwin_vram::doctor::DoctorCardId::ALL;
+        let grid_rows = all_ids.len().div_ceil(2) as i32;
         let strip_h = self.dip(72);
         let banner_h = if last_repair.is_some() { self.dip(48) } else { 0 };
         let card_h = self.dip(84);
-        let grid_h = card_h * 3 + gap * 2;
+        let grid_h = if grid_rows > 0 {
+            card_h * grid_rows + gap * (grid_rows - 1)
+        } else {
+            0
+        };
         let mon_row_h = self.dip(34);
         let mon_h = self.dip(48) + (monitors.len().max(1) as i32) * mon_row_h + self.dip(8);
         let sov_h = self.dip(146);
+
+        let confirm_h = if matches!(self.confirm, Some(ConfirmAction::RebootPc)) {
+            self.dip(48)
+        } else {
+            0
+        };
+        let vp_h = (area.height() - confirm_h).max(160);
 
         let total_nat_h = strip_h
             + if banner_h > 0 { gap + banner_h } else { 0 }
@@ -14210,12 +14582,12 @@ impl HubApp {
             + sov_h
             + self.dip(4);
 
-        let max_scroll = (total_nat_h - area.height()).max(0);
+        let max_scroll = (total_nat_h - vp_h).max(0);
         self.doctor_max_scroll = max_scroll;
         self.doctor_scroll = self.doctor_scroll.clamp(0, max_scroll);
 
         let sb_gutter = if max_scroll > 0 { self.dip(10) } else { 0 };
-        let clip_rc = Rect::new(area.left, area.top, (area.width() - sb_gutter).max(200), area.height());
+        let clip_rc = Rect::new(area.left, area.top, (area.width() - sb_gutter).max(200), vp_h);
         let clip_rgn = unsafe { CreateRectRgn(clip_rc.left, clip_rc.top, clip_rc.right, clip_rc.bottom) };
         if clip_rgn != 0 {
             unsafe {
@@ -14225,7 +14597,7 @@ impl HubApp {
         let hits_start = self.hits.len();
         let mut cur_y = area.top - self.doctor_scroll;
 
-        // ---- 1. Top Strip: Hardware Circuit-Breakers & Problem Devices (cfgmgr32) ----
+        // ---- 1. Top Strip: Hardware Circuit-Breakers & Emergency Rescue Actions ----
         let strip_rc = Rect::new(clip_rc.left, cur_y, clip_rc.width(), strip_h);
         let any_pressure = breakers
             .as_ref()
@@ -14240,7 +14612,8 @@ impl HubApp {
         );
         draw_top_specular(hdc, strip_rc, p.specular, self.dip(10));
 
-        let ref_w = self.dip(98);
+        let btn_gap = self.dip(6);
+        let ref_w = self.dip(88);
         let ref_rc = Rect::new(
             strip_rc.right - pad - ref_w,
             strip_rc.top + self.dip(8),
@@ -14262,13 +14635,51 @@ impl HubApp {
             HitAction::RefreshDoctor,
         );
 
+        let reboot_lbl = tr(lang, "Перезагрузить ПК", "Reboot PC");
+        let reboot_w = (measure_text_width(hdc, f_small, reboot_lbl) + self.dip(18)).max(self.dip(112));
+        let reboot_rc = Rect::new(
+            ref_rc.left - btn_gap - reboot_w,
+            strip_rc.top + self.dip(8),
+            reboot_w,
+            self.dip(26),
+        );
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            reboot_rc,
+            reboot_lbl,
+            p.pill_bg,
+            p.coral,
+            HitAction::RequestRebootPc,
+        );
+
+        let ram_lbl = tr(lang, "Аварийная очистка RAM", "Emergency RAM Rescue");
+        let ram_w = (measure_text_width(hdc, f_small, ram_lbl) + self.dip(18)).max(self.dip(142));
+        let ram_rc = Rect::new(
+            reboot_rc.left - btn_gap - ram_w,
+            strip_rc.top + self.dip(8),
+            ram_w,
+            self.dip(26),
+        );
+        self.draw_btn(
+            hdc,
+            f_small,
+            p,
+            ram_rc,
+            ram_lbl,
+            p.pill_bg,
+            p.green,
+            HitAction::EmergencyRamRescue,
+        );
+
         let strip_title = tr(
             lang,
             "Аппаратные предохранители и устройства (cfgmgr32)",
             "Hardware Circuit-Breakers & Problem Devices (cfgmgr32)",
         );
         let pill_w = self.dip(84);
-        let title_max_w = (ref_rc.left - strip_rc.left - pad * 2 - pill_w - self.dip(10)).max(120);
+        let title_max_w = (ram_rc.left - strip_rc.left - pad * 2 - pill_w - self.dip(10)).max(80);
         let title_w = (measure_text_width(hdc, f_sub, strip_title) + self.dip(6)).min(title_max_w);
         draw_text(
             hdc,
@@ -14406,25 +14817,10 @@ impl HubApp {
             cur_y += banner_h + gap;
         }
 
-        // ---- 2. 6 Cards: 1-Click Windows 11 Self-Healing Doctor (2-col grid) ----
+        // ---- 2. Dynamic Doctor v2 Cards Grid (all cards in `DoctorCardId::ALL`, 2-col grid) ----
         let col_w = (clip_rc.width() - gap) / 2;
-        let all_ids = rustwin_vram::doctor::DoctorCardId::all();
-        let fallback_titles_ru = [
-            "Store / WinGet",
-            "Windows Update",
-            "Звук / BT / Принтер",
-            "Сеть / DNS / SMB",
-            "WSL2 / Docker",
-            "Игры / MPO / Кэш",
-        ];
-        let fallback_titles_en = [
-            "Store / WinGet",
-            "Windows Update",
-            "Audio / BT / Spooler",
-            "Network / DNS / SMB",
-            "WSL2 / Docker",
-            "Gaming / MPO / Cache",
-        ];
+        let daemon_elev = self.snap.as_ref().is_some_and(|s| s.daemon_elevated);
+        let proc_elev = rustwin_vram::nt_basis::is_process_elevated();
 
         for (idx, &card_id) in all_ids.iter().enumerate() {
             let row = (idx / 2) as i32;
@@ -14447,14 +14843,10 @@ impl HubApp {
                 )
             } else {
                 (
-                    if lang == Lang::Ru {
-                        fallback_titles_ru[idx]
-                    } else {
-                        fallback_titles_en[idx]
-                    },
+                    doctor_card_fallback_title(card_id, lang),
                     "scan",
                     tr(lang, "Выполняется диагностика...", "Running triage..."),
-                    false,
+                    doctor_card_requires_admin(card_id),
                 )
             };
 
@@ -14556,15 +14948,26 @@ impl HubApp {
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
 
-            let hint = if req_admin {
-                tr(lang, "Требуются права администратора для полного ремонта", "Admin privileges required for full repair")
+            let (hint, hint_col) = if !req_admin {
+                (
+                    tr(lang, "Безопасный обратимый ремонт в 1 клик", "Safe 1-click reversible repair"),
+                    p.muted,
+                )
+            } else if proc_elev || daemon_elev {
+                (
+                    tr(lang, "Готов в 1 клик (через Supervisor)", "Ready in 1 click (via Supervisor)"),
+                    p.green,
+                )
             } else {
-                tr(lang, "Безопасный обратимый ремонт с резервной копией", "Safe reversible repair with backup")
+                (
+                    tr(lang, "1 клик (запросит UAC)", "1-click (UAC prompt)"),
+                    p.cyan,
+                )
             };
             draw_text(
                 hdc,
                 f_mono_s,
-                if req_admin { p.warm } else { p.muted },
+                hint_col,
                 hint,
                 Rect::new(c_rc.left + pad, c_rc.top + self.dip(60), (c_rc.width() - pad * 2).max(40), self.dip(16)),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -14888,13 +15291,22 @@ impl HubApp {
             let sb_x = area.right - self.dip(6);
             draw_scrollbar(
                 hdc,
-                Rect::new(sb_x, area.top, self.dip(4), area.height()),
+                Rect::new(sb_x, area.top, self.dip(4), vp_h),
                 self.doctor_scroll as usize,
-                area.height() as usize,
+                vp_h as usize,
                 total_nat_h as usize,
                 p.track,
                 p.border,
             );
+        }
+        if confirm_h > 0 {
+            let act_y = area.bottom - confirm_h + self.dip(4);
+            let prompt = tr(
+                lang,
+                "Перезагрузить компьютер прямо сейчас?",
+                "Reboot this computer immediately?",
+            );
+            self.paint_confirm_bar(hdc, p, f_sub, f_small, area, act_y, prompt);
         }
     }
 
@@ -20307,6 +20719,15 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             }
             0
         }
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION => {
+            if wp != 0 {
+                unsafe {
+                    PostQuitMessage(0);
+                }
+            }
+            0
+        }
         WM_DESTROY => {
             let (pending_hz, had_unconfirmed_look, hico) = cell.try_borrow_mut().map_or((None, false, 0), |mut app| {
                 if let Ok(g) = app.shared.lock() {
@@ -21185,6 +21606,7 @@ fn maybe_run_diagnostic_cli() -> bool {
                 hz_seq: 0,
                 look_revert_secs_left: test_look_revert,
                 look_switch_until: None,
+                look_sync_in_flight: Arc::new(AtomicBool::new(false)),
                 apps: live_apps,
                 installed_catalog_ids: live_catalog_ids,
                 paid_incumbents: rustwin_vram::suite_catalog::PaidIncumbents::default(),
@@ -21621,6 +22043,7 @@ fn main() {
         hz_seq: 0,
         look_revert_secs_left: None,
         look_switch_until: None,
+        look_sync_in_flight: Arc::new(AtomicBool::new(false)),
         apps: Vec::new(),
         installed_catalog_ids: HashSet::new(),
         paid_incumbents: rustwin_vram::suite_catalog::PaidIncumbents::default(),
@@ -22580,5 +23003,26 @@ mod tests {
             !ids_with_office.contains(&"onlyoffice"),
             "ONLYOFFICE must not be auto-checked when Microsoft Office is installed"
         );
+    }
+
+    #[test]
+    fn shutdown_messages_doctor_cards_and_ipc_array_parser_invariants() {
+        assert_eq!(WM_QUERYENDSESSION, 0x0011);
+        assert_eq!(WM_ENDSESSION, 0x0016);
+        // Every DoctorCardId::ALL variant has non-empty RU/EN fallback titles (zero index panics)
+        assert!(rustwin_vram::doctor::DoctorCardId::ALL.len() >= 8);
+        for &id in rustwin_vram::doctor::DoctorCardId::ALL {
+            assert!(!doctor_card_fallback_title(id, Lang::Ru).is_empty());
+            assert!(!doctor_card_fallback_title(id, Lang::En).is_empty());
+        }
+        // IPC string array parser handles escapes, spaces, empty arrays, and missing keys
+        let sample = r#"{"ok":true,"actions_taken":["Reset \"FilterKeys\"","Restarted ctfmon"],"backup_paths":[]}"#;
+        assert_eq!(
+            parse_ipc_str_array(sample, "actions_taken"),
+            vec!["Reset \"FilterKeys\"".to_string(), "Restarted ctfmon".to_string()]
+        );
+        assert!(parse_ipc_str_array(sample, "backup_paths").is_empty());
+        assert!(parse_ipc_str_array(sample, "missing").is_empty());
+        assert!(parse_ipc_str_array(r#"{"actions_taken":["unterminated"#, "actions_taken").len() == 1);
     }
 }

@@ -56,8 +56,24 @@ const REG_SZ: u32 = 1;
 const REG_EXPAND_SZ: u32 = 2;
 const REG_DWORD: u32 = 4;
 
+const MEMORY_FLUSH_MODIFIED_LIST: u32 = 3;
 const MEMORY_PURGE_STANDBY_LIST: u32 = 4;
 const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: u32 = 5;
+
+const INPUT_KEYBOARD: u32 = 1;
+const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+const KEYEVENTF_KEYUP: u32 = 0x0002;
+const VK_SHIFT: u16 = 0x10;
+const VK_CONTROL: u16 = 0x11;
+const VK_MENU: u16 = 0x12;
+const VK_LWIN: u16 = 0x5B;
+const VK_RWIN: u16 = 0x5C;
+const VK_LSHIFT: u16 = 0xA0;
+const VK_RSHIFT: u16 = 0xA1;
+const VK_LCONTROL: u16 = 0xA2;
+const VK_RCONTROL: u16 = 0xA3;
+const VK_LMENU: u16 = 0xA4;
+const VK_RMENU: u16 = 0xA5;
 
 const GWL_STYLE: i32 = -16;
 const GWL_EXSTYLE: i32 = -20;
@@ -192,6 +208,28 @@ struct ProcessInformation {
     h_thread: isize,
     dw_process_id: u32,
     dw_thread_id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KeybdInput {
+    w_vk: u16,
+    w_scan: u16,
+    dw_flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+}
+
+#[repr(C)]
+union InputUnion {
+    ki: KeybdInput,
+    _pad: [u8; 32],
+}
+
+#[repr(C)]
+struct WinInput {
+    r#type: u32,
+    u: InputUnion,
 }
 
 #[repr(C)]
@@ -390,6 +428,8 @@ unsafe extern "system" {
     fn GetWindowRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
     fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
     fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfoWin) -> i32;
+    fn GetAsyncKeyState(v_key: i32) -> i16;
+    fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
     fn SendMessageTimeoutW(
         hwnd: isize,
         msg: u32,
@@ -546,22 +586,127 @@ fn ensure_profile_single_process_privilege() -> bool {
     })
 }
 
-/// Lightweight physical RAM status via `GlobalMemoryStatusEx` only (zero privilege escalation,
-/// zero `NtQuerySystemInformation` calls). Returns `(load_pct, avail_mib, total_mib)`.
-pub fn query_global_memory_status() -> (u32, u64, u64) {
+/// Lightweight physical RAM + Windows commit-charge snapshot (in MiB) from `GlobalMemoryStatusEx`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommitMemoryStatus {
+    pub ram_load_pct: u32,
+    pub avail_phys_mib: u64,
+    pub total_phys_mib: u64,
+    pub commit_load_pct: u32,
+    pub avail_commit_mib: u64,
+    pub total_commit_mib: u64,
+}
+
+impl CommitMemoryStatus {
+    /// Overflow-safe conversion from raw `MEMORYSTATUSEX` byte counters into MiB & percentages.
+    pub fn from_raw_bytes(
+        dw_memory_load: u32,
+        avail_phys_bytes: u64,
+        total_phys_bytes: u64,
+        avail_page_file_bytes: u64,
+        total_page_file_bytes: u64,
+    ) -> Self {
+        const MIB: u64 = 1024 * 1024;
+        let commit_load_pct = if total_page_file_bytes == 0 {
+            0
+        } else {
+            let used = total_page_file_bytes.saturating_sub(avail_page_file_bytes);
+            ((u128::from(used) * 100) / u128::from(total_page_file_bytes)).min(100) as u32
+        };
+        Self {
+            ram_load_pct: dw_memory_load.min(100),
+            avail_phys_mib: avail_phys_bytes / MIB,
+            total_phys_mib: total_phys_bytes / MIB,
+            commit_load_pct,
+            avail_commit_mib: avail_page_file_bytes / MIB,
+            total_commit_mib: total_page_file_bytes / MIB,
+        }
+    }
+}
+
+/// Lightweight physical RAM + Windows commit-charge query via `GlobalMemoryStatusEx` only
+/// (zero privilege escalation, zero `OpenProcess`, zero `NtQuerySystemInformation` calls).
+pub fn query_commit_memory_status() -> CommitMemoryStatus {
     unsafe {
         let mut ms: MemoryStatusEx = zeroed();
         ms.dw_length = size_of::<MemoryStatusEx>() as u32;
         if GlobalMemoryStatusEx(&mut ms) != 0 {
-            (
+            CommitMemoryStatus::from_raw_bytes(
                 ms.dw_memory_load,
-                ms.ull_avail_phys / (1024 * 1024),
-                ms.ull_total_phys / (1024 * 1024),
+                ms.ull_avail_phys,
+                ms.ull_total_phys,
+                ms.ull_avail_page_file,
+                ms.ull_total_page_file,
             )
         } else {
-            (0, 0, 0)
+            CommitMemoryStatus::default()
         }
     }
+}
+
+fn build_modifier_keyup_input(vk: u16) -> WinInput {
+    let extended = matches!(vk, VK_RCONTROL | VK_RMENU | VK_LWIN | VK_RWIN);
+    let flags = if extended {
+        KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+    } else {
+        KEYEVENTF_KEYUP
+    };
+    WinInput {
+        r#type: INPUT_KEYBOARD,
+        u: InputUnion {
+            ki: KeybdInput {
+                w_vk: vk,
+                w_scan: 0,
+                dw_flags: flags,
+                time: 0,
+                dw_extra_info: 0,
+            },
+        },
+    }
+}
+
+/// Releases any currently stuck modifier keys (`Shift`, `Ctrl`, `Alt`, `Win` left/right) by
+/// synthesizing `KEYEVENTF_KEYUP` via `user32::SendInput` (zero admin required).
+/// Returns the number of keyup events successfully injected.
+pub fn release_stuck_modifier_keys() -> u32 {
+    const MODIFIER_PAIRS: [(u16, u16); 8] = [
+        (VK_LSHIFT, VK_SHIFT),
+        (VK_RSHIFT, VK_SHIFT),
+        (VK_LCONTROL, VK_CONTROL),
+        (VK_RCONTROL, VK_CONTROL),
+        (VK_LMENU, VK_MENU),
+        (VK_RMENU, VK_MENU),
+        (VK_LWIN, VK_LWIN),
+        (VK_RWIN, VK_RWIN),
+    ];
+    let mut inputs: Vec<WinInput> = Vec::with_capacity(MODIFIER_PAIRS.len());
+    for &(vk, generic_vk) in &MODIFIER_PAIRS {
+        // SAFETY: Pure read-only Win32 key state query.
+        let is_down = unsafe {
+            GetAsyncKeyState(i32::from(vk)) < 0 || GetAsyncKeyState(i32::from(generic_vk)) < 0
+        };
+        if is_down {
+            inputs.push(build_modifier_keyup_input(vk));
+        }
+    }
+    if inputs.is_empty() {
+        return 0;
+    }
+    // SAFETY: `inputs` is a contiguous initialized array of `WinInput` with exact `size_of::<WinInput>()` stride.
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<WinInput>() as i32,
+        )
+    }
+}
+
+/// Lightweight physical RAM status via `GlobalMemoryStatusEx` only (zero privilege escalation,
+/// zero `NtQuerySystemInformation` calls). Returns `(load_pct, avail_mib, total_mib)`.
+pub fn query_global_memory_status() -> (u32, u64, u64) {
+    let st = query_commit_memory_status();
+    (st.ram_load_pct, st.avail_phys_mib, st.total_phys_mib)
 }
 
 /// Live physical RAM + NT kernel memory lists snapshot (in MiB).
@@ -655,6 +800,17 @@ pub fn purge_standby_list(low_priority_only: bool) -> Result<StandbyPurgeResult,
         return Err("Failed to acquire SeProfileSingleProcessPrivilege".into());
     }
     let before = query_memory_lists();
+    if !low_priority_only {
+        // Best-effort Modified Page List flush before full Standby purge so dirty pages can be reclaimed.
+        let flush_cmd = MEMORY_FLUSH_MODIFIED_LIST;
+        let _ = unsafe {
+            NtSetSystemInformation(
+                SYSTEM_MEMORY_LIST_INFORMATION,
+                (&raw const flush_cmd).cast(),
+                size_of::<u32>() as u32,
+            )
+        };
+    }
     let cmd: u32 = if low_priority_only {
         MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST
     } else {
@@ -671,7 +827,11 @@ pub fn purge_standby_list(low_priority_only: bool) -> Result<StandbyPurgeResult,
         return Err(format!("NtSetSystemInformation failed: NTSTATUS 0x{:08X}", st as u32));
     }
     let after = query_memory_lists();
-    let freed = before.standby_mib.saturating_sub(after.standby_mib);
+    let standby_drop = before.standby_mib.saturating_sub(after.standby_mib);
+    let free_gain = after
+        .free_plus_zero_mib()
+        .saturating_sub(before.free_plus_zero_mib());
+    let freed = standby_drop.max(free_gain);
     Ok(StandbyPurgeResult {
         before_standby_mib: before.standby_mib,
         after_standby_mib: after.standby_mib,
@@ -1982,6 +2142,62 @@ mod tests {
         assert_eq!(size_of::<TokenMandatoryLabel>(), 16);
         assert_eq!(size_of::<StartupInfoW>(), 104);
         assert_eq!(size_of::<ProcessInformation>(), 24);
+        assert_eq!(size_of::<WinInput>(), 40);
+    }
+
+    #[test]
+    fn commit_memory_status_pct_and_overflow_safety() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // Exact 0xc00001ad commit exhaustion scenario: 75% physical RAM, 96% commit used.
+        let st = CommitMemoryStatus::from_raw_bytes(
+            75,
+            8 * GIB,
+            32 * GIB,
+            2 * GIB,
+            50 * GIB,
+        );
+        assert_eq!(st.ram_load_pct, 75);
+        assert_eq!(st.avail_phys_mib, 8 * 1024);
+        assert_eq!(st.total_phys_mib, 32 * 1024);
+        assert_eq!(st.commit_load_pct, 96);
+        assert_eq!(st.avail_commit_mib, 2 * 1024);
+        assert_eq!(st.total_commit_mib, 50 * 1024);
+
+        // Zero total page file must never divide by zero.
+        let zero = CommitMemoryStatus::from_raw_bytes(0, 0, 0, 0, 0);
+        assert_eq!(zero.commit_load_pct, 0);
+        assert_eq!(zero.ram_load_pct, 0);
+
+        // avail > total must saturate cleanly to 0% without underflow.
+        let inverted = CommitMemoryStatus::from_raw_bytes(150, 20 * GIB, 16 * GIB, 64 * GIB, 32 * GIB);
+        assert_eq!(inverted.ram_load_pct, 100);
+        assert_eq!(inverted.commit_load_pct, 0);
+
+        // u64::MAX byte counters must not overflow intermediate multiplication.
+        let max_full = CommitMemoryStatus::from_raw_bytes(99, 0, u64::MAX, 0, u64::MAX);
+        assert_eq!(max_full.commit_load_pct, 100);
+        let max_half = CommitMemoryStatus::from_raw_bytes(50, u64::MAX / 2, u64::MAX, u64::MAX / 2, u64::MAX);
+        assert_eq!(max_half.commit_load_pct, 50);
+
+        // Live query sanity on Windows
+        let live = query_commit_memory_status();
+        assert!(live.total_phys_mib >= 1024);
+        assert!(live.total_commit_mib >= live.total_phys_mib);
+        assert!(live.ram_load_pct <= 100);
+        assert!(live.commit_load_pct <= 100);
+
+        // Verify modifier keyup INPUT flags for normal vs extended virtual keys
+        let lshift = build_modifier_keyup_input(VK_LSHIFT);
+        assert_eq!(lshift.r#type, INPUT_KEYBOARD);
+        unsafe {
+            assert_eq!(lshift.u.ki.w_vk, VK_LSHIFT);
+            assert_eq!(lshift.u.ki.dw_flags, KEYEVENTF_KEYUP);
+        }
+        let lwin = build_modifier_keyup_input(VK_LWIN);
+        unsafe {
+            assert_eq!(lwin.u.ki.w_vk, VK_LWIN);
+            assert_eq!(lwin.u.ki.dw_flags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+        }
     }
 
     #[test]

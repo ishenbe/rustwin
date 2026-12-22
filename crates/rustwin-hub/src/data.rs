@@ -30,6 +30,7 @@ pub const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
 pub const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
 pub const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const SW_HIDE: i32 = 0;
 const SW_SHOWNORMAL: i32 = 1;
 const HKEY_CURRENT_USER: isize = -2147483647isize;
 const HKEY_LOCAL_MACHINE: isize = -2147483646isize;
@@ -927,6 +928,21 @@ pub fn relaunch_as_admin() -> bool {
     unsafe { ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) > 32 }
 }
 
+/// Launches sibling `rustwin.exe` elevated (`ShellExecuteW("runas", ..., SW_HIDE)`)
+/// as a 1-click UAC fallback when `rustwind` is offline or non-elevated.
+pub fn launch_cli_elevated_hidden(params: &str) -> bool {
+    let exe = rustwin_vram::paths::sibling_exe("rustwin.exe");
+    if !exe.is_file() {
+        return false;
+    }
+    let verb = to_wide_nul("runas");
+    let file = to_wide_nul(&exe.to_string_lossy());
+    let args_w = to_wide_nul(params);
+    unsafe {
+        ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), args_w.as_ptr(), null(), SW_HIDE) > 32
+    }
+}
+
 const SUPERVISOR_TASK_NAME: &str = "RustWin OS Core Supervisor";
 
 /// Pure guard: Hub may only spawn a direct Medium-IL `rustwind.exe` when
@@ -1631,19 +1647,27 @@ pub fn read_settings_snapshot(
 
 /// Runs `rustwin.exe` in background and invokes `on_done(ok)` with the real exit code.
 pub fn run_cli_bg_checked(args: Vec<String>, on_done: impl FnOnce(bool) + Send + 'static) {
-    let _ = std::thread::spawn(move || {
-        let cli = rustwin_vram::paths::sibling_exe("rustwin.exe");
-        let ok = cli.is_file()
-            && Command::new(&cli)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .is_ok_and(|s| s.success());
-        on_done(ok);
-    });
+    let mut cb = Some(on_done);
+    let spawned = std::thread::Builder::new()
+        .name("rustwin-hub-cli".into())
+        .spawn(move || {
+            let cli = rustwin_vram::paths::sibling_exe("rustwin.exe");
+            let ok = cli.is_file()
+                && Command::new(&cli)
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status()
+                    .is_ok_and(|s| s.success());
+            if let Some(f) = cb.take() {
+                f(ok);
+            }
+        });
+    if spawned.is_err() {
+        // Thread never started — closure was dropped cleanly before spawn; nothing left hung.
+    }
 }
 
 pub fn run_cli_bg(args: Vec<String>) {

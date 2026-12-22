@@ -23,7 +23,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::journal::record_before_mutation;
 use crate::json_escape;
-use crate::nt_basis::{is_process_elevated, is_windows_11, query_global_memory_status};
+use crate::nt_basis::{
+    is_process_elevated, is_windows_11, purge_standby_list, query_commit_memory_status,
+    query_global_memory_status, release_stuck_modifier_keys, spawn_medium_integrity,
+};
 use crate::paths::{
     has_no_reparse_in_chain, local_appdata_root, program_data_recovery_dir, system_drive_letter,
     user_profile_dir,
@@ -54,6 +57,30 @@ const SERVICE_RUNNING: u32 = 4;
 const HWND_BROADCAST: isize = 0xFFFF;
 const WM_SETTINGCHANGE: u32 = 0x001A;
 const SMTO_ABORTIFHUNG: u32 = 0x0002;
+const SPI_GETFILTERKEYS: u32 = 0x0032;
+const SPI_SETFILTERKEYS: u32 = 0x0033;
+const SPI_GETSTICKYKEYS: u32 = 0x003A;
+const SPI_SETSTICKYKEYS: u32 = 0x003B;
+const SPIF_UPDATEINIFILE: u32 = 0x0001;
+const SPIF_SENDCHANGE: u32 = 0x0002;
+
+#[repr(C)]
+#[derive(Default)]
+struct StickyKeysWin {
+    cb_size: u32,
+    dw_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct FilterKeysWin {
+    cb_size: u32,
+    dw_flags: u32,
+    i_wait_msec: u32,
+    i_delay_msec: u32,
+    i_repeat_msec: u32,
+    i_bounce_msec: u32,
+}
 
 const CR_SUCCESS: u32 = 0;
 const CM_GETIDLIST_FILTER_PRESENT: u32 = 0x0000_0100;
@@ -167,11 +194,18 @@ unsafe extern "system" {
         lpData: *const u8,
         cbData: u32,
     ) -> u32;
+    fn RegDeleteValueW(hKey: isize, lpValueName: *const u16) -> u32;
     fn RegCloseKey(hKey: isize) -> u32;
 }
 
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn SystemParametersInfoW(
+        uiAction: u32,
+        uiParam: u32,
+        pvParam: *mut c_void,
+        fWinIni: u32,
+    ) -> i32;
     fn SendMessageTimeoutW(
         hWnd: isize,
         Msg: u32,
@@ -466,6 +500,59 @@ fn write_reg_string(
     Ok(())
 }
 
+fn delete_reg_value(root: isize, subkey: &str, name: &str) -> Result<bool, String> {
+    let sk = to_wide_nul(subkey);
+    let vn = to_wide_nul(name);
+    let mut hkey: isize = 0;
+    let open_rc = unsafe { RegOpenKeyExW(root, sk.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
+    if open_rc == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
+    }
+    if open_rc != ERROR_SUCCESS {
+        return Err(format!("RegOpenKeyExW({subkey}) failed: error {open_rc}"));
+    }
+    let _g = RegKeyGuard(hkey);
+    let rc = unsafe { RegDeleteValueW(hkey, vn.as_ptr()) };
+    if rc == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
+    }
+    if rc != ERROR_SUCCESS {
+        return Err(format!("RegDeleteValueW({name}) failed: error {rc}"));
+    }
+    Ok(true)
+}
+
+fn parse_accessibility_flags_str(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok()
+}
+
+fn read_accessibility_flags(subkey: &str) -> Option<u32> {
+    if let Some((s, _)) = read_reg_string(HKEY_CURRENT_USER, subkey, "Flags")
+        && let Some(v) = parse_accessibility_flags_str(&s)
+    {
+        return Some(v);
+    }
+    read_reg_dword(HKEY_CURRENT_USER, subkey, "Flags")
+}
+
+/// Removes `--use-angle=warp` (case-insensitive) from `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`
+/// while preserving any other user-specified browser arguments.
+fn strip_warp_browser_arg(raw: &str) -> (String, bool) {
+    let mut removed = false;
+    let kept: Vec<&str> = raw
+        .split_whitespace()
+        .filter(|tok| {
+            if tok.eq_ignore_ascii_case("--use-angle=warp") {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    (kept.join(" "), removed)
+}
+
 // ============================================================================
 // SCM Service Inspector (strictly read-only)
 // ============================================================================
@@ -614,6 +701,8 @@ fn dir_size_bounded(root: &Path, max_entries: usize) -> (u64, usize) {
 /// Diagnostic & repair card identifiers for Windows 11 Self-Healing Doctor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoctorCardId {
+    KeyboardInput,
+    GpuWarpRam,
     StoreWinGet,
     WindowsUpdate,
     AudioBtSpooler,
@@ -623,8 +712,21 @@ pub enum DoctorCardId {
 }
 
 impl DoctorCardId {
+    pub const ALL: &'static [Self] = &[
+        Self::KeyboardInput,
+        Self::GpuWarpRam,
+        Self::StoreWinGet,
+        Self::WindowsUpdate,
+        Self::AudioBtSpooler,
+        Self::NetworkDnsSmb,
+        Self::WslVmmem,
+        Self::GamingFocus,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::KeyboardInput => "input",
+            Self::GpuWarpRam => "gpu_ram",
             Self::StoreWinGet => "store_winget",
             Self::WindowsUpdate => "windows_update",
             Self::AudioBtSpooler => "audio_bt_spooler",
@@ -635,7 +737,9 @@ impl DoctorCardId {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        match s.trim().to_lowercase().as_str() {
+            "input" | "keyboard" | "kbd" | "клавиатура" => Some(Self::KeyboardInput),
+            "gpu_ram" | "gpu" | "warp" | "ram" | "oom" => Some(Self::GpuWarpRam),
             "store_winget" | "store" | "winget" => Some(Self::StoreWinGet),
             "windows_update" | "wu" | "update" => Some(Self::WindowsUpdate),
             "audio_bt_spooler" | "audio" | "spooler" => Some(Self::AudioBtSpooler),
@@ -647,14 +751,7 @@ impl DoctorCardId {
     }
 
     pub fn all() -> &'static [Self] {
-        &[
-            Self::StoreWinGet,
-            Self::WindowsUpdate,
-            Self::AudioBtSpooler,
-            Self::NetworkDnsSmb,
-            Self::WslVmmem,
-            Self::GamingFocus,
-        ]
+        Self::ALL
     }
 }
 
@@ -718,7 +815,7 @@ impl DoctorRepairResult {
     }
 }
 
-/// Runs strictly read-only triage across all 6 Doctor cards.
+/// Runs strictly read-only triage across all 8 Doctor cards.
 pub fn triage_all() -> Vec<DoctorTriage> {
     DoctorCardId::all()
         .iter()
@@ -729,12 +826,215 @@ pub fn triage_all() -> Vec<DoctorTriage> {
 /// Runs strictly read-only triage for a single Doctor card.
 pub fn triage_card(id: DoctorCardId) -> DoctorTriage {
     match id {
+        DoctorCardId::KeyboardInput => triage_keyboard_input(),
+        DoctorCardId::GpuWarpRam => triage_gpu_warp_ram(),
         DoctorCardId::StoreWinGet => triage_store_winget(),
         DoctorCardId::WindowsUpdate => triage_windows_update(),
         DoctorCardId::AudioBtSpooler => triage_audio_bt_spooler(),
         DoctorCardId::NetworkDnsSmb => triage_network_dns_smb(),
         DoctorCardId::WslVmmem => triage_wsl_vmmem(),
         DoctorCardId::GamingFocus => triage_gaming_focus(),
+    }
+}
+
+fn triage_keyboard_input() -> DoctorTriage {
+    let procs = list_processes_with_parent();
+    let text_input_host_running = procs
+        .iter()
+        .any(|(_, _, n)| n.eq_ignore_ascii_case("TextInputHost.exe"));
+    let ctfmon_running = procs
+        .iter()
+        .any(|(_, _, n)| n.eq_ignore_ascii_case("ctfmon.exe"));
+    let svcs = query_services(&["TextInputManagementService"]);
+    let tims = svcs.first();
+    let alt_tab = read_reg_dword(
+        HKEY_CURRENT_USER,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer",
+        "AltTabSettings",
+    );
+    let filter_flags = read_accessibility_flags(r"Control Panel\Accessibility\Keyboard Response");
+    let sticky_flags = read_accessibility_flags(r"Control Panel\Accessibility\StickyKeys");
+    let filter_on = filter_flags.is_some_and(|f| (f & 0x1) != 0);
+    let sticky_on = sticky_flags.is_some_and(|f| (f & 0x1) != 0);
+    let classic_alttab = alt_tab == Some(1);
+
+    let mut details = vec![
+        format!("TextInputHost.exe running: {text_input_host_running}"),
+        format!("ctfmon.exe running: {ctfmon_running}"),
+        match tims {
+            Some(s) if s.exists => format!(
+                "TextInputManagementService: start={}, state={}",
+                s.start_label(),
+                if s.running { "running" } else { "stopped" }
+            ),
+            _ => "TextInputManagementService: not present".into(),
+        },
+        format!(
+            "AltTabSettings: {}",
+            alt_tab.map_or_else(|| "default (modern)".into(), |v| v.to_string())
+        ),
+        format!(
+            "FilterKeys (bit 0x1): {} (Flags={})",
+            if filter_on { "ON" } else { "off" },
+            filter_flags.map_or_else(|| "unset".into(), |v| v.to_string())
+        ),
+        format!(
+            "StickyKeys (bit 0x1): {} (Flags={})",
+            if sticky_on { "ON" } else { "off" },
+            sticky_flags.map_or_else(|| "unset".into(), |v| v.to_string())
+        ),
+    ];
+
+    let mut plan = vec![
+        "Release any stuck Shift/Ctrl/Alt/Win modifier keys via SendInput(KEYEVENTF_KEYUP)".into(),
+    ];
+    let mut issues = 0usize;
+    let mut severe = false;
+
+    if filter_on {
+        issues += 1;
+        severe = true;
+        plan.push("Disable latched FilterKeys (clear bit 0x1 in HKCU Keyboard Response\\Flags)".into());
+    }
+    if sticky_on {
+        issues += 1;
+        plan.push("Disable latched StickyKeys (clear bit 0x1 in HKCU StickyKeys\\Flags)".into());
+    }
+    if classic_alttab {
+        issues += 1;
+        plan.push("Clear forced classic Explorer\\AltTabSettings=1".into());
+    }
+    if !ctfmon_running {
+        issues += 1;
+        plan.push("Start System32\\ctfmon.exe (detached, CREATE_NO_WINDOW)".into());
+    }
+    if let Some(s) = tims
+        && s.exists
+        && (!s.running || s.is_disabled())
+    {
+        issues += 1;
+        if s.is_disabled() {
+            severe = true;
+        }
+        plan.push("Start TextInputManagementService (when elevated)".into());
+    }
+    if !text_input_host_running {
+        details.push("Hint: TextInputHost.exe starts on demand when IME/touch/emoji input opens".into());
+    }
+    plan.push("Reload rustwind global hotkeys & keyboard hook via local IPC".into());
+
+    let (status, summary) = if severe {
+        (
+            "error",
+            "FilterKeys latched or TextInputManagementService disabled — input rescue recommended".into(),
+        )
+    } else if issues > 0 {
+        (
+            "warn",
+            format!("{issues} keyboard/input issue(s) detected (1-click zero-admin rescue ready)"),
+        )
+    } else {
+        (
+            "ok",
+            "Keyboard input, ctfmon, FilterKeys/StickyKeys, and Alt+Tab nominal".into(),
+        )
+    };
+
+    DoctorTriage {
+        id: DoctorCardId::KeyboardInput,
+        title_ru: "Клавиатура, ввод и фокус (Экстренно)".into(),
+        title_en: "Keyboard, Input & Focus Rescue".into(),
+        status: status.into(),
+        summary,
+        details,
+        dry_run_plan: plan,
+        requires_admin: false,
+    }
+}
+
+fn triage_gpu_warp_ram() -> DoctorTriage {
+    let mem = query_commit_memory_status();
+    let wv2_raw = read_reg_string(
+        HKEY_CURRENT_USER,
+        "Environment",
+        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+    )
+    .map(|(v, _)| v);
+    let warp_stuck = wv2_raw
+        .as_deref()
+        .is_some_and(|v| strip_warp_browser_arg(v).1);
+
+    let details = vec![
+        format!(
+            "RAM: {}% ({} MiB free / {} MiB total)",
+            mem.ram_load_pct, mem.avail_phys_mib, mem.total_phys_mib
+        ),
+        format!(
+            "Commit: {}% ({} MiB free / {} MiB total)",
+            mem.commit_load_pct, mem.avail_commit_mib, mem.total_commit_mib
+        ),
+        format!(
+            "HKCU WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: {}",
+            wv2_raw
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("unset (clean)")
+        ),
+    ];
+
+    let mut plan = Vec::new();
+    if warp_stuck {
+        plan.push(
+            "Remove --use-angle=warp from HKCU\\Environment\\WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+                .into(),
+        );
+    }
+    plan.push(
+        "Trigger Emergency RAM Rescue via rustwind IPC (ram.emergency_rescue: Standby purge + AI yield + background trim)"
+            .into(),
+    );
+
+    let (status, summary) = if mem.commit_load_pct >= 95
+        || (mem.total_commit_mib >= 4096 && mem.avail_commit_mib < 1024)
+    {
+        (
+            "error",
+            format!(
+                "CRITICAL Commit {}% ({} MiB free) — imminent dwm.exe 0xc00001ad risk!",
+                mem.commit_load_pct, mem.avail_commit_mib
+            ),
+        )
+    } else if mem.commit_load_pct >= 85 || mem.ram_load_pct >= 88 || warp_stuck {
+        let mut reasons = Vec::new();
+        if warp_stuck {
+            reasons.push("--use-angle=warp stuck in HKCU Environment".to_string());
+        }
+        if mem.commit_load_pct >= 85 {
+            reasons.push(format!("Commit {}%", mem.commit_load_pct));
+        }
+        if mem.ram_load_pct >= 88 {
+            reasons.push(format!("RAM {}%", mem.ram_load_pct));
+        }
+        ("warn", reasons.join("; "))
+    } else {
+        (
+            "ok",
+            format!(
+                "RAM {}%, Commit {}% ({} MiB free), no stuck WARP override",
+                mem.ram_load_pct, mem.commit_load_pct, mem.avail_commit_mib
+            ),
+        )
+    };
+
+    DoctorTriage {
+        id: DoctorCardId::GpuWarpRam,
+        title_ru: "GPU, WARP и аварийная RAM".into(),
+        title_en: "GPU / WARP & Emergency RAM".into(),
+        status: status.into(),
+        summary,
+        details,
+        dry_run_plan: plan,
+        requires_admin: false,
     }
 }
 
@@ -1211,12 +1511,314 @@ pub fn repair_card(id: DoctorCardId, dry_run: bool) -> DoctorRepairResult {
     }
 
     match id {
+        DoctorCardId::KeyboardInput => repair_keyboard_input(),
+        DoctorCardId::GpuWarpRam => repair_gpu_warp_ram(),
         DoctorCardId::StoreWinGet => repair_store_winget(),
         DoctorCardId::WindowsUpdate => repair_windows_update(),
         DoctorCardId::AudioBtSpooler => repair_audio_bt_spooler(),
         DoctorCardId::NetworkDnsSmb => repair_network_dns_smb(),
         DoctorCardId::WslVmmem => repair_wsl_vmmem(),
         DoctorCardId::GamingFocus => repair_gaming_focus(),
+    }
+}
+
+fn repair_keyboard_input() -> DoctorRepairResult {
+    let mut actions = Vec::new();
+
+    // 1. Release any stuck modifier keys (Shift/Ctrl/Alt/Win) via SendInput(KEYEVENTF_KEYUP)
+    let released = release_stuck_modifier_keys();
+    if released > 0 {
+        actions.push(format!(
+            "Released {released} stuck modifier key(s) / Сброшено залипших модификаторов: {released}"
+        ));
+    } else {
+        actions.push(
+            "Checked modifier keys: none stuck / Залипших клавиш Shift/Ctrl/Alt/Win не обнаружено"
+                .into(),
+        );
+    }
+
+    // 2. Disable accidentally latched FilterKeys / StickyKeys in HKCU + live session SPI
+    let fk_subkey = r"Control Panel\Accessibility\Keyboard Response";
+    if let Some(flags) = read_accessibility_flags(fk_subkey)
+        && (flags & 0x1) != 0
+    {
+        let new_flags = flags & !0x1;
+        let _ = record_before_mutation(
+            "doctor_input",
+            "reg_sz",
+            r"HKCU\Control Panel\Accessibility\Keyboard Response\Flags",
+            "REG_SZ",
+            &flags.to_string(),
+            &new_flags.to_string(),
+        );
+        if write_reg_string(
+            HKEY_CURRENT_USER,
+            fk_subkey,
+            "Flags",
+            &new_flags.to_string(),
+            REG_SZ,
+        )
+        .is_ok()
+        {
+            let mut fk = FilterKeysWin {
+                cb_size: size_of::<FilterKeysWin>() as u32,
+                ..FilterKeysWin::default()
+            };
+            unsafe {
+                if SystemParametersInfoW(
+                    SPI_GETFILTERKEYS,
+                    size_of::<FilterKeysWin>() as u32,
+                    (&raw mut fk).cast(),
+                    0,
+                ) != 0
+                {
+                    fk.dw_flags &= !0x1;
+                    let _ = SystemParametersInfoW(
+                        SPI_SETFILTERKEYS,
+                        size_of::<FilterKeysWin>() as u32,
+                        (&raw mut fk).cast(),
+                        SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+                    );
+                }
+            }
+            actions.push(format!(
+                "Disabled FilterKeys (Flags {flags} -> {new_flags}) / Фильтрация ввода отключена"
+            ));
+        }
+    }
+
+    let sk_subkey = r"Control Panel\Accessibility\StickyKeys";
+    if let Some(flags) = read_accessibility_flags(sk_subkey)
+        && (flags & 0x1) != 0
+    {
+        let new_flags = flags & !0x1;
+        let _ = record_before_mutation(
+            "doctor_input",
+            "reg_sz",
+            r"HKCU\Control Panel\Accessibility\StickyKeys\Flags",
+            "REG_SZ",
+            &flags.to_string(),
+            &new_flags.to_string(),
+        );
+        if write_reg_string(
+            HKEY_CURRENT_USER,
+            sk_subkey,
+            "Flags",
+            &new_flags.to_string(),
+            REG_SZ,
+        )
+        .is_ok()
+        {
+            let mut sk = StickyKeysWin {
+                cb_size: size_of::<StickyKeysWin>() as u32,
+                ..StickyKeysWin::default()
+            };
+            unsafe {
+                if SystemParametersInfoW(
+                    SPI_GETSTICKYKEYS,
+                    size_of::<StickyKeysWin>() as u32,
+                    (&raw mut sk).cast(),
+                    0,
+                ) != 0
+                {
+                    sk.dw_flags &= !0x1;
+                    let _ = SystemParametersInfoW(
+                        SPI_SETSTICKYKEYS,
+                        size_of::<StickyKeysWin>() as u32,
+                        (&raw mut sk).cast(),
+                        SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+                    );
+                }
+            }
+            actions.push(format!(
+                "Disabled StickyKeys (Flags {flags} -> {new_flags}) / Залипание клавиш отключено"
+            ));
+        }
+    }
+
+    // 3. Clear forced classic AltTabSettings=1 if present
+    let exp_subkey = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer";
+    if read_reg_dword(HKEY_CURRENT_USER, exp_subkey, "AltTabSettings") == Some(1) {
+        let _ = record_before_mutation(
+            "doctor_input",
+            "reg_dword",
+            r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AltTabSettings",
+            "REG_DWORD",
+            "1",
+            "absent",
+        );
+        let cleared = delete_reg_value(HKEY_CURRENT_USER, exp_subkey, "AltTabSettings")
+            .unwrap_or(false)
+            || write_reg_dword(HKEY_CURRENT_USER, exp_subkey, "AltTabSettings", 0).is_ok();
+        if cleared {
+            broadcast_setting_change("Explorer");
+            actions.push(
+                "Cleared classic AltTabSettings=1 / Сброшен принудительный классический Alt+Tab"
+                    .into(),
+            );
+        }
+    }
+
+    // 4. Start System32\ctfmon.exe (detached, CREATE_NO_WINDOW) if not running
+    let procs = list_processes_with_parent();
+    let ctfmon_running = procs
+        .iter()
+        .any(|(_, _, n)| n.eq_ignore_ascii_case("ctfmon.exe"));
+    if !ctfmon_running {
+        let ctfmon = system32_exe("ctfmon.exe");
+        if ctfmon.is_file() && spawn_medium_integrity(&ctfmon, &[], true) {
+            actions.push("Started System32\\ctfmon.exe / Запущен ctfmon.exe (ввод текста)".into());
+        }
+    }
+
+    // 5. If elevated, ensure TextInputManagementService is enabled & running
+    if is_process_elevated()
+        && let Some(tims) = query_services(&["TextInputManagementService"]).first()
+        && tims.exists
+    {
+        if tims.is_disabled()
+            && run_system_exe("sc.exe", &["config", tims.name, "start=", "demand"]).is_ok()
+        {
+            actions.push("Restored TextInputManagementService start=demand".into());
+        }
+        if !tims.running && run_system_exe("sc.exe", &["start", tims.name]).is_ok() {
+            actions.push(
+                "Started TextInputManagementService / Запущена служба TextInputManagementService"
+                    .into(),
+            );
+        }
+    }
+
+    // 6. Signal rustwind via local IPC to reload hotkeys and keyboard hooks
+    if crate::ipc::send_request("{\"cmd\":\"hotkey.reload\"}", 1000)
+        .is_ok_and(|r| r.contains("\"ok\":true"))
+    {
+        actions.push("Reloaded rustwind hotkeys (hotkey.reload)".into());
+    }
+    if crate::ipc::send_request("{\"cmd\":\"kbd.reload\"}", 1000)
+        .is_ok_and(|r| r.contains("\"ok\":true"))
+    {
+        actions.push("Reloaded rustwind keyboard hook (kbd.reload)".into());
+    }
+
+    DoctorRepairResult {
+        ok: true,
+        card_id: DoctorCardId::KeyboardInput.as_str().into(),
+        dry_run: false,
+        actions_taken: actions,
+        backup_paths: Vec::new(),
+        message: "Клавиатура, ввод и фокус проверены и восстановлены / Keyboard & input rescue completed"
+            .into(),
+    }
+}
+
+fn repair_gpu_warp_ram() -> DoctorRepairResult {
+    let mut actions = Vec::new();
+    let before = query_commit_memory_status();
+
+    // 1. Clear stuck --use-angle=warp from HKCU\Environment\WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+    if let Some((raw, reg_ty)) = read_reg_string(
+        HKEY_CURRENT_USER,
+        "Environment",
+        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+    ) {
+        let (cleaned, removed) = strip_warp_browser_arg(&raw);
+        if removed {
+            let _ = record_before_mutation(
+                "doctor_gpu_ram",
+                "reg_sz",
+                r"HKCU\Environment\WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                if reg_ty == REG_EXPAND_SZ {
+                    "REG_EXPAND_SZ"
+                } else {
+                    "REG_SZ"
+                },
+                &raw,
+                if cleaned.is_empty() {
+                    "absent"
+                } else {
+                    &cleaned
+                },
+            );
+            let ok = if cleaned.is_empty() {
+                delete_reg_value(
+                    HKEY_CURRENT_USER,
+                    "Environment",
+                    "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                )
+                .unwrap_or(false)
+            } else {
+                write_reg_string(
+                    HKEY_CURRENT_USER,
+                    "Environment",
+                    "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                    &cleaned,
+                    reg_ty,
+                )
+                .is_ok()
+            };
+            if ok {
+                broadcast_setting_change("Environment");
+                actions.push(
+                    "Cleared --use-angle=warp from HKCU WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS / Снят залипший WARP"
+                        .into(),
+                );
+            }
+        }
+    }
+
+    // 2. Trigger Emergency RAM Rescue via rustwind IPC (or direct elevated Standby purge fallback)
+    let mut reported_freed_mib: u64 = 0;
+    match crate::ipc::send_request("{\"cmd\":\"ram.emergency_rescue\"}", 6000) {
+        Ok(resp) if crate::ipc::ipc_get_bool(&resp, "ok") == Some(true) => {
+            let freed = crate::ipc::ipc_get_u64(&resp, "freed_mib").unwrap_or(0);
+            let trimmed = crate::ipc::ipc_get_u64(&resp, "trimmed_procs").unwrap_or(0);
+            reported_freed_mib = freed;
+            actions.push(format!(
+                "Emergency RAM Rescue via rustwind: freed {freed} MiB, trimmed {trimmed} background proc(s)"
+            ));
+        }
+        _ if is_process_elevated() => match purge_standby_list(false) {
+            Ok(res) => {
+                reported_freed_mib = res.freed_mib;
+                actions.push(format!(
+                    "Direct Standby+Modified purge: freed {} MiB (Standby {} -> {} MiB)",
+                    res.freed_mib, res.before_standby_mib, res.after_standby_mib
+                ));
+            }
+            Err(e) => {
+                actions.push(format!("Standby purge skipped: {e}"));
+            }
+        },
+        _ => {
+            actions.push(
+                "rustwind IPC offline (start elevated rustwind for full Standby RAM purge)".into(),
+            );
+        }
+    }
+
+    let after = query_commit_memory_status();
+    let observed_gain = after
+        .avail_phys_mib
+        .saturating_sub(before.avail_phys_mib)
+        .max(after.avail_commit_mib.saturating_sub(before.avail_commit_mib));
+    let freed_mib = reported_freed_mib.max(observed_gain);
+    actions.push(format!(
+        "Now: RAM {}% ({} MiB free), Commit {}% ({} MiB free)",
+        after.ram_load_pct, after.avail_phys_mib, after.commit_load_pct, after.avail_commit_mib
+    ));
+
+    DoctorRepairResult {
+        ok: true,
+        card_id: DoctorCardId::GpuWarpRam.as_str().into(),
+        dry_run: false,
+        actions_taken: actions,
+        backup_paths: Vec::new(),
+        message: format!(
+            "Освобождено {freed_mib} МБ · RAM {}% · Commit {}% (свободно {} МБ) / Freed {freed_mib} MiB",
+            after.ram_load_pct, after.commit_load_pct, after.avail_commit_mib
+        ),
     }
 }
 
@@ -2273,16 +2875,33 @@ mod tests {
 
     #[test]
     fn doctor_card_id_parse_and_roundtrip() {
+        assert_eq!(DoctorCardId::ALL.len(), 8);
+        assert_eq!(DoctorCardId::ALL[0], DoctorCardId::KeyboardInput);
+        assert_eq!(DoctorCardId::ALL[1], DoctorCardId::GpuWarpRam);
         for &id in DoctorCardId::all() {
             assert_eq!(DoctorCardId::parse(id.as_str()), Some(id));
         }
+        assert_eq!(DoctorCardId::parse("input"), Some(DoctorCardId::KeyboardInput));
+        assert_eq!(DoctorCardId::parse("keyboard"), Some(DoctorCardId::KeyboardInput));
+        assert_eq!(DoctorCardId::parse("kbd"), Some(DoctorCardId::KeyboardInput));
+        assert_eq!(DoctorCardId::parse("клавиатура"), Some(DoctorCardId::KeyboardInput));
+        assert_eq!(DoctorCardId::parse("Клавиатура"), Some(DoctorCardId::KeyboardInput));
+        assert_eq!(DoctorCardId::parse("gpu_ram"), Some(DoctorCardId::GpuWarpRam));
+        assert_eq!(DoctorCardId::parse("gpu"), Some(DoctorCardId::GpuWarpRam));
+        assert_eq!(DoctorCardId::parse("warp"), Some(DoctorCardId::GpuWarpRam));
+        assert_eq!(DoctorCardId::parse("ram"), Some(DoctorCardId::GpuWarpRam));
+        assert_eq!(DoctorCardId::parse("oom"), Some(DoctorCardId::GpuWarpRam));
         assert_eq!(DoctorCardId::parse("unknown_card"), None);
     }
 
     #[test]
-    fn triage_all_returns_six_cards_and_valid_json() {
+    fn triage_all_returns_eight_cards_and_valid_json() {
         let cards = triage_all();
-        assert_eq!(cards.len(), 6);
+        assert_eq!(cards.len(), 8);
+        assert_eq!(cards[0].id, DoctorCardId::KeyboardInput);
+        assert!(!cards[0].requires_admin);
+        assert_eq!(cards[1].id, DoctorCardId::GpuWarpRam);
+        assert!(!cards[1].requires_admin);
         for c in &cards {
             assert!(matches!(c.status.as_str(), "ok" | "warn" | "error"));
             assert!(!c.title_en.is_empty());
@@ -2292,6 +2911,25 @@ mod tests {
         }
         let arr = triage_list_to_json(&cards);
         assert!(arr.starts_with('[') && arr.ends_with(']'));
+    }
+
+    #[test]
+    fn warp_arg_strip_and_accessibility_structs_match_win64_abi() {
+        assert_eq!(size_of::<StickyKeysWin>(), 8);
+        assert_eq!(size_of::<FilterKeysWin>(), 24);
+        assert_eq!(strip_warp_browser_arg("--use-angle=warp"), ("".into(), true));
+        assert_eq!(
+            strip_warp_browser_arg(" --foo=1 --USE-ANGLE=WARP  --bar=2 "),
+            ("--foo=1 --bar=2".into(), true)
+        );
+        assert_eq!(
+            strip_warp_browser_arg("--disable-gpu --foo=1"),
+            ("--disable-gpu --foo=1".into(), false)
+        );
+        assert_eq!(strip_warp_browser_arg(""), ("".into(), false));
+        assert_eq!(parse_accessibility_flags_str("127"), Some(127));
+        assert_eq!(parse_accessibility_flags_str(" 126 "), Some(126));
+        assert_eq!(parse_accessibility_flags_str("bad"), None);
     }
 
     #[test]

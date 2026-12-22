@@ -72,6 +72,7 @@ const DOCK_SOLID_DARK_BG: u32 = 0x0018_1312; // COLORREF RGB(18,19,24) fallback 
 const WM_DESTROY: u32 = 0x0002;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
+const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_ENDSESSION: u32 = 0x0016;
 const WM_SETTINGCHANGE: u32 = 0x001A;
@@ -530,6 +531,7 @@ enum PillId {
     AiHub,
     Net,
     Vram,
+    Mic,
     Dnd,
     QuickSettings,
 }
@@ -673,6 +675,7 @@ fn pill_id_tag(id: PillId) -> u16 {
         PillId::Vram => 5,
         PillId::Dnd => 6,
         PillId::QuickSettings => 7,
+        PillId::Mic => 8,
     }
 }
 
@@ -813,6 +816,7 @@ struct BarState {
     pal: ThemePalette,
     faces: FontFaces,
     last_audio: AudioInfo,
+    mic_muted: Option<bool>,
     net_down_kbps: f64,
     net_up_kbps: f64,
     last_auto_window: Option<bool>,
@@ -1061,6 +1065,27 @@ impl BarState {
             rx = d0 - gap;
         }
 
+        if let Some(muted) = self.mic_muted {
+            let mic_w = self.scale(52);
+            if rx - mic_w >= pad {
+                let m0 = rx - mic_w;
+                self.right_pills.push(PillSlot {
+                    id: PillId::Mic,
+                    rc: Rect { left: m0, top, right: rx, bottom: bot },
+                    text: match (ru, muted) {
+                        (true, true) => "МИК×".into(),
+                        (true, false) => "МИК●".into(),
+                        (false, true) => "MIC×".into(),
+                        (false, false) => "MIC●".into(),
+                    },
+                    color: if muted { p.coral } else { p.green },
+                    mono: false,
+                    active: false,
+                });
+                rx = m0 - gap;
+            }
+        }
+
         let vram_used_g = self.tel.vram_used_mib as f64 / 1024.0;
         let vram_tot_g = self.tel.vram_total_mib as f64 / 1024.0;
         let vram_txt = match self.tel.gpu_temp_c {
@@ -1279,6 +1304,7 @@ unsafe fn sync_bottom_wings(cell: &RefCell<BarState>, force_apply: bool) {
             stage_a_wings,
             look_classic,
             net_active,
+            mic_visible,
         )) = cell.try_borrow().map(|st| {
             (
                 st.hwnd_right,
@@ -1293,6 +1319,7 @@ unsafe fn sync_bottom_wings(cell: &RefCell<BarState>, force_apply: bool) {
                 st.tel.stage_a_floating_wings,
                 st.tel.look_mode == LookMode::Classic,
                 hw_worker::format_net_speed_compact(st.net_down_kbps, st.net_up_kbps).is_some(),
+                st.mic_muted.is_some(),
             )
         }) else {
             return;
@@ -1324,7 +1351,8 @@ unsafe fn sync_bottom_wings(cell: &RefCell<BarState>, force_apply: bool) {
             None
         } else {
             lay.right_slot.map(|s| {
-                let ideal_w = sc(if net_active { 364 } else { 258 }).min(s.width());
+                let mic_extra = if mic_visible { 56 } else { 0 };
+                let ideal_w = sc(if net_active { 364 + mic_extra } else { 258 + mic_extra }).min(s.width());
                 SlotRect { left: s.left, top: s.top, right: s.left + ideal_w, bottom: s.bottom }
             })
         };
@@ -1523,10 +1551,13 @@ fn paint_wing(hwnd: isize, state: &mut BarState, is_left: bool) {
         let br_hov = CreateSolidBrush(pal.hover);
         let br_cta = CreateSolidBrush(pal.accent);
         let br_cta_hov = CreateSolidBrush(pal.secondary);
+        let br_warn = CreateSolidBrush(pal.tile_warm);
         let pen_border = CreatePen(PS_SOLID, 1, pal.border);
         let pen_spec = CreatePen(PS_SOLID, 1, pal.specular);
         let pen_acc = CreatePen(PS_SOLID, 1, pal.accent);
         let pen_sec = CreatePen(PS_SOLID, 1, pal.secondary);
+        let pen_coral = CreatePen(PS_SOLID, 1, pal.coral);
+        let pen_green = CreatePen(PS_SOLID, 1, pal.green);
 
         let full_rc = Rect { left: 0, top: 0, right: w, bottom: h };
         let _ = FillRect(mem_dc, &full_rc, br_bg);
@@ -1540,12 +1571,18 @@ fn paint_wing(hwnd: isize, state: &mut BarState, is_left: bool) {
         for p in pills {
             let hovered = hover == Some(p.id);
             let is_cta = p.active;
+            let is_mic_muted = p.id == PillId::Mic && p.color == pal.coral;
+            let is_mic_live = p.id == PillId::Mic && p.color == pal.green;
             let prev_pen = SelectObject(
                 mem_dc,
                 if is_cta && hovered {
                     pen_sec
                 } else if is_cta || hovered {
                     pen_acc
+                } else if is_mic_muted {
+                    pen_coral
+                } else if is_mic_live {
+                    pen_green
                 } else {
                     pen_border
                 },
@@ -1558,6 +1595,8 @@ fn paint_wing(hwnd: isize, state: &mut BarState, is_left: bool) {
                     br_cta
                 } else if hovered {
                     br_hov
+                } else if is_mic_muted {
+                    br_warn
                 } else {
                     br_pill
                 },
@@ -1614,10 +1653,13 @@ fn paint_wing(hwnd: isize, state: &mut BarState, is_left: bool) {
         let _ = DeleteObject(br_hov);
         let _ = DeleteObject(br_cta);
         let _ = DeleteObject(br_cta_hov);
+        let _ = DeleteObject(br_warn);
         let _ = DeleteObject(pen_border);
         let _ = DeleteObject(pen_spec);
         let _ = DeleteObject(pen_acc);
         let _ = DeleteObject(pen_sec);
+        let _ = DeleteObject(pen_coral);
+        let _ = DeleteObject(pen_green);
         let _ = EndPaint(hwnd, &ps);
     }
 }
@@ -1683,6 +1725,35 @@ unsafe fn handle_pill_click(id: PillId, cell: &RefCell<BarState>) {
             PillId::Windows => spawn_tool("rustwin-palette.exe", &["--windows"], false),
             PillId::AiHub => spawn_tool("rustwin.exe", &["ai-ui"], true),
             PillId::Net | PillId::Vram => spawn_tool("rustwin.exe", &["taskmgr"], true),
+            PillId::Mic => {
+                let hr = cell.try_borrow_mut().ok().map_or(0, |mut state| {
+                    let next_muted = !state.mic_muted.unwrap_or(false);
+                    state.mic_muted = Some(next_muted);
+                    state.hw.toggle_mic_mute_async();
+                    let ru = rustwin_vram::paths::is_ui_russian();
+                    let tone = if next_muted { state.pal.coral } else { state.pal.green };
+                    if let Some(ref mut osd) = state.osd {
+                        osd.show_toast(
+                            if ru { "МИКРОФОН" } else { "MICROPHONE" },
+                            match (ru, next_muted) {
+                                (true, true) => "ВЫКЛЮЧЕН (MUTE)",
+                                (true, false) => "ВКЛЮЧЁН (LIVE)",
+                                (false, true) => "MUTED",
+                                (false, false) => "LIVE",
+                            },
+                            None,
+                            tone,
+                            1800,
+                        );
+                    }
+                    state.rebuild_layouts();
+                    state.invalidate_wing_fingerprints();
+                    state.hwnd_right
+                });
+                if hr != 0 {
+                    let _ = InvalidateRect(hr, null(), 0);
+                }
+            }
             PillId::Dnd => spawn_tool("rustwin.exe", &["notify", "dnd", "toggle"], true),
             PillId::QuickSettings => toggle_qs_panel(cell),
         }
@@ -1694,6 +1765,7 @@ fn handle_pill_rclick(id: PillId) {
         PillId::Brand | PillId::QuickSettings | PillId::Dnd | PillId::Net => {
             spawn_tool("rustwin.exe", &["settings-ui"], true)
         }
+        PillId::Mic => spawn_tool("rustwin-hub.exe", &["--doctor"], false),
         PillId::Desk(_) => spawn_tool("rustwin.exe", &["desk", "show-all"], true),
         PillId::Windows => spawn_tool("rustwin-palette.exe", &["--clip"], false),
         PillId::AiHub => spawn_tool("rustwin-palette.exe", &["--ai"], false),
@@ -1751,6 +1823,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                         let hw_snap = state.hw.snapshot();
                         state.tel.audio = hw_snap.audio;
                         state.last_audio = hw_snap.audio;
+                        state.mic_muted = hw_snap.mic_muted;
                         state.net_down_kbps = hw_snap.net_down_kbps;
                         state.net_up_kbps = hw_snap.net_up_kbps;
                         if let Some(ref mut qs) = state.qs {
@@ -2197,6 +2270,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                 }
                 0
             }
+            WM_QUERYENDSESSION => 1,
             WM_ENDSESSION => {
                 if !is_left && wparam != 0 {
                     let _ = DestroyWindow(hwnd);
@@ -2357,7 +2431,9 @@ fn main() {
             .and_then(|m| m.modified())
             .ok();
         let hw = hw_worker::HwWorker::spawn();
-        let init_audio = hw.snapshot().audio;
+        let init_snap = hw.snapshot();
+        let init_audio = init_snap.audio;
+        let init_mic = init_snap.mic_muted;
         tel.audio = init_audio;
         let initial_border_enabled =
             !tel.mode.eq_ignore_ascii_case("stock") && tel.active_border_enabled;
@@ -2385,6 +2461,7 @@ fn main() {
             pal: init_pal,
             faces: init_faces,
             last_audio: init_audio,
+            mic_muted: init_mic,
             net_down_kbps: 0.0,
             net_up_kbps: 0.0,
             last_auto_window: None,

@@ -247,6 +247,7 @@ unsafe extern "system" {
         lpOverlapped: *mut c_void,
     ) -> i32;
     fn GetLastError() -> u32;
+    fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: u32) -> u32;
     fn GetSystemPowerStatus(lpSystemPowerStatus: *mut SystemPowerStatusOs) -> i32;
 }
 
@@ -301,6 +302,33 @@ fn enable_shutdown_privilege() -> Result<(), String> {
     enable_process_privilege("SeShutdownPrivilege")
 }
 
+fn fallback_shutdown_exe(args: &[&str]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let sys32 = if len > 0 && len < buf.len() {
+        PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+    } else {
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        PathBuf::from(sysroot).join("System32")
+    };
+    let exe = sys32.join("shutdown.exe");
+    let out = std::process::Command::new(&exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("shutdown.exe spawn failed: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "shutdown.exe exited with {:?}",
+            out.status.code()
+        ))
+    }
+}
+
 /// Executes a native Windows power action. Always restores hidden `vdesk` windows BEFORE
 /// SignOut / Reboot / Shutdown so user applications save cleanly.
 pub fn execute_power_action(action: PowerAction) -> Result<String, String> {
@@ -337,22 +365,36 @@ pub fn execute_power_action(action: PowerAction) -> Result<String, String> {
         }
         PowerAction::Reboot => {
             let _ = vdesk::restore_all_desktop_windows();
-            enable_shutdown_privilege()?;
-            if unsafe { ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG, SHTDN_REASON_MAJOR_OTHER) } != 0
+            let priv_res = enable_shutdown_privilege();
+            if priv_res.is_ok()
+                && unsafe { ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG, SHTDN_REASON_MAJOR_OTHER) }
+                    != 0
             {
                 Ok("Выполняется перезагрузка ПК".into())
+            } else if fallback_shutdown_exe(&["/r", "/t", "0", "/f"]).is_ok() {
+                Ok("Выполняется перезагрузка ПК (shutdown.exe)".into())
             } else {
-                Err("ExitWindowsEx(REBOOT) failed".into())
+                Err(match priv_res {
+                    Err(e) => format!("{e}; shutdown.exe /r fallback failed"),
+                    Ok(()) => "ExitWindowsEx(REBOOT) and shutdown.exe /r fallback failed".into(),
+                })
             }
         }
         PowerAction::Shutdown => {
             let _ = vdesk::restore_all_desktop_windows();
-            enable_shutdown_privilege()?;
-            if unsafe { ExitWindowsEx(EWX_POWEROFF | EWX_FORCEIFHUNG, SHTDN_REASON_MAJOR_OTHER) } != 0
+            let priv_res = enable_shutdown_privilege();
+            if priv_res.is_ok()
+                && unsafe { ExitWindowsEx(EWX_POWEROFF | EWX_FORCEIFHUNG, SHTDN_REASON_MAJOR_OTHER) }
+                    != 0
             {
                 Ok("Выполняется завершение работы ПК".into())
+            } else if fallback_shutdown_exe(&["/s", "/t", "0", "/f"]).is_ok() {
+                Ok("Выполняется завершение работы ПК (shutdown.exe)".into())
             } else {
-                Err("ExitWindowsEx(POWEROFF) failed".into())
+                Err(match priv_res {
+                    Err(e) => format!("{e}; shutdown.exe /s fallback failed"),
+                    Ok(()) => "ExitWindowsEx(POWEROFF) and shutdown.exe /s fallback failed".into(),
+                })
             }
         }
     }

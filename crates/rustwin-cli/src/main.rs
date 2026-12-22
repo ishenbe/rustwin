@@ -100,8 +100,9 @@ USAGE:
   rustwin clean [--apply]                Audit (or safely clean with --apply) user caches on C:
   rustwin display [list|brightness <i> <0..100>|input <i> <code|0x..>|layout-save|layout-restore [--apply]] [--optimize] [--json]
                                          DDC/CI monitor control, window layout lock & ClearType/UI status
-  rustwin fix [--card <store|wu|audio|net|wsl|gaming>] [--apply] [--json] | [--audit|--rollback]
+  rustwin fix [--card <input|gpu_ram|store|wu|audio|net|wsl|gaming>] [--apply] [--json] | [--audit|--rollback]
                                          Win11 Self-Healing Doctor triage/repair (dry-run default) & HKCU fixes
+  rustwin ram-rescue [--json]            Emergency RAM/Standby/working-set rescue (rustwind IPC or local GpuWarpRam fallback)
   rustwin locksmith <path> [--delete-posix --apply] [--json]
                                          Native Restart Manager file lock finder (0 OpenProcess) & POSIX unlink
   rustwin smart [--json]                 Pure Win32 NVMe SMART health, SSD/TRIM capability, dirty bit & NTFS TRIM policy
@@ -2400,6 +2401,7 @@ fn main() {
         "pending-reboot" => cmd_pending_reboot(rest),
         "minidump" => cmd_minidump(rest),
         "rammap" => cmd_rammap(rest),
+        "ram-rescue" => cmd_ram_rescue(rest),
         "ping" => cmd_ping(rest),
         "dns" => cmd_dns(rest),
         "dns-flush" => cmd_dns_flush(rest),
@@ -3484,6 +3486,42 @@ fn print_doctor_triage_card(t: &rustwin_vram::doctor::DoctorTriage) {
     }
 }
 
+fn cmd_ram_rescue(args: &[String]) -> i32 {
+    let want_json = args.iter().any(|a| a == "--json");
+    if let Ok(reply) = rustwin_vram::ipc::send_request("{\"cmd\":\"ram.emergency_rescue\"}", 15_000)
+        && rustwin_vram::ipc::ipc_get_bool(&reply, "ok") == Some(true)
+    {
+        if want_json {
+            println!("{reply}");
+        } else {
+            let freed = rustwin_vram::ipc::ipc_get_u64(&reply, "freed_mib").unwrap_or(0);
+            let trimmed = rustwin_vram::ipc::ipc_get_u64(&reply, "trimmed_procs").unwrap_or(0);
+            let ram_pct = rustwin_vram::ipc::ipc_get_u64(&reply, "ram_pct").unwrap_or(0);
+            let commit_pct = rustwin_vram::ipc::ipc_get_u64(&reply, "commit_pct").unwrap_or(0);
+            println!("=== RustWin Emergency RAM Rescue (OK) ===");
+            println!("  Freed:         +{freed} MiB");
+            println!("  Trimmed procs: {trimmed}");
+            println!("  RAM / Commit:  {ram_pct}% / {commit_pct}%");
+        }
+        return 0;
+    }
+
+    let res = rustwin_vram::doctor::repair_card(rustwin_vram::doctor::DoctorCardId::GpuWarpRam, false);
+    if want_json {
+        println!("{}", res.to_json());
+    } else {
+        println!(
+            "=== RustWin Emergency RAM Rescue ({}) ===",
+            if res.ok { "OK" } else { "FAILED" }
+        );
+        println!("  Message: {}", res.message);
+        for act in &res.actions_taken {
+            println!("  Action:  {act}");
+        }
+    }
+    if res.ok { 0 } else { 1 }
+}
+
 fn cmd_fix_v2(args: &[String]) -> i32 {
     let want_json = args.iter().any(|a| a == "--json");
     let want_apply = args.iter().any(|a| a == "--apply");
@@ -3493,7 +3531,7 @@ fn cmd_fix_v2(args: &[String]) -> i32 {
             if want_json {
                 println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&e));
             } else {
-                eprintln!("ERROR: {e}\nUsage: rustwin fix [--card <store|wu|audio|net|wsl|gaming>] [--apply] [--json]");
+                eprintln!("ERROR: {e}\nUsage: rustwin fix [--card <input|gpu_ram|store|wu|audio|net|wsl|gaming>] [--apply] [--json]");
             }
             return 2;
         }
@@ -3502,7 +3540,7 @@ fn cmd_fix_v2(args: &[String]) -> i32 {
     if let Some(raw_id) = card_raw {
         let Some(id) = parse_doctor_card_id(raw_id) else {
             let msg = format!(
-                "unknown doctor card '{raw_id}' (expected: store, wu, audio, net, wsl, gaming)"
+                "unknown doctor card '{raw_id}' (expected: input, gpu_ram, store, wu, audio, net, wsl, gaming)"
             );
             if want_json {
                 println!("{{\"ok\":false,\"error\":\"{}\"}}", rustwin_vram::json_escape(&msg));
@@ -3545,7 +3583,7 @@ fn cmd_fix_v2(args: &[String]) -> i32 {
     }
 
     if want_apply {
-        let msg = "--apply requires --card <store|wu|audio|net|wsl|gaming>";
+        let msg = "--apply requires --card <input|gpu_ram|store|wu|audio|net|wsl|gaming>";
         if want_json {
             println!("{{\"ok\":false,\"error\":\"{msg}\"}}");
         } else {
@@ -3562,7 +3600,7 @@ fn cmd_fix_v2(args: &[String]) -> i32 {
         for c in &cards {
             print_doctor_triage_card(c);
         }
-        println!("\n  Dry-run only. Run `rustwin fix --card <store|wu|audio|net|wsl|gaming> --apply` to repair a card.");
+        println!("\n  Dry-run only. Run `rustwin fix --card <input|gpu_ram|store|wu|audio|net|wsl|gaming> --apply` to repair a card.");
     }
     0
 }
@@ -9592,6 +9630,10 @@ mod tests {
     #[test]
     fn v2_cli_parsers_handle_cards_hex_and_flags() {
         use rustwin_vram::doctor::DoctorCardId;
+        assert_eq!(parse_doctor_card_id("input"), Some(DoctorCardId::KeyboardInput));
+        assert_eq!(parse_doctor_card_id("kbd"), Some(DoctorCardId::KeyboardInput));
+        assert_eq!(parse_doctor_card_id("gpu_ram"), Some(DoctorCardId::GpuWarpRam));
+        assert_eq!(parse_doctor_card_id("ram"), Some(DoctorCardId::GpuWarpRam));
         assert_eq!(parse_doctor_card_id("store"), Some(DoctorCardId::StoreWinGet));
         assert_eq!(parse_doctor_card_id("wu"), Some(DoctorCardId::WindowsUpdate));
         assert_eq!(parse_doctor_card_id("audio"), Some(DoctorCardId::AudioBtSpooler));

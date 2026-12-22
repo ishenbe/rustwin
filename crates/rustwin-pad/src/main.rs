@@ -212,6 +212,7 @@ const WM_SETFOCUS: u32 = 0x0007;
 const WM_SETFONT: u32 = 0x0030;
 const WM_CLOSE: u32 = 0x0010;
 const WM_QUERYENDSESSION: u32 = 0x0011;
+const WM_ENDSESSION: u32 = 0x0016;
 const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_NOTIFY: u32 = 0x004E;
@@ -492,7 +493,6 @@ unsafe extern "system" {
     fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
     fn CreateIconIndirect(piconinfo: *const IconInfo) -> isize;
     fn DestroyIcon(hIcon: isize) -> i32;
-    fn ShutdownBlockReasonCreate(hwnd: isize, pwsz_reason: *const u16) -> i32;
     fn ShutdownBlockReasonDestroy(hwnd: isize) -> i32;
 }
 
@@ -1051,34 +1051,63 @@ fn set_editor_sel(h: Handles, start: usize, end: usize) {
     }
 }
 
-fn sync_shutdown_block_reason(hwnd: isize, dirty: bool, ru: bool) {
+fn pad_recovery_path() -> PathBuf {
+    rustwin_vram::paths::local_appdata_root()
+        .join("data")
+        .join("pad-recovery.txt")
+}
+
+/// Best-effort atomic, non-reparse recovery snapshot written during `WM_QUERYENDSESSION`
+/// so unsaved notes are preserved without ever blocking Windows reboot/shutdown.
+fn autosave_recovery_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if !rustwin_vram::paths::has_no_reparse_in_chain(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "reparse point in recovery path",
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if !rustwin_vram::paths::has_no_reparse_in_chain(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "reparse point appeared in recovery path",
+        ));
+    }
+    let tmp = path.with_extension(format!("txt.{}.recovery-tmp", std::process::id()));
+    if !rustwin_vram::paths::has_no_reparse_in_chain(&tmp) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "reparse point in recovery tmp path",
+        ));
+    }
+    fs::write(&tmp, bytes)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn clear_shutdown_block_reason(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
-    if dirty {
-        let reason = wide(if ru {
-            "Несохранённые изменения в RustWin Pad"
-        } else {
-            "Unsaved changes in RustWin Pad"
-        });
-        // SAFETY: `hwnd` is the live main window and `reason` is NUL-terminated UTF-16.
-        unsafe {
-            let _ = ShutdownBlockReasonCreate(hwnd, reason.as_ptr());
-        }
-    } else {
-        // SAFETY: `ShutdownBlockReasonDestroy` cleanly no-ops when no block reason is active.
-        unsafe {
-            let _ = ShutdownBlockReasonDestroy(hwnd);
-        }
+    // SAFETY: `ShutdownBlockReasonDestroy` cleanly no-ops when no block reason is active.
+    unsafe {
+        let _ = ShutdownBlockReasonDestroy(hwnd);
     }
 }
 
-fn query_end_session_result(dirty: bool) -> isize {
-    if dirty { 0 } else { 1 }
+/// Never block Windows reboot or shutdown (unsaved content is atomically recovered to
+/// `%LOCALAPPDATA%\RustWin\data\pad-recovery.txt` on `WM_QUERYENDSESSION`).
+fn query_end_session_result(_dirty: bool) -> isize {
+    1
 }
 
 fn update_title() {
-    let Some((hwnd, dirty, ru, title_str)) = STATE.with(|c| {
+    let Some((hwnd, title_str)) = STATE.with(|c| {
         c.borrow().as_ref().map(|s| {
             let name = s
                 .file_path
@@ -1087,7 +1116,7 @@ fn update_title() {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| untitled_label(s.ru).into());
             let star = if s.dirty { "*" } else { "" };
-            (s.h.main, s.dirty, s.ru, format!("{name}{star} — RustWin Pad"))
+            (s.h.main, format!("{name}{star} — RustWin Pad"))
         })
     }) else {
         return;
@@ -1096,7 +1125,7 @@ fn update_title() {
     unsafe {
         let _ = SetWindowTextW(hwnd, title.as_ptr());
     }
-    sync_shutdown_block_reason(hwnd, dirty, ru);
+    clear_shutdown_block_reason(hwnd);
 }
 
 fn refresh_metrics() {
@@ -2516,13 +2545,27 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
             0
         }
         WM_QUERYENDSESSION => {
-            let (dirty, ru) = STATE.with(|c| {
+            let dirty_ctx = STATE.with(|c| {
                 c.borrow()
                     .as_ref()
-                    .map_or((false, false), |st| (st.dirty, st.ru))
+                    .and_then(|st| st.dirty.then_some((st.h, st.eol)))
             });
-            sync_shutdown_block_reason(hwnd, dirty, ru);
-            query_end_session_result(dirty)
+            if let Some((h, eol)) = dirty_ctx {
+                let u16s = read_window_utf16(h.edit);
+                let raw = String::from_utf16_lossy(&u16s);
+                let encoded = text::encode_file_bytes(&raw, "UTF-8", eol);
+                let _ = autosave_recovery_bytes(&pad_recovery_path(), &encoded);
+            }
+            clear_shutdown_block_reason(hwnd);
+            query_end_session_result(dirty_ctx.is_some())
+        }
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                unsafe {
+                    PostQuitMessage(0);
+                }
+            }
+            0
         }
         WM_CLOSE => {
             if confirm_discard_if_dirty() {
@@ -2858,8 +2901,25 @@ mod tests {
     #[test]
     fn query_end_session_blocks_when_dirty_and_allows_when_clean() {
         assert_eq!(WM_QUERYENDSESSION, 0x0011);
-        assert_eq!(query_end_session_result(true), 0);
+        assert_eq!(WM_ENDSESSION, 0x0016);
+        // Pad MUST NEVER block Windows reboot/shutdown — dirty buffers auto-save to pad-recovery.txt.
+        assert_eq!(query_end_session_result(true), 1);
         assert_eq!(query_end_session_result(false), 1);
+    }
+
+    #[test]
+    fn recovery_autosave_writes_atomically_without_reparse() {
+        let base = std::env::temp_dir().join(format!(
+            "rustwin-pad-recovery-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let target = base.join("data").join("pad-recovery.txt");
+        autosave_recovery_bytes(&target, b"unsaved note\r\nline 2").expect("first write");
+        assert_eq!(fs::read(&target).unwrap(), b"unsaved note\r\nline 2");
+        autosave_recovery_bytes(&target, b"").expect("overwrite empty");
+        assert_eq!(fs::read(&target).unwrap(), b"");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

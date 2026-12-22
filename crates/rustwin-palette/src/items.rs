@@ -876,6 +876,47 @@ fn collect_curated_actions_core(ru: bool) -> Vec<PaletteItem> {
     out.push(PaletteItem {
         kind: ItemKind::OsAction,
         title: if ru {
+            "Починить клавиатуру, ввод и мышь (Экстренно)"
+        } else {
+            "Fix Keyboard, Input & Mouse (Emergency)"
+        }
+        .into(),
+        subtitle: if ru {
+            ">fix-keyboard · >kbd · Сброс залипших клавиш, ctfmon и FilterKeys"
+        } else {
+            ">fix-keyboard · >kbd · Reset stuck keys, ctfmon & FilterKeys"
+        }
+        .into(),
+        search_blob: ">fix-keyboard >kbd fix-keyboard kbd keyboard input mouse клавиатура ввод мышь раскладка залипла починить doctor".into(),
+        base_rank: 642,
+        action: ItemAction::RunRustwin(vec![
+            "fix".into(),
+            "--card".into(),
+            "input".into(),
+            "--apply".into(),
+        ]),
+    });
+    out.push(PaletteItem {
+        kind: ItemKind::OsAction,
+        title: if ru {
+            "Аварийная очистка RAM / Standby и GPU WARP"
+        } else {
+            "Emergency RAM Rescue (Standby & GPU WARP)"
+        }
+        .into(),
+        subtitle: if ru {
+            ">ram-rescue · Сбросить Standby RAM, ужать процессы и снять давление памяти"
+        } else {
+            ">ram-rescue · Purge Standby RAM, trim working sets & relieve memory pressure"
+        }
+        .into(),
+        search_blob: ">ram-rescue ram-rescue ram memory память озу очистить аварийная standby warp doctor".into(),
+        base_rank: 641,
+        action: ItemAction::RunRustwin(vec!["ram-rescue".into()]),
+    });
+    out.push(PaletteItem {
+        kind: ItemKind::OsAction,
+        title: if ru {
             "Заблокировать экран (Lock Workstation)"
         } else {
             "Lock Workstation"
@@ -890,6 +931,32 @@ fn collect_curated_actions_core(ru: bool) -> Vec<PaletteItem> {
         search_blob: "заблокировать экран lock workstation >lock".into(),
         base_rank: 570,
         action: ItemAction::LockWorkstation,
+    });
+    out.push(PaletteItem {
+        kind: ItemKind::OsAction,
+        title: if ru {
+            "Перезагрузить компьютер (с подтверждением)"
+        } else {
+            "Reboot Computer (with confirmation)"
+        }
+        .into(),
+        subtitle: if ru {
+            ">reboot · Безопасная перезагрузка Windows через подтверждение"
+        } else {
+            ">reboot · Safe Windows reboot with confirmation prompt"
+        }
+        .into(),
+        search_blob: ">reboot reboot restart перезагрузить перезагрузка ребут компьютер pc".into(),
+        base_rank: 575,
+        action: ItemAction::ConfirmThenRustwin {
+            prompt: if ru {
+                "Перезагрузить компьютер прямо сейчас?"
+            } else {
+                "Reboot this computer now?"
+            }
+            .into(),
+            args: vec!["power".into(), "reboot".into(), "--confirm".into()],
+        },
     });
     out
 }
@@ -3618,8 +3685,39 @@ mod tests {
                 && matches!(&i.action, ItemAction::RunRustwin(args) if args == &["build", "--doctor"])
         }));
 
-        // Verify direct >update / >theme / >build and RU/EN keyword searchability
-        for q in [">update", "обновление", ">theme", "тема", ">build", "компилятор"] {
+        // Verify direct >update / >theme / >build and emergency >fix-keyboard / >kbd / >ram-rescue / >reboot shortcuts
+        assert!(ru.iter().any(|i| {
+            i.subtitle.contains(">fix-keyboard")
+                && matches!(
+                    &i.action,
+                    ItemAction::RunRustwin(args)
+                        if args == &["fix", "--card", "input", "--apply"]
+                )
+        }));
+        assert!(ru.iter().any(|i| {
+            i.subtitle.contains(">ram-rescue")
+                && matches!(&i.action, ItemAction::RunRustwin(args) if args == &["ram-rescue"])
+        }));
+        assert!(ru.iter().any(|i| {
+            i.subtitle.contains(">reboot")
+                && matches!(
+                    &i.action,
+                    ItemAction::ConfirmThenRustwin { args, .. }
+                        if args == &["power", "reboot", "--confirm"]
+                )
+        }));
+        for q in [
+            ">update",
+            "обновление",
+            ">theme",
+            "тема",
+            ">build",
+            "компилятор",
+            ">fix-keyboard",
+            ">kbd",
+            ">ram-rescue",
+            ">reboot",
+        ] {
             let hits = filter_items(PaletteMode::Unified, q, &ru, &[], &[]);
             assert!(!hits.is_empty(), "expected palette hits for RU query '{q}'");
         }

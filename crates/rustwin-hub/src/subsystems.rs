@@ -2140,15 +2140,41 @@ pub fn read_active_network_dns() -> NetworkDnsInfo {
     })
 }
 
-/// Applies a 1-click DNS preset (`DHCP`, `1.1.1.1`, `8.8.8.8`) via System32 `netsh.exe` (`CREATE_NO_WINDOW`).
-/// Enforces `validate_dns_preset`, elevation check, and fail-closed journal logging.
+/// Applies a 1-click DNS preset (`DHCP`, `1.1.1.1`, `8.8.8.8`) via elevated `rustwind` IPC
+/// (at Medium IL) or System32 `netsh.exe` (`CREATE_NO_WINDOW`) when running elevated.
+/// Enforces `validate_dns_preset`, elevation/IPC cascade, and fail-closed journal logging.
 pub fn apply_dns_preset(adapter_name: &str, preset: DnsPreset, lang: Lang) -> Result<String, String> {
     validate_dns_preset(adapter_name, preset)?;
     if !rustwin_vram::nt_basis::is_process_elevated() {
+        let preset_key = match preset {
+            DnsPreset::Dhcp => "dhcp",
+            DnsPreset::Cloudflare => "cloudflare",
+            DnsPreset::Google => "google",
+        };
+        let req = format!(
+            "{{\"cmd\":\"sys.set_dns\",\"adapter\":\"{}\",\"preset\":\"{}\"}}",
+            rustwin_vram::json_escape(adapter_name),
+            preset_key,
+        );
+        if let Ok(reply) = rustwin_vram::ipc::send_request(&req, 8000) {
+            if rustwin_vram::ipc::ipc_get_bool(&reply, "ok") == Some(true) {
+                return Ok(
+                    rustwin_vram::ipc::ipc_get_str(&reply, "message").unwrap_or_else(|| {
+                        format!("DNS ({adapter_name}) → {}", preset.label())
+                    }),
+                );
+            }
+            if let Some(err) = rustwin_vram::ipc::ipc_get_str(&reply, "error") {
+                let low = err.to_ascii_lowercase();
+                if !low.contains("admin") && !low.contains("elevat") && !low.contains("unknown") {
+                    return Err(format!("DNS: {err}"));
+                }
+            }
+        }
         return Err(tr(
             lang,
-            "Нужны права администратора для смены DNS (нажмите «Админ»)",
-            "Administrator privileges required to change DNS (click Admin)",
+            "Нужны права администратора для смены DNS (Supervisor не запущен с правами Админа — нажмите «Админ»)",
+            "Administrator privileges required to change DNS (Supervisor offline/non-elevated — click Admin)",
         )
         .into());
     }

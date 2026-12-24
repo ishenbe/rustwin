@@ -3008,7 +3008,9 @@ mod tests {
             .expect("audit_process_token_dacl(self) must succeed");
         assert_eq!(self_audit.pid, std::process::id());
         assert_eq!(self_audit.name, "self-test.exe");
-        assert!(self_audit.user_in_default_dacl);
+        // An elevated token (CI runners) defaults to Administrators + SYSTEM only, so the user ACE is
+        // only guaranteed for a normal process. The repaired token above is checked in both cases.
+        assert!(self_audit.elevated || self_audit.user_in_default_dacl);
         assert!(audit_process_token_dacl(0, "idle").is_none());
         assert!(audit_process_token_dacl(4, "system").is_none());
     }

@@ -44,6 +44,7 @@ use data::{
     TelemetryHistory, collect_rustwin_modules_state, collect_startup_rows, copy_text_to_clipboard,
     delete_hkcu_startup_row, ensure_rustwind_running, is_onboarding_needed, is_protected_process,
     kill_process_safe, kill_process_tree, launch_cli_elevated_hidden, lock_workstation,
+    ElevatedCliError,
     mark_onboarding_done, open_file_location, open_folder_path, open_nvidia_app, open_shell_target,
     parse_dnd_policy, persist_manifest_bool_keys, read_settings_snapshot, relaunch_as_admin,
     run_cli_bg, run_cli_bg_checked, run_new_task, save_hotkeys_profile,
@@ -669,6 +670,142 @@ fn doctor_card_requires_admin(id: rustwin_vram::doctor::DoctorCardId) -> bool {
         id,
         DoctorCardId::StoreWinGet | DoctorCardId::WindowsUpdate | DoctorCardId::AudioBtSpooler
     )
+}
+
+/// User-scope Doctor cards (`wsl_vmmem`, `gaming_focus`) write into user-writable paths and
+/// must ALWAYS execute directly inside Hub's Medium-IL worker thread (never elevated `rustwind`).
+fn doctor_card_runs_in_caller(id: rustwin_vram::doctor::DoctorCardId) -> bool {
+    use rustwin_vram::doctor::DoctorCardId;
+    matches!(id, DoctorCardId::WslVmmem | DoctorCardId::GamingFocus)
+}
+
+#[derive(Debug, Clone)]
+enum DoctorIpcDecision {
+    Completed(rustwin_vram::doctor::DoctorRepairResult),
+    PendingInDaemon,
+    FallbackLocal,
+    FallbackUac,
+}
+
+fn is_ipc_refusal_safe_for_fallback(err_lower: &str) -> bool {
+    err_lower.contains("run_in_caller")
+        || err_lower.contains("unauthorized_caller")
+        || err_lower.contains("admin")
+        || err_lower.contains("elevat")
+        || err_lower.contains("privilege")
+        || err_lower.contains("unknown ipc cmd")
+}
+
+fn classify_doctor_ipc_result(
+    id: rustwin_vram::doctor::DoctorCardId,
+    requires_admin: bool,
+    lang: Lang,
+    res: Result<String, rustwin_vram::ipc::PipeClientError>,
+) -> DoctorIpcDecision {
+    match res {
+        Ok(reply) => {
+            if rustwin_vram::ipc::ipc_get_bool(&reply, "ok") == Some(true) {
+                let message = rustwin_vram::ipc::ipc_get_str(&reply, "message").unwrap_or_else(|| {
+                    tr(
+                        lang,
+                        "Ремонт успешно выполнен через Supervisor",
+                        "Repair completed via Supervisor",
+                    )
+                    .to_string()
+                });
+                DoctorIpcDecision::Completed(rustwin_vram::doctor::DoctorRepairResult {
+                    ok: true,
+                    card_id: id.as_str().to_string(),
+                    dry_run: false,
+                    actions_taken: parse_ipc_str_array(&reply, "actions_taken"),
+                    backup_paths: parse_ipc_str_array(&reply, "backup_paths"),
+                    message,
+                })
+            } else {
+                let err = rustwin_vram::ipc::ipc_get_str(&reply, "error")
+                    .or_else(|| rustwin_vram::ipc::ipc_get_str(&reply, "message"))
+                    .unwrap_or_else(|| {
+                        tr(
+                            lang,
+                            "Supervisor вернул ошибку ремонта",
+                            "Supervisor reported a repair failure",
+                        )
+                        .to_string()
+                    });
+                let low = err.to_ascii_lowercase();
+                if is_ipc_refusal_safe_for_fallback(&low) {
+                    if requires_admin {
+                        DoctorIpcDecision::FallbackUac
+                    } else {
+                        DoctorIpcDecision::FallbackLocal
+                    }
+                } else {
+                    DoctorIpcDecision::Completed(rustwin_vram::doctor::DoctorRepairResult {
+                        ok: false,
+                        card_id: id.as_str().to_string(),
+                        dry_run: false,
+                        actions_taken: parse_ipc_str_array(&reply, "actions_taken"),
+                        backup_paths: parse_ipc_str_array(&reply, "backup_paths"),
+                        message: err,
+                    })
+                }
+            }
+        }
+        Err(rustwin_vram::ipc::PipeClientError::Offline(_)) => {
+            if requires_admin {
+                DoctorIpcDecision::FallbackUac
+            } else {
+                DoctorIpcDecision::FallbackLocal
+            }
+        }
+        Err(rustwin_vram::ipc::PipeClientError::AfterWrite(_)) => {
+            DoctorIpcDecision::PendingInDaemon
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RebootIpcDecision {
+    Requested(String),
+    Error(String),
+    FallbackLocal,
+}
+
+fn honest_reboot_requested_msg(lang: Lang) -> String {
+    tr(
+        lang,
+        "Запрошена перезагрузка — если другое приложение блокирует выключение, проверьте открытые окна",
+        "Restart requested — if another app is blocking shutdown, check open windows",
+    )
+    .to_string()
+}
+
+fn classify_reboot_ipc_result(
+    lang: Lang,
+    res: Result<String, rustwin_vram::ipc::PipeClientError>,
+) -> RebootIpcDecision {
+    match res {
+        Ok(j) if rustwin_vram::ipc::ipc_get_bool(&j, "ok") == Some(true) => {
+            RebootIpcDecision::Requested(honest_reboot_requested_msg(lang))
+        }
+        Ok(j) => {
+            let err = rustwin_vram::ipc::ipc_get_str(&j, "error")
+                .or_else(|| rustwin_vram::ipc::ipc_get_str(&j, "message"))
+                .unwrap_or_else(|| {
+                    tr(lang, "Ошибка перезагрузки в Supervisor", "Supervisor reboot failed")
+                        .to_string()
+                });
+            if is_ipc_refusal_safe_for_fallback(&err.to_ascii_lowercase()) {
+                RebootIpcDecision::FallbackLocal
+            } else {
+                RebootIpcDecision::Error(err)
+            }
+        }
+        Err(rustwin_vram::ipc::PipeClientError::Offline(_)) => RebootIpcDecision::FallbackLocal,
+        Err(rustwin_vram::ipc::PipeClientError::AfterWrite(_)) => {
+            RebootIpcDecision::Requested(honest_reboot_requested_msg(lang))
+        }
+    }
 }
 
 /// Pure state transition for the 1-click `Win ↔ RustWin` header theme toggle.
@@ -4673,74 +4810,24 @@ impl HubApp {
         if std::thread::Builder::new()
             .name("rustwin-hub-doctor-repair".into())
             .spawn(move || {
-                let res = if !rustwin_vram::nt_basis::is_process_elevated() {
+                let res = if doctor_card_runs_in_caller(id)
+                    || rustwin_vram::nt_basis::is_process_elevated()
+                {
+                    rustwin_vram::doctor::repair_card(id, false)
+                } else {
                     let req = format!(
                         "{{\"cmd\":\"doctor.repair\",\"card\":\"{}\"}}",
                         rustwin_vram::json_escape(id.as_str())
                     );
-                    let mut ipc_handled: Option<rustwin_vram::doctor::DoctorRepairResult> = None;
-                    if let Ok(reply) = rustwin_vram::ipc::send_request(&req, 20_000) {
-                        if rustwin_vram::ipc::ipc_get_bool(&reply, "ok") == Some(true) {
-                            let message = rustwin_vram::ipc::ipc_get_str(&reply, "message")
-                                .unwrap_or_else(|| {
-                                    tr(
-                                        lang,
-                                        "Ремонт успешно выполнен через Supervisor",
-                                        "Repair completed via Supervisor",
-                                    )
-                                    .to_string()
-                                });
-                            let actions_taken = parse_ipc_str_array(&reply, "actions_taken");
-                            let backup_paths = parse_ipc_str_array(&reply, "backup_paths");
-                            ipc_handled = Some(rustwin_vram::doctor::DoctorRepairResult {
-                                ok: true,
-                                card_id: id.as_str().to_string(),
-                                dry_run: false,
-                                actions_taken,
-                                backup_paths,
-                                message,
-                            });
-                        } else if let Some(err) = rustwin_vram::ipc::ipc_get_str(&reply, "error")
-                            .or_else(|| rustwin_vram::ipc::ipc_get_str(&reply, "message"))
-                        {
-                            let low = err.to_ascii_lowercase();
-                            let is_elev_or_missing = low.contains("admin")
-                                || low.contains("elevat")
-                                || low.contains("unknown")
-                                || low.contains("privilege");
-                            if !is_elev_or_missing && reply.contains("\"card_id\"") {
-                                ipc_handled = Some(rustwin_vram::doctor::DoctorRepairResult {
-                                    ok: false,
-                                    card_id: id.as_str().to_string(),
-                                    dry_run: false,
-                                    actions_taken: parse_ipc_str_array(&reply, "actions_taken"),
-                                    backup_paths: parse_ipc_str_array(&reply, "backup_paths"),
-                                    message: err,
-                                });
-                            }
-                        }
-                    }
-
-                    if let Some(done) = ipc_handled {
-                        done
-                    } else if requires_admin {
-                        let params = format!("fix --card {} --apply", id.as_str());
-                        if launch_cli_elevated_hidden(&params) {
-                            std::thread::sleep(Duration::from_millis(1600));
-                            rustwin_vram::doctor::DoctorRepairResult {
-                                ok: true,
-                                card_id: id.as_str().to_string(),
-                                dry_run: false,
-                                actions_taken: vec![format!("UAC elevated: rustwin {params}")],
-                                backup_paths: Vec::new(),
-                                message: tr(
-                                    lang,
-                                    "Запущен ремонт с правами администратора (UAC) — обновляем диагностику...",
-                                    "Elevated repair launched via UAC — refreshing diagnostics...",
-                                )
-                                .to_string(),
-                            }
-                        } else {
+                    let ipc_res = rustwin_vram::ipc::send_request_to_checked(
+                        rustwin_vram::ipc::OS_PIPE_NAME,
+                        &req,
+                        3_000,
+                        30_000,
+                    );
+                    match classify_doctor_ipc_result(id, requires_admin, lang, ipc_res) {
+                        DoctorIpcDecision::Completed(done) => done,
+                        DoctorIpcDecision::PendingInDaemon => {
                             rustwin_vram::doctor::DoctorRepairResult {
                                 ok: false,
                                 card_id: id.as_str().to_string(),
@@ -4749,17 +4836,98 @@ impl HubApp {
                                 backup_paths: Vec::new(),
                                 message: tr(
                                     lang,
-                                    "Запрос UAC отменён пользователем",
-                                    "UAC elevation cancelled by user",
+                                    "Ремонт ещё выполняется в Supervisor — обновляем статус...",
+                                    "Repair is still running in daemon — refreshing status...",
                                 )
                                 .to_string(),
                             }
                         }
-                    } else {
-                        rustwin_vram::doctor::repair_card(id, false)
+                        DoctorIpcDecision::FallbackLocal => {
+                            rustwin_vram::doctor::repair_card(id, false)
+                        }
+                        DoctorIpcDecision::FallbackUac => {
+                            let params = format!("fix --card {} --apply", id.as_str());
+                            match launch_cli_elevated_hidden(&params) {
+                                Ok(true) => rustwin_vram::doctor::DoctorRepairResult {
+                                    ok: true,
+                                    card_id: id.as_str().to_string(),
+                                    dry_run: false,
+                                    actions_taken: vec![format!("UAC elevated: rustwin {params}")],
+                                    backup_paths: Vec::new(),
+                                    message: tr(
+                                        lang,
+                                        "Ремонт с правами администратора (UAC) успешно выполнен",
+                                        "Elevated repair (UAC) completed successfully",
+                                    )
+                                    .to_string(),
+                                },
+                                Ok(false) => rustwin_vram::doctor::DoctorRepairResult {
+                                    ok: false,
+                                    card_id: id.as_str().to_string(),
+                                    dry_run: false,
+                                    actions_taken: vec![format!(
+                                        "UAC elevated (non-zero exit): rustwin {params}"
+                                    )],
+                                    backup_paths: Vec::new(),
+                                    message: tr(
+                                        lang,
+                                        "Ремонт с правами администратора (UAC) завершился с ошибкой",
+                                        "Elevated repair (UAC) exited with an error",
+                                    )
+                                    .to_string(),
+                                },
+                                Err(ElevatedCliError::Cancelled) => {
+                                    rustwin_vram::doctor::DoctorRepairResult {
+                                        ok: false,
+                                        card_id: id.as_str().to_string(),
+                                        dry_run: false,
+                                        actions_taken: Vec::new(),
+                                        backup_paths: Vec::new(),
+                                        message: tr(
+                                            lang,
+                                            "Запрос UAC отменён пользователем",
+                                            "UAC elevation cancelled by user",
+                                        )
+                                        .to_string(),
+                                    }
+                                }
+                                Err(ElevatedCliError::PendingTimeout) => {
+                                    rustwin_vram::doctor::DoctorRepairResult {
+                                        ok: false,
+                                        card_id: id.as_str().to_string(),
+                                        dry_run: false,
+                                        actions_taken: vec![format!(
+                                            "UAC elevated (pending >30s): rustwin {params}"
+                                        )],
+                                        backup_paths: Vec::new(),
+                                        message: tr(
+                                            lang,
+                                            "Ремонт (UAC) ещё выполняется (>30 с) — обновляем статус...",
+                                            "Elevated repair (UAC) is still running (>30s) — refreshing status...",
+                                        )
+                                        .to_string(),
+                                    }
+                                }
+                                Err(ElevatedCliError::Failed(e)) => {
+                                    rustwin_vram::doctor::DoctorRepairResult {
+                                        ok: false,
+                                        card_id: id.as_str().to_string(),
+                                        dry_run: false,
+                                        actions_taken: Vec::new(),
+                                        backup_paths: Vec::new(),
+                                        message: format!(
+                                            "{}: {e}",
+                                            tr(
+                                                lang,
+                                                "Не удалось запустить ремонт (UAC)",
+                                                "Failed to launch elevated repair (UAC)",
+                                            )
+                                        ),
+                                    }
+                                }
+                            }
+                        }
                     }
-                } else {
-                    rustwin_vram::doctor::repair_card(id, false)
                 };
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(res);
@@ -5932,23 +6100,23 @@ impl HubApp {
                 if std::thread::Builder::new()
                     .name("rustwin-hub-reboot-pc".into())
                     .spawn(move || {
-                        let (msg, is_err) = match rustwin_vram::ipc::send_request(
+                        let ipc_res = rustwin_vram::ipc::send_request_to_checked(
+                            rustwin_vram::ipc::OS_PIPE_NAME,
                             "{\"cmd\":\"sys.power_reboot\",\"confirm\":true}",
-                            5000,
-                        ) {
-                            Ok(j) if rustwin_vram::ipc::ipc_get_bool(&j, "ok") == Some(true) => (
-                                rustwin_vram::ipc::ipc_get_str(&j, "message").unwrap_or_else(|| {
-                                    tr(lang, "Перезагрузка Windows запущена", "Windows reboot initiated")
-                                        .to_string()
-                                }),
-                                false,
-                            ),
-                            _ => match rustwin_vram::os_native::execute_power_action(
-                                rustwin_vram::os_native::PowerAction::Reboot,
-                            ) {
-                                Ok(m) => (m, false),
-                                Err(e) => (e, true),
-                            },
+                            2_000,
+                            10_000,
+                        );
+                        let (msg, is_err) = match classify_reboot_ipc_result(lang, ipc_res) {
+                            RebootIpcDecision::Requested(m) => (m, false),
+                            RebootIpcDecision::Error(e) => (e, true),
+                            RebootIpcDecision::FallbackLocal => {
+                                match rustwin_vram::os_native::execute_power_action(
+                                    rustwin_vram::os_native::PowerAction::Reboot,
+                                ) {
+                                    Ok(_) => (honest_reboot_requested_msg(lang), false),
+                                    Err(e) => (e, true),
+                                }
+                            }
                         };
                         if let Ok(mut g) = slot.lock() {
                             g.push_back((msg, is_err, 0));
@@ -7232,7 +7400,7 @@ impl HubApp {
                         }
                     });
                 self.set_toast(
-                    format!("{} → {}...", tr(self.lang, "Применение DNS", "Applying DNS"), preset.label()),
+                    format!("{} → {}...", tr(self.lang, "Применение IPv4 DNS", "Applying IPv4 DNS"), preset.label()),
                     false,
                 );
             }
@@ -13072,12 +13240,12 @@ impl HubApp {
         }
         gy += self.dip(36);
 
-        // Network DNS (3-segment selector + ⓘ)
+        // Network IPv4 DNS (3-segment selector + ⓘ)
         let net_hdr = if self.hw_controls.network.adapter_name.is_empty() {
-            tr(lang, "DNS сети", "Network DNS").to_string()
+            tr(lang, "IPv4 DNS сети", "Network IPv4 DNS").to_string()
         } else {
             format!(
-                "DNS · {} ({})",
+                "IPv4 DNS · {} ({})",
                 self.hw_controls.network.adapter_name,
                 self.hw_controls.network.dns_servers
             )
@@ -23024,5 +23192,111 @@ mod tests {
         assert!(parse_ipc_str_array(sample, "backup_paths").is_empty());
         assert!(parse_ipc_str_array(sample, "missing").is_empty());
         assert!(parse_ipc_str_array(r#"{"actions_taken":["unterminated"#, "actions_taken").len() == 1);
+    }
+
+    #[test]
+    fn doctor_repair_routing_keeps_wsl_gaming_local_and_never_duplicates_after_write() {
+        use rustwin_vram::doctor::DoctorCardId;
+        use rustwin_vram::ipc::PipeClientError;
+
+        assert!(doctor_card_runs_in_caller(DoctorCardId::WslVmmem));
+        assert!(doctor_card_runs_in_caller(DoctorCardId::GamingFocus));
+        assert!(!doctor_card_runs_in_caller(DoctorCardId::StoreWinGet));
+        assert!(!doctor_card_runs_in_caller(DoctorCardId::WindowsUpdate));
+        assert!(!doctor_card_runs_in_caller(DoctorCardId::AudioBtSpooler));
+        assert!(!doctor_card_runs_in_caller(DoctorCardId::NetworkDnsSmb));
+        assert!(!doctor_card_runs_in_caller(DoctorCardId::GpuWarpRam));
+        assert!(!doctor_card_runs_in_caller(DoctorCardId::KeyboardInput));
+
+        // AfterWrite (daemon already received request) MUST NEVER launch UAC fallback!
+        assert!(matches!(
+            classify_doctor_ipc_result(
+                DoctorCardId::WindowsUpdate,
+                true,
+                Lang::En,
+                Err(PipeClientError::AfterWrite("IPC read timed out".into())),
+            ),
+            DoctorIpcDecision::PendingInDaemon
+        ));
+
+        // Offline / run_in_caller / unauthorized_caller allow fallback to UAC (admin) or Local (non-admin)
+        assert!(matches!(
+            classify_doctor_ipc_result(
+                DoctorCardId::WindowsUpdate,
+                true,
+                Lang::En,
+                Err(PipeClientError::Offline("offline".into())),
+            ),
+            DoctorIpcDecision::FallbackUac
+        ));
+        assert!(matches!(
+            classify_doctor_ipc_result(
+                DoctorCardId::NetworkDnsSmb,
+                false,
+                Lang::En,
+                Err(PipeClientError::Offline("offline".into())),
+            ),
+            DoctorIpcDecision::FallbackLocal
+        ));
+        assert!(matches!(
+            classify_doctor_ipc_result(
+                DoctorCardId::StoreWinGet,
+                true,
+                Lang::En,
+                Ok(r#"{"ok":false,"error":"unauthorized_caller"}"#.into()),
+            ),
+            DoctorIpcDecision::FallbackUac
+        ));
+        assert!(matches!(
+            classify_doctor_ipc_result(
+                DoctorCardId::GpuWarpRam,
+                false,
+                Lang::En,
+                Ok(r#"{"ok":false,"error":"run_in_caller"}"#.into()),
+            ),
+            DoctorIpcDecision::FallbackLocal
+        ));
+
+        // Real daemon repair error must NOT re-run via UAC
+        let err_dec = classify_doctor_ipc_result(
+            DoctorCardId::StoreWinGet,
+            true,
+            Lang::En,
+            Ok(r#"{"ok":false,"card_id":"store_winget","error":"wsreset failed"}"#.into()),
+        );
+        assert!(matches!(
+            err_dec,
+            DoctorIpcDecision::Completed(ref r) if !r.ok && r.message == "wsreset failed"
+        ));
+
+        // Reboot IPC: AfterWrite must NEVER double-invoke reboot; Ok/AfterWrite give honest message
+        let rb_ok = classify_reboot_ipc_result(Lang::En, Ok(r#"{"ok":true,"message":"ok"}"#.into()));
+        assert!(matches!(
+            rb_ok,
+            RebootIpcDecision::Requested(ref m) if m.contains("blocking shutdown")
+        ));
+        let rb_timeout = classify_reboot_ipc_result(
+            Lang::En,
+            Err(PipeClientError::AfterWrite("read timeout".into())),
+        );
+        assert!(matches!(rb_timeout, RebootIpcDecision::Requested(_)));
+        assert_eq!(
+            classify_reboot_ipc_result(Lang::En, Err(PipeClientError::Offline("offline".into()))),
+            RebootIpcDecision::FallbackLocal
+        );
+        assert_eq!(
+            classify_reboot_ipc_result(
+                Lang::En,
+                Ok(r#"{"ok":false,"error":"unauthorized_caller"}"#.into())
+            ),
+            RebootIpcDecision::FallbackLocal
+        );
+        assert!(matches!(
+            classify_reboot_ipc_result(
+                Lang::En,
+                Ok(r#"{"ok":false,"error":"confirm:true required"}"#.into())
+            ),
+            RebootIpcDecision::Error(_)
+        ));
     }
 }

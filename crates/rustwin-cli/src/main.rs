@@ -166,6 +166,10 @@ USAGE:
                                          Generate clean Windows 11 autounattend.xml (interactive disk, 0 keys/bypasses)
   rustwin debloat [audit|apply|rollback] [--preset minimal|gaming|privacy] [--apply] [--json]
                                          Declarative reversible debloat profiles (dry-run by default; Defender/VBS/WU intact)
+  rustwin inbox-apps [list|remove|restore] [--apply]
+                                         Remove Microsoft inbox apps for this user (dry-run by default, restorable)
+  rustwin filemanager [status|install|restore] [--apply]
+                                         Install RustyFiles as the default file manager, or hand folders back to Explorer
   rustwin benchmark [--json <path>]      Run automated n=3 median benchmark suite
   rustwin prove --process <exe> [--presentmon-a a.csv --presentmon-b b.csv ...] [--out card.md] [--json card.json]
                                          Self-falsifying Gate G3 receipt (0-VRAM, IPC, Handle Ledger, >=4 PresentMon pairs)
@@ -383,6 +387,7 @@ fn read_hotkey_status_summary() -> (usize, usize, Vec<String>) {
 fn cmd_doctor() -> i32 {
     println!("=== RustWin OS v{} Doctor ===", env!("CARGO_PKG_VERSION"));
     let mut warns = 0u32;
+    let mut fails = 0u32;
     let mut unknowns = 0u32;
     let check = |ok: bool, label: &str, detail: String, warns: &mut u32| {
         if ok {
@@ -732,13 +737,208 @@ fn cmd_doctor() -> i32 {
         check(liveness_ok, "Stage B Shell Liveness", detail, &mut warns);
     }
 
+    // 6. Live ForegroundLockTimeout check (> 200_000 ms => [FAIL], healed by `--heal`)
+    let fg_lock_ms = rustwin_vram::nt_basis::query_foreground_lock_timeout_ms();
+    match evaluate_foreground_lock_timeout(fg_lock_ms) {
+        DoctorCheckLevel::Pass(detail) => println!("  [PASS] {:<24} {}", "ForegroundLockTimeout", detail),
+        DoctorCheckLevel::Fail(detail) => {
+            fails += 1;
+            println!("  [FAIL] {:<24} {}", "ForegroundLockTimeout", detail);
+        }
+        DoctorCheckLevel::Unknown(detail) => {
+            unknowns += 1;
+            println!("  [UNKNOWN] {:<21} {}", "ForegroundLockTimeout", detail);
+        }
+        DoctorCheckLevel::Warn(detail) => {
+            warns += 1;
+            println!("  [WARN] {:<24} {}", "ForegroundLockTimeout", detail);
+        }
+    }
+
+    // 7. Live Medium-IL Token & DACL Audit over running RustWin UI + Stage B shell processes
+    let live_procs = rustwin_vram::telemetry::list_processes_with_parent();
+    let mut audited: Vec<rustwin_vram::nt_basis::ProcessTokenAudit> = Vec::new();
+    let mut unreadable_procs: Vec<(u32, String)> = Vec::new();
+    for (pid, _, name) in &live_procs {
+        if !is_medium_il_audited_proc(name) {
+            continue;
+        }
+        match rustwin_vram::nt_basis::audit_process_token_dacl(*pid, name) {
+            Some(a) => audited.push(a),
+            None => unreadable_procs.push((*pid, name.clone())),
+        }
+    }
+    match evaluate_medium_il_token_audits(&audited, &unreadable_procs) {
+        DoctorCheckLevel::Pass(detail) => println!("  [PASS] {:<24} {}", "Medium-IL Token/DACL", detail),
+        DoctorCheckLevel::Fail(detail) => {
+            fails += 1;
+            println!("  [FAIL] {:<24} {}", "Medium-IL Token/DACL", detail);
+        }
+        DoctorCheckLevel::Warn(detail) => {
+            warns += 1;
+            println!("  [WARN] {:<24} {}", "Medium-IL Token/DACL", detail);
+        }
+        DoctorCheckLevel::Unknown(detail) => {
+            unknowns += 1;
+            println!("  [UNKNOWN] {:<21} {}", "Medium-IL Token/DACL", detail);
+        }
+    }
+
+    // 8. Secondary Logon (`seclogon`) availability for elevated -> Medium-IL spawns
+    match evaluate_seclogon_service(rustwin_vram::nt_basis::read_service_start("seclogon")) {
+        DoctorCheckLevel::Pass(detail) => println!("  [PASS] {:<24} {}", "Secondary Logon", detail),
+        DoctorCheckLevel::Warn(detail) => {
+            warns += 1;
+            println!("  [WARN] {:<24} {}", "Secondary Logon", detail);
+        }
+        DoctorCheckLevel::Fail(detail) => {
+            fails += 1;
+            println!("  [FAIL] {:<24} {}", "Secondary Logon", detail);
+        }
+        DoctorCheckLevel::Unknown(detail) => {
+            unknowns += 1;
+            println!("  [UNKNOWN] {:<21} {}", "Secondary Logon", detail);
+        }
+    }
+
+    // 9. Stale `*.prev-*` rollback binary clutter in install dir / Stage B shell dir (> 3 => [WARN])
+    let mut prev_scan_dirs = vec![install_root.clone(), bin_dir.clone()];
+    for donor in rustwin_vram::nt_basis::parse_stage_b_shell_donor_paths_from_registry() {
+        if let Some(parent) = std::path::Path::new(&donor).parent() {
+            prev_scan_dirs.push(parent.to_path_buf());
+        }
+    }
+    let stale_prev_count = count_stale_prev_files(&prev_scan_dirs);
+    check(
+        stale_prev_count <= 3,
+        "Stale *.prev-* Binaries",
+        if stale_prev_count > 3 {
+            format!("{stale_prev_count} stale *.prev-* file(s) found (>3 threshold; clean install/shell dir)")
+        } else {
+            format!("OK ({stale_prev_count} stale *.prev-* file(s))")
+        },
+        &mut warns,
+    );
+
     let guard_sum = doctor_guard::print_sacred_guards(&doctor_guard::collect_sacred_guards());
     warns += guard_sum.warns;
-    let fails = guard_sum.fails;
+    fails += guard_sum.fails;
     unknowns += guard_sum.unknowns;
 
     println!("\nSummary: {warns} warning(s), {fails} fail(s), {unknowns} unknown(s).");
     if warns == 0 && fails == 0 && unknowns == 0 { 0 } else { 1 }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DoctorCheckLevel {
+    Pass(String),
+    Warn(String),
+    Fail(String),
+    Unknown(String),
+}
+
+fn evaluate_foreground_lock_timeout(ms: Option<u32>) -> DoctorCheckLevel {
+    match ms {
+        Some(v) if v > 200_000 => DoctorCheckLevel::Fail(format!(
+            "{v} ms (> 200000 ms focus lockout; run `rustwin doctor --heal`)"
+        )),
+        Some(v) => DoctorCheckLevel::Pass(format!("OK ({v} ms)")),
+        None => DoctorCheckLevel::Unknown("SPI_GETFOREGROUNDLOCKTIMEOUT unreadable".into()),
+    }
+}
+
+fn is_medium_il_audited_proc(name: &str) -> bool {
+    let base = rustwin_vram::exe_basename_lower(name);
+    matches!(
+        base.as_str(),
+        "rustwin-bar.exe"
+            | "rustwin-hub.exe"
+            | "rustwin-palette.exe"
+            | "rustwin-pad.exe"
+            | "rustyfiles-shellguard.exe"
+            | "rustyfiles.exe"
+    )
+}
+
+fn evaluate_medium_il_token_audits(
+    audits: &[rustwin_vram::nt_basis::ProcessTokenAudit],
+    unreadable: &[(u32, String)],
+) -> DoctorCheckLevel {
+    let mut bad = Vec::new();
+    for a in audits {
+        if a.elevated || !a.owner_is_user || !a.user_in_default_dacl {
+            bad.push(format!(
+                "{} (PID {}): elevated={}, owner_is_user={}, user_in_default_dacl={}",
+                a.name, a.pid, a.elevated, a.owner_is_user, a.user_in_default_dacl
+            ));
+        }
+    }
+    if !bad.is_empty() {
+        return DoctorCheckLevel::Fail(format!(
+            "{} UI/shell token violation(s): {}",
+            bad.len(),
+            bad.join("; ")
+        ));
+    }
+    if !unreadable.is_empty() {
+        let list: Vec<String> = unreadable
+            .iter()
+            .map(|(pid, name)| format!("{name} (PID {pid})"))
+            .collect();
+        return DoctorCheckLevel::Warn(format!(
+            "{} audited cleanly; {} unreadable (possibly elevated): {}",
+            audits.len(),
+            unreadable.len(),
+            list.join(", ")
+        ));
+    }
+    if audits.is_empty() {
+        DoctorCheckLevel::Pass("OK (0 RustWin UI / Stage B shell processes running)".into())
+    } else {
+        DoctorCheckLevel::Pass(format!(
+            "OK ({}/{} Medium-IL with TokenOwner=User & User in DefaultDacl)",
+            audits.len(),
+            audits.len()
+        ))
+    }
+}
+
+fn evaluate_seclogon_service(start: Option<u32>) -> DoctorCheckLevel {
+    match start {
+        Some(4) => DoctorCheckLevel::Warn(
+            "DISABLED (Start=4) — Medium-IL spawns from elevated rustwind (CreateProcessWithTokenW) require seclogon"
+                .into(),
+        ),
+        Some(v) => DoctorCheckLevel::Pass(format!(
+            "OK (Start={v}; Secondary Logon available for Medium-IL spawns)"
+        )),
+        None => DoctorCheckLevel::Unknown("HKLM\\Services\\seclogon Start DWORD unreadable".into()),
+    }
+}
+
+fn count_stale_prev_files(dirs: &[PathBuf]) -> usize {
+    let mut seen_dirs = std::collections::HashSet::new();
+    let mut count = 0usize;
+    for dir in dirs {
+        let norm = dir
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if norm.is_empty() || !seen_dirs.insert(norm) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if fname.contains(".prev-") && entry.path().is_file() {
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 fn parse_reg_dword_str(raw: Option<&str>) -> Option<u32> {
@@ -1233,6 +1433,29 @@ fn cmd_doctor_heal() -> i32 {
                 eprintln!("  [ERR] Failed setting RUSTYFILES_COVER_REAL_DESKTOP: {e}");
                 failed += 1;
             }
+        }
+    }
+
+    // 5. Reset abnormal SPI_GETFOREGROUNDLOCKTIMEOUT (> 200_000 ms, e.g. 2147483647) to 0 ms
+    if let Some(fg_ms) = rustwin_vram::nt_basis::query_foreground_lock_timeout_ms()
+        && fg_ms > 200_000
+    {
+        let _ = rustwin_vram::journal::record_before_mutation(
+            "doctor_heal",
+            "reset_foreground_lock_timeout",
+            r"HKCU\Control Panel\Desktop",
+            "ForegroundLockTimeout",
+            &fg_ms.to_string(),
+            "0",
+        );
+        if rustwin_vram::nt_basis::reset_foreground_lock_timeout_ms(0) {
+            println!(
+                "  [HEAL] Reset SPI_SETFOREGROUNDLOCKTIMEOUT ({fg_ms} ms -> 0 ms)"
+            );
+            repaired += 1;
+        } else {
+            eprintln!("  [ERR] Failed resetting SPI_SETFOREGROUNDLOCKTIMEOUT ({fg_ms} ms -> 0 ms)");
+            failed += 1;
         }
     }
 
@@ -2124,6 +2347,59 @@ fn aggregate_restore_steps(steps: &[(&'static str, Result<(), String>)]) -> Rest
     }
 }
 
+/// Internal (used by setup): queues Dream Suite app IDs for the next Hub launch.
+fn cmd_queue_packs(args: &[String]) -> i32 {
+    let ids: Vec<String> = args
+        .iter()
+        .flat_map(|a| a.split(','))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if ids.is_empty() {
+        eprintln!("Usage: rustwin queue-packs <app-id>[,<app-id>...]");
+        return 2;
+    }
+    let path = rustwin_vram::suite_catalog::pending_packs_path();
+    match rustwin_vram::suite_catalog::write_pending_packs_to(&path, &ids) {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            1
+        }
+    }
+}
+
+fn restore_trim() -> Result<(), String> {
+    let rep = trim::undo_all_trim()?;
+    if rep.restored + rep.conflicts > 0 {
+        println!(
+            "  [OK] Undid trim: {} value(s) restored, {} changed by you since and left alone",
+            rep.restored, rep.conflicts
+        );
+    }
+    if rep.errors > 0 {
+        return Err(format!("{} trim value(s) could not be restored", rep.errors));
+    }
+    Ok(())
+}
+
+fn restore_debloat() -> Result<(), String> {
+    let rep = rustwin_vram::unattend::restore_journaled_debloat();
+    if rep.restored > 0 {
+        println!("  [OK] Undid debloat: {} policy value(s) restored", rep.restored);
+    }
+    // Not a failure: a non-elevated restore can never write HKLM, and failing here would
+    // permanently block the uninstall. Say exactly what stayed.
+    for target in &rep.admin_left {
+        println!("  [WARN] Still applied (needs Administrator): {target}");
+    }
+    if rep.errors.is_empty() {
+        Ok(())
+    } else {
+        Err(rep.errors.join("; "))
+    }
+}
+
 fn cmd_restore() -> i32 {
     println!("=== RustWin Restore ===");
     let restored_wins = rustwin_vram::vdesk::restore_all_desktop_windows();
@@ -2208,6 +2484,9 @@ fn cmd_restore() -> i32 {
         restore_code_to_result("switch_mode", os_mode::switch_mode(os_mode::OsMode::Stock)),
     ));
 
+    steps.push(("trim_undo", restore_trim()));
+    steps.push(("debloat_undo", restore_debloat()));
+
     for (name, res) in &steps {
         if let Err(err) = res {
             eprintln!("  [ERR] Restore sub-step '{name}' failed: {err}");
@@ -2264,6 +2543,7 @@ fn main() {
         "kbd" | "keyboard" => cmd_kbd(rest),
         "usb" => cmd_usb(rest),
         "apps" => cmd_apps(rest),
+        "queue-packs" => cmd_queue_packs(rest),
         "bar" => cmd_bar(rest),
         "desk" => cmd_desk(rest),
         "palette" => cmd_palette(rest),
@@ -2433,6 +2713,8 @@ fn main() {
         "mcp-setup" => cmd_mcp_setup(rest),
         "unattend" => cmd_unattend(rest),
         "debloat" => cmd_debloat(rest),
+        "inbox-apps" => cmd_inbox_apps(rest),
+        "filemanager" => cmd_filemanager(rest),
         "benchmark" => {
             let json_path = rest
                 .iter()
@@ -5093,6 +5375,126 @@ fn cmd_unattend(args: &[String]) -> i32 {
                 }
                 1
             }
+        }
+    }
+}
+
+/// Splits `<action> [--apply]`; any other argument is a usage error.
+fn parse_action_apply<'a>(args: &'a [String], default: &'a str) -> Option<(&'a str, bool)> {
+    let apply = args.iter().any(|a| a == "--apply");
+    let mut rest = args.iter().filter(|a| *a != "--apply");
+    let action = rest.next().map_or(default, String::as_str);
+    rest.next().is_none().then_some((action, apply))
+}
+
+fn print_app_report(verb: &str, result: Result<rustwin_vram::replace_windows::AppReport, String>) -> i32 {
+    match result {
+        Ok(rep) => {
+            for name in &rep.done {
+                println!("{verb}: {name}");
+            }
+            for name in &rep.failed {
+                println!("FAILED: {name}");
+            }
+            println!("{} {verb}, {} failed", rep.done.len(), rep.failed.len());
+            i32::from(!rep.failed.is_empty())
+        }
+        Err(e) => {
+            eprintln!("rustwin inbox-apps: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_inbox_apps(args: &[String]) -> i32 {
+    use rustwin_vram::replace_windows as rw;
+    match parse_action_apply(args, "list") {
+        Some(("list", _)) | Some(("remove", false)) => match rw::installed_inbox_apps() {
+            Ok(apps) => {
+                for a in &apps {
+                    println!("{}", a.name);
+                }
+                println!(
+                    "{} removable Microsoft apps installed. `rustwin inbox-apps remove --apply` removes them for this user.",
+                    apps.len()
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("rustwin inbox-apps: {e}");
+                1
+            }
+        },
+        Some(("remove", true)) => print_app_report("removed", rw::remove_inbox_apps()),
+        Some(("restore", true)) => print_app_report("restored", rw::restore_inbox_apps()),
+        Some(("restore", false)) => {
+            println!("Add --apply to reinstall the apps RustWin removed.");
+            0
+        }
+        _ => {
+            eprintln!("Usage: rustwin inbox-apps [list|remove|restore] [--apply]");
+            2
+        }
+    }
+}
+
+fn cmd_filemanager(args: &[String]) -> i32 {
+    use rustwin_vram::replace_windows as rw;
+    match parse_action_apply(args, "status") {
+        Some(("status", _)) => {
+            println!(
+                "installed: {}, default for folders: {}",
+                rw::file_manager_exe().is_some(),
+                rw::file_manager_is_default()
+            );
+            0
+        }
+        Some(("install", false)) => {
+            println!(
+                "Would download RustyFiles {} from {} (SHA-256 pinned) and install it for this user. Add --apply.",
+                rw::FILE_MANAGER_VERSION,
+                rw::FILE_MANAGER_URL
+            );
+            0
+        }
+        Some(("install", true)) => match rw::install_file_manager() {
+            Ok(true) => {
+                println!("RustyFiles is now the default file manager.");
+                0
+            }
+            Ok(false) => {
+                println!("RustyFiles is installed but another handler still opens folders; switch it on in RustyFiles Home.");
+                3
+            }
+            Err(e) => {
+                eprintln!("rustwin filemanager: {e}");
+                1
+            }
+        },
+        Some(("restore", true)) => match rw::restore_file_manager() {
+            Ok(removed) => {
+                println!(
+                    "{}",
+                    if removed {
+                        "RustyFiles removed; Explorer opens folders again."
+                    } else {
+                        "RustWin did not install a file manager; nothing changed."
+                    }
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("rustwin filemanager: {e}");
+                1
+            }
+        },
+        Some(("restore", false)) => {
+            println!("Add --apply to uninstall the file manager RustWin installed.");
+            0
+        }
+        _ => {
+            eprintln!("Usage: rustwin filemanager [status|install|restore] [--apply]");
+            2
         }
     }
 }
@@ -10233,5 +10635,106 @@ mod tests {
         assert!(parse_dev_args(&s(&["b64enc"])).is_err());
         assert!(parse_dev_args(&s(&["unknown", "x"])).is_err());
         assert!(parse_dev_args(&s(&["hex", "a", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn cli_doctor_hardening_checks_foreground_lock_tokens_seclogon_and_stale_prev() {
+        // 1. ForegroundLockTimeout (> 200_000 => Fail)
+        assert!(matches!(
+            evaluate_foreground_lock_timeout(Some(0)),
+            DoctorCheckLevel::Pass(_)
+        ));
+        assert!(matches!(
+            evaluate_foreground_lock_timeout(Some(200_000)),
+            DoctorCheckLevel::Pass(_)
+        ));
+        assert!(matches!(
+            evaluate_foreground_lock_timeout(Some(200_001)),
+            DoctorCheckLevel::Fail(_)
+        ));
+        assert!(matches!(
+            evaluate_foreground_lock_timeout(Some(2_147_483_647)),
+            DoctorCheckLevel::Fail(_)
+        ));
+        assert!(matches!(
+            evaluate_foreground_lock_timeout(None),
+            DoctorCheckLevel::Unknown(_)
+        ));
+
+        // 2. Medium-IL audited process list & token/DACL evaluator
+        for p in [
+            "rustwin-bar.exe",
+            "rustwin-hub.exe",
+            "rustwin-palette.exe",
+            "rustwin-pad.exe",
+            "rustyfiles-shellguard.exe",
+            "rustyfiles.exe",
+        ] {
+            assert!(is_medium_il_audited_proc(p), "must audit {p}");
+        }
+        assert!(!is_medium_il_audited_proc("rustwind.exe"));
+        assert!(!is_medium_il_audited_proc("notepad.exe"));
+
+        let clean = vec![rustwin_vram::nt_basis::ProcessTokenAudit {
+            pid: 100,
+            name: "rustwin-bar.exe".into(),
+            elevated: false,
+            owner_is_user: true,
+            user_in_default_dacl: true,
+        }];
+        assert!(matches!(
+            evaluate_medium_il_token_audits(&clean, &[]),
+            DoctorCheckLevel::Pass(_)
+        ));
+        let bad_elev = vec![rustwin_vram::nt_basis::ProcessTokenAudit {
+            pid: 101,
+            name: "rustwin-hub.exe".into(),
+            elevated: true,
+            owner_is_user: true,
+            user_in_default_dacl: true,
+        }];
+        assert!(matches!(
+            evaluate_medium_il_token_audits(&bad_elev, &[]),
+            DoctorCheckLevel::Fail(_)
+        ));
+        let bad_owner = vec![rustwin_vram::nt_basis::ProcessTokenAudit {
+            pid: 102,
+            name: "rustwin-pad.exe".into(),
+            elevated: false,
+            owner_is_user: false,
+            user_in_default_dacl: true,
+        }];
+        assert!(matches!(
+            evaluate_medium_il_token_audits(&bad_owner, &[]),
+            DoctorCheckLevel::Fail(_)
+        ));
+        let bad_dacl = vec![rustwin_vram::nt_basis::ProcessTokenAudit {
+            pid: 103,
+            name: "rustyfiles.exe".into(),
+            elevated: false,
+            owner_is_user: true,
+            user_in_default_dacl: false,
+        }];
+        assert!(matches!(
+            evaluate_medium_il_token_audits(&bad_dacl, &[]),
+            DoctorCheckLevel::Fail(_)
+        ));
+
+        // 3. seclogon disabled => Warn, manual/auto => Pass
+        assert!(matches!(evaluate_seclogon_service(Some(4)), DoctorCheckLevel::Warn(_)));
+        assert!(matches!(evaluate_seclogon_service(Some(3)), DoctorCheckLevel::Pass(_)));
+        assert!(matches!(evaluate_seclogon_service(Some(2)), DoctorCheckLevel::Pass(_)));
+        assert!(matches!(evaluate_seclogon_service(None), DoctorCheckLevel::Unknown(_)));
+
+        // 4. Stale *.prev-* file counter deduplicates dirs and counts accurately
+        let tmp = std::env::temp_dir().join(format!("rustwin-prev-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        for i in 0..4 {
+            std::fs::write(tmp.join(format!("rustwin-hub.exe.prev-{i}")), b"x").expect("write");
+        }
+        std::fs::write(tmp.join("rustwin-hub.exe"), b"x").expect("write");
+        assert_eq!(count_stale_prev_files(&[tmp.clone(), tmp.clone()]), 4);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

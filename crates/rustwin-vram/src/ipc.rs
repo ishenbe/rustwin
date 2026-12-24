@@ -30,7 +30,9 @@ const MAX_PIPE_INSTANCES: u32 = 16;
 const MAX_IPC_WORKERS: usize = 16;
 const IPC_IO_TIMEOUT_MS: u32 = 3000;
 const IPC_CLIENT_MIN_TIMEOUT_MS: u32 = 25;
-const IPC_CLIENT_MAX_TIMEOUT_MS: u32 = 10_000;
+const IPC_CLIENT_MAX_TIMEOUT_MS: u32 = 30_000;
+const IPC_CLIENT_MAX_WRITE_TIMEOUT_MS: u32 = 10_000;
+const IPC_CLIENT_MAX_CONNECT_TIMEOUT_MS: u32 = 3_000;
 const PIPE_DRAIN_TIMEOUT_MS: u32 = 50;
 const INVALID_HANDLE_VALUE: isize = -1;
 const ERROR_PIPE_BUSY: u32 = 231;
@@ -565,6 +567,25 @@ pub fn ipc_get_str(json: &str, key: &str) -> Option<String> {
     parse_json_string(json, vstart).map(|(v, _)| v)
 }
 
+/// Returns `true` if top-level `"key"` is structurally present in `json` (ignoring nested objects
+/// and quoted string contents). Useful to distinguish absent optional keys from malformed values.
+pub fn ipc_has_key(json: &str, key: &str) -> bool {
+    find_json_value_start(json, key).is_some()
+}
+
+/// Structurally extracts an optional boolean field from JSON:
+/// - `Ok(None)` when `"key"` is absent at top level
+/// - `Ok(Some(b))` when `"key"` is a valid JSON `true`/`false` literal
+/// - `Err("malformed_boolean")` when `"key"` is present with any non-boolean token
+pub fn ipc_get_optional_bool(json: &str, key: &str) -> Result<Option<bool>, &'static str> {
+    if !ipc_has_key(json, key) {
+        return Ok(None);
+    }
+    ipc_get_bool(json, key)
+        .map(Some)
+        .ok_or("malformed_boolean")
+}
+
 /// Structurally extracts a boolean field from JSON (requires valid JSON delimiter after literal).
 pub fn ipc_get_bool(json: &str, key: &str) -> Option<bool> {
     let vstart = find_json_value_start(json, key)?;
@@ -968,13 +989,16 @@ where
         });
 }
 
-/// Distinguishes pipe-not-listening (safe to fall back to HTTP) from I/O error after write
-/// (NEVER safe to retry a mutating request over HTTP).
+/// Distinguishes pipe-not-listening (safe to fall back to HTTP/local) from I/O error after write
+/// (NEVER safe to retry a mutating request).
 #[derive(Debug, Clone)]
 pub enum PipeClientError {
     Offline(String),
     AfterWrite(String),
 }
+
+/// Typed IPC client error alias used by callers distinguishing `Offline` from `AfterWrite`.
+pub type IpcSendError = PipeClientError;
 
 impl std::fmt::Display for PipeClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -997,8 +1021,9 @@ pub fn is_pipe_available(pipe_name: &str, wait_ms: u32) -> bool {
     }
 }
 
-/// Clamps a caller-supplied client IPC timeout into `[25, 10_000]` ms so short UI polls
-/// (e.g. `40 ms` / `150 ms`) are respected instead of being inflated to `3000 ms`.
+/// Clamps a caller-supplied client IPC timeout into `[25, 30_000]` ms so short UI polls
+/// (e.g. `40 ms` / `150 ms`) are respected while longer Doctor repairs (e.g. `20_000 ms`)
+/// complete without premature client timeout.
 pub(crate) const fn clamp_ipc_client_timeout_ms(wait_ms: u32) -> u32 {
     if wait_ms < IPC_CLIENT_MIN_TIMEOUT_MS {
         IPC_CLIENT_MIN_TIMEOUT_MS
@@ -1022,8 +1047,8 @@ pub fn send_request_to_checked(
 ) -> Result<String, PipeClientError> {
     let pipe_w = to_wide_nul(pipe_name);
     let connect_ms = clamp_ipc_client_timeout_ms(connect_wait_ms);
-    let io_ms = io_timeout_ms.max(IPC_CLIENT_MIN_TIMEOUT_MS);
-    let write_ms = io_ms.min(IPC_CLIENT_MAX_TIMEOUT_MS);
+    let io_ms = clamp_ipc_client_timeout_ms(io_timeout_ms);
+    let write_ms = io_ms.min(IPC_CLIENT_MAX_WRITE_TIMEOUT_MS);
     let connect_deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(u64::from(connect_ms));
     // SAFETY: Overlapped Win32 handle opened with `FILE_FLAG_OVERLAPPED` and closed before return.
@@ -1081,11 +1106,20 @@ pub fn send_request_to_checked(
 }
 
 /// Sends a single NDJSON request over an arbitrary local Win32 Named Pipe (`< 1 ms` RTT).
-/// Strictly respects the caller's `wait_ms` budget (clamped to `[25, 10_000]` ms) for both
-/// `WaitNamedPipeW` and overlapped read/write I/O so short UI polls never stall for 3+ seconds.
+/// Strictly respects the caller's `wait_ms` budget (clamped to `[25, 30_000]` ms) for
+/// overlapped read I/O while bounding connect wait to at most `3_000 ms`.
 pub fn send_request_to(pipe_name: &str, json_req: &str, wait_ms: u32) -> Result<String, String> {
     let clamped = clamp_ipc_client_timeout_ms(wait_ms);
-    send_request_to_checked(pipe_name, json_req, clamped, clamped).map_err(|e| e.to_string())
+    let connect_ms = clamped.min(IPC_CLIENT_MAX_CONNECT_TIMEOUT_MS);
+    send_request_to_checked(pipe_name, json_req, connect_ms, clamped).map_err(|e| e.to_string())
+}
+
+/// Sends a single JSON request over `\\.\pipe\rustwin-os` returning a typed [`IpcSendError`]
+/// (`Offline` vs `AfterWrite`), honoring `timeout_ms` up to `30_000 ms`.
+pub fn send_request_checked(json_req: &str, timeout_ms: u32) -> Result<String, IpcSendError> {
+    let io_ms = clamp_ipc_client_timeout_ms(timeout_ms);
+    let connect_ms = io_ms.min(IPC_CLIENT_MAX_CONNECT_TIMEOUT_MS);
+    send_request_to_checked(OS_PIPE_NAME, json_req, connect_ms, io_ms)
 }
 
 /// Sends a single JSON request over `\\.\pipe\rustwin-os` and returns the JSON response (<1 ms).
@@ -1731,7 +1765,30 @@ mod tests {
         assert_eq!(clamp_ipc_client_timeout_ms(1200), 1200);
         assert_eq!(clamp_ipc_client_timeout_ms(3000), 3000);
         assert_eq!(clamp_ipc_client_timeout_ms(10_000), 10_000);
-        assert_eq!(clamp_ipc_client_timeout_ms(60_000), 10_000);
+        assert_eq!(clamp_ipc_client_timeout_ms(20_000), 20_000);
+        assert_eq!(clamp_ipc_client_timeout_ms(30_000), 30_000);
+        assert_eq!(clamp_ipc_client_timeout_ms(60_000), 30_000);
+
+        // Optional boolean parsing distinguishes absent vs valid vs malformed
+        assert_eq!(ipc_get_optional_bool(r#"{"cmd":"doctor.repair"}"#, "dry_run"), Ok(None));
+        assert_eq!(
+            ipc_get_optional_bool(r#"{"cmd":"doctor.repair","dry_run":true}"#, "dry_run"),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            ipc_get_optional_bool(r#"{"cmd":"doctor.repair","dry_run":false}"#, "dry_run"),
+            Ok(Some(false))
+        );
+        assert!(ipc_get_optional_bool(r#"{"cmd":"doctor.repair","dry_run":"true"}"#, "dry_run").is_err());
+        assert!(ipc_get_optional_bool(r#"{"cmd":"doctor.repair","dry_run":1}"#, "dry_run").is_err());
+        assert!(ipc_get_optional_bool(r#"{"cmd":"doctor.repair","dry_run":null}"#, "dry_run").is_err());
+
+        // Offline pipe yields typed IpcSendError::Offline
+        let missing_pipe = format!(r"\\.\pipe\rustwin-missing-test-{}", std::process::id());
+        assert!(matches!(
+            send_request_to_checked(&missing_pipe, r#"{"cmd":"ping"}"#, 25, 20_000),
+            Err(IpcSendError::Offline(_))
+        ));
 
         // Live overlapped pipe stall regression: a 60 ms UI poll MUST fail promptly (< 1000 ms),
         // never stalling for the old 3000 ms floor!

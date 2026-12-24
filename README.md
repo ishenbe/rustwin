@@ -1,6 +1,6 @@
 <div align="center">
 
-# RustWin OS (`v2.4.0-beta.3` · Public Beta)
+# RustWin OS (`v2.4.0-beta.4` · Public Beta)
 
 Lightweight Windows 10 & 11 control plane — choose **Familiar Windows**, **Windows Look + All RustWin Tools** (native Windows icons, colors & wallpaper with every RustWin feature ON), or **Full RustWin OS**, with `0.0 MiB` process-dedicated UI VRAM, zero external dependencies, built-in native Rust tools (`build`, `hash`, `du`, `find`, `dev`), and 1-click rollback.
 
@@ -14,7 +14,7 @@ Windows 10 (22H2+) & Windows 11 · **Public Beta** · No Admin required (User sc
 [![CI & 0-Diff Gate](https://github.com/ishenbe/rustwin/actions/workflows/ci.yml/badge.svg)](https://github.com/ishenbe/rustwin/actions/workflows/ci.yml)
 [![Amazon Kani Proofs](https://github.com/ishenbe/rustwin/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/ishenbe/rustwin/actions/workflows/formal-verify.yml)
 
-> **Public Beta Notice:** RustWin OS is actively developed in **Public Beta** (`v2.4.0-beta.3`) while everyday UX, built-in native Rust utilities, and deeper AI integrations are finalized ahead of the full stable release. Every build passes strict CI, `0-diff` uninstall, and `15/15` Amazon Kani proofs.
+> **Public Beta Notice:** RustWin OS is actively developed in **Public Beta** (`v2.4.0-beta.4`) while everyday UX, built-in native Rust utilities, and deeper AI integrations are finalized ahead of the full stable release. Every build passes strict CI, `0-diff` uninstall, and `15/15` Amazon Kani proofs.
 
 <br/>
 
@@ -28,6 +28,21 @@ Windows 10 (22H2+) & Windows 11 · **Public Beta** · No Admin required (User sc
 
 ---
 
+## Optional: replace stock Windows pieces
+
+Both options are checkboxes in the installer. They are preselected only for a fresh install with the **Full RustWin OS** look, and never on an update.
+
+| Option | What it does | Undo |
+| --- | --- | --- |
+| Remove Microsoft apps | Removes a fixed list of inbox apps (Clipchamp, News, Teams, new Outlook and similar) for your account only. Store, winget, WebView2, Notepad, Calculator, Photos, Xbox and MS Office are never touched. | `rustwin inbox-apps restore --apply` (an app that is no longer on disk must be reinstalled from the Store) |
+| RustyFiles over Explorer | Downloads [RustyFiles](https://github.com/gelenmedya/rustyfiles) 1.3.4 (MIT, SHA-256 pinned) from its own release and makes it the default for folders. The taskbar, Start and desktop stay Windows. | `rustwin filemanager restore --apply` |
+
+Unattended: `rustwin-setup.exe --install --quiet --remove-apps --file-manager`. A silent install does not start the background service; it starts at the next sign-in.
+
+`rustwin restore` (also run by uninstall) undoes `rustwin trim` and the per-user part of `rustwin debloat`. Machine-wide debloat policies need an elevated `rustwin restore`; it lists any it could not revert.
+
+A double-clicked installer asks for Administrator rights and installs for all users. If you decline the prompt, it installs for your account only, and the background service then runs without elevation.
+
 ## Why RustWin Exists
 
 Modern Windows 10 & 11 workstations juggle **games, IDEs/compilers, local LLMs, and AI agents on a single GPU** — while built-in tools are scattered across legacy menus, desktop UI frameworks pull in heavy runtimes, and AI agents are often left with either *zero* OS-aware tools or *unbounded* shell access.
@@ -37,7 +52,7 @@ Modern Windows 10 & 11 workstations juggle **games, IDEs/compilers, local LLMs, 
 1. **3 Desktop Visual Modes (Switchable Anytime — Pick in Installer or `Hub → Control`):**
    - **Familiar Windows (`classic`, default):** Keeps your exact Windows taskbar, icons, wallpaper, and Light/Dark theme untouched with zero overlays; RustWin speeds up GPU/RAM/CPU quietly in the background and every RustWin window adapts to your live Windows Light/Dark Fluent palette, DWM accent color, and native Windows stock icons (`SHGetStockIconInfo`).
    - **Windows Look + All RustWin (`hybrid`):** Keeps your exact Windows icons, colors, Light/Dark mode, taskbar, and wallpaper **100% Windows** — while turning **ALL RustWin features ON** (floating telemetry wings & active window border rendered in your live Windows Fluent colors & DWM accent, Quick Settings `Win+Alt+Q`, Push-OSD, Command Palette, Snip & Annotate, Hub, GPU/VRAM governor, and 18-tool MCP server).
-   - **Full RustWin OS (`full`):** Custom Solar Forge dark theme, Cosmic Carbon wallpaper, floating widgets, and warm amber window border — with a **15-second auto-revert timer** and instant **`Ctrl+Win+Esc`** panic rescue back to Familiar Windows.
+   - **Full RustWin OS (`full`):** Custom Solar Forge dark theme, Cosmic Carbon wallpaper, floating widgets, and warm amber window border — over the normal Windows taskbar, Start menu and desktop, which it does not replace. Switching to it from the Hub starts a **15-second auto-revert timer** (the installer applies it without one); **`Ctrl+Win+Esc`** returns to Familiar Windows while the background service runs.
 2. **All-in-One Native Workstation & Privacy Suite:** Control Panel with **plain-language hover tooltips everywhere**, per-process VRAM Task Manager, per-app WASAPI audio/mic mixer, **Unified Modules & Safe Local Plugins Hub (`Hub → Plugins`)** with 91 optional curated WinGet apps (all unchecked by default), **Command Palette with file search, countdown timer, Snip & Annotate, and WinRT OCR**, **push-driven OSD**, 1-Click Self-Healing Doctor, NVMe SMART/TRIM, BSOD parser, and High-Confidentiality FS/USB Privacy Guard.
 3. **Agent-Native Local Control Plane (`rustwin-mcp.exe`):** **18 typed JSON-RPC 2.0 MCP tools** over local stdio, **OS-enforced Win32 AppContainer sandbox** (`CapabilityCount = 0`), **HMAC Capability Leases (`cap-lease/1`)**, **cross-runtime GPU arbitration (`gpu-lease/1`)**, **OS-level AI `Diff / Receipt / Undo` (`ai-receipt/1`)**, and **`atlas/1` mechanical verification**.
 
@@ -47,18 +62,18 @@ Modern Windows 10 & 11 workstations juggle **games, IDEs/compilers, local LLMs, 
 
 ### 1. Download & Verify Before Installing
 
-1. Download **`RustWin-Setup-v2.4.0-beta.3-win64.exe`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/ishenbe/rustwin/releases/latest) (no ZIP extraction, no VC++ Redistributable, no Admin required for User scope).
+1. Download **`RustWin-Setup-v2.4.0-beta.4-win64.exe`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/ishenbe/rustwin/releases/latest) (no ZIP extraction, no VC++ Redistributable, no Admin required for User scope).
 2. Verify the installer SHA-256 hash using built-in Windows PowerShell **before** running it:
 
 ```powershell
-Get-FileHash .\RustWin-Setup-v2.4.0-beta.3-win64.exe -Algorithm SHA256
+Get-FileHash .\RustWin-Setup-v2.4.0-beta.4-win64.exe -Algorithm SHA256
 ```
 
-Compare the printed hash against the `RustWin-Setup-v2.4.0-beta.3-win64.exe` line in `SHA256SUMS.txt`.
+Compare the printed hash against the `RustWin-Setup-v2.4.0-beta.4-win64.exe` line in `SHA256SUMS.txt`.
 
 > **Windows SmartScreen Notice:** Community beta binaries are currently unsigned while free open-source Authenticode signing via the **SignPath Foundation** is pending onboarding ([CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)). After verifying the SHA-256 hash above, if SmartScreen shows *"Windows protected your PC"*, click **More info → Run anyway** — or compile directly from source with **0 external crates**.
 
-3. Double-click `RustWin-Setup-v2.4.0-beta.3-win64.exe` and pick one of the 3 visual modes: **Familiar Windows** (default), **Windows + All RustWin**, or **Full RustWin OS**.
+3. Double-click `RustWin-Setup-v2.4.0-beta.4-win64.exe` and pick one of the 3 visual modes: **Familiar Windows** (default), **Windows + All RustWin**, or **Full RustWin OS**.
 
 ### 2. Everyday CLI Shortcuts
 
@@ -94,7 +109,7 @@ Or click the **`↻ Updates`** pill in the RustWin Hub header (`Hub → About �
 
 ## How RustWin Compares (By Mechanism)
 
-| Capability | Stock Windows 10/11 | Microsoft PowerToys | Third-Party Debloat Scripts | **RustWin OS `v2.4.0-beta.3`** |
+| Capability | Stock Windows 10/11 | Microsoft PowerToys | Third-Party Debloat Scripts | **RustWin OS `v2.4.0-beta.4`** |
 |---|---|---|---|---|
 | **UI rendering & GPU VRAM** | WebView2 / WinUI / XAML surfaces | .NET / WinUI 3 / XAML | CLI / PowerShell scripts | **`0.0 MiB` process-dedicated UI VRAM** (Pure Win32 GDI + 32bpp DIBs; DWM still composites windows) |
 | **Runtime & dependency chain** | Proprietary OS stack | .NET runtime, WinAppSDK & NuGet packages | External scripts / registry files | **`0` external Rust crates** (`Cargo.lock`), `+crt-static` (`0` `VCRUNTIME140.dll`), `DependentLoadFlags = 0x0800` |
@@ -106,10 +121,12 @@ Or click the **`↻ Updates`** pill in the RustWin Hub header (`Hub → About �
 
 ---
 
-## What's New & Highlights in `v2.4.0-beta.3` (Public Beta)
+## What's New & Highlights in `v2.4.0-beta.4` (Public Beta)
+
+**New in beta.4:** the installer can remove Microsoft inbox apps and set up RustyFiles as the file manager, asks for Administrator rights, and `rustwin restore` also undoes `trim` and `debloat`. Full notes: [CHANGELOG](CHANGELOG.md). The sections below describe the beta.3 work it builds on.
 
 - **Automatic Emergency RAM / Commit Survival Guard (`rustwind` + `rustwin ram-rescue`):**
-  - Continuously monitors both **Physical RAM %** and **Windows Commit Charge (`ullAvailPageFile`)** every ~2s (`0` `OpenProcess` calls while healthy) to stop `dwm.exe` out-of-memory crashes (`0xc00001ad`) before the desktop freezes: automatically purges Standby/Modified lists, yields active local AI leases (`gpu-lease/1`), trims background browser/Electron/WebView2 working sets (strictly protecting foreground window, shell, games & anti-cheats), and triggers urgent OSD alerts.
+  - Continuously monitors both **Physical RAM %** and **Windows Commit Charge (`ullAvailPageFile`)** every ~2s (`0` `OpenProcess` calls while healthy) to stop `dwm.exe` out-of-memory crashes (`0xc00001ad`) before the desktop freezes: purges Standby/Modified lists (only when the service runs elevated, i.e. installed for all users), yields active local AI leases (`gpu-lease/1`), trims background browser/Electron/WebView2 working sets (strictly protecting foreground window, shell, games & anti-cheats), and triggers urgent OSD alerts.
 - **Zero-Admin Emergency Doctor v2 (`8` Cards) & Seamless 1-Click Repairs from Medium-IL Hub:**
   - Added 2 new zero-admin emergency cards right at the top of **`Hub → System → Doctor`**: **Keyboard, Input & Focus Rescue (`input`)** (releases stuck Alt/Ctrl/Shift/Win modifiers via `SendInput`, resets FilterKeys/StickyKeys, restarts `ctfmon.exe` & `TextInputHost`, re-arms hotkeys) and **GPU / WARP & Emergency RAM (`gpu_ram`)** (clears stuck `--use-angle=warp` & triggers immediate RAM rescue).
   - All Doctor repairs, DNS presets, Standby/RAM rescue, and Reboot now route cleanly through the already-elevated **`rustwind.exe` Supervisor IPC** (strictly allowlisted, with automatic 1-click UAC `runas` fallback when Supervisor is User-scope) — eliminating *"Administrator required"* dead-ends during emergencies!
@@ -120,7 +137,7 @@ Or click the **`↻ Updates`** pill in the RustWin Hub header (`Hub → About �
 - **True Full-System 1-Click `Original Windows ↔ RustWin` Switch (Colors, Panels, Classic Stock Icons, Wallpaper & File Explorer Sync):**
   - Clicking **`Windows Look` / `RustWin Look`** in the **Hub header**, **System Tray**, or **Command Palette (`>theme`)** — or running **`rustwin look toggle`** — now switches the **entire desktop look** (`classic ↔ full`), restores authentic **Windows 10/11 Blue `#0078D4` DWM accent**, neutral titlebars (`ColorPrevalence = 0`, even when prior snapshots were missing!), and stock Windows wallpaper with live `WM_SETTINGCHANGE` broadcast across all open apps.
   - Renders **6 cached classic Windows Shell Stock Icons** (`SHGetStockIconInfo`: Desktop PC, Application, Audio, Shield, Fixed/Removable Drives) and crisp `6px/4px` Windows Fluent panel geometry across Hub & Quick Settings in Windows Native mode (`0.0 MiB` UI VRAM).
-  - Supports a safe, user-owned local companion hook (`%LOCALAPPDATA%\RustWin\theme-sync-hook.ps1`, de-elevated to Medium IL) so external file managers and desktop panels flip live alongside RustWin in 1 click.
+  - Supports a safe, user-owned local companion hook (`%LOCALAPPDATA%\RustWin\theme-sync-hook.ps1`, de-elevated to Medium IL) so external file managers and desktop panels can follow the switch. RustWin does not ship this script: without one, only Windows itself and RustWin windows change.
 
 - **Built-In Native Pure-Rust Everyday Tools (`rustwin build`, `hash`, `du`, `find`, `dev` — 0 External Crates):**
   - **`rustwin build` (Zero-CMake `.exe` Builder):** auto-discovers MSVC (`cl.exe` + exact `INCLUDE`/`LIB` + Windows SDK without `vcvars64.bat`), `clang++`, `g++`, and `rustc`/`cargo` — compiles `.c`/`.cpp`/`.rs` files or simple `rustbuild.toml` projects straight into standalone `.exe` binaries with zero CMake needed (`--doctor`, `--init`, `--release`, `--run`). `Kitware.CMake` in the optional catalog is downgraded to `2/5 Situational` (only for external C++ repos with `CMakeLists.txt`).

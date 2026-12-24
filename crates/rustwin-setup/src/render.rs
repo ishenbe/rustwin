@@ -14,7 +14,7 @@ use std::ptr::null_mut;
 
 use rustwin_vram::suite_catalog::{self, IncumbentAdvice, PaidIncumbents, SuiteApp, SuitePack};
 
-use crate::{
+use crate::{InstallReport, 
     AsyncJobKind, BtnAction, Hit, InstallScope, JobOutcome, SetupApp, SetupLook, SetupScreen,
     VERSION, is_safe_non_reparse_path,
 };
@@ -865,6 +865,18 @@ fn hover_hint_for_action(app: &SetupApp, act: BtnAction) -> String {
                 "Automatically start RustWin background service after signing into Windows",
             )
             .to_string(),
+        BtnAction::ToggleRemoveApps => app
+            .t(
+                "Удаляет у вашей учётки Clipchamp, новости, Teams, новый Outlook и т.п. Store и Office не трогает. Возврат: rustwin inbox-apps restore",
+                "Removes Clipchamp, News, Teams, new Outlook etc. for your account. Store and Office stay. Undo: rustwin inbox-apps restore",
+            )
+            .to_string(),
+        BtnAction::ToggleFileManager => app
+            .t(
+                "Скачивает RustyFiles (55 МБ, MIT) с GitHub автора и делает менеджером по умолчанию. Возврат: rustwin filemanager restore",
+                "Downloads RustyFiles (55 MB, MIT) from its GitHub and makes it the default. Undo: rustwin filemanager restore",
+            )
+            .to_string(),
         BtnAction::OpenPacks => app
             .t(
                 "Необязательные наборы бесплатных программ (ставятся через официальный WinGet после установки)",
@@ -1619,34 +1631,49 @@ fn paint_screen1(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
     );
     y += d(20);
 
-    // 4. Autostart Checkbox Row (clean, human-readable)
+    // 4. Option row: autostart plus the two opt-in replacements of stock Windows pieces
     let auto_h = d(34);
-    let auto_rc = Rect::new(pad, y, content_w, auto_h);
-    let auto_hov = auto_rc.contains(app.hover.0, app.hover.1);
-    draw_round(
-        dc,
-        auto_rc,
-        if auto_hov { PAL.hover } else { PAL.surface },
-        if auto_hov { PAL.specular } else { PAL.border },
-        d(6),
-    );
-    let cb_rc = Rect::new(auto_rc.left + d(12), auto_rc.top + (auto_h - d(16)) / 2, d(16), d(16));
-    draw_checkbox(dc, cb_rc, app.autostart, false, dpi);
-    draw_txt(
-        dc,
-        f.body,
-        PAL.text,
-        app.t(
-            "Запускать RustWin при входе в Windows",
-            "Start RustWin automatically when Windows signs in",
+    let opt_w = (content_w - card_gap * 2) / 3;
+    let options = [
+        (
+            BtnAction::ToggleAutoStart,
+            app.autostart,
+            app.t("Автозапуск с Windows", "Start with Windows"),
         ),
-        Rect::new(cb_rc.right + d(10), auto_rc.top, auto_rc.width() - d(46), auto_h),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-    );
-    app.hits.push(Hit {
-        rc: auto_rc,
-        act: BtnAction::ToggleAutoStart,
-    });
+        (
+            BtnAction::ToggleRemoveApps,
+            app.remove_apps(),
+            app.t("Убрать приложения Microsoft", "Remove Microsoft apps"),
+        ),
+        (
+            BtnAction::ToggleFileManager,
+            app.file_manager(),
+            app.t("RustyFiles вместо Проводника", "RustyFiles over Explorer"),
+        ),
+    ];
+    for (i, (act, checked, label)) in options.into_iter().enumerate() {
+        let left = pad + (opt_w + card_gap) * i as i32;
+        let rc = Rect::new(left, y, opt_w, auto_h);
+        let hov = rc.contains(app.hover.0, app.hover.1);
+        draw_round(
+            dc,
+            rc,
+            if hov { PAL.hover } else { PAL.surface },
+            if hov { PAL.specular } else { PAL.border },
+            d(6),
+        );
+        let cb_rc = Rect::new(rc.left + d(12), rc.top + (auto_h - d(16)) / 2, d(16), d(16));
+        draw_checkbox(dc, cb_rc, checked, false, dpi);
+        draw_txt(
+            dc,
+            f.body,
+            PAL.text,
+            label,
+            Rect::new(cb_rc.right + d(10), rc.top, rc.width() - d(46), auto_h),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        app.hits.push(Hit { rc, act });
+    }
     y += auto_h + d(8);
 
     // 5. Optional Software Packs Summary + Open Screen 2 Button (single unified hit rect -> 0 overlap)
@@ -2393,6 +2420,27 @@ fn paint_screen2(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
     );
 }
 
+/// One line stating what the opt-in replacements actually did.
+fn replacement_summary(app: &SetupApp, rep: &InstallReport) -> String {
+    let apps = match rep.apps_removed {
+        None => app.t("приложения Microsoft не трогали", "Microsoft apps untouched"),
+        Some(true) => app.t("приложения Microsoft убраны", "Microsoft apps removed"),
+        Some(false) => app.t(
+            "ОШИБКА удаления приложений (rustwin inbox-apps remove --apply)",
+            "app removal FAILED (rustwin inbox-apps remove --apply)",
+        ),
+    };
+    let files = match rep.file_manager_set {
+        None => app.t("Проводник остался", "Explorer kept"),
+        Some(true) => app.t("папки открывает RustyFiles", "RustyFiles opens folders"),
+        Some(false) => app.t(
+            "RustyFiles НЕ включён (rustwin filemanager install --apply)",
+            "RustyFiles NOT enabled (rustwin filemanager install --apply)",
+        ),
+    };
+    format!("{apps} · {files}")
+}
+
 fn paint_screen3(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: u32) {
     let d = |v: i32| dip(dpi, v);
     let pad = d(24);
@@ -2487,10 +2535,17 @@ fn paint_screen3(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
                 dc,
                 f.body,
                 PAL.text_sec,
-                app.t(
-                    "Фоновая служба RustWin запущена и проверена. Ниже — краткая сводка изменений.",
-                    "RustWin background service is running and verified. Plain summary of changes below.",
-                ),
+                if rep.daemon_ok {
+                    app.t(
+                        "Ниже — краткая сводка изменений.",
+                        "Plain summary of changes below.",
+                    )
+                } else {
+                    app.t(
+                        "Файлы установлены, но фоновая служба пока не ответила. Проверьте: rustwin doctor.",
+                        "Files are installed, but the background service did not answer yet. Check: rustwin doctor.",
+                    )
+                },
                 Rect::new(chk_rc.right + d(14), ban_rc.top + d(38), ban_rc.width() - d(80), d(20)),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
@@ -2550,8 +2605,8 @@ fn paint_screen3(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
                     "Windows Look · All RustWin — Windows colors, icons & wallpaper preserved; all RustWin widgets & tools ON",
                 ),
                 SetupLook::Full => app.t(
-                    "Полный RustWin OS — тёмная тема Solar Forge, виджеты и янтарная рамка активного окна",
-                    "Full RustWin OS — Solar Forge dark theme, widgets & amber active window border",
+                    "Тема Solar Forge, виджеты и рамка окна. Панель задач и «Пуск» остаются от Windows",
+                    "Solar Forge theme, widgets & window border. Taskbar and Start stay Windows",
                 ),
             }
             .to_string();
@@ -2582,11 +2637,7 @@ fn paint_screen3(app: &mut SetupApp, dc: isize, f: &Fonts, w: i32, h: i32, dpi: 
                     app.t("СИСТЕМА", "SYSTEM"),
                     PAL.green,
                     PAL.green_bg,
-                    app.t(
-                        "Файлы Windows и Проводник не изменялись — система остаётся чистой",
-                        "Windows system files & Explorer untouched — OS stays clean",
-                    )
-                    .to_string(),
+                    replacement_summary(app, &rep),
                 ),
                 (app.t("ФАЙЛЫ", "FILES"), PAL.accent, PAL.selected_bg, row_files),
                 (

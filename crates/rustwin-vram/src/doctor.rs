@@ -51,8 +51,14 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const SC_MANAGER_CONNECT: u32 = 0x0001;
 const SERVICE_QUERY_CONFIG: u32 = 0x0001;
 const SERVICE_QUERY_STATUS: u32 = 0x0004;
+const SERVICE_AUTO_START: u32 = 2;
+#[cfg(test)]
+const SERVICE_DEMAND_START: u32 = 3;
 const SERVICE_DISABLED: u32 = 4;
 const SERVICE_RUNNING: u32 = 4;
+const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
+const FOREGROUND_LOCK_TIMEOUT_ERROR_MS: u32 = 200_000;
+const SPOOL_STALE_AGE_SECS: u64 = 900;
 
 const HWND_BROADCAST: isize = 0xFFFF;
 const WM_SETTINGCHANGE: u32 = 0x001A;
@@ -563,6 +569,7 @@ struct ServiceInfo {
     exists: bool,
     start_type: u32,
     running: bool,
+    open_error: Option<u32>,
 }
 
 impl ServiceInfo {
@@ -578,7 +585,26 @@ impl ServiceInfo {
     }
 
     fn is_disabled(&self) -> bool {
-        self.exists && self.start_type == SERVICE_DISABLED
+        self.exists && self.open_error.is_none() && self.start_type == SERVICE_DISABLED
+    }
+
+    fn is_auto(&self) -> bool {
+        self.exists && self.open_error.is_none() && self.start_type == SERVICE_AUTO_START
+    }
+
+    fn detail_line(&self) -> String {
+        if let Some(err) = self.open_error {
+            format!("{}: unreadable (win32 error {err})", self.name)
+        } else if !self.exists {
+            format!("{}: not present", self.name)
+        } else {
+            format!(
+                "{}: start={}, state={}",
+                self.name,
+                self.start_label(),
+                if self.running { "running" } else { "stopped" }
+            )
+        }
     }
 }
 
@@ -588,11 +614,22 @@ fn query_service_info(scm: isize, name: &'static str) -> ServiceInfo {
         OpenServiceW(scm, wide.as_ptr(), SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS)
     };
     if hsvc == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_SERVICE_DOES_NOT_EXIST {
+            return ServiceInfo {
+                name,
+                exists: false,
+                start_type: u32::MAX,
+                running: false,
+                open_error: None,
+            };
+        }
         return ServiceInfo {
             name,
-            exists: false,
+            exists: true,
             start_type: u32::MAX,
             running: false,
+            open_error: Some(err),
         };
     }
     let _svc_guard = ScHandleGuard(hsvc);
@@ -630,19 +667,22 @@ fn query_service_info(scm: isize, name: &'static str) -> ServiceInfo {
         exists: true,
         start_type,
         running,
+        open_error: None,
     }
 }
 
 fn query_services(names: &[&'static str]) -> Vec<ServiceInfo> {
     let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
     if scm == 0 {
+        let err = unsafe { GetLastError() };
         return names
             .iter()
             .map(|&name| ServiceInfo {
                 name,
-                exists: false,
+                exists: true,
                 start_type: u32::MAX,
                 running: false,
+                open_error: Some(err),
             })
             .collect();
     }
@@ -837,6 +877,14 @@ pub fn triage_card(id: DoctorCardId) -> DoctorTriage {
     }
 }
 
+fn is_foreground_lock_timeout_broken(ms: Option<u32>) -> bool {
+    ms.is_some_and(|v| v > FOREGROUND_LOCK_TIMEOUT_ERROR_MS)
+}
+
+fn keyboard_card_requires_admin(tims_disabled: bool) -> bool {
+    tims_disabled
+}
+
 fn triage_keyboard_input() -> DoctorTriage {
     let procs = list_processes_with_parent();
     let text_input_host_running = procs
@@ -854,21 +902,24 @@ fn triage_keyboard_input() -> DoctorTriage {
     );
     let filter_flags = read_accessibility_flags(r"Control Panel\Accessibility\Keyboard Response");
     let sticky_flags = read_accessibility_flags(r"Control Panel\Accessibility\StickyKeys");
+    let fg_lock_ms = crate::nt_basis::query_foreground_lock_timeout_ms();
     let filter_on = filter_flags.is_some_and(|f| (f & 0x1) != 0);
     let sticky_on = sticky_flags.is_some_and(|f| (f & 0x1) != 0);
     let classic_alttab = alt_tab == Some(1);
+    let fg_lock_broken = is_foreground_lock_timeout_broken(fg_lock_ms);
+    let tims_disabled = tims.is_some_and(ServiceInfo::is_disabled);
 
     let mut details = vec![
         format!("TextInputHost.exe running: {text_input_host_running}"),
         format!("ctfmon.exe running: {ctfmon_running}"),
-        match tims {
-            Some(s) if s.exists => format!(
-                "TextInputManagementService: start={}, state={}",
-                s.start_label(),
-                if s.running { "running" } else { "stopped" }
-            ),
-            _ => "TextInputManagementService: not present".into(),
-        },
+        tims.map_or_else(
+            || "TextInputManagementService: not present".into(),
+            ServiceInfo::detail_line,
+        ),
+        format!(
+            "ForegroundLockTimeout: {}",
+            fg_lock_ms.map_or_else(|| "unknown".into(), |v| format!("{v} ms"))
+        ),
         format!(
             "AltTabSettings: {}",
             alt_tab.map_or_else(|| "default (modern)".into(), |v| v.to_string())
@@ -891,6 +942,14 @@ fn triage_keyboard_input() -> DoctorTriage {
     let mut issues = 0usize;
     let mut severe = false;
 
+    if fg_lock_broken {
+        issues += 1;
+        severe = true;
+        plan.push(format!(
+            "Reset abnormal ForegroundLockTimeout ({} ms -> 0 ms) via SPI_SETFOREGROUNDLOCKTIMEOUT",
+            fg_lock_ms.unwrap_or(0)
+        ));
+    }
     if filter_on {
         issues += 1;
         severe = true;
@@ -910,13 +969,16 @@ fn triage_keyboard_input() -> DoctorTriage {
     }
     if let Some(s) = tims
         && s.exists
+        && s.open_error.is_none()
         && (!s.running || s.is_disabled())
     {
         issues += 1;
         if s.is_disabled() {
             severe = true;
+            plan.push("Restore TextInputManagementService start=demand and start it (Admin required)".into());
+        } else {
+            plan.push("Start TextInputManagementService (when elevated)".into());
         }
-        plan.push("Start TextInputManagementService (when elevated)".into());
     }
     if !text_input_host_running {
         details.push("Hint: TextInputHost.exe starts on demand when IME/touch/emoji input opens".into());
@@ -924,9 +986,19 @@ fn triage_keyboard_input() -> DoctorTriage {
     plan.push("Reload rustwind global hotkeys & keyboard hook via local IPC".into());
 
     let (status, summary) = if severe {
+        let mut reasons = Vec::new();
+        if fg_lock_broken {
+            reasons.push(format!("ForegroundLockTimeout={} ms", fg_lock_ms.unwrap_or(0)));
+        }
+        if filter_on {
+            reasons.push("FilterKeys latched".into());
+        }
+        if tims_disabled {
+            reasons.push("TextInputManagementService disabled".into());
+        }
         (
             "error",
-            "FilterKeys latched or TextInputManagementService disabled — input rescue recommended".into(),
+            format!("{} — input rescue recommended", reasons.join("; ")),
         )
     } else if issues > 0 {
         (
@@ -936,7 +1008,8 @@ fn triage_keyboard_input() -> DoctorTriage {
     } else {
         (
             "ok",
-            "Keyboard input, ctfmon, FilterKeys/StickyKeys, and Alt+Tab nominal".into(),
+            "Keyboard input, focus lock timeout, ctfmon, FilterKeys/StickyKeys, and Alt+Tab nominal"
+                .into(),
         )
     };
 
@@ -948,7 +1021,7 @@ fn triage_keyboard_input() -> DoctorTriage {
         summary,
         details,
         dry_run_plan: plan,
-        requires_admin: false,
+        requires_admin: keyboard_card_requires_admin(tims_disabled),
     }
 }
 
@@ -1038,6 +1111,53 @@ fn triage_gpu_warp_ram() -> DoctorTriage {
     }
 }
 
+fn evaluate_store_winget_services(svcs: &[ServiceInfo]) -> (&'static str, String, Vec<String>, Vec<String>) {
+    let mut details = Vec::new();
+    let mut plan = Vec::new();
+    let mut disabled_count = 0usize;
+    let mut stopped_auto_count = 0usize;
+    let mut unreadable_count = 0usize;
+
+    for s in svcs {
+        details.push(s.detail_line());
+        if s.open_error.is_some() {
+            unreadable_count += 1;
+        } else if s.is_disabled() {
+            disabled_count += 1;
+            if s.name != "AppXSvc" {
+                plan.push(format!("Restore service '{}' StartType to Demand (manual)", s.name));
+            }
+        } else if s.is_auto() && !s.running {
+            stopped_auto_count += 1;
+            plan.push(format!("Start stopped Automatic service '{}'", s.name));
+        }
+    }
+
+    let (status, summary) = if disabled_count > 0 {
+        (
+            "error",
+            format!("{disabled_count} Store/WinGet dependency service(s) disabled"),
+        )
+    } else if stopped_auto_count > 0 {
+        (
+            "warn",
+            format!("{stopped_auto_count} Automatic Store/WinGet service(s) stopped"),
+        )
+    } else if unreadable_count > 0 {
+        (
+            "warn",
+            format!("{unreadable_count} Store/WinGet service(s) unreadable via SCM"),
+        )
+    } else {
+        ("ok", "Store & WinGet core services configured normally".into())
+    };
+
+    if plan.is_empty() {
+        plan.push("No service repair needed".into());
+    }
+    (status, summary, details, plan)
+}
+
 fn triage_store_winget() -> DoctorTriage {
     let svcs = query_services(&[
         "wuauserv",
@@ -1047,42 +1167,7 @@ fn triage_store_winget() -> DoctorTriage {
         "DoSvc",
         "cryptsvc",
     ]);
-    let mut details = Vec::new();
-    let mut plan = Vec::new();
-    let mut disabled_count = 0usize;
-    let mut stopped_count = 0usize;
-
-    for s in &svcs {
-        let state = if s.running { "running" } else { "stopped" };
-        details.push(format!("{}: start={}, state={state}", s.name, s.start_label()));
-        if s.is_disabled() {
-            disabled_count += 1;
-            if s.name != "AppXSvc" {
-                plan.push(format!("Restore service '{}' StartType to Demand (manual)", s.name));
-            }
-        } else if s.exists && !s.running && matches!(s.name, "BITS" | "cryptsvc") {
-            stopped_count += 1;
-            plan.push(format!("Start stopped service '{}'", s.name));
-        }
-    }
-
-    let (status, summary) = if disabled_count > 0 {
-        (
-            "error",
-            format!("{disabled_count} Store/WinGet dependency service(s) disabled"),
-        )
-    } else if stopped_count > 0 {
-        (
-            "warn",
-            format!("{stopped_count} background transfer/crypto service(s) stopped"),
-        )
-    } else {
-        ("ok", "Store & WinGet core services configured normally".into())
-    };
-
-    if plan.is_empty() {
-        plan.push("No service repair needed".into());
-    }
+    let (status, summary, details, plan) = evaluate_store_winget_services(&svcs);
 
     DoctorTriage {
         id: DoctorCardId::StoreWinGet,
@@ -1113,12 +1198,7 @@ fn triage_windows_update() -> DoctorTriage {
     let mut disabled = 0usize;
 
     for s in &svcs {
-        details.push(format!(
-            "{}: start={}, state={}",
-            s.name,
-            s.start_label(),
-            if s.running { "running" } else { "stopped" }
-        ));
+        details.push(s.detail_line());
         if s.is_disabled() {
             disabled += 1;
             plan.push(format!("Restore '{}' StartType from Disabled to Demand", s.name));
@@ -1166,44 +1246,88 @@ fn triage_windows_update() -> DoctorTriage {
     }
 }
 
-fn triage_audio_bt_spooler() -> DoctorTriage {
-    let svcs = query_services(&[
-        "Audiosrv",
-        "AudioEndpointBuilder",
-        "bthserv",
-        "BTAGService",
-        "Spooler",
-    ]);
-    let spool_dir = system32_dir().join("spool").join("PRINTERS");
-    let spool_files = fs::read_dir(&spool_dir)
-        .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
-        .unwrap_or(0);
+/// Returns `true` ONLY when a print spool file should be treated as stuck:
+/// - `Spooler` is stopped (cannot drain queued jobs), OR
+/// - the file's mtime is strictly older than 15 minutes (`> 900s`).
+///
+/// Active/fresh print jobs while Spooler is running are NEVER treated as stuck!
+fn is_spool_file_stuck(spooler_running: bool, modified: Option<SystemTime>, now: SystemTime) -> bool {
+    if !spooler_running {
+        return true;
+    }
+    match modified {
+        Some(mt) => now
+            .duration_since(mt)
+            .is_ok_and(|age| age > Duration::from_secs(SPOOL_STALE_AGE_SECS)),
+        None => false,
+    }
+}
 
+fn collect_stuck_spool_files(spool_dir: &Path, spooler_running: bool, now: SystemTime) -> (usize, Vec<PathBuf>) {
+    let mut total = 0usize;
+    let mut stuck = Vec::new();
+    if !spool_dir.exists() || !has_no_reparse_in_chain(spool_dir) {
+        return (0, stuck);
+    }
+    let Ok(rd) = fs::read_dir(spool_dir) else {
+        return (0, stuck);
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !meta.is_file() || !is_non_reparse_meta(&meta) {
+            continue;
+        }
+        total += 1;
+        if is_spool_file_stuck(spooler_running, meta.modified().ok(), now) {
+            stuck.push(p);
+        }
+    }
+    (total, stuck)
+}
+
+fn evaluate_audio_bt_spooler_state(
+    svcs: &[ServiceInfo],
+    total_spool_files: usize,
+    stuck_spool_files: usize,
+) -> (&'static str, String, Vec<String>, Vec<String>) {
     let mut details = Vec::new();
     let mut plan = Vec::new();
     let mut audio_down = false;
     let mut warn = false;
 
-    for s in &svcs {
-        details.push(format!(
-            "{}: start={}, state={}",
-            s.name,
-            s.start_label(),
-            if s.running { "running" } else { "stopped" }
-        ));
+    for s in svcs {
+        details.push(s.detail_line());
+        if s.open_error.is_some() {
+            warn = true;
+            continue;
+        }
         if matches!(s.name, "Audiosrv" | "AudioEndpointBuilder") && (!s.running || s.is_disabled()) {
             audio_down = true;
-            plan.push(format!("Ensure '{}' is enabled and started", s.name));
-        } else if s.name == "Spooler" && !s.running && !s.is_disabled() {
-            warn = true;
-            plan.push("Start Print Spooler service".into());
+            if s.is_disabled() {
+                plan.push(format!("Restore '{}' StartType to Auto and start it", s.name));
+            } else {
+                plan.push(format!("Start stopped audio service '{}'", s.name));
+            }
+        } else if s.name == "Spooler" {
+            if s.is_disabled() {
+                warn = true;
+                plan.push("Print Spooler service is Disabled (manual review)".into());
+            } else if s.is_auto() && !s.running {
+                warn = true;
+                plan.push("Start stopped Automatic Print Spooler service".into());
+            }
         }
     }
-    details.push(format!("Spooler queue files in PRINTERS: {spool_files}"));
-    if spool_files > 0 {
+    details.push(format!(
+        "Spooler queue files in PRINTERS: {total_spool_files} total, {stuck_spool_files} stuck (>15m or Spooler stopped)"
+    ));
+    if stuck_spool_files > 0 {
         warn = true;
         plan.push(format!(
-            "Move {spool_files} stuck print job file(s) from spool\\PRINTERS to backup folder"
+            "Move {stuck_spool_files} stuck print job file(s) from spool\\PRINTERS to backup folder"
         ));
     }
     if plan.is_empty() {
@@ -1215,11 +1339,32 @@ fn triage_audio_bt_spooler() -> DoctorTriage {
     } else if warn {
         (
             "warn",
-            format!("Spooler attention needed ({spool_files} queued file(s))"),
+            format!("Spooler attention needed ({stuck_spool_files} stuck file(s))"),
         )
     } else {
         ("ok", "Audio, Bluetooth, and Print Spooler nominal".into())
     };
+
+    (status, summary, details, plan)
+}
+
+fn triage_audio_bt_spooler() -> DoctorTriage {
+    let svcs = query_services(&[
+        "Audiosrv",
+        "AudioEndpointBuilder",
+        "bthserv",
+        "BTAGService",
+        "Spooler",
+    ]);
+    let spooler_running = svcs
+        .iter()
+        .find(|s| s.name == "Spooler")
+        .is_some_and(|s| s.running);
+    let spool_dir = system32_dir().join("spool").join("PRINTERS");
+    let (total_spool_files, stuck_files) =
+        collect_stuck_spool_files(&spool_dir, spooler_running, SystemTime::now());
+    let (status, summary, details, plan) =
+        evaluate_audio_bt_spooler_state(&svcs, total_spool_files, stuck_files.len());
 
     DoctorTriage {
         id: DoctorCardId::AudioBtSpooler,
@@ -1247,16 +1392,11 @@ fn triage_network_dns_smb() -> DoctorTriage {
     let mut proxy_disabled = false;
 
     for s in &svcs {
-        details.push(format!(
-            "{}: start={}, state={}",
-            s.name,
-            s.start_label(),
-            if s.running { "running" } else { "stopped" }
-        ));
-        if s.name == "Dnscache" && (!s.running || s.is_disabled()) {
+        details.push(s.detail_line());
+        if s.open_error.is_none() && s.name == "Dnscache" && (!s.running || s.is_disabled()) {
             dns_down = true;
         }
-        if s.name == "WinHttpAutoProxySvc" && s.is_disabled() {
+        if s.open_error.is_none() && s.name == "WinHttpAutoProxySvc" && s.is_disabled() {
             proxy_disabled = true;
         }
     }
@@ -1357,35 +1497,43 @@ fn triage_wsl_vmmem() -> DoctorTriage {
     let mut details = Vec::new();
     let mut plan = Vec::new();
 
-    let (status, summary) = if let Ok(raw) = fs::read_to_string(&cfg_path) {
-        let (has_mem, has_reclaim) = parse_wslconfig_flags(&raw);
-        details.push(format!(
-            ".wslconfig found: [wsl2].memory={has_mem}, [experimental].autoMemoryReclaim={has_reclaim} (recommended cap: {rec_gb}GB)"
-        ));
-        if has_mem && has_reclaim {
-            plan.push("WSL2 memory cap & [experimental] autoMemoryReclaim already configured".into());
-            ("ok", "WSL2 .wslconfig memory guardrails configured".into())
-        } else {
-            plan.push("Back up existing .wslconfig to backups\\wslconfig.bak.<ts>".into());
-            if !has_mem {
-                plan.push(format!("Add memory={rec_gb}GB under [wsl2]"));
+    let (status, summary) = match fs::read_to_string(&cfg_path) {
+        Ok(raw) => {
+            let (has_mem, has_reclaim) = parse_wslconfig_flags(&raw);
+            details.push(format!(
+                ".wslconfig found: [wsl2].memory={has_mem}, [experimental].autoMemoryReclaim={has_reclaim} (recommended cap: {rec_gb}GB)"
+            ));
+            if has_mem && has_reclaim {
+                plan.push("WSL2 memory cap & [experimental] autoMemoryReclaim already configured".into());
+                ("ok", "WSL2 .wslconfig memory guardrails configured".into())
+            } else {
+                plan.push("Back up existing .wslconfig to backups\\wslconfig.bak.<ts>".into());
+                if !has_mem {
+                    plan.push(format!("Add memory={rec_gb}GB under [wsl2]"));
+                }
+                if !has_reclaim {
+                    plan.push("Add autoMemoryReclaim=gradual under [experimental]".into());
+                }
+                (
+                    "warn",
+                    "WSL2 .wslconfig missing [wsl2] memory or [experimental] autoMemoryReclaim".into(),
+                )
             }
-            if !has_reclaim {
-                plan.push("Add autoMemoryReclaim=gradual under [experimental]".into());
-            }
-            (
-                "warn",
-                "WSL2 .wslconfig missing [wsl2] memory or [experimental] autoMemoryReclaim".into(),
-            )
         }
-    } else {
-        details.push(format!(
-            ".wslconfig not present in user profile (recommended cap: {rec_gb}GB)"
-        ));
-        plan.push(format!(
-            "Create %USERPROFILE%\\.wslconfig with [wsl2] memory={rec_gb}GB & [experimental] autoMemoryReclaim=gradual"
-        ));
-        ("warn", "No .wslconfig found (vmmem may consume up to 50% RAM)".into())
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            details.push(format!(
+                ".wslconfig not present in user profile (recommended cap: {rec_gb}GB)"
+            ));
+            plan.push(format!(
+                "Create %USERPROFILE%\\.wslconfig with [wsl2] memory={rec_gb}GB & [experimental] autoMemoryReclaim=gradual"
+            ));
+            ("warn", "No .wslconfig found (vmmem may consume up to 50% RAM)".into())
+        }
+        Err(e) => {
+            details.push(format!("Failed reading .wslconfig: {e}"));
+            plan.push("Fix unreadable/non-UTF-8 .wslconfig manually before automated edit".into());
+            ("error", format!("Existing .wslconfig is unreadable: {e}"))
+        }
     };
     if !is_windows_11() {
         details.push(WIN10_WSL_RECLAIM_NOTE.into());
@@ -1495,8 +1643,13 @@ fn run_system_exe(exe_name: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
+fn finalize_repair_ok(had_mutation_errors: bool, post_triage_status: &str) -> bool {
+    !had_mutation_errors && post_triage_status != "error"
+}
+
 /// Executes a safe, reversible repair for the given Doctor card (or returns the exact plan
-/// when `dry_run == true`).
+/// when `dry_run == true`). Always re-runs `triage_card(id)` after mutation to verify
+/// `had_mutation_errors == false && post_triage.status != "error"` (no hardcoded `ok: true`).
 pub fn repair_card(id: DoctorCardId, dry_run: bool) -> DoctorRepairResult {
     let triage = triage_card(id);
     if dry_run {
@@ -1510,7 +1663,7 @@ pub fn repair_card(id: DoctorCardId, dry_run: bool) -> DoctorRepairResult {
         };
     }
 
-    match id {
+    let mut res = match id {
         DoctorCardId::KeyboardInput => repair_keyboard_input(),
         DoctorCardId::GpuWarpRam => repair_gpu_warp_ram(),
         DoctorCardId::StoreWinGet => repair_store_winget(),
@@ -1519,11 +1672,20 @@ pub fn repair_card(id: DoctorCardId, dry_run: bool) -> DoctorRepairResult {
         DoctorCardId::NetworkDnsSmb => repair_network_dns_smb(),
         DoctorCardId::WslVmmem => repair_wsl_vmmem(),
         DoctorCardId::GamingFocus => repair_gaming_focus(),
+    };
+
+    let post = triage_card(id);
+    let had_errors = !res.ok;
+    res.ok = finalize_repair_ok(had_errors, &post.status);
+    if post.status == "error" && !res.message.contains(&post.summary) {
+        res.message = format!("{} (post-check error: {})", res.message, post.summary);
     }
+    res
 }
 
 fn repair_keyboard_input() -> DoctorRepairResult {
     let mut actions = Vec::new();
+    let mut had_mutation_errors = false;
 
     // 1. Release any stuck modifier keys (Shift/Ctrl/Alt/Win) via SendInput(KEYEVENTF_KEYUP)
     let released = release_stuck_modifier_keys();
@@ -1536,6 +1698,30 @@ fn repair_keyboard_input() -> DoctorRepairResult {
             "Checked modifier keys: none stuck / Залипших клавиш Shift/Ctrl/Alt/Win не обнаружено"
                 .into(),
         );
+    }
+
+    // 1b. Reset abnormal ForegroundLockTimeout (> 200_000 ms, e.g. 2147483647) to 0 ms
+    if let Some(fg_ms) = crate::nt_basis::query_foreground_lock_timeout_ms()
+        && is_foreground_lock_timeout_broken(Some(fg_ms))
+    {
+        let _ = record_before_mutation(
+            "doctor_input",
+            "spi_foreground_lock_timeout",
+            r"HKCU\Control Panel\Desktop\ForegroundLockTimeout",
+            "REG_DWORD",
+            &fg_ms.to_string(),
+            "0",
+        );
+        if crate::nt_basis::reset_foreground_lock_timeout_ms(0) {
+            actions.push(format!(
+                "Reset ForegroundLockTimeout ({fg_ms} ms -> 0 ms) / Сброшен таймаут блокировки фокуса"
+            ));
+        } else {
+            had_mutation_errors = true;
+            actions.push(format!(
+                "Failed to reset ForegroundLockTimeout ({fg_ms} ms -> 0 ms) via SPI_SETFOREGROUNDLOCKTIMEOUT"
+            ));
+        }
     }
 
     // 2. Disable accidentally latched FilterKeys / StickyKeys in HKCU + live session SPI
@@ -1585,6 +1771,9 @@ fn repair_keyboard_input() -> DoctorRepairResult {
             actions.push(format!(
                 "Disabled FilterKeys (Flags {flags} -> {new_flags}) / Фильтрация ввода отключена"
             ));
+        } else {
+            had_mutation_errors = true;
+            actions.push("Failed writing HKCU FilterKeys Flags".into());
         }
     }
 
@@ -1634,6 +1823,9 @@ fn repair_keyboard_input() -> DoctorRepairResult {
             actions.push(format!(
                 "Disabled StickyKeys (Flags {flags} -> {new_flags}) / Залипание клавиш отключено"
             ));
+        } else {
+            had_mutation_errors = true;
+            actions.push("Failed writing HKCU StickyKeys Flags".into());
         }
     }
 
@@ -1657,6 +1849,9 @@ fn repair_keyboard_input() -> DoctorRepairResult {
                 "Cleared classic AltTabSettings=1 / Сброшен принудительный классический Alt+Tab"
                     .into(),
             );
+        } else {
+            had_mutation_errors = true;
+            actions.push("Failed clearing Explorer\\AltTabSettings=1".into());
         }
     }
 
@@ -1669,22 +1864,43 @@ fn repair_keyboard_input() -> DoctorRepairResult {
         let ctfmon = system32_exe("ctfmon.exe");
         if ctfmon.is_file() && spawn_medium_integrity(&ctfmon, &[], true) {
             actions.push("Started System32\\ctfmon.exe / Запущен ctfmon.exe (ввод текста)".into());
+        } else {
+            had_mutation_errors = true;
+            actions.push("Failed starting System32\\ctfmon.exe".into());
         }
     }
 
-    // 5. If elevated, ensure TextInputManagementService is enabled & running
-    if is_process_elevated()
-        && let Some(tims) = query_services(&["TextInputManagementService"]).first()
+    // 5. Ensure TextInputManagementService is enabled & running (requires Admin if disabled)
+    if let Some(tims) = query_services(&["TextInputManagementService"]).first()
         && tims.exists
+        && tims.open_error.is_none()
     {
-        if tims.is_disabled()
-            && run_system_exe("sc.exe", &["config", tims.name, "start=", "demand"]).is_ok()
-        {
-            actions.push("Restored TextInputManagementService start=demand".into());
-        }
-        if !tims.running && run_system_exe("sc.exe", &["start", tims.name]).is_ok() {
+        if is_process_elevated() {
+            if tims.is_disabled() {
+                match run_system_exe("sc.exe", &["config", tims.name, "start=", "demand"]) {
+                    Ok(_) => actions.push("Restored TextInputManagementService start=demand".into()),
+                    Err(e) => {
+                        had_mutation_errors = true;
+                        actions.push(format!("Failed enabling TextInputManagementService: {e}"));
+                    }
+                }
+            }
+            if !tims.running {
+                match run_system_exe("sc.exe", &["start", tims.name]) {
+                    Ok(_) => actions.push(
+                        "Started TextInputManagementService / Запущена служба TextInputManagementService"
+                            .into(),
+                    ),
+                    Err(e) => {
+                        had_mutation_errors = true;
+                        actions.push(format!("Failed starting TextInputManagementService: {e}"));
+                    }
+                }
+            }
+        } else if tims.is_disabled() {
+            had_mutation_errors = true;
             actions.push(
-                "Started TextInputManagementService / Запущена служба TextInputManagementService"
+                "TextInputManagementService is Disabled — Administrator privileges required to re-enable"
                     .into(),
             );
         }
@@ -1703,18 +1919,24 @@ fn repair_keyboard_input() -> DoctorRepairResult {
     }
 
     DoctorRepairResult {
-        ok: true,
+        ok: !had_mutation_errors,
         card_id: DoctorCardId::KeyboardInput.as_str().into(),
         dry_run: false,
         actions_taken: actions,
         backup_paths: Vec::new(),
-        message: "Клавиатура, ввод и фокус проверены и восстановлены / Keyboard & input rescue completed"
-            .into(),
+        message: if had_mutation_errors {
+            "Часть исправлений клавиатуры/фокуса не выполнена (см. журнал действий) / Keyboard rescue encountered errors"
+                .into()
+        } else {
+            "Клавиатура, ввод и фокус проверены и восстановлены / Keyboard & input rescue completed"
+                .into()
+        },
     }
 }
 
 fn repair_gpu_warp_ram() -> DoctorRepairResult {
     let mut actions = Vec::new();
+    let mut had_mutation_errors = false;
     let before = query_commit_memory_status();
 
     // 1. Clear stuck --use-angle=warp from HKCU\Environment\WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
@@ -1764,12 +1986,16 @@ fn repair_gpu_warp_ram() -> DoctorRepairResult {
                     "Cleared --use-angle=warp from HKCU WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS / Снят залипший WARP"
                         .into(),
                 );
+            } else {
+                had_mutation_errors = true;
+                actions.push("Failed clearing --use-angle=warp from HKCU Environment".into());
             }
         }
     }
 
     // 2. Trigger Emergency RAM Rescue via rustwind IPC (or direct elevated Standby purge fallback)
     let mut reported_freed_mib: u64 = 0;
+    let mut ipc_offline_unprivileged = false;
     match crate::ipc::send_request("{\"cmd\":\"ram.emergency_rescue\"}", 6000) {
         Ok(resp) if crate::ipc::ipc_get_bool(&resp, "ok") == Some(true) => {
             let freed = crate::ipc::ipc_get_u64(&resp, "freed_mib").unwrap_or(0);
@@ -1779,22 +2005,39 @@ fn repair_gpu_warp_ram() -> DoctorRepairResult {
                 "Emergency RAM Rescue via rustwind: freed {freed} MiB, trimmed {trimmed} background proc(s)"
             ));
         }
-        _ if is_process_elevated() => match purge_standby_list(false) {
-            Ok(res) => {
-                reported_freed_mib = res.freed_mib;
-                actions.push(format!(
-                    "Direct Standby+Modified purge: freed {} MiB (Standby {} -> {} MiB)",
-                    res.freed_mib, res.before_standby_mib, res.after_standby_mib
-                ));
+        other => {
+            if is_process_elevated() {
+                match purge_standby_list(false) {
+                    Ok(res) => {
+                        reported_freed_mib = res.freed_mib;
+                        actions.push(format!(
+                            "Direct Standby+Modified purge: purged {} MiB standby (Standby {} -> {} MiB)",
+                            res.freed_mib, res.before_standby_mib, res.after_standby_mib
+                        ));
+                    }
+                    Err(e) => {
+                        had_mutation_errors = true;
+                        actions.push(format!("Standby purge failed: {e}"));
+                    }
+                }
+            } else {
+                had_mutation_errors = true;
+                ipc_offline_unprivileged = true;
+                match other {
+                    Ok(resp) => {
+                        let err = crate::ipc::ipc_get_str(&resp, "error")
+                            .unwrap_or_else(|| "ram.emergency_rescue rejected".into());
+                        actions.push(format!(
+                            "rustwind IPC rejected ram.emergency_rescue: {err}"
+                        ));
+                    }
+                    Err(e) => {
+                        actions.push(format!(
+                            "rustwind IPC offline ({e}) and caller not elevated — cannot execute Standby/RAM rescue"
+                        ));
+                    }
+                }
             }
-            Err(e) => {
-                actions.push(format!("Standby purge skipped: {e}"));
-            }
-        },
-        _ => {
-            actions.push(
-                "rustwind IPC offline (start elevated rustwind for full Standby RAM purge)".into(),
-            );
         }
     }
 
@@ -1809,16 +2052,30 @@ fn repair_gpu_warp_ram() -> DoctorRepairResult {
         after.ram_load_pct, after.avail_phys_mib, after.commit_load_pct, after.avail_commit_mib
     ));
 
+    let message = if ipc_offline_unprivileged {
+        format!(
+            "rustwind IPC недоступен и нет прав Администратора — аварийная очистка RAM не выполнена (RAM {}%, Commit {}%)",
+            after.ram_load_pct, after.commit_load_pct
+        )
+    } else if had_mutation_errors {
+        format!(
+            "Очистка RAM/WARP завершилась с ошибками · RAM {}% · Commit {}%",
+            after.ram_load_pct, after.commit_load_pct
+        )
+    } else {
+        format!(
+            "Освобождено {freed_mib} МБ · RAM {}% · Commit {}% (свободно {} МБ) / Freed {freed_mib} MiB",
+            after.ram_load_pct, after.commit_load_pct, after.avail_commit_mib
+        )
+    };
+
     DoctorRepairResult {
-        ok: true,
+        ok: !had_mutation_errors,
         card_id: DoctorCardId::GpuWarpRam.as_str().into(),
         dry_run: false,
         actions_taken: actions,
         backup_paths: Vec::new(),
-        message: format!(
-            "Освобождено {freed_mib} МБ · RAM {}% · Commit {}% (свободно {} МБ) / Freed {freed_mib} MiB",
-            after.ram_load_pct, after.commit_load_pct, after.avail_commit_mib
-        ),
+        message,
     }
 }
 
@@ -1835,28 +2092,61 @@ fn repair_store_winget() -> DoctorRepairResult {
     }
     let svcs = query_services(&["wuauserv", "BITS", "InstallService", "DoSvc", "cryptsvc"]);
     let mut actions = Vec::new();
+    let mut had_mutation_errors = false;
     for s in &svcs {
-        if s.is_disabled() {
+        if s.open_error.is_some() {
+            had_mutation_errors = true;
+            actions.push(s.detail_line());
+            continue;
+        }
+        let was_disabled = s.is_disabled();
+        if was_disabled {
             match run_system_exe("sc.exe", &["config", s.name, "start=", "demand"]) {
                 Ok(_) => actions.push(format!("Set {} start=demand", s.name)),
-                Err(e) => actions.push(format!("Failed setting {} demand: {e}", s.name)),
+                Err(e) => {
+                    had_mutation_errors = true;
+                    actions.push(format!("Failed setting {} demand: {e}", s.name));
+                }
             }
         }
-        if s.exists && !s.running && matches!(s.name, "BITS" | "cryptsvc") {
+        if s.exists && !s.running && (s.is_auto() || (was_disabled && matches!(s.name, "BITS" | "cryptsvc"))) {
             match run_system_exe("sc.exe", &["start", s.name]) {
                 Ok(_) => actions.push(format!("Started {}", s.name)),
-                Err(e) => actions.push(format!("Could not start {}: {e}", s.name)),
+                Err(e) => {
+                    had_mutation_errors = true;
+                    actions.push(format!("Could not start {}: {e}", s.name));
+                }
             }
         }
     }
     DoctorRepairResult {
-        ok: true,
+        ok: !had_mutation_errors,
         card_id: DoctorCardId::StoreWinGet.as_str().into(),
         dry_run: false,
         actions_taken: actions,
         backup_paths: Vec::new(),
-        message: "Store & WinGet service repair completed".into(),
+        message: if had_mutation_errors {
+            "Store & WinGet service repair encountered errors".into()
+        } else {
+            "Store & WinGet service repair completed".into()
+        },
     }
+}
+
+fn stop_service_bounded(name: &'static str, actions: &mut Vec<String>) -> bool {
+    let is_running = query_services(&[name]).first().is_some_and(|s| s.running);
+    if !is_running {
+        return true;
+    }
+    let _ = run_system_exe("sc.exe", &["stop", name]);
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(250));
+        if query_services(&[name]).first().is_some_and(|s| !s.running) {
+            actions.push(format!("Stopped {name}"));
+            return true;
+        }
+    }
+    false
 }
 
 fn repair_windows_update() -> DoctorRepairResult {
@@ -1888,33 +2178,72 @@ fn repair_windows_update() -> DoctorRepairResult {
 
     let mut actions = Vec::new();
     let mut backups = Vec::new();
+    let mut had_mutation_errors = false;
     for s in &query_services(&["wuauserv", "BITS", "cryptsvc"]) {
-        if s.is_disabled()
-            && run_system_exe("sc.exe", &["config", s.name, "start=", "demand"]).is_ok()
-        {
-            actions.push(format!("Restored {} to demand start", s.name));
+        if s.open_error.is_some() {
+            had_mutation_errors = true;
+            actions.push(s.detail_line());
+            continue;
+        }
+        if s.is_disabled() {
+            match run_system_exe("sc.exe", &["config", s.name, "start=", "demand"]) {
+                Ok(_) => actions.push(format!("Restored {} to demand start", s.name)),
+                Err(e) => {
+                    had_mutation_errors = true;
+                    actions.push(format!("Failed restoring {} to demand: {e}", s.name));
+                }
+            }
         }
     }
 
     let dl_dir = windows_dir().join("SoftwareDistribution").join("Download");
-    if dl_dir.exists() && has_no_reparse_in_chain(&dl_dir) {
-        let bak = windows_dir()
-            .join("SoftwareDistribution")
-            .join(format!("Download.bak.{}", unix_now()));
-        if has_no_reparse_in_chain(&bak) && fs::rename(&dl_dir, &bak).is_ok() {
-            let _ = fs::create_dir_all(&dl_dir);
-            actions.push("Renamed SoftwareDistribution\\Download to reversible backup".into());
-            backups.push(bak.to_string_lossy().to_string());
+    let (dl_bytes, _) = dir_size_bounded(&dl_dir, 2000);
+    if dl_bytes > 512 * 1024 * 1024 && dl_dir.exists() && has_no_reparse_in_chain(&dl_dir) {
+        let wu_stopped = stop_service_bounded("wuauserv", &mut actions);
+        let bits_stopped = stop_service_bounded("BITS", &mut actions);
+        if !wu_stopped || !bits_stopped {
+            had_mutation_errors = true;
+            actions.push(
+                "Could not stop wuauserv/BITS in time; skipped SoftwareDistribution\\Download rename"
+                    .into(),
+            );
+        } else {
+            let bak = windows_dir()
+                .join("SoftwareDistribution")
+                .join(format!("Download.bak.{}", unix_now()));
+            if !has_no_reparse_in_chain(&bak) {
+                had_mutation_errors = true;
+                actions.push("Refusing to rename Download onto reparse point".into());
+            } else {
+                match fs::rename(&dl_dir, &bak) {
+                    Ok(()) => {
+                        if let Err(e) = fs::create_dir_all(&dl_dir) {
+                            had_mutation_errors = true;
+                            actions.push(format!("Recreated Download dir failed: {e}"));
+                        }
+                        actions.push("Renamed oversized SoftwareDistribution\\Download (>512 MiB) to reversible backup".into());
+                        backups.push(bak.to_string_lossy().to_string());
+                    }
+                    Err(e) => {
+                        had_mutation_errors = true;
+                        actions.push(format!("Failed renaming SoftwareDistribution\\Download: {e}"));
+                    }
+                }
+            }
         }
     }
 
     DoctorRepairResult {
-        ok: true,
+        ok: !had_mutation_errors,
         card_id: DoctorCardId::WindowsUpdate.as_str().into(),
         dry_run: false,
         actions_taken: actions,
         backup_paths: backups,
-        message: "Windows Update safe repair completed".into(),
+        message: if had_mutation_errors {
+            "Windows Update repair encountered errors".into()
+        } else {
+            "Windows Update safe repair completed".into()
+        },
     }
 }
 
@@ -1931,40 +2260,47 @@ fn repair_audio_bt_spooler() -> DoctorRepairResult {
     }
     let mut actions = Vec::new();
     let mut backups = Vec::new();
+    let mut had_mutation_errors = false;
 
-    // Never disable BTAGService; start stopped audio services first.
+    // Never disable BTAGService; restore disabled audio services to Auto and start stopped ones.
     for s in &query_services(&["AudioEndpointBuilder", "Audiosrv"]) {
-        if !s.running && !s.is_disabled() && run_system_exe("sc.exe", &["start", s.name]).is_ok() {
-            actions.push(format!("Started {}", s.name));
+        if s.open_error.is_some() {
+            had_mutation_errors = true;
+            actions.push(s.detail_line());
+            continue;
+        }
+        if s.is_disabled() {
+            match run_system_exe("sc.exe", &["config", s.name, "start=", "auto"]) {
+                Ok(_) => actions.push(format!("Restored {} start=auto", s.name)),
+                Err(e) => {
+                    had_mutation_errors = true;
+                    actions.push(format!("Failed setting {} start=auto: {e}", s.name));
+                    continue;
+                }
+            }
+        }
+        if !s.running {
+            match run_system_exe("sc.exe", &["start", s.name]) {
+                Ok(_) => actions.push(format!("Started {}", s.name)),
+                Err(e) => {
+                    had_mutation_errors = true;
+                    actions.push(format!("Failed starting {}: {e}", s.name));
+                }
+            }
         }
     }
 
+    let spooler_before = query_services(&["Spooler"]).into_iter().next();
+    let spooler_was_running = spooler_before.as_ref().is_some_and(|s| s.running);
     let spool_dir = system32_dir().join("spool").join("PRINTERS");
-    let has_spool_files = spool_dir.exists()
-        && has_no_reparse_in_chain(&spool_dir)
-        && fs::read_dir(&spool_dir)
-            .map(|rd| rd.flatten().any(|e| e.path().is_file()))
-            .unwrap_or(false);
+    let (_, stuck_files) =
+        collect_stuck_spool_files(&spool_dir, spooler_was_running, SystemTime::now());
+    let mut stopped_spooler_for_cleanup = false;
 
-    if has_spool_files {
-        // Stop Spooler and wait until confirmed stopped BEFORE touching spool\PRINTERS.
-        let was_running = query_services(&["Spooler"])
-            .first()
-            .is_some_and(|s| s.running);
-        if was_running {
-            let _ = run_system_exe("sc.exe", &["stop", "Spooler"]);
-            let mut stopped = false;
-            for _ in 0..20 {
-                std::thread::sleep(Duration::from_millis(250));
-                if query_services(&["Spooler"])
-                    .first()
-                    .is_some_and(|s| !s.running)
-                {
-                    stopped = true;
-                    break;
-                }
-            }
-            if !stopped {
+    if !stuck_files.is_empty() {
+        // Stop Spooler and wait until confirmed stopped BEFORE touching stuck files in spool\PRINTERS.
+        if spooler_was_running {
+            if !stop_service_bounded("Spooler", &mut actions) {
                 return DoctorRepairResult {
                     ok: false,
                     card_id: DoctorCardId::AudioBtSpooler.as_str().into(),
@@ -1974,23 +2310,30 @@ fn repair_audio_bt_spooler() -> DoctorRepairResult {
                     message: "Spooler did not stop in time; aborted queue cleanup safely".into(),
                 };
             }
-            actions.push("Stopped Spooler before cleaning queue".into());
+            stopped_spooler_for_cleanup = true;
         }
 
         // Elevated Admin backup goes to %ProgramData%\RustWin\recovery (never user %LOCALAPPDATA%).
         let bak_dir = program_data_recovery_dir().join(format!("spool-bak-{}", unix_now()));
-        if has_no_reparse_in_chain(&bak_dir)
-            && let Ok(rd) = fs::read_dir(&spool_dir)
-        {
+        if has_no_reparse_in_chain(&bak_dir) {
             let mut moved = 0usize;
-            for entry in rd.flatten() {
-                let src = entry.path();
+            for src in stuck_files {
                 if src.is_file() && has_no_reparse_in_chain(&src) {
-                    let _ = fs::create_dir_all(&bak_dir);
+                    if let Err(e) = fs::create_dir_all(&bak_dir) {
+                        had_mutation_errors = true;
+                        actions.push(format!("Failed creating spool backup dir: {e}"));
+                        break;
+                    }
                     if let Some(name) = src.file_name() {
                         let dst = bak_dir.join(name);
-                        if has_no_reparse_in_chain(&dst) && fs::rename(&src, &dst).is_ok() {
-                            moved += 1;
+                        if has_no_reparse_in_chain(&dst) {
+                            match fs::rename(&src, &dst) {
+                                Ok(()) => moved += 1,
+                                Err(e) => {
+                                    had_mutation_errors = true;
+                                    actions.push(format!("Failed moving stuck spool file: {e}"));
+                                }
+                            }
                         }
                     }
                 }
@@ -1999,25 +2342,39 @@ fn repair_audio_bt_spooler() -> DoctorRepairResult {
                 actions.push(format!("Moved {moved} stuck spool file(s) to recovery backup"));
                 backups.push(bak_dir.to_string_lossy().to_string());
             }
+        } else {
+            had_mutation_errors = true;
+            actions.push("Refusing to write spool backup through reparse point".into());
         }
     }
 
-    // Start Spooler after queue cleanup (or if it was previously stopped and not disabled).
+    // Start Spooler only if we stopped it for stuck cleanup OR it is Automatic and stopped.
     if let Some(sp) = query_services(&["Spooler"]).first()
+        && sp.open_error.is_none()
         && !sp.running
         && !sp.is_disabled()
-        && run_system_exe("sc.exe", &["start", "Spooler"]).is_ok()
+        && (stopped_spooler_for_cleanup || sp.is_auto())
     {
-        actions.push("Started Spooler".into());
+        match run_system_exe("sc.exe", &["start", "Spooler"]) {
+            Ok(_) => actions.push("Started Spooler".into()),
+            Err(e) => {
+                had_mutation_errors = true;
+                actions.push(format!("Failed starting Spooler: {e}"));
+            }
+        }
     }
 
     DoctorRepairResult {
-        ok: true,
+        ok: !had_mutation_errors,
         card_id: DoctorCardId::AudioBtSpooler.as_str().into(),
         dry_run: false,
         actions_taken: actions,
         backup_paths: backups,
-        message: "Audio & Spooler repair completed (BTAGService preserved)".into(),
+        message: if had_mutation_errors {
+            "Audio & Spooler repair encountered errors (BTAGService preserved)".into()
+        } else {
+            "Audio & Spooler repair completed (BTAGService preserved)".into()
+        },
     }
 }
 
@@ -2122,36 +2479,49 @@ fn insert_wsl2_guardrails(
     out
 }
 
-fn repair_wsl_vmmem() -> DoctorRepairResult {
-    let cfg_path = user_profile_dir().join(".wslconfig");
-    if !has_no_reparse_in_chain(&cfg_path) {
-        return DoctorRepairResult {
-            ok: false,
-            card_id: DoctorCardId::WslVmmem.as_str().into(),
-            dry_run: false,
-            actions_taken: Vec::new(),
-            backup_paths: Vec::new(),
-            message: "Refusing to write .wslconfig through reparse point".into(),
-        };
+fn repair_wslconfig_at(
+    cfg_path: &Path,
+    bak_dir: &Path,
+    rec_gb: u64,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    if !has_no_reparse_in_chain(cfg_path) {
+        return Err("Refusing to write .wslconfig through reparse point".into());
     }
 
-    let mut backups = Vec::new();
-    let existing = fs::read_to_string(&cfg_path).unwrap_or_default();
-    if cfg_path.exists() {
-        let bak_dir = backups_dir();
-        let bak_path = bak_dir.join(format!("wslconfig.bak.{}", unix_now()));
-        if has_no_reparse_in_chain(&bak_path) {
-            let _ = fs::create_dir_all(&bak_dir);
-            if fs::copy(&cfg_path, &bak_path).is_ok() {
-                backups.push(bak_path.to_string_lossy().to_string());
-            }
+    let (existing, existed) = match fs::read_to_string(cfg_path) {
+        Ok(s) => (s, true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
+        Err(e) => {
+            return Err(format!(
+                "Failed to read existing .wslconfig (refusing to overwrite): {e}"
+            ));
         }
-    }
+    };
 
     let (has_mem, has_reclaim) = parse_wslconfig_flags(&existing);
-    let rec_gb = recommended_wsl_memory_gb();
     let mut actions = Vec::new();
+    let mut backups = Vec::new();
+
     if !has_mem || !has_reclaim {
+        if existed {
+            let bak_path = bak_dir.join(format!("wslconfig.bak.{}", unix_now()));
+            if !has_no_reparse_in_chain(&bak_path) {
+                return Err("Refusing to write .wslconfig backup through reparse point".into());
+            }
+            fs::create_dir_all(bak_dir)
+                .map_err(|e| format!("Failed creating backup directory: {e}"))?;
+            let orig_bytes = fs::read(cfg_path)
+                .map_err(|e| format!("Failed reading original .wslconfig bytes for backup: {e}"))?;
+            fs::write(&bak_path, &orig_bytes)
+                .map_err(|e| format!("Failed writing .wslconfig backup: {e}"))?;
+            let verify_bytes = fs::read(&bak_path)
+                .map_err(|e| format!("Failed verifying .wslconfig backup: {e}"))?;
+            if verify_bytes != orig_bytes {
+                return Err("Backup verification failed (byte mismatch); aborted mutation".into());
+            }
+            backups.push(bak_path.to_string_lossy().to_string());
+        }
+
         let updated = insert_wsl2_guardrails(&existing, !has_mem, !has_reclaim, rec_gb);
         if !has_mem {
             actions.push(format!("Added memory={rec_gb}GB under [wsl2]"));
@@ -2164,57 +2534,54 @@ fn repair_wsl_vmmem() -> DoctorRepairResult {
         }
         let tmp_path = cfg_path.with_file_name(format!(".wslconfig.{}.tmp", std::process::id()));
         if !has_no_reparse_in_chain(&tmp_path) {
-            return DoctorRepairResult {
-                ok: false,
-                card_id: DoctorCardId::WslVmmem.as_str().into(),
-                dry_run: false,
-                actions_taken: Vec::new(),
-                backup_paths: backups,
-                message: "Refusing to write temp .wslconfig through reparse point".into(),
-            };
+            return Err("Refusing to write temp .wslconfig through reparse point".into());
         }
-        if let Err(e) = fs::write(&tmp_path, updated.as_bytes()) {
-            return DoctorRepairResult {
-                ok: false,
-                card_id: DoctorCardId::WslVmmem.as_str().into(),
-                dry_run: false,
-                actions_taken: Vec::new(),
-                backup_paths: backups,
-                message: format!("Failed to write temp .wslconfig: {e}"),
-            };
-        }
-        if let Err(e) = fs::rename(&tmp_path, &cfg_path) {
+        fs::write(&tmp_path, updated.as_bytes())
+            .map_err(|e| format!("Failed to write temp .wslconfig: {e}"))?;
+        if let Err(e) = fs::rename(&tmp_path, cfg_path) {
             let _ = fs::remove_file(&tmp_path);
-            return DoctorRepairResult {
-                ok: false,
-                card_id: DoctorCardId::WslVmmem.as_str().into(),
-                dry_run: false,
-                actions_taken: Vec::new(),
-                backup_paths: backups,
-                message: format!("Failed to atomically commit .wslconfig: {e}"),
-            };
+            return Err(format!("Failed to atomically commit .wslconfig: {e}"));
         }
     }
 
-    let message = if is_windows_11() {
-        "WSL2 .wslconfig guardrails applied".into()
-    } else {
-        format!("WSL2 .wslconfig guardrails applied ({WIN10_WSL_RECLAIM_NOTE})")
-    };
+    Ok((actions, backups))
+}
 
-    DoctorRepairResult {
-        ok: true,
-        card_id: DoctorCardId::WslVmmem.as_str().into(),
-        dry_run: false,
-        actions_taken: actions,
-        backup_paths: backups,
-        message,
+fn repair_wsl_vmmem() -> DoctorRepairResult {
+    let cfg_path = user_profile_dir().join(".wslconfig");
+    let bak_dir = backups_dir();
+    let rec_gb = recommended_wsl_memory_gb();
+    match repair_wslconfig_at(&cfg_path, &bak_dir, rec_gb) {
+        Ok((actions, backups)) => {
+            let message = if is_windows_11() {
+                "WSL2 .wslconfig guardrails applied".into()
+            } else {
+                format!("WSL2 .wslconfig guardrails applied ({WIN10_WSL_RECLAIM_NOTE})")
+            };
+            DoctorRepairResult {
+                ok: true,
+                card_id: DoctorCardId::WslVmmem.as_str().into(),
+                dry_run: false,
+                actions_taken: actions,
+                backup_paths: backups,
+                message,
+            }
+        }
+        Err(msg) => DoctorRepairResult {
+            ok: false,
+            card_id: DoctorCardId::WslVmmem.as_str().into(),
+            dry_run: false,
+            actions_taken: Vec::new(),
+            backup_paths: Vec::new(),
+            message: msg,
+        },
     }
 }
 
 fn repair_gaming_focus() -> DoctorRepairResult {
     let mut actions = Vec::new();
     let mut backups = Vec::new();
+    let mut had_mutation_errors = false;
 
     let key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR";
     let prev = read_reg_dword(HKEY_CURRENT_USER, key, "AppCaptureEnabled");
@@ -2236,8 +2603,12 @@ fn repair_gaming_focus() -> DoctorRepairResult {
                 message: format!("Aborted fail-closed: could not write journal ({e})"),
             };
         }
-        if write_reg_dword(HKEY_CURRENT_USER, key, "AppCaptureEnabled", 0).is_ok() {
-            actions.push("Set HKCU AppCaptureEnabled=0 (Game Bar preserved for AMD X3D)".into());
+        match write_reg_dword(HKEY_CURRENT_USER, key, "AppCaptureEnabled", 0) {
+            Ok(()) => actions.push("Set HKCU AppCaptureEnabled=0 (Game Bar preserved for AMD X3D)".into()),
+            Err(e) => {
+                had_mutation_errors = true;
+                actions.push(format!("Failed setting HKCU AppCaptureEnabled=0: {e}"));
+            }
         }
     }
 
@@ -2245,19 +2616,31 @@ fn repair_gaming_focus() -> DoctorRepairResult {
     let (bytes, _) = dir_size_bounded(&d3d_cache, 4000);
     if bytes > 512 * 1024 * 1024 && has_no_reparse_in_chain(&d3d_cache) {
         let bak = d3d_cache.with_file_name(format!("D3DSCache.bak.{}", unix_now()));
-        if has_no_reparse_in_chain(&bak) && fs::rename(&d3d_cache, &bak).is_ok() {
-            actions.push("Renamed oversized D3DSCache to reversible backup".into());
-            backups.push(bak.to_string_lossy().to_string());
+        if has_no_reparse_in_chain(&bak) {
+            match fs::rename(&d3d_cache, &bak) {
+                Ok(()) => {
+                    actions.push("Renamed oversized D3DSCache to reversible backup".into());
+                    backups.push(bak.to_string_lossy().to_string());
+                }
+                Err(e) => {
+                    had_mutation_errors = true;
+                    actions.push(format!("Failed renaming D3DSCache: {e}"));
+                }
+            }
         }
     }
 
     DoctorRepairResult {
-        ok: true,
+        ok: !had_mutation_errors,
         card_id: DoctorCardId::GamingFocus.as_str().into(),
         dry_run: false,
         actions_taken: actions,
         backup_paths: backups,
-        message: "Gaming focus repair completed (VBS/HAGS/Game Bar untouched)".into(),
+        message: if had_mutation_errors {
+            "Gaming focus repair encountered errors".into()
+        } else {
+            "Gaming focus repair completed (VBS/HAGS/Game Bar untouched)".into()
+        },
     }
 }
 
@@ -3109,5 +3492,113 @@ mod tests {
         let both_off = format_mpo_status(Some(1), Some(5));
         assert!(both_off.contains("DisableOverlays=1"));
         assert!(both_off.contains("OverlayTestMode=5"));
+    }
+
+    #[test]
+    fn doctor_hardening_foreground_lock_manual_services_spool_age_and_wsl_fail_closed() {
+        // 1. ForegroundLockTimeout threshold (> 200_000 ms => error) & TIMS admin flag
+        assert!(!is_foreground_lock_timeout_broken(None));
+        assert!(!is_foreground_lock_timeout_broken(Some(0)));
+        assert!(!is_foreground_lock_timeout_broken(Some(200_000)));
+        assert!(is_foreground_lock_timeout_broken(Some(200_001)));
+        assert!(is_foreground_lock_timeout_broken(Some(2_147_483_647)));
+        assert!(!keyboard_card_requires_admin(false));
+        assert!(keyboard_card_requires_admin(true));
+
+        // 2. Manual + stopped BITS and Spooler (0 stuck files) MUST be "ok", NOT "warn"!
+        let mk_svc = |name: &'static str, start_type: u32, running: bool, open_error: Option<u32>| {
+            ServiceInfo {
+                name,
+                exists: true,
+                start_type,
+                running,
+                open_error,
+            }
+        };
+        let store_manual_ok = vec![
+            mk_svc("wuauserv", SERVICE_DEMAND_START, false, None),
+            mk_svc("BITS", SERVICE_DEMAND_START, false, None),
+            mk_svc("cryptsvc", SERVICE_AUTO_START, true, None),
+        ];
+        assert_eq!(evaluate_store_winget_services(&store_manual_ok).0, "ok");
+
+        let store_auto_stopped = vec![
+            mk_svc("BITS", SERVICE_AUTO_START, false, None),
+            mk_svc("cryptsvc", SERVICE_AUTO_START, true, None),
+        ];
+        assert_eq!(evaluate_store_winget_services(&store_auto_stopped).0, "warn");
+
+        let store_disabled = vec![mk_svc("BITS", SERVICE_DISABLED, false, None)];
+        assert_eq!(evaluate_store_winget_services(&store_disabled).0, "error");
+
+        let store_denied = vec![mk_svc("BITS", u32::MAX, false, Some(5))];
+        assert_eq!(evaluate_store_winget_services(&store_denied).0, "warn");
+        assert!(store_denied[0].detail_line().contains("win32 error 5"));
+
+        // Spooler Manual + stopped + 0 stuck files => "ok"
+        let audio_manual_ok = vec![
+            mk_svc("Audiosrv", SERVICE_AUTO_START, true, None),
+            mk_svc("AudioEndpointBuilder", SERVICE_AUTO_START, true, None),
+            mk_svc("Spooler", SERVICE_DEMAND_START, false, None),
+        ];
+        assert_eq!(evaluate_audio_bt_spooler_state(&audio_manual_ok, 0, 0).0, "ok");
+        // Spooler Auto + stopped => "warn"
+        let audio_auto_stopped = vec![
+            mk_svc("Audiosrv", SERVICE_AUTO_START, true, None),
+            mk_svc("AudioEndpointBuilder", SERVICE_AUTO_START, true, None),
+            mk_svc("Spooler", SERVICE_AUTO_START, false, None),
+        ];
+        assert_eq!(evaluate_audio_bt_spooler_state(&audio_auto_stopped, 0, 0).0, "warn");
+        // Spooler active + fresh print job (total=1, stuck=0) => "ok"
+        let audio_fresh_job = vec![
+            mk_svc("Audiosrv", SERVICE_AUTO_START, true, None),
+            mk_svc("AudioEndpointBuilder", SERVICE_AUTO_START, true, None),
+            mk_svc("Spooler", SERVICE_AUTO_START, true, None),
+        ];
+        assert_eq!(evaluate_audio_bt_spooler_state(&audio_fresh_job, 1, 0).0, "ok");
+        // Spooler active + stale print job (stuck=1) => "warn"
+        assert_eq!(evaluate_audio_bt_spooler_state(&audio_fresh_job, 1, 1).0, "warn");
+
+        // 3. Spool file staleness predicate (> 900s when running, or any file when Spooler stopped)
+        let now = SystemTime::now();
+        let fresh = now.checked_sub(Duration::from_secs(120));
+        let boundary = now.checked_sub(Duration::from_secs(900));
+        let stale = now.checked_sub(Duration::from_secs(901));
+        assert!(!is_spool_file_stuck(true, fresh, now));
+        assert!(!is_spool_file_stuck(true, boundary, now));
+        assert!(is_spool_file_stuck(true, stale, now));
+        assert!(is_spool_file_stuck(false, fresh, now));
+
+        // 4. Final post-triage verification predicate (no hardcoded ok: true)
+        assert!(finalize_repair_ok(false, "ok"));
+        assert!(finalize_repair_ok(false, "warn"));
+        assert!(!finalize_repair_ok(false, "error"));
+        assert!(!finalize_repair_ok(true, "ok"));
+        assert!(!finalize_repair_ok(true, "error"));
+
+        // 5. WSL .wslconfig repair refuses to overwrite invalid UTF-8 and backs up byte-for-byte
+        let root = std::env::temp_dir().join(format!("rustwin-wsl-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp dir");
+        let cfg = root.join(".wslconfig");
+        let bak_dir = root.join("backups");
+
+        // Invalid UTF-8 MUST fail without overwriting the original bytes!
+        let invalid_bytes = vec![0xFF, 0xFE, b'[', b'w', b's', b'l', b'2', b']'];
+        fs::write(&cfg, &invalid_bytes).expect("write invalid utf8");
+        assert!(repair_wslconfig_at(&cfg, &bak_dir, 8).is_err());
+        assert_eq!(fs::read(&cfg).expect("re-read"), invalid_bytes);
+
+        // Valid existing .wslconfig MUST create byte-identical backup before mutating
+        let orig = "[wsl2]\nprocessors=4\n";
+        fs::write(&cfg, orig).expect("write valid wslconfig");
+        let (actions, backups) = repair_wslconfig_at(&cfg, &bak_dir, 8).expect("repair valid");
+        assert!(!actions.is_empty());
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).expect("read bak"), orig);
+        let updated = fs::read_to_string(&cfg).expect("read updated");
+        assert_eq!(parse_wslconfig_flags(&updated), (true, true));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

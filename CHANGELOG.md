@@ -2,6 +2,25 @@
 
 All notable changes to **RustWin** are documented in this file.
 
+## [Unreleased]
+
+## [2.4.0-beta.4] - 2026-12-25 (Public Beta)
+
+> Verified by unit tests and CI only. The UAC prompt, inbox-app removal and the RustyFiles download have not yet been run end to end on a clean machine.
+
+- `rustwin restore` now also undoes `rustwin trim` and journaled `rustwin debloat` values.
+- Apps selected in setup are queued for machine-wide installs too.
+- README: stated when Standby purge, the 15-second auto-revert and theme sync actually apply.
+
+### Added
+- Installer options to remove Microsoft inbox apps (per user, journaled) and to install RustyFiles as the default file manager; CLI `rustwin inbox-apps` and `rustwin filemanager`.
+- A double-clicked installer asks for Administrator rights; an all-users install registers the elevated supervisor task.
+
+### Fixed
+- Uninstall no longer deletes rollback snapshots when `rustwin restore` fails (`--force` overrides).
+- "Restore Windows" reports failed steps instead of always reporting success.
+- The done screen no longer claims the background service was verified when it did not answer.
+
 ## [2.4.0-beta.3] - 2026-12-22 (Public Beta)
 
 > **Status:** **Public Beta (`v2.4.0-beta.3`).** Major emergency resilience release: adds an automatic **2-Stage RAM & Commit OOM Survival Guard** in `rustwind` (prevents `dwm.exe 0xc00001ad` freezes), **2 zero-admin Emergency Doctor v2 cards** (**Keyboard/Input Rescue** & **GPU/WARP/RAM Rescue**), seamless **1-click Medium-IL repairs** via elevated `rustwind` IPC + automatic UAC fallback, **never-block Windows reboot** across Hub/Bar/Pad, prominent **Mic** status next to Volume, and removes accidental **"Exit RustWin"** from the System Tray menu.

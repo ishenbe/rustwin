@@ -23,10 +23,10 @@ use std::ffi::{OsStr, c_void};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -87,7 +87,11 @@ const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 const WM_TOGGLE_QS: u32 = 0x8004; // WM_APP + 4
 const WM_RELOAD_LOOK: u32 = 0x8005; // WM_APP + 5 (instant Dual-Look / Panic Rescue sync)
 const WM_APP_OSD_READY: u32 = 0x8006; // WM_APP + 6 (push-driven OSD wake from Local\RustWinOsdEvent)
+const WM_APP_DESK_SWITCHED: u32 = 0x8007; // WM_APP + 7 (async virtual desktop switch result)
 const WAIT_OBJECT_0: u32 = 0;
+const MAX_DESK_SWITCH_WORKERS: usize = 4;
+
+static DESK_SWITCH_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 const TIMER_REFRESH_ID: usize = 1;
 const TIMER_OSD_ID: usize = 2;
@@ -1191,27 +1195,58 @@ impl Drop for BarState {
     }
 }
 
-fn detect_dock_backdrop_bg() -> u32 {
-    let p = data_dir().join("settings.toml");
-    if let Ok(raw) = std::fs::read_to_string(p) {
-        let mut is_black = false;
-        let mut app_theme = false;
-        for line in raw.lines() {
-            if let Some((k, v)) = line.trim().split_once('=') {
-                let k = k.trim();
-                let v = v.trim().trim_matches('"').trim_matches('\'');
-                if k == "theme" && v.eq_ignore_ascii_case("black") {
-                    is_black = true;
-                } else if k == "dock_bar_app_theme" && v.eq_ignore_ascii_case("true") {
-                    app_theme = true;
-                }
+fn parse_dock_backdrop_bg_toml(raw: &str) -> u32 {
+    let mut is_black = false;
+    let mut app_theme = false;
+    for line in raw.lines() {
+        if let Some((k, v)) = line.trim().split_once('=') {
+            let k = k.trim();
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            if k == "theme" && v.eq_ignore_ascii_case("black") {
+                is_black = true;
+            } else if k == "dock_bar_app_theme" && v.eq_ignore_ascii_case("true") {
+                app_theme = true;
             }
         }
-        if is_black && app_theme {
-            return 0x0000_0000;
-        }
+    }
+    if is_black && app_theme {
+        0x0000_0000
+    } else {
+        DOCK_SOLID_DARK_BG
+    }
+}
+
+fn read_safe_settings_toml(path: &Path) -> Option<String> {
+    if !path.is_file() || !rustwin_vram::paths::has_no_reparse_in_chain(path) {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn detect_dock_backdrop_bg_from_paths(primary: &Path, stage_b_fallback: Option<&Path>) -> u32 {
+    if let Some(raw) = read_safe_settings_toml(primary) {
+        return parse_dock_backdrop_bg_toml(&raw);
+    }
+    if let Some(fb) = stage_b_fallback
+        && let Some(raw) = read_safe_settings_toml(fb)
+    {
+        return parse_dock_backdrop_bg_toml(&raw);
     }
     DOCK_SOLID_DARK_BG
+}
+
+/// Resolves `<shell_exe_dir>\data\settings.toml` dynamically from
+/// `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell` (zero hardcoded paths).
+fn stage_b_shell_settings_path() -> Option<PathBuf> {
+    let shell_exe = rustwin_vram::paths::discover_shell_exe()?;
+    let shell_dir = shell_exe.parent()?;
+    Some(shell_dir.join("data").join("settings.toml"))
+}
+
+fn detect_dock_backdrop_bg() -> u32 {
+    let primary = data_dir().join("settings.toml");
+    let stage_b = stage_b_shell_settings_path();
+    detect_dock_backdrop_bg_from_paths(&primary, stage_b.as_deref())
 }
 
 fn load_brand_icon(px: i32) -> isize {
@@ -1699,31 +1734,62 @@ unsafe fn toggle_qs_panel(cell: &RefCell<BarState>) {
     }
 }
 
+fn ai_hub_click_should_focus_running(ai_online: u8) -> bool {
+    ai_online > 0
+}
+
 unsafe fn handle_pill_click(id: PillId, cell: &RefCell<BarState>) {
     unsafe {
         match id {
             PillId::Brand => spawn_tool("rustwin-palette.exe", &[], false),
             PillId::Desk(d) => {
-                // Fast <4 ms in-daemon named-pipe switch (0 child spawns!); updates UI state only on confirmed switch!
-                let ipc_ok = rustwin_vram::ipc::switch_desktop_via_ipc(d)
-                    .is_ok_and(|r| r.contains("\"ok\":true"));
-                if !ipc_ok {
-                    spawn_tool("rustwin.exe", &["desk", "switch", &d.to_string()], true);
+                // Run named-pipe virtual desktop switch off the Win32 WndProc UI thread so the bar
+                // never stalls if `rustwind` is busy; notifies `hwnd_right` via `WM_APP_DESK_SWITCHED`.
+                let hwnd_notify = cell.try_borrow().ok().map_or(0, |st| st.hwnd_right);
+                let prev = DESK_SWITCH_WORKERS.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_DESK_SWITCH_WORKERS {
+                    DESK_SWITCH_WORKERS.fetch_sub(1, Ordering::AcqRel);
+                    return;
                 }
-                let hl = cell
-                    .try_borrow_mut()
-                    .ok()
-                    .map_or(0, |mut state| {
-                        state.active_desk = if ipc_ok { d } else { read_active_vdesk() };
-                        state.rebuild_layouts();
-                        state.hwnd_left
+                struct DeskWorkerGuard;
+                impl Drop for DeskWorkerGuard {
+                    fn drop(&mut self) {
+                        DESK_SWITCH_WORKERS.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let spawned = thread::Builder::new()
+                    .name("rustwin-bar-desk-switch".into())
+                    .spawn(move || {
+                        let _guard = DeskWorkerGuard;
+                        let ipc_ok = rustwin_vram::ipc::switch_desktop_via_ipc(d)
+                            .is_ok_and(|r| r.contains("\"ok\":true"));
+                        if !ipc_ok {
+                            spawn_tool("rustwin.exe", &["desk", "switch", &d.to_string()], true);
+                        }
+                        if hwnd_notify != 0 {
+                            let active = if ipc_ok { d } else { read_active_vdesk() };
+                            let _ = PostMessageW(
+                                hwnd_notify,
+                                WM_APP_DESK_SWITCHED,
+                                active as usize,
+                                0,
+                            );
+                        }
                     });
-                if hl != 0 {
-                    let _ = InvalidateRect(hl, null(), 0);
+                if spawned.is_err() {
+                    DESK_SWITCH_WORKERS.fetch_sub(1, Ordering::AcqRel);
                 }
             }
             PillId::Windows => spawn_tool("rustwin-palette.exe", &["--windows"], false),
-            PillId::AiHub => spawn_tool("rustwin.exe", &["ai-ui"], true),
+            PillId::AiHub => {
+                let ai_online = cell.try_borrow().ok().map_or(0, |st| st.tel.ai_online);
+                if ai_hub_click_should_focus_running(ai_online) {
+                    spawn_tool("rustwin.exe", &["ai-ui"], true);
+                } else {
+                    // Manual-only guard: never cold-start Mei or AI Universe from a stray bar click.
+                    spawn_tool("rustwin-palette.exe", &["--ai"], false);
+                }
+            }
             PillId::Net | PillId::Vram => spawn_tool("rustwin.exe", &["taskmgr"], true),
             PillId::Mic => {
                 let hr = cell.try_borrow_mut().ok().map_or(0, |mut state| {
@@ -2072,6 +2138,19 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                 }
                 0
             }
+            WM_APP_DESK_SWITCHED if !is_left => {
+                let next_desk = (wparam as u8).clamp(1, 6);
+                let hl = cell.try_borrow_mut().ok().map_or(0, |mut state| {
+                    state.active_desk = next_desk;
+                    state.rebuild_layouts();
+                    let (l_dirty, _) = state.check_and_mark_wings_dirty();
+                    if l_dirty { state.hwnd_left } else { 0 }
+                });
+                if hl != 0 {
+                    let _ = InvalidateRect(hl, null(), 0);
+                }
+                0
+            }
             WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED if !is_left => {
                 let _ = rustwin_vram::win_visual::refresh_win_visual();
                 let hl = cell.try_borrow_mut().map_or(0, |mut state| {
@@ -2151,6 +2230,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                     };
                     state.ui_theme = next_theme;
                     state.ui_font = next_font;
+                    state.dock_bg_col = detect_dock_backdrop_bg();
                     // Unconditionally refresh palette, fonts, OSD, Quick Settings & DWM chrome on BOTH wings.
                     state.apply_visual_state();
                     state.rebuild_layouts();
@@ -2750,5 +2830,47 @@ mod tests {
             &pills_b,
         );
         assert_ne!(fp_win_dark, fp_win_light);
+    }
+
+    #[test]
+    fn dock_backdrop_bg_prefers_data_dir_then_falls_back_to_stage_b_shell_settings() {
+        let base = std::env::temp_dir().join(format!(
+            "rustwin-bar-backdrop-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let primary = base.join("primary").join("settings.toml");
+        let stage_b = base.join("shell").join("data").join("settings.toml");
+        std::fs::create_dir_all(stage_b.parent().unwrap()).expect("mkdir stage_b");
+
+        // Neither exists -> default DOCK_SOLID_DARK_BG
+        assert_eq!(
+            detect_dock_backdrop_bg_from_paths(&primary, Some(&stage_b)),
+            DOCK_SOLID_DARK_BG
+        );
+
+        // Primary absent, Stage B shell settings has black + dock_bar_app_theme -> pure black (0)
+        std::fs::write(&stage_b, "theme = \"black\"\ndock_bar_app_theme = true\n").expect("write stage_b");
+        assert_eq!(
+            detect_dock_backdrop_bg_from_paths(&primary, Some(&stage_b)),
+            0x0000_0000
+        );
+
+        // Primary exists with non-black theme -> primary takes precedence over Stage B fallback
+        std::fs::create_dir_all(primary.parent().unwrap()).expect("mkdir primary");
+        std::fs::write(&primary, "theme = \"dark\"\ndock_bar_app_theme = true\n").expect("write primary");
+        assert_eq!(
+            detect_dock_backdrop_bg_from_paths(&primary, Some(&stage_b)),
+            DOCK_SOLID_DARK_BG
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ai_hub_pill_left_click_never_cold_starts_when_offline() {
+        assert!(!ai_hub_click_should_focus_running(0));
+        assert!(ai_hub_click_should_focus_running(1));
+        assert!(ai_hub_click_should_focus_running(3));
     }
 }

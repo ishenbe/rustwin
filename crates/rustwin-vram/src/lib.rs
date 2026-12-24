@@ -43,6 +43,7 @@ pub mod power_tools;
 pub mod privacy_ports;
 pub mod profiles;
 pub mod radar;
+pub mod replace_windows;
 pub mod sandbox;
 pub mod space_clean;
 pub mod storage_smart;
@@ -163,6 +164,9 @@ pub const WARP_FORBIDDEN_LIST: &[&str] = &[
     "vscodium.exe",
     "cursor.exe",
     "zed.exe",
+    "claude.exe",
+    "antigravity.exe",
+    "codex.exe",
     "idea64.exe",
     "rider64.exe",
     "clion64.exe",
@@ -227,6 +231,9 @@ pub const PROTECTED_NEVER_THROTTLE: &[&str] = &[
     "vscodium.exe",
     "cursor.exe",
     "zed.exe",
+    "claude.exe",
+    "antigravity.exe",
+    "codex.exe",
     "idea64.exe",
     "rider64.exe",
     "clion64.exe",
@@ -636,6 +643,9 @@ mod tests {
             "vscodium.exe",
             "cursor.exe",
             "zed.exe",
+            "claude.exe",
+            "antigravity.exe",
+            "codex.exe",
             "idea64.exe",
             "rider64.exe",
             "clion64.exe",

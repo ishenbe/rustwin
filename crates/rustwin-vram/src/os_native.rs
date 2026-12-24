@@ -329,6 +329,15 @@ fn fallback_shutdown_exe(args: &[&str]) -> Result<(), String> {
     }
 }
 
+fn power_shutdown_fallback_args(action: PowerAction) -> Option<&'static [&'static str]> {
+    match action {
+        // NEVER pass `/f` silently so responsive apps with unsaved work get normal shutdown prompts.
+        PowerAction::Reboot => Some(&["/r", "/t", "0"]),
+        PowerAction::Shutdown => Some(&["/s", "/t", "0"]),
+        _ => None,
+    }
+}
+
 /// Executes a native Windows power action. Always restores hidden `vdesk` windows BEFORE
 /// SignOut / Reboot / Shutdown so user applications save cleanly.
 pub fn execute_power_action(action: PowerAction) -> Result<String, String> {
@@ -371,7 +380,9 @@ pub fn execute_power_action(action: PowerAction) -> Result<String, String> {
                     != 0
             {
                 Ok("Выполняется перезагрузка ПК".into())
-            } else if fallback_shutdown_exe(&["/r", "/t", "0", "/f"]).is_ok() {
+            } else if power_shutdown_fallback_args(PowerAction::Reboot)
+                .is_some_and(|args| fallback_shutdown_exe(args).is_ok())
+            {
                 Ok("Выполняется перезагрузка ПК (shutdown.exe)".into())
             } else {
                 Err(match priv_res {
@@ -388,7 +399,9 @@ pub fn execute_power_action(action: PowerAction) -> Result<String, String> {
                     != 0
             {
                 Ok("Выполняется завершение работы ПК".into())
-            } else if fallback_shutdown_exe(&["/s", "/t", "0", "/f"]).is_ok() {
+            } else if power_shutdown_fallback_args(PowerAction::Shutdown)
+                .is_some_and(|args| fallback_shutdown_exe(args).is_ok())
+            {
                 Ok("Выполняется завершение работы ПК (shutdown.exe)".into())
             } else {
                 Err(match priv_res {
@@ -2692,5 +2705,19 @@ mod tests {
                 bottom: 0,
             }
         ));
+    }
+
+    #[test]
+    fn shutdown_fallback_never_passes_force_flag() {
+        let reboot = power_shutdown_fallback_args(PowerAction::Reboot).expect("reboot args");
+        assert_eq!(reboot, &["/r", "/t", "0"]);
+        assert!(!reboot.iter().any(|a| a.eq_ignore_ascii_case("/f")));
+
+        let shutdown = power_shutdown_fallback_args(PowerAction::Shutdown).expect("shutdown args");
+        assert_eq!(shutdown, &["/s", "/t", "0"]);
+        assert!(!shutdown.iter().any(|a| a.eq_ignore_ascii_case("/f")));
+
+        assert_eq!(power_shutdown_fallback_args(PowerAction::Lock), None);
+        assert_eq!(power_shutdown_fallback_args(PowerAction::Sleep), None);
     }
 }

@@ -32,6 +32,11 @@ pub const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SW_HIDE: i32 = 0;
 const SW_SHOWNORMAL: i32 = 1;
+const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+const WAIT_OBJECT_0: u32 = 0x0000_0000;
+const WAIT_TIMEOUT: u32 = 0x0000_0102;
+const ERROR_CANCELLED: u32 = 1223;
+const ELEVATED_CLI_WAIT_TIMEOUT_MS: u32 = 30_000;
 const HKEY_CURRENT_USER: isize = -2147483647isize;
 const HKEY_LOCAL_MACHINE: isize = -2147483646isize;
 const KEY_READ: u32 = 0x20019;
@@ -100,6 +105,27 @@ struct PhysicalMonitor {
     sz_physical_monitor_description: [u16; 128],
 }
 
+// Verified against Windows 11 SDK `shellapi.h` (`#if !defined(_WIN64)` packs 1; x64 = 112 bytes).
+#[cfg_attr(target_pointer_width = "32", repr(C, packed(1)))]
+#[cfg_attr(not(target_pointer_width = "32"), repr(C))]
+struct ShellExecuteInfoW {
+    cb_size: u32,
+    f_mask: u32,
+    hwnd: isize,
+    lp_verb: *const u16,
+    lp_file: *const u16,
+    lp_parameters: *const u16,
+    lp_directory: *const u16,
+    n_show: i32,
+    h_inst_app: isize,
+    lp_id_list: *mut c_void,
+    lp_class: *const u16,
+    hkey_class: isize,
+    dw_hot_key: u32,
+    h_monitor: isize,
+    h_process: isize,
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
@@ -107,6 +133,9 @@ unsafe extern "system" {
     fn Process32NextW(snap: isize, entry: *mut ProcessEntry32W) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
     fn CloseHandle(h: isize) -> i32;
+    fn WaitForSingleObject(h: isize, timeout_ms: u32) -> u32;
+    fn GetExitCodeProcess(h: isize, exit_code: *mut u32) -> i32;
+    fn GetLastError() -> u32;
     fn QueryFullProcessImageNameW(h: isize, flags: u32, buf: *mut u16, len: *mut u32) -> i32;
     fn GetProcessTimes(
         h: isize,
@@ -222,6 +251,7 @@ unsafe extern "system" {
         dir: *const u16,
         show: i32,
     ) -> isize;
+    fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
 }
 
 #[link(name = "user32")]
@@ -928,19 +958,103 @@ pub fn relaunch_as_admin() -> bool {
     unsafe { ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) > 32 }
 }
 
-/// Launches sibling `rustwin.exe` elevated (`ShellExecuteW("runas", ..., SW_HIDE)`)
-/// as a 1-click UAC fallback when `rustwind` is offline or non-elevated.
-pub fn launch_cli_elevated_hidden(params: &str) -> bool {
+/// Typed outcome for elevated `rustwin.exe` execution via `ShellExecuteExW`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElevatedCliError {
+    Cancelled,
+    PendingTimeout,
+    Failed(String),
+}
+
+impl std::fmt::Display for ElevatedCliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("UAC elevation cancelled by user"),
+            Self::PendingTimeout => {
+                f.write_str("Elevated command still running after 30s timeout")
+            }
+            Self::Failed(s) => f.write_str(s),
+        }
+    }
+}
+
+fn classify_elevated_wait_result(
+    wait_rc: u32,
+    exit_code: Option<u32>,
+) -> Result<bool, ElevatedCliError> {
+    if wait_rc == WAIT_OBJECT_0 {
+        match exit_code {
+            Some(code) => Ok(code == 0),
+            None => Err(ElevatedCliError::Failed(
+                "GetExitCodeProcess failed after child exit".into(),
+            )),
+        }
+    } else if wait_rc == WAIT_TIMEOUT {
+        Err(ElevatedCliError::PendingTimeout)
+    } else {
+        Err(ElevatedCliError::Failed(format!(
+            "WaitForSingleObject failed (rc=0x{wait_rc:08X})"
+        )))
+    }
+}
+
+/// Launches sibling `rustwin.exe` elevated via `ShellExecuteExW("runas", SEE_MASK_NOCLOSEPROCESS, SW_HIDE)`,
+/// waits up to 30 s for completion, and returns the real process exit status (`Ok(exit_code == 0)`).
+/// Never fakes `Ok(true)` on timeout or missing handle.
+pub fn launch_cli_elevated_hidden(params: &str) -> Result<bool, ElevatedCliError> {
+    struct OwnedHandle(isize);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
     let exe = rustwin_vram::paths::sibling_exe("rustwin.exe");
     if !exe.is_file() {
-        return false;
+        return Err(ElevatedCliError::Failed("rustwin.exe not found".into()));
     }
     let verb = to_wide_nul("runas");
     let file = to_wide_nul(&exe.to_string_lossy());
     let args_w = to_wide_nul(params);
-    unsafe {
-        ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), args_w.as_ptr(), null(), SW_HIDE) > 32
+
+    let mut sei: ShellExecuteInfoW = unsafe { zeroed() };
+    sei.cb_size = size_of::<ShellExecuteInfoW>() as u32;
+    sei.f_mask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lp_verb = verb.as_ptr();
+    sei.lp_file = file.as_ptr();
+    sei.lp_parameters = args_w.as_ptr();
+    sei.n_show = SW_HIDE;
+
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_CANCELLED {
+            return Err(ElevatedCliError::Cancelled);
+        }
+        return Err(ElevatedCliError::Failed(format!(
+            "ShellExecuteExW(runas) failed (Win32 error {err})"
+        )));
     }
+    if sei.h_process == 0 || sei.h_process == INVALID_HANDLE_VALUE {
+        return Err(ElevatedCliError::PendingTimeout);
+    }
+    let proc_guard = OwnedHandle(sei.h_process);
+    let wait_rc = unsafe { WaitForSingleObject(proc_guard.0, ELEVATED_CLI_WAIT_TIMEOUT_MS) };
+    let exit_code = if wait_rc == WAIT_OBJECT_0 {
+        let mut code: u32 = 1;
+        if unsafe { GetExitCodeProcess(proc_guard.0, &mut code) } != 0 {
+            Some(code)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    classify_elevated_wait_result(wait_rc, exit_code)
 }
 
 const SUPERVISOR_TASK_NAME: &str = "RustWin OS Core Supervisor";
@@ -2573,6 +2687,8 @@ mod tests {
         assert_eq!(size_of::<ProcessMemoryCountersEx>(), 80);
         assert_eq!(size_of::<IoCounters>(), 48);
         assert_eq!(size_of::<PhysicalMonitor>(), 264);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<ShellExecuteInfoW>(), 112);
         let xml = r#"<Tasks>
             <Task version="1.3">
               <RegistrationInfo><URI>\БэкапПриВходе</URI></RegistrationInfo>
@@ -2740,5 +2856,24 @@ mod tests {
 
         let missing = r#"{"ok":true,"mode":"workstation"}"#;
         assert_eq!(parse_anti_cheat_paused_by(missing), None);
+    }
+
+    #[test]
+    fn elevated_cli_wait_classification_reports_real_exit_and_never_fakes_timeout_ok() {
+        assert_eq!(classify_elevated_wait_result(WAIT_OBJECT_0, Some(0)), Ok(true));
+        assert_eq!(classify_elevated_wait_result(WAIT_OBJECT_0, Some(1)), Ok(false));
+        assert_eq!(classify_elevated_wait_result(WAIT_OBJECT_0, Some(5)), Ok(false));
+        assert!(matches!(
+            classify_elevated_wait_result(WAIT_OBJECT_0, None),
+            Err(ElevatedCliError::Failed(_))
+        ));
+        assert_eq!(
+            classify_elevated_wait_result(WAIT_TIMEOUT, None),
+            Err(ElevatedCliError::PendingTimeout)
+        );
+        assert!(matches!(
+            classify_elevated_wait_result(0xFFFF_FFFF, None),
+            Err(ElevatedCliError::Failed(_))
+        ));
     }
 }

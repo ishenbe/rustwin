@@ -454,6 +454,7 @@ unsafe extern "system" {
     ) -> isize;
     fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn ShowWindow(hwnd: isize, nCmdShow: i32) -> i32;
+    fn SetForegroundWindow(hwnd: isize) -> i32;
     fn UpdateWindow(hwnd: isize) -> i32;
     fn DestroyWindow(hwnd: isize) -> i32;
     fn PostQuitMessage(nExitCode: i32);
@@ -493,6 +494,7 @@ unsafe extern "system" {
     fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
     fn CreateIconIndirect(piconinfo: *const IconInfo) -> isize;
     fn DestroyIcon(hIcon: isize) -> i32;
+    fn ShutdownBlockReasonCreate(hwnd: isize, pwsz_reason: *const u16) -> i32;
     fn ShutdownBlockReasonDestroy(hwnd: isize) -> i32;
 }
 
@@ -903,6 +905,7 @@ struct AppState {
     word_wrap: bool,
     font_pt: i32,
     file_path: Option<PathBuf>,
+    recovery_path: PathBuf,
     encoding: &'static str,
     eol: text::LineEnding,
     dirty: bool,
@@ -1051,14 +1054,69 @@ fn set_editor_sel(h: Handles, start: usize, end: usize) {
     }
 }
 
-fn pad_recovery_path() -> PathBuf {
-    rustwin_vram::paths::local_appdata_root()
-        .join("data")
-        .join("pad-recovery.txt")
+fn unix_now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
 }
 
-/// Best-effort atomic, non-reparse recovery snapshot written during `WM_QUERYENDSESSION`
-/// so unsaved notes are preserved without ever blocking Windows reboot/shutdown.
+fn pad_recovery_dir() -> PathBuf {
+    rustwin_vram::paths::local_appdata_root()
+        .join("data")
+        .join("recovery")
+}
+
+fn pad_recovery_path_in_dir(dir: &Path, pid: u32, unix_ms: u128) -> PathBuf {
+    dir.join(format!("pad-recovery-{pid}-{unix_ms}.txt"))
+}
+
+fn pad_recovery_meta_path(txt_path: &Path) -> PathBuf {
+    txt_path.with_extension("meta")
+}
+
+fn parse_recovery_filename(name: &str) -> Option<(u32, u128)> {
+    let stem = name.strip_prefix("pad-recovery-")?.strip_suffix(".txt")?;
+    let (pid_s, ts_s) = stem.split_once('-')?;
+    let pid = pid_s.parse::<u32>().ok()?;
+    let unix_ms = ts_s.parse::<u128>().ok()?;
+    Some((pid, unix_ms))
+}
+
+fn encode_recovery_meta(original_path: &Path) -> Option<String> {
+    let s = original_path.to_str()?.trim();
+    if s.is_empty() || s.contains('\0') || s.contains('\r') || s.contains('\n') {
+        return None;
+    }
+    Some(format!("file_path={s}\n"))
+}
+
+fn parse_recovery_meta(raw: &str) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    for line in raw.lines() {
+        if let Some(val) = line.strip_prefix("file_path=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return None;
+            }
+            let p = PathBuf::from(trimmed);
+            let is_local_drive = matches!(
+                p.components().next(),
+                Some(Component::Prefix(pref))
+                    if matches!(pref.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            );
+            if p.is_absolute()
+                && is_local_drive
+                && rustwin_vram::paths::has_no_reparse_in_chain(&p)
+            {
+                return Some(p);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Atomic, non-reparse recovery snapshot write used during `WM_QUERYENDSESSION`.
 fn autosave_recovery_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if !rustwin_vram::paths::has_no_reparse_in_chain(path) {
         return Err(std::io::Error::new(
@@ -1075,7 +1133,8 @@ fn autosave_recovery_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             "reparse point appeared in recovery path",
         ));
     }
-    let tmp = path.with_extension(format!("txt.{}.recovery-tmp", std::process::id()));
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("txt");
+    let tmp = path.with_extension(format!("{ext}.{}.recovery-tmp", std::process::id()));
     if !rustwin_vram::paths::has_no_reparse_in_chain(&tmp) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -1083,11 +1142,176 @@ fn autosave_recovery_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         ));
     }
     fs::write(&tmp, bytes)?;
+    if !rustwin_vram::paths::has_no_reparse_in_chain(path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "reparse point appeared before recovery rename",
+        ));
+    }
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
     Ok(())
+}
+
+/// Writes a per-instance recovery text snapshot plus an optional `.meta` sidecar storing
+/// the original `file_path` (if any), enforcing `has_no_reparse_in_chain` throughout.
+fn autosave_recovery_snapshot(
+    txt_path: &Path,
+    bytes: &[u8],
+    original_path: Option<&Path>,
+) -> std::io::Result<()> {
+    autosave_recovery_bytes(txt_path, bytes)?;
+    let meta_path = pad_recovery_meta_path(txt_path);
+    if let Some(meta_text) = original_path.and_then(encode_recovery_meta) {
+        autosave_recovery_bytes(&meta_path, meta_text.as_bytes())?;
+    } else if meta_path.exists() && rustwin_vram::paths::has_no_reparse_in_chain(&meta_path) {
+        let _ = fs::remove_file(&meta_path);
+    }
+    Ok(())
+}
+
+fn remove_recovery_pair(txt_path: &Path) {
+    if rustwin_vram::paths::has_no_reparse_in_chain(txt_path) {
+        let _ = fs::remove_file(txt_path);
+    }
+    let meta_path = pad_recovery_meta_path(txt_path);
+    if rustwin_vram::paths::has_no_reparse_in_chain(&meta_path) {
+        let _ = fs::remove_file(&meta_path);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecoveredDraft {
+    txt_path: PathBuf,
+    bytes: Vec<u8>,
+    original_path: Option<PathBuf>,
+}
+
+fn discover_newest_recovery_in_dir(
+    dir: &Path,
+    is_pid_live: impl Fn(u32) -> bool,
+) -> Option<RecoveredDraft> {
+    if !rustwin_vram::paths::has_no_reparse_in_chain(dir) || !dir.is_dir() {
+        return None;
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    let mut candidates: Vec<(u128, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else { continue };
+        let Some((pid, unix_ms)) = parse_recovery_filename(name_str) else {
+            continue;
+        };
+        if is_pid_live(pid) {
+            continue;
+        }
+        candidates.push((unix_ms, name_str.to_string(), entry.path()));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    for (_, _, txt_path) in candidates {
+        if !rustwin_vram::paths::has_no_reparse_in_chain(&txt_path) {
+            continue;
+        }
+        let Ok(md) = fs::symlink_metadata(&txt_path) else {
+            continue;
+        };
+        if !md.is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&txt_path) else {
+            continue;
+        };
+        let meta_path = pad_recovery_meta_path(&txt_path);
+        let original_path = if rustwin_vram::paths::has_no_reparse_in_chain(&meta_path)
+            && fs::symlink_metadata(&meta_path).is_ok_and(|m| m.is_file())
+        {
+            fs::read_to_string(&meta_path)
+                .ok()
+                .and_then(|raw| parse_recovery_meta(&raw))
+        } else {
+            None
+        };
+        return Some(RecoveredDraft {
+            txt_path,
+            bytes,
+            original_path,
+        });
+    }
+    None
+}
+
+fn live_pad_pids() -> std::collections::HashSet<u32> {
+    rustwin_vram::telemetry::list_processes_with_parent()
+        .into_iter()
+        .filter_map(|(pid, _, exe)| exe.eq_ignore_ascii_case("rustwin-pad.exe").then_some(pid))
+        .collect()
+}
+
+fn recovered_status_label(ru: bool) -> &'static str {
+    if ru {
+        "Восстановлен несохранённый черновик после выключения"
+    } else {
+        "Recovered unsaved draft from shutdown"
+    }
+}
+
+fn try_recover_unsaved_draft() -> bool {
+    let dir = pad_recovery_dir();
+    if !dir.is_dir() || !rustwin_vram::paths::has_no_reparse_in_chain(&dir) {
+        return false;
+    }
+    let has_any = fs::read_dir(&dir).ok().is_some_and(|rd| {
+        rd.flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(parse_recovery_filename)
+                .is_some()
+        })
+    });
+    if !has_any {
+        return false;
+    }
+    let live = live_pad_pids();
+    let Some(draft) = discover_newest_recovery_in_dir(&dir, |pid| live.contains(&pid)) else {
+        return false;
+    };
+    let (decoded, enc, eol) = text::decode_file_bytes_with_eol(&draft.bytes);
+    set_editor_text(&decoded);
+    let applied = STATE.with(|c| {
+        if let Some(s) = c.borrow_mut().as_mut() {
+            s.file_path = draft.original_path.clone();
+            s.encoding = enc;
+            s.eol = eol;
+            s.dirty = true;
+            s.last_find_msg = recovered_status_label(s.ru).into();
+            Some(s.recovery_path.clone())
+        } else {
+            None
+        }
+    });
+    if let Some(new_recovery_path) = applied {
+        update_title();
+        refresh_metrics();
+        // Persist recovered draft under this instance's new recovery_path BEFORE deleting the old pair,
+        // so a crash or forced kill right after recovery never loses the only copy of the draft.
+        if autosave_recovery_snapshot(
+            &new_recovery_path,
+            &draft.bytes,
+            draft.original_path.as_deref(),
+        )
+        .is_ok()
+            && new_recovery_path != draft.txt_path
+        {
+            remove_recovery_pair(&draft.txt_path);
+        }
+        true
+    } else {
+        false
+    }
 }
 
 fn clear_shutdown_block_reason(hwnd: isize) {
@@ -1100,10 +1324,11 @@ fn clear_shutdown_block_reason(hwnd: isize) {
     }
 }
 
-/// Never block Windows reboot or shutdown (unsaved content is atomically recovered to
-/// `%LOCALAPPDATA%\RustWin\data\pad-recovery.txt` on `WM_QUERYENDSESSION`).
-fn query_end_session_result(_dirty: bool) -> isize {
-    1
+/// Allows Windows shutdown/reboot ONLY when the buffer is clean OR when dirty unsaved notes
+/// were durably backed up (`save_ok == true`). Returns `0` to block shutdown on backup failure
+/// so unsaved user notes are never silently discarded.
+fn query_end_session_result(dirty: bool, save_ok: bool) -> isize {
+    if !dirty || save_ok { 1 } else { 0 }
 }
 
 fn update_title() {
@@ -1285,14 +1510,18 @@ fn save_to_path(path: &Path) -> bool {
     let encoded = text::encode_file_bytes(&raw, target_enc, eol);
     match write_atomic_bytes(path, &encoded) {
         Ok(()) => {
-            STATE.with(|c| {
-                if let Some(s) = c.borrow_mut().as_mut() {
+            let rec_to_clean = STATE.with(|c| {
+                c.borrow_mut().as_mut().map(|s| {
                     s.file_path = Some(path.to_path_buf());
                     s.encoding = target_enc;
                     s.dirty = false;
                     s.last_find_msg = if ru { "СОХРАНЕНО" } else { "SAVED" }.into();
-                }
+                    s.recovery_path.clone()
+                })
             });
+            if let Some(rec) = rec_to_clean {
+                remove_recovery_pair(&rec);
+            }
             update_title();
             refresh_metrics();
             true
@@ -2546,18 +2775,45 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
         }
         WM_QUERYENDSESSION => {
             let dirty_ctx = STATE.with(|c| {
-                c.borrow()
-                    .as_ref()
-                    .and_then(|st| st.dirty.then_some((st.h, st.eol)))
+                c.borrow().as_ref().and_then(|st| {
+                    st.dirty.then(|| {
+                        (
+                            st.h,
+                            st.encoding,
+                            st.eol,
+                            st.file_path.clone(),
+                            st.recovery_path.clone(),
+                            st.ru,
+                        )
+                    })
+                })
             });
-            if let Some((h, eol)) = dirty_ctx {
+            let is_dirty = dirty_ctx.is_some();
+            let save_ok = if let Some((h, encoding, eol, file_path, rec_path, ru)) = dirty_ctx {
                 let u16s = read_window_utf16(h.edit);
                 let raw = String::from_utf16_lossy(&u16s);
-                let encoded = text::encode_file_bytes(&raw, "UTF-8", eol);
-                let _ = autosave_recovery_bytes(&pad_recovery_path(), &encoded);
+                let encoded = text::encode_file_bytes(&raw, encoding, eol);
+                let ok = autosave_recovery_snapshot(&rec_path, &encoded, file_path.as_deref())
+                    .is_ok();
+                if !ok {
+                    let reason = wide(if ru {
+                        "Не удалось сохранить резервную копию несохранённых заметок"
+                    } else {
+                        "Unsaved notes could not be backed up"
+                    });
+                    unsafe {
+                        let _ = ShutdownBlockReasonCreate(hwnd, reason.as_ptr());
+                    }
+                }
+                ok
+            } else {
+                true
+            };
+            let allow = query_end_session_result(is_dirty, save_ok);
+            if allow != 0 {
+                clear_shutdown_block_reason(hwnd);
             }
-            clear_shutdown_block_reason(hwnd);
-            query_end_session_result(dirty_ctx.is_some())
+            allow
         }
         WM_ENDSESSION => {
             if wparam != 0 {
@@ -2581,6 +2837,9 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
             }
             let taken = STATE.with(|c| c.borrow_mut().take());
             if let Some(st) = taken {
+                if !st.dirty {
+                    remove_recovery_pair(&st.recovery_path);
+                }
                 unsafe {
                     for h in [
                         st.brush_void,
@@ -2836,6 +3095,11 @@ fn main() {
                 word_wrap: true,
                 font_pt: 11,
                 file_path: None,
+                recovery_path: pad_recovery_path_in_dir(
+                    &pad_recovery_dir(),
+                    std::process::id(),
+                    unix_now_ms(),
+                ),
                 encoding: "UTF-8",
                 eol: text::LineEnding::Crlf,
                 dirty: false,
@@ -2861,12 +3125,15 @@ fn main() {
         layout_children();
         if let Some(ref p) = open_arg {
             load_file_into_editor(p);
-        } else {
+        } else if bench_exit || !try_recover_unsaved_draft() {
             update_title();
         }
 
         ShowWindow(hwnd_main, SW_SHOW);
         UpdateWindow(hwnd_main);
+        if !bench_exit {
+            let _ = SetForegroundWindow(hwnd_main);
+        }
         SetFocus(hwnd_edit);
 
         if bench_exit {
@@ -2902,9 +3169,11 @@ mod tests {
     fn query_end_session_blocks_when_dirty_and_allows_when_clean() {
         assert_eq!(WM_QUERYENDSESSION, 0x0011);
         assert_eq!(WM_ENDSESSION, 0x0016);
-        // Pad MUST NEVER block Windows reboot/shutdown — dirty buffers auto-save to pad-recovery.txt.
-        assert_eq!(query_end_session_result(true), 1);
-        assert_eq!(query_end_session_result(false), 1);
+        // Dirty buffer whose backup FAILS must block shutdown (`0`); saved or clean buffers allow (`1`).
+        assert_eq!(query_end_session_result(true, false), 0);
+        assert_eq!(query_end_session_result(true, true), 1);
+        assert_eq!(query_end_session_result(false, false), 1);
+        assert_eq!(query_end_session_result(false, true), 1);
     }
 
     #[test]
@@ -2914,11 +3183,91 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
-        let target = base.join("data").join("pad-recovery.txt");
+        let dir = base.join("data").join("recovery");
+        let target = pad_recovery_path_in_dir(&dir, 4242, 1_700_000_000_001);
         autosave_recovery_bytes(&target, b"unsaved note\r\nline 2").expect("first write");
         assert_eq!(fs::read(&target).unwrap(), b"unsaved note\r\nline 2");
         autosave_recovery_bytes(&target, b"").expect("overwrite empty");
         assert_eq!(fs::read(&target).unwrap(), b"");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recovery_per_instance_files_never_clobber_sibling_windows() {
+        let base = std::env::temp_dir().join(format!(
+            "rustwin-pad-siblings-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("recovery");
+        let p1 = pad_recovery_path_in_dir(&dir, 1001, 1_700_000_000_100);
+        let p2 = pad_recovery_path_in_dir(&dir, 1002, 1_700_000_000_200);
+        assert_ne!(p1, p2);
+
+        let orig1 = base.join("draft_one.txt");
+        let orig2 = base.join("draft_two.txt");
+        autosave_recovery_snapshot(&p1, b"window one content", Some(&orig1)).expect("save win1");
+        autosave_recovery_snapshot(&p2, b"window two content", Some(&orig2)).expect("save win2");
+
+        assert_eq!(fs::read(&p1).unwrap(), b"window one content");
+        assert_eq!(fs::read(&p2).unwrap(), b"window two content");
+        assert_eq!(
+            parse_recovery_meta(&fs::read_to_string(pad_recovery_meta_path(&p1)).unwrap()),
+            Some(orig1)
+        );
+        assert_eq!(
+            parse_recovery_meta(&fs::read_to_string(pad_recovery_meta_path(&p2)).unwrap()),
+            Some(orig2)
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recovery_discovery_roundtrip_reads_newest_txt_and_meta_skipping_live_pid() {
+        let base = std::env::temp_dir().join(format!(
+            "rustwin-pad-discover-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("recovery");
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // Unrelated file must be ignored
+        fs::write(dir.join("notes.txt"), b"ignore me").expect("unrelated");
+
+        let older = pad_recovery_path_in_dir(&dir, 2001, 1_700_000_000_100);
+        let newest_dead = pad_recovery_path_in_dir(&dir, 2002, 1_700_000_000_500);
+        let newest_live = pad_recovery_path_in_dir(&dir, 2003, 1_700_000_000_900);
+        let orig = base.join("restored_note.txt");
+
+        autosave_recovery_snapshot(&older, b"older draft", None).expect("older");
+        autosave_recovery_snapshot(&newest_dead, b"newest dead draft\r\nline2", Some(&orig))
+            .expect("newest dead");
+        autosave_recovery_snapshot(&newest_live, b"live sibling draft", None).expect("newest live");
+
+        // PID 2003 is live -> must be skipped in favor of 2002
+        let found = discover_newest_recovery_in_dir(&dir, |pid| pid == 2003)
+            .expect("should recover newest non-live draft");
+        assert_eq!(found.txt_path, newest_dead);
+        assert_eq!(found.bytes, b"newest dead draft\r\nline2");
+        assert_eq!(found.original_path, Some(orig));
+
+        // Removing consumed pair deletes both .txt and .meta while leaving older & live untouched
+        remove_recovery_pair(&found.txt_path);
+        assert!(!newest_dead.exists());
+        assert!(!pad_recovery_meta_path(&newest_dead).exists());
+        assert!(older.exists());
+        assert!(newest_live.exists());
+
+        // Adversarial meta check: relative, UNC, device, or NUL paths must be rejected
+        assert_eq!(parse_recovery_meta("file_path=relative\\note.txt\n"), None);
+        assert_eq!(parse_recovery_meta("file_path=\\\\server\\share\\note.txt\n"), None);
+        assert_eq!(parse_recovery_meta("file_path=\\\\.\\PhysicalDrive0\n"), None);
+        assert_eq!(parse_recovery_meta("file_path=C:\\bad\0path.txt\n"), None);
+        assert_eq!(parse_recovery_meta(""), None);
+        assert_eq!(parse_recovery_filename("pad-recovery-bad.txt"), None);
+        assert_eq!(parse_recovery_filename("pad-recovery-123-456.txt"), Some((123, 456)));
+
         let _ = fs::remove_dir_all(&base);
     }
 

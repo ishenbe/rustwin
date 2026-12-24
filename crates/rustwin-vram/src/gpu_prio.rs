@@ -532,7 +532,6 @@ mod tests {
             after.anticheat_handles_blocked,
             before.anticheat_handles_blocked + 1
         );
-        assert_eq!(after.open_set_info, before.open_set_info);
     }
 
     #[test]

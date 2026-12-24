@@ -24,7 +24,7 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::json_escape;
@@ -37,9 +37,19 @@ const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_DUPLICATE: u32 = 0x0002;
 const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
 const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+const TOKEN_USER_CLASS: u32 = 1;
+const TOKEN_OWNER_CLASS: u32 = 4;
+const TOKEN_DEFAULT_DACL_CLASS: u32 = 6;
 const TOKEN_LINKED_TOKEN_CLASS: u32 = 19;
 const TOKEN_ELEVATION_CLASS: u32 = 20;
 const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25;
+const TOKEN_LOGON_SID_CLASS: u32 = 28;
+const ACL_REVISION: u32 = 2;
+const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const GENERIC_ALL: u32 = 0x1000_0000;
+const GENERIC_READ_EXECUTE: u32 = 0xA000_0000;
+const STANDARD_ALL_ACCESS_MASK: u32 = 0x001F_0000;
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 const SECURITY_IMPERSONATION: u32 = 2;
 const TOKEN_PRIMARY: u32 = 1;
@@ -47,6 +57,8 @@ const LUA_TOKEN: u32 = 0x0000_0004;
 const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
 const LOGON_WITH_PROFILE: u32 = 0x0000_0001;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const WAIT_OBJECT_0: u32 = 0;
+const ERROR_SERVICE_DISABLED: u32 = 1058;
 
 const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
 const HKEY_LOCAL_MACHINE: isize = -2147483646; // 0x80000002
@@ -63,9 +75,6 @@ const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: u32 = 5;
 const INPUT_KEYBOARD: u32 = 1;
 const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
 const KEYEVENTF_KEYUP: u32 = 0x0002;
-const VK_SHIFT: u16 = 0x10;
-const VK_CONTROL: u16 = 0x11;
-const VK_MENU: u16 = 0x12;
 const VK_LWIN: u16 = 0x5B;
 const VK_RWIN: u16 = 0x5C;
 const VK_LSHIFT: u16 = 0xA0;
@@ -74,6 +83,11 @@ const VK_LCONTROL: u16 = 0xA2;
 const VK_RCONTROL: u16 = 0xA3;
 const VK_LMENU: u16 = 0xA4;
 const VK_RMENU: u16 = 0xA5;
+
+const SPI_GETFOREGROUNDLOCKTIMEOUT: u32 = 0x2000;
+const SPI_SETFOREGROUNDLOCKTIMEOUT: u32 = 0x2001;
+const SPIF_UPDATEINIFILE: u32 = 0x0001;
+const SPIF_SENDCHANGE: u32 = 0x0002;
 
 const GWL_STYLE: i32 = -16;
 const GWL_EXSTYLE: i32 = -20;
@@ -112,6 +126,26 @@ struct MemoryStatusEx {
     ull_total_virtual: u64,
     ull_avail_virtual: u64,
     ull_avail_extended_virtual: u64,
+}
+
+/// Exact Win64 SDK `PERFORMANCE_INFORMATION` (104 bytes) returned by `K32GetPerformanceInfo`
+/// for true system-wide commit charge unaffected by per-Job commit limits.
+#[repr(C)]
+struct PerformanceInformation {
+    cb: u32,
+    commit_total: usize,
+    commit_limit: usize,
+    commit_peak: usize,
+    physical_total: usize,
+    physical_available: usize,
+    system_cache: usize,
+    kernel_total: usize,
+    kernel_paged: usize,
+    kernel_nonpaged: usize,
+    page_size: usize,
+    handle_count: u32,
+    process_count: u32,
+    thread_count: u32,
 }
 
 #[repr(C)]
@@ -178,6 +212,52 @@ struct SidAndAttributes {
 #[repr(C)]
 struct TokenMandatoryLabel {
     label: SidAndAttributes,
+}
+
+#[repr(C)]
+struct TokenOwner {
+    owner: *mut c_void,
+}
+
+#[repr(C)]
+struct TokenDefaultDacl {
+    default_dacl: *mut c_void,
+}
+
+#[repr(C)]
+struct TokenGroups {
+    group_count: u32,
+    groups: [SidAndAttributes; 1],
+}
+
+#[repr(C)]
+struct AclHeader {
+    acl_revision: u8,
+    sbz1: u8,
+    acl_size: u16,
+    ace_count: u16,
+    sbz2: u16,
+}
+
+#[repr(C)]
+struct AceHeader {
+    ace_type: u8,
+    ace_flags: u8,
+    ace_size: u16,
+}
+
+#[repr(C)]
+struct AccessAllowedAceHeader {
+    header: AceHeader,
+    mask: u32,
+    sid_start: u32,
+}
+
+#[repr(C)]
+struct AclSizeInformation {
+    ace_count: u32,
+    acl_bytes_in_use: u32,
+    acl_bytes_free: u32,
 }
 
 #[repr(C)]
@@ -327,6 +407,7 @@ pub fn mono_font_fallback() -> &'static str {
 unsafe extern "system" {
     fn GetCurrentProcess() -> isize;
     fn GetCurrentProcessId() -> u32;
+    fn GetLastError() -> u32;
     fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
     fn QueryFullProcessImageNameW(
         h_process: isize,
@@ -335,9 +416,14 @@ unsafe extern "system" {
         lpdw_size: *mut u32,
     ) -> i32;
     fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+    fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
     fn CloseHandle(h_object: isize) -> i32;
     fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    fn K32GetPerformanceInfo(
+        p_performance_information: *mut PerformanceInformation,
+        cb: u32,
+    ) -> i32;
     fn GetSystemInfo(lp_system_info: *mut SystemInfo);
 }
 
@@ -381,7 +467,23 @@ unsafe extern "system" {
         new_token_handle: *mut isize,
     ) -> i32;
     fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> i32;
-    fn GetLengthSid(p_sid: *mut c_void) -> u32;
+    fn GetLengthSid(p_sid: *const c_void) -> u32;
+    fn EqualSid(p_sid1: *const c_void, p_sid2: *const c_void) -> i32;
+    fn IsValidSid(p_sid: *const c_void) -> i32;
+    fn InitializeAcl(p_acl: *mut c_void, n_acl_length: u32, dw_acl_revision: u32) -> i32;
+    fn AddAccessAllowedAce(
+        p_acl: *mut c_void,
+        dw_ace_revision: u32,
+        access_mask: u32,
+        p_sid: *const c_void,
+    ) -> i32;
+    fn GetAce(p_acl: *const c_void, dw_ace_index: u32, p_ace: *mut *mut c_void) -> i32;
+    fn GetAclInformation(
+        p_acl: *const c_void,
+        p_acl_information: *mut c_void,
+        n_acl_information_length: u32,
+        dw_acl_information_class: u32,
+    ) -> i32;
     fn CreateProcessWithTokenW(
         h_token: isize,
         dw_logon_flags: u32,
@@ -430,6 +532,13 @@ unsafe extern "system" {
     fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfoWin) -> i32;
     fn GetAsyncKeyState(v_key: i32) -> i16;
     fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
+    fn PostMessageW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
+    fn SystemParametersInfoW(
+        ui_action: u32,
+        ui_param: u32,
+        pv_param: *mut c_void,
+        f_win_ini: u32,
+    ) -> i32;
     fn SendMessageTimeoutW(
         hwnd: isize,
         msg: u32,
@@ -622,12 +731,64 @@ impl CommitMemoryStatus {
             total_commit_mib: total_page_file_bytes / MIB,
         }
     }
+    /// Overflow-safe conversion from true system-wide `K32GetPerformanceInfo` page counters.
+    pub fn from_performance_info(
+        commit_total: u64,
+        commit_limit: u64,
+        physical_total: u64,
+        physical_available: u64,
+        page_size: u64,
+    ) -> Self {
+        const MIB: u128 = 1024 * 1024;
+        let ps = u128::from(page_size);
+        let total_phys_bytes = u128::from(physical_total).saturating_mul(ps);
+        let avail_phys_bytes = u128::from(physical_available).saturating_mul(ps);
+        let total_commit_bytes = u128::from(commit_limit).saturating_mul(ps);
+        let used_commit_bytes = u128::from(commit_total).saturating_mul(ps);
+        let avail_commit_bytes = total_commit_bytes.saturating_sub(used_commit_bytes);
+
+        let ram_load_pct = if physical_total == 0 {
+            0
+        } else {
+            let used_phys = physical_total.saturating_sub(physical_available);
+            ((u128::from(used_phys) * 100) / u128::from(physical_total)).min(100) as u32
+        };
+        let commit_load_pct = if commit_limit == 0 {
+            0
+        } else {
+            ((u128::from(commit_total) * 100) / u128::from(commit_limit)).min(100) as u32
+        };
+
+        Self {
+            ram_load_pct,
+            avail_phys_mib: (avail_phys_bytes / MIB).min(u128::from(u64::MAX)) as u64,
+            total_phys_mib: (total_phys_bytes / MIB).min(u128::from(u64::MAX)) as u64,
+            commit_load_pct,
+            avail_commit_mib: (avail_commit_bytes / MIB).min(u128::from(u64::MAX)) as u64,
+            total_commit_mib: (total_commit_bytes / MIB).min(u128::from(u64::MAX)) as u64,
+        }
+    }
 }
 
-/// Lightweight physical RAM + Windows commit-charge query via `GlobalMemoryStatusEx` only
-/// (zero privilege escalation, zero `OpenProcess`, zero `NtQuerySystemInformation` calls).
+/// System-wide physical RAM + Windows commit-charge query via `K32GetPerformanceInfo`
+/// (unaffected by Job Object commit limits), falling back to `GlobalMemoryStatusEx` only if needed.
 pub fn query_commit_memory_status() -> CommitMemoryStatus {
     unsafe {
+        let mut pi: PerformanceInformation = zeroed();
+        pi.cb = size_of::<PerformanceInformation>() as u32;
+        if K32GetPerformanceInfo(&mut pi, pi.cb) != 0
+            && pi.page_size > 0
+            && pi.physical_total > 0
+            && pi.commit_limit > 0
+        {
+            return CommitMemoryStatus::from_performance_info(
+                pi.commit_total as u64,
+                pi.commit_limit as u64,
+                pi.physical_total as u64,
+                pi.physical_available as u64,
+                pi.page_size as u64,
+            );
+        }
         let mut ms: MemoryStatusEx = zeroed();
         ms.dw_length = size_of::<MemoryStatusEx>() as u32;
         if GlobalMemoryStatusEx(&mut ms) != 0 {
@@ -641,6 +802,37 @@ pub fn query_commit_memory_status() -> CommitMemoryStatus {
         } else {
             CommitMemoryStatus::default()
         }
+    }
+}
+
+/// Queries live Windows `SPI_GETFOREGROUNDLOCKTIMEOUT` in milliseconds (`0`..`200_000` normal;
+/// values like `2147483647` indicate broken foreground focus lockout).
+pub fn query_foreground_lock_timeout_ms() -> Option<u32> {
+    let mut ms: u32 = 0;
+    // SAFETY: `ms` is a valid aligned `u32` out-pointer for `SPI_GETFOREGROUNDLOCKTIMEOUT`.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETFOREGROUNDLOCKTIMEOUT,
+            0,
+            (&raw mut ms).cast(),
+            0,
+        )
+    };
+    (ok != 0).then_some(ms)
+}
+
+/// Resets Windows `SPI_SETFOREGROUNDLOCKTIMEOUT` to `ms` milliseconds (`0` recommended for rescue),
+/// updating both live session and user profile (`SPIF_UPDATEINIFILE | SPIF_SENDCHANGE`).
+pub fn reset_foreground_lock_timeout_ms(ms: u32) -> bool {
+    // SAFETY: Per Win32 SDK, `SPI_SETFOREGROUNDLOCKTIMEOUT` passes the timeout integer directly
+    // in `pvParam` (cast to `PVOID`), NOT a pointer to a `u32`.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETFOREGROUNDLOCKTIMEOUT,
+            0,
+            ms as usize as *mut c_void,
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        ) != 0
     }
 }
 
@@ -665,30 +857,34 @@ fn build_modifier_keyup_input(vk: u16) -> WinInput {
     }
 }
 
-/// Releases any currently stuck modifier keys (`Shift`, `Ctrl`, `Alt`, `Win` left/right) by
-/// synthesizing `KEYEVENTF_KEYUP` via `user32::SendInput` (zero admin required).
-/// Returns the number of keyup events successfully injected.
-pub fn release_stuck_modifier_keys() -> u32 {
-    const MODIFIER_PAIRS: [(u16, u16); 8] = [
-        (VK_LSHIFT, VK_SHIFT),
-        (VK_RSHIFT, VK_SHIFT),
-        (VK_LCONTROL, VK_CONTROL),
-        (VK_RCONTROL, VK_CONTROL),
-        (VK_LMENU, VK_MENU),
-        (VK_RMENU, VK_MENU),
-        (VK_LWIN, VK_LWIN),
-        (VK_RWIN, VK_RWIN),
-    ];
-    let mut inputs: Vec<WinInput> = Vec::with_capacity(MODIFIER_PAIRS.len());
-    for &(vk, generic_vk) in &MODIFIER_PAIRS {
-        // SAFETY: Pure read-only Win32 key state query.
-        let is_down = unsafe {
-            GetAsyncKeyState(i32::from(vk)) < 0 || GetAsyncKeyState(i32::from(generic_vk)) < 0
-        };
-        if is_down {
+const SIDE_SPECIFIC_MODIFIER_VKS: [u16; 8] = [
+    VK_LSHIFT,
+    VK_RSHIFT,
+    VK_LCONTROL,
+    VK_RCONTROL,
+    VK_LMENU,
+    VK_RMENU,
+    VK_LWIN,
+    VK_RWIN,
+];
+
+fn collect_pressed_modifier_keyups<F: Fn(u16) -> bool>(is_vk_down: F) -> Vec<WinInput> {
+    let mut inputs: Vec<WinInput> = Vec::with_capacity(SIDE_SPECIFIC_MODIFIER_VKS.len());
+    for &vk in &SIDE_SPECIFIC_MODIFIER_VKS {
+        if is_vk_down(vk) {
             inputs.push(build_modifier_keyup_input(vk));
         }
     }
+    inputs
+}
+
+/// Releases any currently stuck modifier keys (`Shift`, `Ctrl`, `Alt`, `Win` left/right) by
+/// checking each side-specific virtual key individually and synthesizing `KEYEVENTF_KEYUP`
+/// via `user32::SendInput` (zero admin required).
+/// Returns the number of keyup events successfully injected.
+pub fn release_stuck_modifier_keys() -> u32 {
+    // SAFETY: Pure read-only Win32 key state query per side-specific VK.
+    let inputs = collect_pressed_modifier_keyups(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 });
     if inputs.is_empty() {
         return 0;
     }
@@ -1543,7 +1739,254 @@ fn current_session_id() -> Option<u32> {
     (ok != 0).then_some(sid)
 }
 
-fn query_pid_full_path(pid: u32) -> Option<String> {
+/// Token elevation, owner, and DefaultDACL audit snapshot for a running process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessTokenAudit {
+    pub pid: u32,
+    pub name: String,
+    pub elevated: bool,
+    pub owner_is_user: bool,
+    pub user_in_default_dacl: bool,
+}
+
+struct LocalMemGuard(*mut c_void);
+impl Drop for LocalMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Memory allocated by `ConvertStringSidToSidW` (`LocalAlloc`).
+            unsafe {
+                let _ = LocalFree(self.0);
+            }
+            self.0 = null_mut();
+        }
+    }
+}
+
+unsafe fn query_token_info_aligned(tok: isize, class: u32, min_bytes: usize) -> Option<Vec<u64>> {
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(tok, class, null_mut(), 0, &mut needed) };
+    if (needed as usize) < min_bytes || needed > 65_536 {
+        return None;
+    }
+    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+    let ok = unsafe {
+        GetTokenInformation(
+            tok,
+            class,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 8) as u32,
+            &mut needed,
+        )
+    };
+    if ok != 0 { Some(buf) } else { None }
+}
+
+/// Repairs `TokenOwner` (to `TokenUser`) and `TokenDefaultDacl` (`TokenUser: GENERIC_ALL`,
+/// `SYSTEM: GENERIC_ALL`, and `TokenLogonSid: GENERIC_READ | GENERIC_EXECUTE` if present)
+/// on a primary token before spawning a Medium-IL child.
+///
+/// Fails closed (`false`) if EITHER `TokenOwner` OR `TokenDefaultDacl` cannot be updated,
+/// ensuring neither Tier 3 restricted tokens nor a poisoned Tier 2 donor can leak an
+/// Administrators-owned or user-inaccessible DefaultDACL onto UI children.
+unsafe fn repair_token_defaults(primary: isize) -> bool {
+    let Some(user_buf) =
+        (unsafe { query_token_info_aligned(primary, TOKEN_USER_CLASS, size_of::<SidAndAttributes>()) })
+    else {
+        return false;
+    };
+    let user_sid = unsafe { (*(user_buf.as_ptr().cast::<SidAndAttributes>())).sid };
+    if user_sid.is_null() || unsafe { IsValidSid(user_sid) } == 0 {
+        return false;
+    }
+    let user_sid_len = unsafe { GetLengthSid(user_sid) } as usize;
+    if !(8..=256).contains(&user_sid_len) {
+        return false;
+    }
+
+    // Optional TokenLogonSid (class 28 returns TOKEN_GROUPS with the session logon SID).
+    let logon_buf =
+        unsafe { query_token_info_aligned(primary, TOKEN_LOGON_SID_CLASS, size_of::<TokenGroups>()) };
+    let logon_sid: Option<(*mut c_void, usize)> = logon_buf.as_ref().and_then(|buf| {
+        let tg = unsafe { &*(buf.as_ptr().cast::<TokenGroups>()) };
+        if tg.group_count == 0 {
+            return None;
+        }
+        let sid = tg.groups[0].sid;
+        if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+            return None;
+        }
+        if unsafe { EqualSid(sid, user_sid) } != 0 {
+            return None;
+        }
+        let len = unsafe { GetLengthSid(sid) } as usize;
+        (8..=256).contains(&len).then_some((sid, len))
+    });
+
+    // Built-in LocalSystem SID (`S-1-5-18`)
+    let sys_w = to_wide_nul("S-1-5-18");
+    let mut sys_sid_raw: *mut c_void = null_mut();
+    if unsafe { ConvertStringSidToSidW(sys_w.as_ptr(), &mut sys_sid_raw) } == 0
+        || sys_sid_raw.is_null()
+    {
+        return false;
+    }
+    let _sys_guard = LocalMemGuard(sys_sid_raw);
+    let sys_sid_len = unsafe { GetLengthSid(sys_sid_raw) } as usize;
+    if !(8..=256).contains(&sys_sid_len) {
+        return false;
+    }
+
+    let ace_fixed = size_of::<AccessAllowedAceHeader>() - size_of::<u32>();
+    let mut acl_bytes = size_of::<AclHeader>()
+        + (ace_fixed + user_sid_len)
+        + (ace_fixed + sys_sid_len);
+    if let Some((_, logon_len)) = logon_sid {
+        acl_bytes += ace_fixed + logon_len;
+    }
+    let acl_bytes = (acl_bytes + 7) & !7;
+    if acl_bytes > u16::MAX as usize {
+        return false;
+    }
+    let mut acl_buf = vec![0u64; acl_bytes / 8];
+    let acl_ptr = acl_buf.as_mut_ptr().cast::<c_void>();
+    if unsafe { InitializeAcl(acl_ptr, acl_bytes as u32, ACL_REVISION) } == 0 {
+        return false;
+    }
+    if unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, GENERIC_ALL, user_sid) } == 0 {
+        return false;
+    }
+    if unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, GENERIC_ALL, sys_sid_raw) } == 0 {
+        return false;
+    }
+    if let Some((lsid, _)) = logon_sid
+        && unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, GENERIC_READ_EXECUTE, lsid) } == 0
+    {
+        return false;
+    }
+
+    let owner = TokenOwner { owner: user_sid };
+    let owner_ok = unsafe {
+        SetTokenInformation(
+            primary,
+            TOKEN_OWNER_CLASS,
+            (&raw const owner).cast(),
+            size_of::<TokenOwner>() as u32,
+        ) != 0
+    };
+    if !owner_ok {
+        return false;
+    }
+
+    let default_dacl = TokenDefaultDacl {
+        default_dacl: acl_ptr,
+    };
+    unsafe {
+        SetTokenInformation(
+            primary,
+            TOKEN_DEFAULT_DACL_CLASS,
+            (&raw const default_dacl).cast(),
+            size_of::<TokenDefaultDacl>() as u32,
+        ) != 0
+    }
+}
+
+unsafe fn inspect_token_owner_and_dacl(tok: isize, require_exact_generic_all: bool) -> Option<(bool, bool, bool)> {
+    let elevated = unsafe { token_is_elevated(tok) };
+    let user_buf =
+        unsafe { query_token_info_aligned(tok, TOKEN_USER_CLASS, size_of::<SidAndAttributes>()) }?;
+    let user_sid = unsafe { (*(user_buf.as_ptr().cast::<SidAndAttributes>())).sid };
+    if user_sid.is_null() || unsafe { IsValidSid(user_sid) } == 0 {
+        return None;
+    }
+
+    let owner_buf =
+        unsafe { query_token_info_aligned(tok, TOKEN_OWNER_CLASS, size_of::<TokenOwner>()) }?;
+    let owner_sid = unsafe { (*(owner_buf.as_ptr().cast::<TokenOwner>())).owner };
+    let owner_is_user = !owner_sid.is_null()
+        && unsafe { IsValidSid(owner_sid) != 0 && EqualSid(owner_sid, user_sid) != 0 };
+
+    let dacl_buf = unsafe {
+        query_token_info_aligned(tok, TOKEN_DEFAULT_DACL_CLASS, size_of::<TokenDefaultDacl>())
+    }?;
+    let dacl_ptr = unsafe { (*(dacl_buf.as_ptr().cast::<TokenDefaultDacl>())).default_dacl };
+    let mut user_in_default_dacl = false;
+    if !dacl_ptr.is_null() {
+        let mut acl_info = AclSizeInformation {
+            ace_count: 0,
+            acl_bytes_in_use: 0,
+            acl_bytes_free: 0,
+        };
+        if unsafe {
+            GetAclInformation(
+                dacl_ptr,
+                (&raw mut acl_info).cast(),
+                size_of::<AclSizeInformation>() as u32,
+                ACL_SIZE_INFORMATION_CLASS,
+            ) != 0
+        } {
+            for idx in 0..acl_info.ace_count {
+                let mut ace_ptr: *mut c_void = null_mut();
+                if unsafe { GetAce(dacl_ptr, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                    continue;
+                }
+                let hdr = unsafe { &*(ace_ptr.cast::<AceHeader>()) };
+                if hdr.ace_type != ACCESS_ALLOWED_ACE_TYPE
+                    || (hdr.ace_size as usize) < size_of::<AccessAllowedAceHeader>()
+                {
+                    continue;
+                }
+                let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAceHeader>()) };
+                let ace_sid = (&raw const ace.sid_start).cast::<c_void>();
+                if unsafe { IsValidSid(ace_sid) != 0 && EqualSid(ace_sid, user_sid) != 0 } {
+                    let mask_ok = if require_exact_generic_all {
+                        (ace.mask & GENERIC_ALL) == GENERIC_ALL
+                    } else {
+                        (ace.mask & GENERIC_ALL) != 0
+                            || (ace.mask & STANDARD_ALL_ACCESS_MASK) == STANDARD_ALL_ACCESS_MASK
+                    };
+                    if mask_ok {
+                        user_in_default_dacl = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Some((elevated, owner_is_user, user_in_default_dacl))
+}
+
+/// Audits a running process's token elevation, `TokenOwner == TokenUser`, and whether `TokenUser`
+/// holds full access in `TokenDefaultDacl`, using `audited_open_process` (`PROCESS_QUERY_LIMITED_INFORMATION`).
+pub fn audit_process_token_dacl(pid: u32, name: &str) -> Option<ProcessTokenAudit> {
+    if pid <= 4 {
+        return None;
+    }
+    let hproc = crate::gpu_prio::audited_open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid, None);
+    if hproc == 0 {
+        return None;
+    }
+    unsafe {
+        let mut tok: isize = 0;
+        let ok = OpenProcessToken(hproc, TOKEN_QUERY, &mut tok) != 0;
+        let _ = CloseHandle(hproc);
+        if !ok || tok == 0 {
+            return None;
+        }
+        let inspected = inspect_token_owner_and_dacl(tok, false);
+        let _ = CloseHandle(tok);
+        inspected.map(|(elevated, owner_is_user, user_in_default_dacl)| ProcessTokenAudit {
+            pid,
+            name: name.to_string(),
+            elevated,
+            owner_is_user,
+            user_in_default_dacl,
+        })
+    }
+}
+
+/// Queries the full Win32 executable path of `pid` via `audited_open_process` + `QueryFullProcessImageNameW`.
+pub fn query_pid_full_path(pid: u32) -> Option<String> {
     let h = crate::gpu_prio::audited_open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid, None);
     if h == 0 {
         return None;
@@ -1559,6 +2002,134 @@ fn query_pid_full_path(pid: u32) -> Option<String> {
             None
         }
     }
+}
+
+fn split_win32_cmdline_tokens(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    for ch in cmd.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    out.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    out
+}
+
+fn push_candidate_exe_path(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return;
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() || !trimmed.to_ascii_lowercase().ends_with(".exe") {
+        return;
+    }
+    let norm = trimmed.replace('/', "\\");
+    if !out.iter().any(|e| e.eq_ignore_ascii_case(&norm)) {
+        out.push(norm);
+    }
+}
+
+/// Parses Stage B shell executable paths (`--host <path>`, `--host=<path>`, and the shell exe itself)
+/// from a `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell` command string.
+pub fn parse_stage_b_shell_donor_paths(shell_cmd: &str) -> Vec<String> {
+    let tokens = split_win32_cmdline_tokens(shell_cmd);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i].trim();
+        if tok.eq_ignore_ascii_case("--host") {
+            if let Some(next) = tokens.get(i + 1) {
+                push_candidate_exe_path(&mut out, next);
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = tok
+            .strip_prefix("--host=")
+            .or_else(|| tok.strip_prefix("--HOST="))
+        {
+            push_candidate_exe_path(&mut out, val);
+        }
+        i += 1;
+    }
+    if let Some(first) = tokens.first() {
+        push_candidate_exe_path(&mut out, first);
+    }
+    out
+}
+
+/// Reads `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell` and returns any
+/// validated Stage B shell host / guard executable paths (zero hardcoded paths).
+pub fn parse_stage_b_shell_donor_paths_from_registry() -> Vec<String> {
+    let Some(shell) = reg_read_string(
+        HKEY_CURRENT_USER,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+        "Shell",
+    ) else {
+        return Vec::new();
+    };
+    parse_stage_b_shell_donor_paths(&shell)
+}
+
+#[derive(Debug, Clone)]
+struct SpawnFailureRecord {
+    exe: String,
+    tier: &'static str,
+    win32_err: u32,
+}
+
+static LAST_SPAWN_FAILURE: OnceLock<Mutex<Option<SpawnFailureRecord>>> = OnceLock::new();
+
+fn record_spawn_failure(exe: &Path, tier: &'static str, win32_err: u32) {
+    let exe_name = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown.exe")
+        .to_string();
+    if let Ok(mut guard) = LAST_SPAWN_FAILURE.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some(SpawnFailureRecord {
+            exe: exe_name,
+            tier,
+            win32_err,
+        });
+    }
+}
+
+/// Returns the most recent Medium-IL spawn failure summary (exe basename, tier, Win32 error code)
+/// so UI/tray/Doctor callers can surface errors such as disabled `seclogon` (1058) instead of failing silently.
+pub fn last_spawn_failure() -> Option<String> {
+    let guard = LAST_SPAWN_FAILURE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()?;
+    let rec = guard.as_ref()?;
+    let hint = if rec.win32_err == ERROR_SERVICE_DISABLED {
+        " (seclogon service disabled)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "{} failed at {} (win32 error {}){hint}",
+        rec.exe, rec.tier, rec.win32_err
+    ))
 }
 
 unsafe fn duplicate_medium_primary_from_pid(pid: u32, expected_session: Option<u32>) -> Option<isize> {
@@ -1605,6 +2176,12 @@ unsafe fn duplicate_medium_primary_from_pid(pid: u32, expected_session: Option<u
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SpawnOutcome {
+    spawned: bool,
+    exit_code: Option<u32>,
+}
+
 unsafe fn try_spawn_with_primary_token(
     primary: isize,
     exe: &Path,
@@ -1613,7 +2190,13 @@ unsafe fn try_spawn_with_primary_token(
     inherit_cwd: bool,
     wait_timeout_ms: Option<u32>,
     logon_flags: u32,
-) -> bool {
+) -> Result<Option<u32>, u32> {
+    // P0-1: Always repair TokenOwner + TokenDefaultDacl BEFORE spawning across ALL tiers
+    // so neither Tier 3 restricted tokens nor a poisoned Tier 2 donor can propagate a bad DACL.
+    if !unsafe { repair_token_defaults(primary) } {
+        let err = unsafe { GetLastError() };
+        return Err(if err != 0 { err } else { ERROR_ACCESS_DENIED });
+    }
     let mut cmdline = quote_win32_arg(&exe.to_string_lossy());
     for a in args {
         cmdline.push(' ');
@@ -1643,11 +2226,29 @@ unsafe fn try_spawn_with_primary_token(
             &mut pi,
         ) != 0
     };
-    if ok && pi.h_process != 0
+    if !ok {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            if pi.h_process != 0 {
+                let _ = CloseHandle(pi.h_process);
+            }
+            if pi.h_thread != 0 {
+                let _ = CloseHandle(pi.h_thread);
+            }
+        }
+        return Err(err);
+    }
+    let mut exit_code = None;
+    if pi.h_process != 0
         && let Some(timeout_ms) = wait_timeout_ms
     {
         unsafe {
-            let _ = WaitForSingleObject(pi.h_process, timeout_ms);
+            if WaitForSingleObject(pi.h_process, timeout_ms) == WAIT_OBJECT_0 {
+                let mut code = 0u32;
+                if GetExitCodeProcess(pi.h_process, &mut code) != 0 {
+                    exit_code = Some(code);
+                }
+            }
         }
     }
     unsafe {
@@ -1658,7 +2259,7 @@ unsafe fn try_spawn_with_primary_token(
             let _ = CloseHandle(pi.h_thread);
         }
     }
-    ok
+    Ok(exit_code)
 }
 
 /// Spawns a child GUI/HUD/browser process guaranteed NOT to escalate to Administrator when the
@@ -1684,6 +2285,7 @@ pub fn spawn_medium_integrity_opts(
         inherit_cwd,
         wait_exit.then_some(INFINITE),
     )
+    .spawned
 }
 
 /// Medium-IL launcher with a bounded wait timeout (prevents IPC handlers from hanging indefinitely).
@@ -1693,7 +2295,19 @@ pub fn spawn_medium_integrity_wait_timeout(
     hide_window: bool,
     timeout_ms: u32,
 ) -> bool {
-    spawn_medium_integrity_inner(exe, args, hide_window, false, Some(timeout_ms))
+    spawn_medium_integrity_inner(exe, args, hide_window, false, Some(timeout_ms)).spawned
+}
+
+/// Medium-IL launcher that waits up to `timeout_ms` and returns `Some(exit_code)` ONLY when the
+/// child spawned AND terminated within `timeout_ms` (`WAIT_OBJECT_0` + `GetExitCodeProcess`).
+pub fn spawn_medium_integrity_wait_exit(
+    exe: &Path,
+    args: &[&str],
+    hide_window: bool,
+    timeout_ms: u32,
+) -> Option<u32> {
+    let out = spawn_medium_integrity_inner(exe, args, hide_window, false, Some(timeout_ms));
+    if out.spawned { out.exit_code } else { None }
 }
 
 fn spawn_medium_integrity_inner(
@@ -1702,11 +2316,16 @@ fn spawn_medium_integrity_inner(
     hide_window: bool,
     inherit_cwd: bool,
     wait_timeout_ms: Option<u32>,
-) -> bool {
+) -> SpawnOutcome {
     if !exe.is_file() {
-        return false;
+        record_spawn_failure(exe, "preflight_missing_exe", 2);
+        return SpawnOutcome {
+            spawned: false,
+            exit_code: None,
+        };
     }
     if !is_confirmed_unprivileged() {
+        let mut prior_err: Option<(&'static str, u32)> = None;
         unsafe {
             let mut self_tok: isize = 0;
             if OpenProcessToken(
@@ -1716,7 +2335,11 @@ fn spawn_medium_integrity_inner(
             ) == 0
                 || self_tok == 0
             {
-                return false;
+                record_spawn_failure(exe, "open_self_token", GetLastError());
+                return SpawnOutcome {
+                    spawned: false,
+                    exit_code: None,
+                };
             }
 
             // Tier 1: UAC split-token `TokenLinkedToken`. Note: if `CreateProcessWithTokenW` fails
@@ -1744,8 +2367,10 @@ fn spawn_medium_integrity_inner(
                 );
                 let _ = CloseHandle(linked);
                 if dup != 0 && primary != 0 {
-                    let spawned = !token_is_elevated(primary)
-                        && try_spawn_with_primary_token(
+                    let res = if token_is_elevated(primary) {
+                        Err(ERROR_ACCESS_DENIED)
+                    } else {
+                        try_spawn_with_primary_token(
                             primary,
                             exe,
                             args,
@@ -1753,23 +2378,32 @@ fn spawn_medium_integrity_inner(
                             inherit_cwd,
                             wait_timeout_ms,
                             LOGON_WITH_PROFILE,
-                        );
+                        )
+                    };
                     let _ = CloseHandle(primary);
-                    if spawned {
-                        let _ = CloseHandle(self_tok);
-                        return true;
+                    match res {
+                        Ok(exit_code) => {
+                            let _ = CloseHandle(self_tok);
+                            return SpawnOutcome {
+                                spawned: true,
+                                exit_code,
+                            };
+                        }
+                        Err(e) => {
+                            prior_err = Some(("tier1_linked_token", e));
+                        }
                     }
                 }
             }
 
-            // Tier 2: Verified same-session desktop shell window or trusted install-dir `rustyfiles.exe`
+            // Tier 2: Verified same-session desktop shell window OR dynamic Stage B shell host / sibling `rustyfiles.exe`
             let my_sess = current_session_id();
             let shell_hwnd = GetShellWindow();
             if shell_hwnd != 0 {
                 let mut shell_pid = 0u32;
                 let _ = GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
                 if let Some(p) = duplicate_medium_primary_from_pid(shell_pid, my_sess) {
-                    let spawned = try_spawn_with_primary_token(
+                    let res = try_spawn_with_primary_token(
                         p,
                         exe,
                         args,
@@ -1779,39 +2413,83 @@ fn spawn_medium_integrity_inner(
                         LOGON_WITH_PROFILE,
                     );
                     let _ = CloseHandle(p);
-                    if spawned {
-                        let _ = CloseHandle(self_tok);
-                        return true;
-                    }
-                }
-            }
-            let trusted_rf = crate::paths::sibling_exe("rustyfiles.exe")
-                .to_string_lossy()
-                .to_ascii_lowercase();
-            for (pid, _, name) in crate::telemetry::list_processes_with_parent() {
-                if crate::exe_basename_lower(&name) == "rustyfiles.exe"
-                    && query_pid_full_path(pid)
-                        .is_some_and(|p| p.to_ascii_lowercase() == trusted_rf)
-                    && let Some(p) = duplicate_medium_primary_from_pid(pid, my_sess)
-                {
-                    let spawned = try_spawn_with_primary_token(
-                        p,
-                        exe,
-                        args,
-                        hide_window,
-                        inherit_cwd,
-                        wait_timeout_ms,
-                        LOGON_WITH_PROFILE,
-                    );
-                    let _ = CloseHandle(p);
-                    if spawned {
-                        let _ = CloseHandle(self_tok);
-                        return true;
+                    match res {
+                        Ok(exit_code) => {
+                            let _ = CloseHandle(self_tok);
+                            return SpawnOutcome {
+                                spawned: true,
+                                exit_code,
+                            };
+                        }
+                        Err(e) => {
+                            prior_err = Some(("tier2_shell_window", e));
+                        }
                     }
                 }
             }
 
-            // Tier 3: Universal kernel self-downgrade (`CreateRestrictedToken(LUA_TOKEN)` + Medium IL `S-1-16-8192`)
+            let mut trusted_donors: Vec<String> = Vec::new();
+            let sibling_rf = crate::paths::sibling_exe("rustyfiles.exe");
+            if crate::paths::is_safe_local_path(&sibling_rf, false) {
+                trusted_donors.push(
+                    sibling_rf
+                        .to_string_lossy()
+                        .replace('/', "\\")
+                        .to_ascii_lowercase(),
+                );
+            }
+            for cand in parse_stage_b_shell_donor_paths_from_registry() {
+                if crate::paths::is_safe_local_path(Path::new(&cand), false) {
+                    let norm = cand.replace('/', "\\").to_ascii_lowercase();
+                    if !trusted_donors.iter().any(|e| e == &norm) {
+                        trusted_donors.push(norm);
+                    }
+                }
+            }
+
+            if !trusted_donors.is_empty() {
+                let donor_basenames: Vec<String> = trusted_donors
+                    .iter()
+                    .map(|p| crate::exe_basename_lower(p))
+                    .collect();
+                for (pid, _, name) in crate::telemetry::list_processes_with_parent() {
+                    let base = crate::exe_basename_lower(&name);
+                    if !donor_basenames.iter().any(|b| b == &base) {
+                        continue;
+                    }
+                    let path_matches = query_pid_full_path(pid).is_some_and(|p| {
+                        let norm = p.replace('/', "\\").to_ascii_lowercase();
+                        trusted_donors.iter().any(|d| d == &norm)
+                    });
+                    if path_matches && let Some(p) = duplicate_medium_primary_from_pid(pid, my_sess) {
+                        let res = try_spawn_with_primary_token(
+                            p,
+                            exe,
+                            args,
+                            hide_window,
+                            inherit_cwd,
+                            wait_timeout_ms,
+                            LOGON_WITH_PROFILE,
+                        );
+                        let _ = CloseHandle(p);
+                        match res {
+                            Ok(exit_code) => {
+                                let _ = CloseHandle(self_tok);
+                                return SpawnOutcome {
+                                    spawned: true,
+                                    exit_code,
+                                };
+                            }
+                            Err(e) => {
+                                prior_err = Some(("tier2_stage_b_shell", e));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Tier 3: Universal kernel self-downgrade (`CreateRestrictedToken(LUA_TOKEN)` + Medium IL `S-1-16-8192`
+            // + mandatory `repair_token_defaults` inside `try_spawn_with_primary_token`)
             let mut restricted: isize = 0;
             if CreateRestrictedToken(
                 self_tok,
@@ -1865,8 +2543,10 @@ fn spawn_medium_integrity_inner(
                         }
                         let _ = LocalFree(med_sid);
                     }
-                    let spawned = lowered_ok
-                        && try_spawn_with_primary_token(
+                    let res = if !lowered_ok {
+                        Err(GetLastError())
+                    } else {
+                        try_spawn_with_primary_token(
                             primary,
                             exe,
                             args,
@@ -1874,16 +2554,51 @@ fn spawn_medium_integrity_inner(
                             inherit_cwd,
                             wait_timeout_ms,
                             0,
-                        );
+                        )
+                    };
                     let _ = CloseHandle(primary);
                     let _ = CloseHandle(self_tok);
-                    return spawned;
+                    match res {
+                        Ok(exit_code) => {
+                            return SpawnOutcome {
+                                spawned: true,
+                                exit_code,
+                            };
+                        }
+                        Err(e) => {
+                            let (tier, code) = if e != 0 {
+                                ("tier3_restricted_token", e)
+                            } else {
+                                prior_err.unwrap_or(("tier3_restricted_token", 0))
+                            };
+                            record_spawn_failure(exe, tier, code);
+                            return SpawnOutcome {
+                                spawned: false,
+                                exit_code: None,
+                            };
+                        }
+                    }
+                } else {
+                    let e = GetLastError();
+                    if e != 0 {
+                        prior_err = Some(("tier3_duplicate_token", e));
+                    }
+                }
+            } else {
+                let e = GetLastError();
+                if e != 0 {
+                    prior_err = Some(("tier3_create_restricted_token", e));
                 }
             }
             let _ = CloseHandle(self_tok);
         }
+        let (tier, err) = prior_err.unwrap_or(("all_tiers_exhausted", 0));
+        record_spawn_failure(exe, tier, err);
         // FAIL-CLOSED (P0-2): never fall back to `Command::spawn` while elevated!
-        return false;
+        return SpawnOutcome {
+            spawned: false,
+            exit_code: None,
+        };
     }
 
     let mut cmd = Command::new(exe);
@@ -1899,24 +2614,40 @@ fn spawn_medium_integrity_inner(
     }
     match cmd.spawn() {
         Ok(mut child) => {
+            let mut exit_code = None;
             if let Some(timeout_ms) = wait_timeout_ms {
                 if timeout_ms == INFINITE {
-                    let _ = child.wait();
+                    if let Ok(st) = child.wait() {
+                        exit_code = st.code().map(|c| c as u32);
+                    }
                 } else {
                     let deadline = std::time::Instant::now()
                         + std::time::Duration::from_millis(u64::from(timeout_ms));
                     loop {
                         match child.try_wait() {
-                            Ok(Some(_)) | Err(_) => break,
+                            Ok(Some(st)) => {
+                                exit_code = st.code().map(|c| c as u32);
+                                break;
+                            }
+                            Err(_) => break,
                             Ok(None) if std::time::Instant::now() >= deadline => break,
                             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(15)),
                         }
                     }
                 }
             }
-            true
+            SpawnOutcome {
+                spawned: true,
+                exit_code,
+            }
         }
-        Err(_) => false,
+        Err(e) => {
+            record_spawn_failure(exe, "unprivileged_spawn", e.raw_os_error().unwrap_or(0) as u32);
+            SpawnOutcome {
+                spawned: false,
+                exit_code: None,
+            }
+        }
     }
 }
 
@@ -2095,16 +2826,23 @@ pub fn enforce_maximized_workarea_bounds(attempts: &mut RefitAttemptMap) -> usiz
                 250,
                 &mut res,
             );
-            if restored != 0 {
-                let _ = SendMessageTimeoutW(
-                    hwnd,
-                    WM_SYSCOMMAND,
-                    SC_MAXIMIZE,
-                    0,
-                    SMTO_ABORTIFHUNG,
-                    250,
-                    &mut res,
-                );
+            // P2-8: Always follow SC_RESTORE with SC_MAXIMIZE even if SC_RESTORE timed out so
+            // slow Electron/Chromium apps are never stranded in an un-maximized restored state.
+            let max_sent = SendMessageTimeoutW(
+                hwnd,
+                WM_SYSCOMMAND,
+                SC_MAXIMIZE,
+                0,
+                SMTO_ABORTIFHUNG,
+                250,
+                &mut res,
+            );
+            let max_posted = if max_sent == 0 {
+                PostMessageW(hwnd, WM_SYSCOMMAND, SC_MAXIMIZE, 0)
+            } else {
+                0
+            };
+            if restored != 0 || max_sent != 0 || max_posted != 0 {
                 ctx.fixed += 1;
             }
         }
@@ -2135,14 +2873,216 @@ mod tests {
     #[test]
     fn win64_nt_basis_structs_match_exact_sdk_abi() {
         assert_eq!(size_of::<MemoryStatusEx>(), 64);
+        assert_eq!(size_of::<PerformanceInformation>(), 104);
         assert_eq!(size_of::<SystemMemoryListInformation>(), 176);
         assert_eq!(size_of::<MemoryPriorityInformation>(), 4);
         assert_eq!(size_of::<TokenElevation>(), 4);
         assert_eq!(size_of::<MonitorInfoWin>(), 40);
         assert_eq!(size_of::<TokenMandatoryLabel>(), 16);
+        assert_eq!(size_of::<TokenOwner>(), 8);
+        assert_eq!(size_of::<TokenDefaultDacl>(), 8);
+        assert_eq!(size_of::<TokenGroups>(), 24);
+        assert_eq!(size_of::<AclHeader>(), 8);
+        assert_eq!(size_of::<AceHeader>(), 4);
+        assert_eq!(size_of::<AccessAllowedAceHeader>(), 12);
+        assert_eq!(size_of::<AclSizeInformation>(), 12);
         assert_eq!(size_of::<StartupInfoW>(), 104);
         assert_eq!(size_of::<ProcessInformation>(), 24);
         assert_eq!(size_of::<WinInput>(), 40);
+    }
+
+    #[test]
+    fn restricted_token_repair_sets_token_owner_medium_il_and_user_generic_all_dacl() {
+        unsafe {
+            let mut self_tok: isize = 0;
+            assert_ne!(
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+                    &mut self_tok,
+                ),
+                0,
+                "OpenProcessToken(self) must succeed"
+            );
+            assert_ne!(self_tok, 0);
+
+            let mut restricted: isize = 0;
+            let ok_r = CreateRestrictedToken(
+                self_tok,
+                LUA_TOKEN,
+                0,
+                null(),
+                0,
+                null(),
+                0,
+                null(),
+                &mut restricted,
+            );
+            let _ = CloseHandle(self_tok);
+            assert_ne!(ok_r, 0, "CreateRestrictedToken(LUA_TOKEN) must succeed");
+            assert_ne!(restricted, 0);
+
+            let mut primary: isize = 0;
+            let ok_d = DuplicateTokenEx(
+                restricted,
+                MAXIMUM_ALLOWED,
+                null(),
+                SECURITY_IMPERSONATION,
+                TOKEN_PRIMARY,
+                &mut primary,
+            );
+            let _ = CloseHandle(restricted);
+            assert_ne!(ok_d, 0, "DuplicateTokenEx(TOKEN_PRIMARY) must succeed");
+            assert_ne!(primary, 0);
+
+            // Set Medium Integrity Level S-1-16-8192
+            let med_w = to_wide_nul("S-1-16-8192");
+            let mut med_sid: *mut c_void = null_mut();
+            assert_ne!(ConvertStringSidToSidW(med_w.as_ptr(), &mut med_sid), 0);
+            assert!(!med_sid.is_null());
+            let _med_guard = LocalMemGuard(med_sid);
+            let sid_len = GetLengthSid(med_sid) as usize;
+            let hdr_len = size_of::<TokenMandatoryLabel>();
+            let total = hdr_len + sid_len;
+            let mut buf = vec![0u64; total.div_ceil(8)];
+            let base_ptr = buf.as_mut_ptr().cast::<u8>();
+            let sid_dst = base_ptr.add(hdr_len);
+            std::ptr::copy_nonoverlapping(med_sid.cast::<u8>(), sid_dst, sid_len);
+            std::ptr::write(
+                base_ptr.cast::<TokenMandatoryLabel>(),
+                TokenMandatoryLabel {
+                    label: SidAndAttributes {
+                        sid: sid_dst.cast::<c_void>(),
+                        attributes: SE_GROUP_INTEGRITY,
+                    },
+                },
+            );
+            assert_ne!(
+                SetTokenInformation(
+                    primary,
+                    TOKEN_INTEGRITY_LEVEL_CLASS,
+                    base_ptr.cast::<c_void>(),
+                    total as u32,
+                ),
+                0,
+                "SetTokenInformation(TokenIntegrityLevel = Medium) must succeed"
+            );
+
+            // Repair TokenOwner + TokenDefaultDacl
+            assert!(
+                repair_token_defaults(primary),
+                "repair_token_defaults(primary) must succeed"
+            );
+
+            // Read back TokenIntegrityLevel and verify Medium IL (S-1-16-8192)
+            let il_buf = query_token_info_aligned(
+                primary,
+                TOKEN_INTEGRITY_LEVEL_CLASS,
+                size_of::<TokenMandatoryLabel>(),
+            )
+            .expect("TokenIntegrityLevel readback must succeed");
+            let il_sid = (*(il_buf.as_ptr().cast::<TokenMandatoryLabel>())).label.sid;
+            assert_ne!(
+                EqualSid(il_sid, med_sid),
+                0,
+                "TokenIntegrityLevel must equal S-1-16-8192"
+            );
+
+            // Read back TokenOwner & TokenDefaultDacl and assert owner == TokenUser AND
+            // TokenUser has an ACCESS_ALLOWED_ACE with exact GENERIC_ALL (0x10000000).
+            let (elevated, owner_is_user, user_has_generic_all) =
+                inspect_token_owner_and_dacl(primary, true)
+                    .expect("inspect_token_owner_and_dacl must succeed");
+            let _ = CloseHandle(primary);
+
+            assert!(!elevated, "repaired LUA token must not be elevated");
+            assert!(owner_is_user, "repaired TokenOwner must equal TokenUser");
+            assert!(
+                user_has_generic_all,
+                "repaired TokenDefaultDacl must grant TokenUser GENERIC_ALL (0x10000000)"
+            );
+        }
+
+        // Public process audit helper on current test process
+        let self_audit = audit_process_token_dacl(std::process::id(), "self-test.exe")
+            .expect("audit_process_token_dacl(self) must succeed");
+        assert_eq!(self_audit.pid, std::process::id());
+        assert_eq!(self_audit.name, "self-test.exe");
+        assert!(self_audit.user_in_default_dacl);
+        assert!(audit_process_token_dacl(0, "idle").is_none());
+        assert!(audit_process_token_dacl(4, "system").is_none());
+    }
+
+    #[test]
+    fn performance_info_modifiers_stage_b_donors_and_foreground_lock_work() {
+        // K32GetPerformanceInfo page-to-MiB conversion (4 KiB pages)
+        // 32 GiB RAM (8M pages), 8 GiB free (2M pages); 48 GiB commit limit (12M pages), 46 GiB used (11.5M pages)
+        let st = CommitMemoryStatus::from_performance_info(
+            11_500_000,
+            12_000_000,
+            8_388_608,
+            2_097_152,
+            4096,
+        );
+        assert_eq!(st.total_phys_mib, 32_768);
+        assert_eq!(st.avail_phys_mib, 8_192);
+        assert_eq!(st.ram_load_pct, 75);
+        assert_eq!(st.commit_load_pct, 95);
+        assert!(st.avail_commit_mib > 1900 && st.avail_commit_mib < 2000);
+
+        // Zero / inverted page counts never panic or underflow
+        let z = CommitMemoryStatus::from_performance_info(0, 0, 0, 0, 4096);
+        assert_eq!(z, CommitMemoryStatus::default());
+        let over = CommitMemoryStatus::from_performance_info(200, 100, 100, 200, 4096);
+        assert_eq!(over.ram_load_pct, 0);
+        assert_eq!(over.commit_load_pct, 100);
+        assert_eq!(over.avail_commit_mib, 0);
+
+        // Side-specific modifier release: holding ONLY VK_LSHIFT must NOT emit VK_RSHIFT!
+        let only_lshift = collect_pressed_modifier_keyups(|vk| vk == VK_LSHIFT);
+        assert_eq!(only_lshift.len(), 1);
+        unsafe {
+            assert_eq!(only_lshift[0].u.ki.w_vk, VK_LSHIFT);
+            assert_eq!(only_lshift[0].u.ki.dw_flags, KEYEVENTF_KEYUP);
+        }
+        let rctrl_lwin = collect_pressed_modifier_keyups(|vk| vk == VK_RCONTROL || vk == VK_LWIN);
+        assert_eq!(rctrl_lwin.len(), 2);
+        unsafe {
+            assert_eq!(rctrl_lwin[0].u.ki.w_vk, VK_RCONTROL);
+            assert_eq!(rctrl_lwin[0].u.ki.dw_flags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+            assert_eq!(rctrl_lwin[1].u.ki.w_vk, VK_LWIN);
+            assert_eq!(rctrl_lwin[1].u.ki.dw_flags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+        }
+        assert!(collect_pressed_modifier_keyups(|_| false).is_empty());
+
+        // Dynamic Stage B shell donor parsing (ZERO hardcoded workstation paths)
+        let quoted = r#""C:\Program Files\CustomShell\rustyfiles-shellguard.exe" --host "D:\AltDir\rustyfiles.exe" --state-dir "C:\Temp""#;
+        assert_eq!(
+            parse_stage_b_shell_donor_paths(quoted),
+            vec![
+                r"D:\AltDir\rustyfiles.exe".to_string(),
+                r"C:\Program Files\CustomShell\rustyfiles-shellguard.exe".to_string(),
+            ]
+        );
+        let eq_form = r"C:\Shell\guard.exe --host=C:\Shell\host.exe";
+        assert_eq!(
+            parse_stage_b_shell_donor_paths(eq_form),
+            vec![
+                r"C:\Shell\host.exe".to_string(),
+                r"C:\Shell\guard.exe".to_string(),
+            ]
+        );
+        // Relative or non-exe tokens must be rejected
+        assert!(parse_stage_b_shell_donor_paths("relative.exe --host nope.txt").is_empty());
+
+        // Live SPI_GETFOREGROUNDLOCKTIMEOUT read-only query succeeds on Windows
+        assert!(query_foreground_lock_timeout_ms().is_some());
+
+        // Missing exe records failure cleanly and returns None from wait_exit
+        let missing = Path::new(r"C:\__nonexistent_rustwin_test_dir__\missing.exe");
+        assert_eq!(spawn_medium_integrity_wait_exit(missing, &[], true, 100), None);
+        let err_msg = last_spawn_failure().expect("missing exe must record spawn failure");
+        assert!(err_msg.contains("missing.exe"), "got: {err_msg}");
     }
 
     #[test]

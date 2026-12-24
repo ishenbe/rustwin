@@ -90,10 +90,24 @@ static STANDBY_FREED_MIB_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LAST_IPC_STANDBY_PURGE_SECS: AtomicU64 = AtomicU64::new(0);
 static OOM_GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static OOM_RESCUES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static OOM_RESCUE_BUSY: AtomicBool = AtomicBool::new(false);
+static LAST_MANUAL_OOM_RESCUE_MONO: AtomicU64 = AtomicU64::new(0);
 static TRAY_RAM_RESCUE_BUSY: AtomicBool = AtomicBool::new(false);
+const MANUAL_OOM_RESCUE_COOLDOWN_SECS: u64 = 60;
 static GLOBAL_LEASE_BROKER: OnceLock<Arc<rustwin_vram::gpu_lease::SharedLeaseBroker>> =
     OnceLock::new();
 static GLOBAL_OSD_QUEUE: OnceLock<Arc<rustwin_vram::ipc::OsdRingQueue>> = OnceLock::new();
+
+pub(crate) fn push_tray_warning_osd(title: &str, value: &str) {
+    if let Some(osd) = GLOBAL_OSD_QUEUE.get() {
+        osd.push(rustwin_vram::ipc::OsdEvent {
+            title: title.into(),
+            value: value.into(),
+            pct: 100,
+            tone: "amber".into(),
+        });
+    }
+}
 static BAR_RESTARTS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static PAGE_THROTTLED_LIVE: AtomicU64 = AtomicU64::new(0);
 /// Shared coalescing guard ensuring at most ONE local AI runtime yield pass runs at a time
@@ -321,9 +335,8 @@ unsafe extern "system" fn shutdown_wnd_proc(
 ) -> isize {
     match msg {
         WM_QUERYENDSESSION => {
-            // Restore every hidden virtual-desktop window & unpin owned topmost windows BEFORE shutdown!
-            unpin_all_global();
-            let _ = vdesk::restore_all_desktop_windows();
+            // Do NOT mutate virtual desktops or pins during WM_QUERYENDSESSION: if the user cancels
+            // shutdown (WM_ENDSESSION with wparam == 0), desktops and pinned windows stay intact.
             1
         }
         WM_ENDSESSION => {
@@ -1390,6 +1403,16 @@ fn overlay_user_manifest_str(base: &mut ManifestConfig, user_text: &str) {
                     base.auto_ws_trim = b;
                 }
             }
+            "ai_ecosystem" => {
+                // Strictly monotonic disable: a per-user manifest can always turn OFF AI hotkeys
+                // and supervisors without ever being able to elevate/enable them.
+                if parse_strict_bool(val) == Some(false) {
+                    base.ai_ecosystem = false;
+                    base.supervise_mei_webui = false;
+                    base.supervise_ai_universe = false;
+                    base.auto_restore_mei_full = false;
+                }
+            }
             _ => {}
         }
     }
@@ -2165,11 +2188,13 @@ fn is_non_game_app(fg_lower: &str) -> bool {
             | "zoom.exe"
             | "whatsapp.exe"
             | "signal.exe"
-            // IDEs / editors / notes
+            // IDEs / editors / AI coding clients / notes
             | "code.exe"
             | "codium.exe"
             | "vscodium.exe"
             | "antigravity.exe"
+            | "claude.exe"
+            | "codex.exe"
             | "cursor.exe"
             | "zed.exe"
             | "devenv.exe"
@@ -2353,16 +2378,21 @@ pub enum OomGuardStage {
 }
 
 /// Pure, zero-syscall classifier evaluating physical RAM + commit charge pressure.
+/// - Stage 2 (Survival): `avail_commit < 1024 MiB`, `avail_phys < 512 MiB`, or critical `commit >= 95%` with `< 2048 MiB` commit free.
+/// - Stage 1 (Relief): requires BOTH percentage pressure (`commit >= 90% || ram >= 92%`) AND absolute floor
+///   (`avail_commit < 2048 MiB || avail_phys < 2048 MiB`) so 64 GB machines with 5 GB free never false-trigger!
 fn evaluate_oom_guard_stage(st: &nt_basis::CommitMemoryStatus) -> OomGuardStage {
-    if st.commit_load_pct >= 95
-        || (st.total_commit_mib >= 4096 && st.avail_commit_mib < 1024)
-        || (st.total_phys_mib >= 4096 && st.avail_phys_mib < 768)
+    let has_valid_commit = st.total_commit_mib >= 4096;
+    let has_valid_phys = st.total_phys_mib >= 4096;
+    if (has_valid_commit && st.avail_commit_mib < 1024)
+        || (has_valid_phys && st.avail_phys_mib < 512)
+        || (has_valid_commit && st.commit_load_pct >= 95 && st.avail_commit_mib < 2048)
     {
         return OomGuardStage::Stage2Survival;
     }
-    if st.commit_load_pct >= 90
-        || st.ram_load_pct >= 92
-        || (st.total_commit_mib >= 4096 && st.avail_commit_mib < 2048)
+    if (has_valid_commit || has_valid_phys)
+        && (st.commit_load_pct >= 90 || st.ram_load_pct >= 92)
+        && (st.avail_commit_mib < 2048 || st.avail_phys_mib < 2048)
     {
         return OomGuardStage::Stage1Relief;
     }
@@ -2472,8 +2502,66 @@ fn is_oom_trim_allowlisted(base_lower: &str, aggressive: bool) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OomRescuePolicy {
+    allow_standby_purge: bool,
+    allow_ai_yield: bool,
+}
+
+fn oom_policy_for_auto_stage(stage: OomGuardStage, cfg: &ManifestConfig) -> OomRescuePolicy {
+    match stage {
+        OomGuardStage::Stage1Relief => OomRescuePolicy {
+            allow_standby_purge: cfg.auto_standby_purge,
+            allow_ai_yield: cfg.gpu_lease_auto_yield,
+        },
+        OomGuardStage::Stage2Survival => OomRescuePolicy {
+            allow_standby_purge: true,
+            allow_ai_yield: true,
+        },
+        OomGuardStage::Healthy => OomRescuePolicy {
+            allow_standby_purge: false,
+            allow_ai_yield: false,
+        },
+    }
+}
+
+fn choose_manual_oom_stage(caller_elevated: bool, live: &nt_basis::CommitMemoryStatus) -> OomGuardStage {
+    if caller_elevated || evaluate_oom_guard_stage(live) == OomGuardStage::Stage2Survival {
+        OomGuardStage::Stage2Survival
+    } else {
+        OomGuardStage::Stage1Relief
+    }
+}
+
+fn check_manual_oom_cooldown(caller_elevated: bool, now_mono: u64, last_mono: u64) -> Result<(), u64> {
+    if caller_elevated || last_mono == 0 {
+        return Ok(());
+    }
+    let next_ok = last_mono.saturating_add(MANUAL_OOM_RESCUE_COOLDOWN_SECS);
+    if now_mono < next_ok {
+        Err(next_ok.saturating_sub(now_mono))
+    } else {
+        Ok(())
+    }
+}
+
+fn compute_honest_ram_rescue_gains(
+    before: &nt_basis::CommitMemoryStatus,
+    after: &nt_basis::CommitMemoryStatus,
+    standby_purged_mib: u64,
+) -> (u64, u64, u64, u64) {
+    let phys_gain_mib = after.avail_phys_mib.saturating_sub(before.avail_phys_mib);
+    let commit_gain_mib = after.avail_commit_mib.saturating_sub(before.avail_commit_mib);
+    // Honest gain: standby-to-free conversion does NOT create new commit or available RAM headroom.
+    let freed_mib = commit_gain_mib.max(phys_gain_mib);
+    (freed_mib, standby_purged_mib, phys_gain_mib, commit_gain_mib)
+}
+
 struct EmergencyRamRescueResult {
     freed_mib: u64,
+    standby_purged_mib: u64,
+    phys_gain_mib: u64,
+    commit_gain_mib: u64,
     ram_pct: u32,
     commit_pct: u32,
     avail_commit_mib: u64,
@@ -2518,23 +2606,27 @@ fn signal_oom_ai_yield(lease_broker: &Arc<rustwin_vram::gpu_lease::SharedLeaseBr
 
 fn run_emergency_ram_rescue(
     stage: OomGuardStage,
+    policy: OomRescuePolicy,
     lease_broker: &Arc<rustwin_vram::gpu_lease::SharedLeaseBroker>,
     osd_queue: &Arc<rustwin_vram::ipc::OsdRingQueue>,
     emit_osd: bool,
 ) -> EmergencyRamRescueResult {
     let before = nt_basis::query_commit_memory_status();
     let aggressive = stage == OomGuardStage::Stage2Survival;
-    let mut standby_freed_mib = 0u64;
+    let mut standby_purged_mib = 0u64;
 
-    if nt_basis::is_process_elevated()
+    if policy.allow_standby_purge
+        && nt_basis::is_process_elevated()
         && let Ok(res) = nt_basis::purge_standby_list(!aggressive)
     {
-        standby_freed_mib = res.freed_mib;
+        standby_purged_mib = res.freed_mib;
         STANDBY_PURGES_TOTAL.fetch_add(1, Ordering::Relaxed);
         STANDBY_FREED_MIB_TOTAL.fetch_add(res.freed_mib, Ordering::Relaxed);
     }
 
-    signal_oom_ai_yield(lease_broker);
+    if policy.allow_ai_yield {
+        signal_oom_ai_yield(lease_broker);
+    }
 
     let mut trimmed_procs = 0usize;
     if !ANTICHEAT_ACTIVE_FLAG.load(Ordering::Acquire) {
@@ -2570,9 +2662,8 @@ fn run_emergency_ram_rescue(
     }
 
     let after = nt_basis::query_commit_memory_status();
-    let phys_gain = after.avail_phys_mib.saturating_sub(before.avail_phys_mib);
-    let commit_gain = after.avail_commit_mib.saturating_sub(before.avail_commit_mib);
-    let freed_mib = standby_freed_mib.max(phys_gain).max(commit_gain);
+    let (freed_mib, standby_purged_mib, phys_gain_mib, commit_gain_mib) =
+        compute_honest_ram_rescue_gains(&before, &after, standby_purged_mib);
     OOM_RESCUES_TOTAL.fetch_add(1, Ordering::Relaxed);
 
     if emit_osd {
@@ -2585,12 +2676,12 @@ fn run_emergency_ram_rescue(
             },
             value: if ru {
                 format!(
-                    "Аварийный режим RAM: освобождено {freed_mib} МБ (Commit {}%)",
+                    "RAM +{phys_gain_mib} МБ · Commit +{commit_gain_mib} МБ · Standby {standby_purged_mib} МБ (Commit {}%)",
                     after.commit_load_pct
                 )
             } else {
                 format!(
-                    "Emergency RAM Rescue: freed {freed_mib} MiB (Commit {}%)",
+                    "RAM +{phys_gain_mib} MiB · Commit +{commit_gain_mib} MiB · Standby {standby_purged_mib} MiB (Commit {}%)",
                     after.commit_load_pct
                 )
             },
@@ -2601,6 +2692,9 @@ fn run_emergency_ram_rescue(
 
     EmergencyRamRescueResult {
         freed_mib,
+        standby_purged_mib,
+        phys_gain_mib,
+        commit_gain_mib,
         ram_pct: after.ram_load_pct,
         commit_pct: after.commit_load_pct,
         avail_commit_mib: after.avail_commit_mib,
@@ -2609,14 +2703,14 @@ fn run_emergency_ram_rescue(
 }
 
 fn step_automatic_oom_guard(
-    mode: &str,
+    cfg: &ManifestConfig,
     anticheat_active: bool,
     last_stage1: &mut Option<Instant>,
     last_stage2: &mut Option<Instant>,
     lease_broker: &Arc<rustwin_vram::gpu_lease::SharedLeaseBroker>,
     osd_queue: &Arc<rustwin_vram::ipc::OsdRingQueue>,
 ) {
-    if mode.eq_ignore_ascii_case("stock") || anticheat_active {
+    if cfg.mode.eq_ignore_ascii_case("stock") || anticheat_active {
         OOM_GUARD_ACTIVE.store(false, Ordering::Release);
         return;
     }
@@ -2627,16 +2721,24 @@ fn step_automatic_oom_guard(
     if !should_trigger_oom_guard(stage, *last_stage1, *last_stage2, now) {
         return;
     }
+    if OOM_RESCUE_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _busy_guard = AtomicFlagClearGuard(&OOM_RESCUE_BUSY);
+    let policy = oom_policy_for_auto_stage(stage, cfg);
     match stage {
         OomGuardStage::Healthy => {}
         OomGuardStage::Stage1Relief => {
             *last_stage1 = Some(now);
-            let _ = run_emergency_ram_rescue(stage, lease_broker, osd_queue, false);
+            let _ = run_emergency_ram_rescue(stage, policy, lease_broker, osd_queue, false);
         }
         OomGuardStage::Stage2Survival => {
             *last_stage2 = Some(now);
             *last_stage1 = Some(now);
-            let _ = run_emergency_ram_rescue(stage, lease_broker, osd_queue, true);
+            let _ = run_emergency_ram_rescue(stage, policy, lease_broker, osd_queue, true);
         }
     }
 }
@@ -2655,7 +2757,23 @@ pub(crate) fn trigger_tray_ram_rescue() {
         .spawn(|| {
             let _guard = AtomicFlagClearGuard(&TRAY_RAM_RESCUE_BUSY);
             if let (Some(leases), Some(osd)) = (GLOBAL_LEASE_BROKER.get(), GLOBAL_OSD_QUEUE.get()) {
-                let _ = run_emergency_ram_rescue(OomGuardStage::Stage2Survival, leases, osd, true);
+                if OOM_RESCUE_BUSY
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let _busy = AtomicFlagClearGuard(&OOM_RESCUE_BUSY);
+                    let policy = OomRescuePolicy {
+                        allow_standby_purge: true,
+                        allow_ai_yield: true,
+                    };
+                    let _ = run_emergency_ram_rescue(
+                        OomGuardStage::Stage2Survival,
+                        policy,
+                        leases,
+                        osd,
+                        true,
+                    );
+                }
             } else {
                 let _ = rustwin_vram::ipc::send_request("{\"cmd\":\"ram.emergency_rescue\"}", 6000);
             }
@@ -2734,6 +2852,119 @@ fn system32_netsh_path() -> PathBuf {
     sys32.join("netsh.exe")
 }
 
+fn is_ipv4_literal(tok: &str) -> bool {
+    let mut parts = tok.split('.');
+    let mut count = 0usize;
+    for part in parts.by_ref() {
+        if part.is_empty() || part.len() > 3 || part.parse::<u8>().is_err() {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
+fn parse_netsh_dns_servers(output: &str) -> String {
+    let mut ips: Vec<String> = Vec::new();
+    let mut is_dhcp = false;
+    for line in output.lines() {
+        let low = line.to_ascii_lowercase();
+        if low.contains("dhcp") {
+            is_dhcp = true;
+        }
+        for raw_tok in line.split_whitespace() {
+            let tok = raw_tok.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+            if is_ipv4_literal(tok) && !ips.iter().any(|existing| existing == tok) {
+                ips.push(tok.to_string());
+            }
+        }
+    }
+    match (is_dhcp, ips.is_empty()) {
+        (true, true) => "dhcp".into(),
+        (true, false) => format!("dhcp:{}", ips.join(",")),
+        (false, false) => format!("static:{}", ips.join(",")),
+        (false, true) => "none".into(),
+    }
+}
+
+fn query_previous_dns_servers(netsh: &Path, name_arg: &str) -> String {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    match Command::new(netsh)
+        .args(["interface", "ipv4", "show", "dnsservers", name_arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(o) if o.status.success() => parse_netsh_dns_servers(&String::from_utf8_lossy(&o.stdout)),
+        _ => "unknown".into(),
+    }
+}
+
+fn normalize_win_exe_path(raw: &str) -> String {
+    let s = raw.trim().trim_matches('"').replace('/', "\\");
+    s.strip_prefix(r"\\?\")
+        .unwrap_or(&s)
+        .to_ascii_lowercase()
+}
+
+const TRUSTED_SIBLING_IPC_EXES: &[&str] = &[
+    "rustwin-hub.exe",
+    "rustwin-bar.exe",
+    "rustwin-palette.exe",
+    "rustwin.exe",
+];
+
+fn is_trusted_privileged_ipc_path_match(
+    caller_path: &str,
+    self_dir: Option<&Path>,
+) -> bool {
+    let norm_caller = normalize_win_exe_path(caller_path);
+    if norm_caller.is_empty() {
+        return false;
+    }
+    if let Some(dir) = self_dir {
+        for bin in TRUSTED_SIBLING_IPC_EXES {
+            let expected = normalize_win_exe_path(&dir.join(bin).to_string_lossy());
+            if norm_caller == expected {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Authorizes privileged IPC commands (`doctor.repair`, `sys.set_dns`, `ram.emergency_rescue`,
+/// `sys.power_reboot`) when `rustwind` runs elevated:
+/// - Always allows when daemon is non-elevated OR caller is elevated.
+/// - Otherwise allows ONLY verified local non-reparse sibling RustWin binaries in `current_exe().parent()`
+///   (`rustwin-hub.exe`, `rustwin-bar.exe`, `rustwin-palette.exe`, `rustwin.exe`) which live in the
+///   admin-protected installation directory. Never trusts user-writable `HKCU\...\Winlogon\Shell`.
+fn is_authorized_privileged_ipc_caller(
+    caller: &rustwin_vram::ipc::IpcCaller,
+    daemon_is_elevated: bool,
+) -> bool {
+    if !daemon_is_elevated || caller.elevated {
+        return true;
+    }
+    if caller.pid <= 4 {
+        return false;
+    }
+    let Some(caller_path) = nt_basis::query_pid_full_path(caller.pid) else {
+        return false;
+    };
+    if !rustwin_vram::paths::is_safe_local_path(Path::new(&caller_path), false) {
+        return false;
+    }
+    let self_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    is_trusted_privileged_ipc_path_match(&caller_path, self_dir.as_deref())
+}
+
 fn handle_sys_set_dns_ipc(req: &str, daemon_is_elevated: bool) -> String {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -2756,27 +2987,61 @@ fn handle_sys_set_dns_ipc(req: &str, daemon_is_elevated: bool) -> String {
         );
     };
 
-    let _ = rustwin_vram::journal::record_before_mutation(
+    let netsh = system32_netsh_path();
+    let name_arg = format!("name={adapter}");
+    let prev_dns = query_previous_dns_servers(&netsh, &name_arg);
+
+    if let Err(e) = rustwin_vram::journal::record_before_mutation(
         "network",
         "set_dns",
         adapter,
         "DNS",
-        "previous",
+        &prev_dns,
         preset.as_str(),
-    );
+    ) {
+        return format!(
+            "{{\"ok\":false,\"error\":\"{}\"}}",
+            json_escape(&format!("journal write failed (aborted fail-closed): {e}"))
+        );
+    }
 
-    let netsh = system32_netsh_path();
-    let name_arg = format!("name={adapter}");
-    let out = match preset.static_ips() {
-        None => Command::new(&netsh)
+    let first_err_line = |o: &std::process::Output| -> String {
+        let err_txt = String::from_utf8_lossy(&o.stderr);
+        let out_txt = String::from_utf8_lossy(&o.stdout);
+        err_txt
+            .lines()
+            .chain(out_txt.lines())
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("netsh failed")
+            .to_string()
+    };
+
+    match preset.static_ips() {
+        None => match Command::new(&netsh)
             .args(["interface", "ip", "set", "dns", &name_arg, "source=dhcp"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
-            .output(),
+            .output()
+        {
+            Ok(o) if o.status.success() => format!(
+                "{{\"ok\":true,\"adapter\":\"{}\",\"preset\":\"{}\",\"previous\":\"{}\",\"message\":\"DNS ({}) -> {}\"}}",
+                json_escape(adapter),
+                preset.as_str(),
+                json_escape(&prev_dns),
+                json_escape(adapter),
+                preset.as_str(),
+            ),
+            Ok(o) => format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&first_err_line(&o))),
+            Err(e) => format!(
+                "{{\"ok\":false,\"error\":\"{}\"}}",
+                json_escape(&format!("netsh spawn failed: {e}"))
+            ),
+        },
         Some((primary, secondary)) => {
-            let primary_res = Command::new(&netsh)
+            let primary_out = match Command::new(&netsh)
                 .args([
                     "interface",
                     "ip",
@@ -2791,45 +3056,56 @@ fn handle_sys_set_dns_ipc(req: &str, daemon_is_elevated: bool) -> String {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            if let Ok(ref o1) = primary_res
-                && o1.status.success()
+                .output()
             {
-                let _ = Command::new(&netsh)
-                    .args(["interface", "ip", "add", "dns", &name_arg, secondary, "index=2"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status();
+                Ok(o) => o,
+                Err(e) => {
+                    return format!(
+                        "{{\"ok\":false,\"error\":\"{}\"}}",
+                        json_escape(&format!("netsh primary DNS spawn failed: {e}"))
+                    );
+                }
+            };
+            if !primary_out.status.success() {
+                return format!(
+                    "{{\"ok\":false,\"error\":\"{}\"}}",
+                    json_escape(&first_err_line(&primary_out))
+                );
             }
-            primary_res
+            let secondary_out = match Command::new(&netsh)
+                .args(["interface", "ip", "add", "dns", &name_arg, secondary, "index=2"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    return format!(
+                        "{{\"ok\":false,\"error\":\"{}\"}}",
+                        json_escape(&format!("netsh secondary DNS spawn failed: {e}"))
+                    );
+                }
+            };
+            if !secondary_out.status.success() {
+                return format!(
+                    "{{\"ok\":false,\"error\":\"{}\"}}",
+                    json_escape(&format!(
+                        "primary DNS set ({primary}), but secondary DNS ({secondary}) failed: {}",
+                        first_err_line(&secondary_out)
+                    ))
+                );
+            }
+            format!(
+                "{{\"ok\":true,\"adapter\":\"{}\",\"preset\":\"{}\",\"previous\":\"{}\",\"message\":\"DNS ({}) -> {}\"}}",
+                json_escape(adapter),
+                preset.as_str(),
+                json_escape(&prev_dns),
+                json_escape(adapter),
+                preset.as_str(),
+            )
         }
-    };
-
-    match out {
-        Ok(o) if o.status.success() => format!(
-            "{{\"ok\":true,\"adapter\":\"{}\",\"preset\":\"{}\",\"message\":\"DNS ({}) -> {}\"}}",
-            json_escape(adapter),
-            preset.as_str(),
-            json_escape(adapter),
-            preset.as_str(),
-        ),
-        Ok(o) => {
-            let err_txt = String::from_utf8_lossy(&o.stderr);
-            let out_txt = String::from_utf8_lossy(&o.stdout);
-            let detail = err_txt
-                .lines()
-                .chain(out_txt.lines())
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("netsh failed");
-            format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(detail))
-        }
-        Err(e) => format!(
-            "{{\"ok\":false,\"error\":\"{}\"}}",
-            json_escape(&format!("netsh spawn failed: {e}"))
-        ),
     }
 }
 
@@ -5077,6 +5353,9 @@ fn main() {
                 "{\"ok\":false,\"error\":\"ai-ecosystem feature not enabled in clean Core\"}".into()
             }
             "doctor.repair" => {
+                if !is_authorized_privileged_ipc_caller(&caller, daemon_is_elevated) {
+                    return "{\"ok\":false,\"error\":\"unauthorized_caller\"}".into();
+                }
                 let card = rustwin_vram::ipc::ipc_get_str(req, "card").unwrap_or_default();
                 let Some(id) = rustwin_vram::doctor::DoctorCardId::parse(&card) else {
                     return format!(
@@ -5084,27 +5363,84 @@ fn main() {
                         json_escape(&card)
                     );
                 };
-                let dry_run = rustwin_vram::ipc::ipc_get_bool(req, "dry_run") == Some(true);
+                let dry_run = match rustwin_vram::ipc::ipc_get_optional_bool(req, "dry_run") {
+                    Ok(v) => v.unwrap_or(false),
+                    Err(_) => {
+                        return "{\"ok\":false,\"error\":\"malformed_dry_run (expected boolean)\"}"
+                            .into();
+                    }
+                };
+                if daemon_is_elevated
+                    && !caller.elevated
+                    && matches!(
+                        id,
+                        rustwin_vram::doctor::DoctorCardId::WslVmmem
+                            | rustwin_vram::doctor::DoctorCardId::GamingFocus
+                    )
+                {
+                    return "{\"ok\":false,\"error\":\"run_in_caller\",\"message\":\"Run this non-admin card in caller context\"}".into();
+                }
                 rustwin_vram::doctor::repair_card(id, dry_run).to_json()
             }
             "ram.emergency_rescue" => {
-                let res = run_emergency_ram_rescue(
-                    OomGuardStage::Stage2Survival,
-                    &ipc_leases,
-                    &ipc_osd,
-                    true,
-                );
+                if !is_authorized_privileged_ipc_caller(&caller, daemon_is_elevated) {
+                    return "{\"ok\":false,\"error\":\"unauthorized_caller\"}".into();
+                }
+                let cfg = read_ipc_cfg();
+                if cfg.mode.eq_ignore_ascii_case("stock") {
+                    return "{\"ok\":false,\"error\":\"disabled_in_stock_mode\"}".into();
+                }
+                let now_u = rustwin_vram::gpu_lease::LeaseBroker::now_mono();
+                let last_u = LAST_MANUAL_OOM_RESCUE_MONO.load(Ordering::Acquire);
+                if let Err(retry_after) = check_manual_oom_cooldown(caller.elevated, now_u, last_u) {
+                    return format!(
+                        "{{\"ok\":false,\"error\":\"cooldown_active\",\"retry_after_secs\":{retry_after}}}"
+                    );
+                }
+                if OOM_RESCUE_BUSY
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return "{\"ok\":false,\"error\":\"rescue_in_progress\"}".into();
+                }
+                let _busy_guard = AtomicFlagClearGuard(&OOM_RESCUE_BUSY);
+                if !caller.elevated {
+                    LAST_MANUAL_OOM_RESCUE_MONO.store(now_u, Ordering::Release);
+                }
+                let live_mem = nt_basis::query_commit_memory_status();
+                let stage = choose_manual_oom_stage(caller.elevated, &live_mem);
+                let policy = OomRescuePolicy {
+                    allow_standby_purge: true,
+                    allow_ai_yield: true,
+                };
+                let res = run_emergency_ram_rescue(stage, policy, &ipc_leases, &ipc_osd, true);
+                let stage_label = match stage {
+                    OomGuardStage::Stage2Survival => "stage2",
+                    OomGuardStage::Stage1Relief => "stage1",
+                    OomGuardStage::Healthy => "healthy",
+                };
                 format!(
-                    "{{\"ok\":true,\"freed_mib\":{},\"ram_pct\":{},\"commit_pct\":{},\"avail_commit_mib\":{},\"trimmed_procs\":{}}}",
+                    "{{\"ok\":true,\"stage\":\"{stage_label}\",\"freed_mib\":{},\"standby_purged_mib\":{},\"phys_gain_mib\":{},\"commit_gain_mib\":{},\"ram_pct\":{},\"commit_pct\":{},\"avail_commit_mib\":{},\"trimmed_procs\":{}}}",
                     res.freed_mib,
+                    res.standby_purged_mib,
+                    res.phys_gain_mib,
+                    res.commit_gain_mib,
                     res.ram_pct,
                     res.commit_pct,
                     res.avail_commit_mib,
                     res.trimmed_procs,
                 )
             }
-            "sys.set_dns" => handle_sys_set_dns_ipc(req, daemon_is_elevated),
+            "sys.set_dns" => {
+                if !is_authorized_privileged_ipc_caller(&caller, daemon_is_elevated) {
+                    return "{\"ok\":false,\"error\":\"unauthorized_caller\"}".into();
+                }
+                handle_sys_set_dns_ipc(req, daemon_is_elevated)
+            }
             "sys.power_reboot" => {
+                if !is_authorized_privileged_ipc_caller(&caller, daemon_is_elevated) {
+                    return "{\"ok\":false,\"error\":\"unauthorized_caller\"}".into();
+                }
                 if rustwin_vram::ipc::ipc_get_bool(req, "confirm") != Some(true) {
                     return "{\"ok\":false,\"error\":\"confirm:true required for sys.power_reboot\"}"
                         .into();
@@ -5293,7 +5629,7 @@ fn main() {
         // Automatic 2-Stage Emergency OOM / Commit Survival Guard (prevents dwm.exe 0xc00001ad).
         // Zero OpenProcess calls while Healthy; also polled every ~2s inside the 1s sleep slices.
         step_automatic_oom_guard(
-            &cfg.mode,
+            &cfg,
             last_anticheat,
             &mut last_oom_stage1,
             &mut last_oom_stage2,
@@ -5672,7 +6008,7 @@ fn main() {
             }
             if slice_idx == 1 || slice_idx == 3 {
                 step_automatic_oom_guard(
-                    &cfg.mode,
+                    &cfg,
                     last_anticheat,
                     &mut last_oom_stage1,
                     &mut last_oom_stage2,
@@ -7072,10 +7408,31 @@ top_bar = true
         };
         assert_eq!(evaluate_oom_guard_stage(&below_s1), OomGuardStage::Healthy);
 
-        // Stage 1 triggers: commit >= 90, ram >= 92, or avail_commit < 2048
+        // 64 GB workstation with 5 GiB free at 92% RAM/commit MUST remain Healthy (requires BOTH % AND < 2048 MiB floor!)
+        let big_ram_5gb_free = CommitMemoryStatus {
+            ram_load_pct: 92,
+            avail_phys_mib: 5120,
+            total_phys_mib: 65536,
+            commit_load_pct: 92,
+            avail_commit_mib: 5120,
+            total_commit_mib: 65536,
+        };
+        assert_eq!(evaluate_oom_guard_stage(&big_ram_5gb_free), OomGuardStage::Healthy);
+
+        // High floor alone (< 2048 MiB) without >= 90% commit / >= 92% RAM stays Healthy (unless < 1024 MiB Stage 2)
+        assert_eq!(
+            evaluate_oom_guard_stage(&CommitMemoryStatus {
+                avail_commit_mib: 1800,
+                ..below_s1
+            }),
+            OomGuardStage::Healthy
+        );
+
+        // Stage 1 triggers ONLY when BOTH percentage AND < 2048 MiB floor hold
         assert_eq!(
             evaluate_oom_guard_stage(&CommitMemoryStatus {
                 commit_load_pct: 90,
+                avail_commit_mib: 1800,
                 ..below_s1
             }),
             OomGuardStage::Stage1Relief
@@ -7083,19 +7440,13 @@ top_bar = true
         assert_eq!(
             evaluate_oom_guard_stage(&CommitMemoryStatus {
                 ram_load_pct: 92,
-                ..below_s1
-            }),
-            OomGuardStage::Stage1Relief
-        );
-        assert_eq!(
-            evaluate_oom_guard_stage(&CommitMemoryStatus {
-                avail_commit_mib: 2047,
+                avail_phys_mib: 1900,
                 ..below_s1
             }),
             OomGuardStage::Stage1Relief
         );
 
-        // Exact dwm.exe 0xc00001ad counterexample: physical RAM only 75%, commit 96% -> Stage2Survival!
+        // Exact dwm.exe 0xc00001ad counterexample: physical RAM only 75%, commit 96% (1966 MiB free) -> Stage2Survival!
         let dwm_oom = CommitMemoryStatus {
             ram_load_pct: 75,
             avail_phys_mib: 8192,
@@ -7109,7 +7460,7 @@ top_bar = true
             OomGuardStage::Stage2Survival
         );
 
-        // Stage 2 triggers on avail_commit < 1024 or avail_phys < 768
+        // Stage 2 triggers on avail_commit < 1024 or avail_phys < 512
         assert_eq!(
             evaluate_oom_guard_stage(&CommitMemoryStatus {
                 avail_commit_mib: 1023,
@@ -7119,11 +7470,62 @@ top_bar = true
         );
         assert_eq!(
             evaluate_oom_guard_stage(&CommitMemoryStatus {
-                avail_phys_mib: 767,
+                avail_phys_mib: 511,
                 ..healthy
             }),
             OomGuardStage::Stage2Survival
         );
+        assert_eq!(
+            evaluate_oom_guard_stage(&CommitMemoryStatus {
+                avail_phys_mib: 600,
+                ..healthy
+            }),
+            OomGuardStage::Healthy
+        );
+
+        // Stage 1 automatic policy obeys cfg.auto_standby_purge & cfg.gpu_lease_auto_yield; Stage 2 always enables survival
+        let cfg_off = ManifestConfig {
+            auto_standby_purge: false,
+            gpu_lease_auto_yield: false,
+            ..ManifestConfig::default()
+        };
+        assert_eq!(
+            oom_policy_for_auto_stage(OomGuardStage::Stage1Relief, &cfg_off),
+            OomRescuePolicy {
+                allow_standby_purge: false,
+                allow_ai_yield: false,
+            }
+        );
+        assert_eq!(
+            oom_policy_for_auto_stage(OomGuardStage::Stage2Survival, &cfg_off),
+            OomRescuePolicy {
+                allow_standby_purge: true,
+                allow_ai_yield: true,
+            }
+        );
+
+        // Honest RAM rescue accounting: standby purge alone must NOT inflate freed_mib when phys/commit didn't grow
+        let (freed, standby, phys_g, commit_g) =
+            compute_honest_ram_rescue_gains(&healthy, &healthy, 4096);
+        assert_eq!((freed, standby, phys_g, commit_g), (0, 4096, 0, 0));
+        let improved = CommitMemoryStatus {
+            avail_phys_mib: healthy.avail_phys_mib + 300,
+            avail_commit_mib: healthy.avail_commit_mib + 512,
+            ..healthy
+        };
+        assert_eq!(
+            compute_honest_ram_rescue_gains(&healthy, &improved, 4096),
+            (512, 4096, 300, 512)
+        );
+
+        // Manual OOM rescue cooldown (60s non-elevated, bypassed for elevated) & stage selection
+        assert_eq!(check_manual_oom_cooldown(false, 100, 0), Ok(()));
+        assert_eq!(check_manual_oom_cooldown(false, 130, 100), Err(30));
+        assert_eq!(check_manual_oom_cooldown(false, 160, 100), Ok(()));
+        assert_eq!(check_manual_oom_cooldown(true, 105, 100), Ok(()));
+        assert_eq!(choose_manual_oom_stage(false, &healthy), OomGuardStage::Stage1Relief);
+        assert_eq!(choose_manual_oom_stage(false, &dwm_oom), OomGuardStage::Stage2Survival);
+        assert_eq!(choose_manual_oom_stage(true, &healthy), OomGuardStage::Stage2Survival);
 
         // Cooldown enforcement (45s Stage 1, 15s Stage 2)
         let now = Instant::now();
@@ -7245,5 +7647,82 @@ top_bar = true
         assert!(j.contains("\"avail_commit_mib\":"));
         assert!(j.contains("\"oom_guard_active\":"));
         assert!(j.contains("\"oom_rescues_total\":"));
+
+        // Privileged IPC caller authorization path matching (admin-protected sibling RustWin bins ONLY;
+        // user-writable HKCU Winlogon\Shell paths MUST NOT authorize privileged daemon mutations)
+        let self_dir = Path::new(r"C:\Program Files\RustWin");
+        assert!(is_trusted_privileged_ipc_path_match(
+            r"C:\Program Files\RustWin\rustwin-hub.exe",
+            Some(self_dir)
+        ));
+        assert!(is_trusted_privileged_ipc_path_match(
+            r"\\?\c:\program files\rustwin\rustwin-bar.exe",
+            Some(self_dir)
+        ));
+        // Arbitrary third-party / user-writable shell paths MUST be denied
+        assert!(!is_trusted_privileged_ipc_path_match(
+            r"D:\Shell\rustyfiles.exe",
+            Some(self_dir)
+        ));
+        // Untrusted binaries (even with a spoofed basename in another directory!) MUST be denied
+        assert!(!is_trusted_privileged_ipc_path_match(
+            r"C:\Temp\rustwin-hub.exe",
+            Some(self_dir)
+        ));
+        assert!(!is_trusted_privileged_ipc_path_match(
+            r"C:\Windows\System32\powershell.exe",
+            Some(self_dir)
+        ));
+        assert!(is_authorized_privileged_ipc_caller(
+            &rustwin_vram::ipc::IpcCaller { pid: 9999, elevated: true },
+            true
+        ));
+        assert!(is_authorized_privileged_ipc_caller(
+            &rustwin_vram::ipc::IpcCaller { pid: 9999, elevated: false },
+            false
+        ));
+        assert!(!is_authorized_privileged_ipc_caller(
+            &rustwin_vram::ipc::IpcCaller { pid: 0, elevated: false },
+            true
+        ));
+
+        // Real previous DNS parsing from `netsh interface ipv4 show dnsservers` output (EN & RU)
+        assert_eq!(
+            parse_netsh_dns_servers(
+                "Configuration for interface \"Wi-Fi\"\n    DNS servers configured through DHCP:  192.168.1.1\n"
+            ),
+            "dhcp:192.168.1.1"
+        );
+        assert_eq!(
+            parse_netsh_dns_servers(
+                "Configuration for interface \"Ethernet\"\n    Statically Configured DNS Servers:    1.1.1.1\n                                          1.0.0.1\n"
+            ),
+            "static:1.1.1.1,1.0.0.1"
+        );
+        assert_eq!(
+            parse_netsh_dns_servers("DNS-серверы, настроенные через DHCP:  Нет\n"),
+            "dhcp"
+        );
+
+        // Per-user manifest can strictly disable ai_ecosystem (monotonic off), never enable it
+        let mut enabled_base = ManifestConfig {
+            ai_ecosystem: true,
+            supervise_mei_webui: true,
+            supervise_ai_universe: true,
+            auto_restore_mei_full: true,
+            ..ManifestConfig::default()
+        };
+        overlay_user_manifest_str(&mut enabled_base, "ai_ecosystem = false\n");
+        assert!(!enabled_base.ai_ecosystem);
+        assert!(!enabled_base.supervise_mei_webui);
+        assert!(!enabled_base.supervise_ai_universe);
+        assert!(!enabled_base.auto_restore_mei_full);
+
+        let mut disabled_base = ManifestConfig {
+            ai_ecosystem: false,
+            ..ManifestConfig::default()
+        };
+        overlay_user_manifest_str(&mut disabled_base, "ai_ecosystem = true\n");
+        assert!(!disabled_base.ai_ecosystem);
     }
 }

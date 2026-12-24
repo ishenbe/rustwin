@@ -341,6 +341,45 @@ fn sibling_exe(name: &str) -> PathBuf {
     rustwin_vram::paths::sibling_exe(name)
 }
 
+/// Maps Quick Settings theme switches across the Windows Native (`UiTheme::System`) <-> RustWin
+/// boundary to the corresponding `rustwin.exe look` subcommand so OS theme + `theme-sync-hook.ps1`
+/// stay in full sync with Hub and Tray.
+fn quick_settings_look_sync_arg(prev: UiTheme, next: UiTheme) -> Option<&'static str> {
+    match (prev == UiTheme::System, next == UiTheme::System) {
+        (false, true) => Some("classic"),
+        (true, false) => Some("full"),
+        _ => None,
+    }
+}
+
+/// Runs `rustwin.exe look <classic|full> --json` (quiet mode) on a background thread with
+/// `CREATE_NO_WINDOW`, preserving `DaylightStudio` in `display-comfort.toml` when selected.
+fn spawn_look_sync_bg(
+    look_arg: &'static str,
+    preserve_daylight_cfg: Option<crate::comfort::ComfortConfig>,
+) {
+    let exe = sibling_exe("rustwin.exe");
+    if !exe.is_file() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("rustwin-qs-look-sync".into())
+        .spawn(move || {
+            let mut cmd = Command::new(exe);
+            cmd.args(["look", look_arg, "--json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            if let Ok(mut child) = cmd.spawn()
+                && let Some(cfg) = preserve_daylight_cfg
+            {
+                let _ = child.wait();
+                save_comfort_config(&cfg);
+            }
+        });
+}
+
 fn spawn_helper(exe_name: &str, args: &[&str], hidden: bool) {
     let exe = sibling_exe(exe_name);
     if !exe.is_file() {
@@ -2280,12 +2319,18 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
                 }
                 HitZone::ThemePick(theme) => {
                     let ru = rustwin_vram::paths::is_ui_russian();
+                    let prev_theme = st.comfort.cfg.ui_theme;
                     if theme == UiTheme::System {
                         let _ = rustwin_vram::win_visual::refresh_win_visual();
                     }
                     st.comfort.cfg.ui_theme = theme;
                     st.pal = theme.palette();
                     save_comfort_config(&st.comfort.cfg);
+                    if let Some(look_arg) = quick_settings_look_sync_arg(prev_theme, theme) {
+                        let preserve_daylight =
+                            (theme == UiTheme::DaylightStudio).then(|| st.comfort.cfg.clone());
+                        spawn_look_sync_bg(look_arg, preserve_daylight);
+                    }
                     new_border_col = Some((qs_dwm_border_color(theme, st.pal), theme.is_dark()));
                     st.pending_toast = Some((
                         if ru { "ТЕМА RUSTWIN OS" } else { "RUSTWIN OS THEME" }.into(),
@@ -3344,5 +3389,42 @@ mod tests {
             true,
         );
         assert_ne!(ico.handle(), 0, "Quick Settings SIID_DESKTOPPC stock icon must load");
+    }
+
+    #[test]
+    fn quick_settings_theme_toggle_triggers_full_look_sync_on_system_boundary() {
+        assert_eq!(
+            quick_settings_look_sync_arg(UiTheme::SolarForge, UiTheme::System),
+            Some("classic")
+        );
+        assert_eq!(
+            quick_settings_look_sync_arg(UiTheme::NebulaGlass, UiTheme::System),
+            Some("classic")
+        );
+        assert_eq!(
+            quick_settings_look_sync_arg(UiTheme::DaylightStudio, UiTheme::System),
+            Some("classic")
+        );
+        assert_eq!(
+            quick_settings_look_sync_arg(UiTheme::System, UiTheme::SolarForge),
+            Some("full")
+        );
+        assert_eq!(
+            quick_settings_look_sync_arg(UiTheme::System, UiTheme::NebulaGlass),
+            Some("full")
+        );
+        assert_eq!(
+            quick_settings_look_sync_arg(UiTheme::System, UiTheme::DaylightStudio),
+            Some("full")
+        );
+        // Staying within the same look domain does not re-trigger full OS wallpaper switch
+        assert_eq!(
+            quick_settings_look_sync_arg(UiTheme::SolarForge, UiTheme::NebulaGlass),
+            None
+        );
+        assert_eq!(
+            quick_settings_look_sync_arg(UiTheme::System, UiTheme::System),
+            None
+        );
     }
 }

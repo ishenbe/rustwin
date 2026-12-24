@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::SystemTime;
 
+const WM_NULL: u32 = 0x0000;
 const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
 const WM_COMMAND: u32 = 0x0111;
@@ -28,6 +29,7 @@ const TIMER_TRAY_RETRY: usize = 1;
 const MAX_TRAY_RETRIES: u32 = 15;
 const WM_APP_TRAY: u32 = 0x8000 + 42;
 const WM_LBUTTONUP: isize = 0x0202;
+#[cfg(test)]
 const WM_LBUTTONDBLCLK: isize = 0x0203;
 const WM_RBUTTONUP: isize = 0x0205;
 const WM_CONTEXTMENU: isize = 0x007B;
@@ -74,8 +76,10 @@ const CMD_OPEN_DOCTOR: usize = 1017;
 const CMD_RAM_RESCUE: usize = 1018;
 const CMD_REBOOT_PC: usize = 1019;
 
+const MB_OK: u32 = 0x0000_0000;
 const MB_YESNO: u32 = 0x0000_0004;
 const MB_ICONQUESTION: u32 = 0x0000_0020;
+const MB_ICONWARNING: u32 = 0x0000_0030;
 const MB_DEFBUTTON2: u32 = 0x0000_0100;
 const MB_SETFOREGROUND: u32 = 0x0001_0000;
 const MB_TOPMOST: u32 = 0x0004_0000;
@@ -85,6 +89,7 @@ const MSGFLT_ALLOW: u32 = 1;
 
 static ACTIVE_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static REBOOT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+static WARNING_BOX_OPEN: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -223,11 +228,74 @@ fn is_ru_locale() -> bool {
     rustwin_vram::paths::is_ui_russian()
 }
 
+fn show_warning_dialog_async(caption: String, text: String) {
+    if WARNING_BOX_OPEN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("rustwind-tray-warn".into())
+        .spawn(move || {
+            struct ClearGuard;
+            impl Drop for ClearGuard {
+                fn drop(&mut self) {
+                    WARNING_BOX_OPEN.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ClearGuard;
+            let text_w = to_wide_nul(&text);
+            let cap_w = to_wide_nul(&caption);
+            // SAFETY: Valid NUL-terminated UTF-16 strings for non-blocking warning MessageBoxW.
+            unsafe {
+                let _ = MessageBoxW(
+                    0,
+                    text_w.as_ptr(),
+                    cap_w.as_ptr(),
+                    MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+                );
+            }
+        });
+    if spawned.is_err() {
+        WARNING_BOX_OPEN.store(false, Ordering::Release);
+    }
+}
+
 fn spawn_sibling_medium(exe_name: &str, args: &[&str], hidden: bool) {
     let exe = rustwin_vram::paths::sibling_exe(exe_name);
-    if exe.is_file() {
-        let _ = rustwin_vram::nt_basis::spawn_medium_integrity(&exe, args, hidden);
+    let ru = is_ru_locale();
+    if !exe.is_file() {
+        let title = if ru { "ОШИБКА ЗАПУСКА" } else { "LAUNCH FAILED" };
+        let detail = if ru {
+            format!("Файл {exe_name} не найден рядом с rustwind.exe")
+        } else {
+            format!("{exe_name} not found next to rustwind.exe")
+        };
+        crate::push_tray_warning_osd(title, &detail);
+        if !hidden {
+            show_warning_dialog_async(format!("RustWin OS — {title}"), detail);
+        }
+        return;
     }
+    if !rustwin_vram::nt_basis::spawn_medium_integrity(&exe, args, hidden) {
+        let reason = rustwin_vram::nt_basis::last_spawn_failure()
+            .unwrap_or_else(|| format!("{exe_name} Medium-IL launch failed"));
+        let title = if ru { "ОШИБКА ЗАПУСКА" } else { "LAUNCH FAILED" };
+        let detail = if ru {
+            format!("Не удалось запустить {exe_name}: {reason}")
+        } else {
+            format!("Failed to launch {exe_name}: {reason}")
+        };
+        crate::push_tray_warning_osd(title, &detail);
+        if !hidden {
+            show_warning_dialog_async(format!("RustWin OS — {title}"), detail);
+        }
+    }
+}
+
+fn should_open_hub_on_tray_event(ev: isize) -> bool {
+    ev == WM_LBUTTONUP
 }
 
 fn read_active_mode() -> String {
@@ -491,10 +559,33 @@ fn confirm_and_reboot_pc_async() {
                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
                 )
             };
-            if ans == IDYES {
-                let _ = rustwin_vram::os_native::execute_power_action(
+            if ans == IDYES
+                && let Err(e) = rustwin_vram::os_native::execute_power_action(
                     rustwin_vram::os_native::PowerAction::Reboot,
-                );
+                )
+            {
+                let title = if ru {
+                    "ОШИБКА ПЕРЕЗАГРУЗКИ"
+                } else {
+                    "RESTART FAILED"
+                };
+                let msg = if ru {
+                    format!("Не удалось выполнить перезагрузку ПК:\n{e}")
+                } else {
+                    format!("Failed to restart this PC:\n{e}")
+                };
+                crate::push_tray_warning_osd(title, &e);
+                let msg_w = to_wide_nul(&msg);
+                let warn_cap_w = to_wide_nul(&format!("RustWin OS — {title}"));
+                // SAFETY: Valid NUL-terminated UTF-16 strings; already running on background thread.
+                unsafe {
+                    let _ = MessageBoxW(
+                        0,
+                        msg_w.as_ptr(),
+                        warn_cap_w.as_ptr(),
+                        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+                    );
+                }
             }
         });
     if spawned.is_err() {
@@ -600,6 +691,8 @@ impl TrayState {
                 self.hwnd,
                 null(),
             );
+            // KB135788: force task switch after TrackPopupMenu so clicking outside dismisses cleanly.
+            let _ = PostMessageW(self.hwnd, WM_NULL, 0, 0);
             let _ = DestroyMenu(hmenu);
         }
     }
@@ -645,7 +738,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: is
         }
         WM_APP_TRAY => {
             let ev = lp & 0xFFFF;
-            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+            if should_open_hub_on_tray_event(ev) {
                 spawn_sibling_medium("rustwin-hub.exe", &[], false);
             } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                 st.show_context_menu();
@@ -1024,5 +1117,10 @@ mod tests {
         assert_eq!(next_toggled_look_args("solar-forge"), ["look", "classic"]);
         assert_eq!(next_toggled_look_args("daylight-studio"), ["look", "classic"]);
         assert_eq!(next_toggled_look_args("nebula-glass"), ["look", "classic"]);
+
+        // Single-click opens Hub; double-click MUST NOT spawn a duplicate Hub window!
+        assert!(should_open_hub_on_tray_event(WM_LBUTTONUP));
+        assert!(!should_open_hub_on_tray_event(WM_LBUTTONDBLCLK));
+        assert!(!should_open_hub_on_tray_event(WM_RBUTTONUP));
     }
 }

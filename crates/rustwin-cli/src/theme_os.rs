@@ -421,6 +421,242 @@ pub fn inject_terminal_scheme_str(json: &str) -> Result<(String, bool), String> 
     Ok((out, changed))
 }
 
+/// Extracts the current string-valued `profiles.defaults.colorScheme` from Windows Terminal JSONC.
+fn extract_defaults_color_scheme(src: &str) -> Option<String> {
+    let def_pos = find_json_key(src, "\"defaults\"")?;
+    let brace_rel = src[def_pos..].find('{')?;
+    let (open_idx, close_idx) = matching_brace_span(src, def_pos + brace_rel)?;
+    let block = &src[open_idx..=close_idx];
+    let cs_rel = find_json_key(block, "\"colorScheme\"")?;
+    let abs_cs = open_idx + cs_rel;
+    let colon_rel = src[abs_cs..close_idx].find(':')?;
+    let after_colon = abs_cs + colon_rel + 1;
+    let trimmed = src[after_colon..close_idx].trim_start();
+    if !trimmed.starts_with('"') {
+        return None;
+    }
+    let q1_rel = src[after_colon..close_idx].find('"')?;
+    let v_start = after_colon + q1_rel + 1;
+    let q2_rel = src[v_start..close_idx].find('"')?;
+    let val = &src[v_start..v_start + q2_rel];
+    (!val.is_empty()).then(|| val.to_string())
+}
+
+/// Returns `(open_bracket_idx, close_bracket_idx)` for the JSON array starting at `open_idx`.
+fn matching_bracket_span(src: &str, open_idx: usize) -> Option<(usize, usize)> {
+    let bytes = src.as_bytes();
+    if bytes.get(open_idx) != Some(&b'[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        if !in_str && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if !in_str && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if in_str {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+        } else {
+            match bytes[i] {
+                b'"' => in_str = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some((open_idx, i));
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Surgically removes ONLY the injected `RustWin Cosmic Carbon` scheme entry and restores or removes
+/// `profiles.defaults.colorScheme` when it points to `RustWin Cosmic Carbon`, preserving all newer
+/// user profiles, fonts, keybindings, and other color schemes untouched.
+pub fn remove_terminal_scheme_str(
+    json: &str,
+    previous_color_scheme: Option<&str>,
+) -> (String, bool) {
+    if !json.contains("RustWin Cosmic Carbon") {
+        return (json.to_string(), false);
+    }
+    let mut out = json.to_string();
+    let mut changed = false;
+
+    // 1. Restore or remove `profiles.defaults.colorScheme` ONLY if it currently references our scheme
+    if let Some(def_pos) = find_json_key(&out, "\"defaults\"")
+        && let Some(brace_rel) = out[def_pos..].find('{')
+        && let Some((open_idx, close_idx)) = matching_brace_span(&out, def_pos + brace_rel)
+    {
+        let block = &out[open_idx..=close_idx];
+        if let Some(cs_rel) = find_json_key(block, "\"colorScheme\"") {
+            let abs_cs = open_idx + cs_rel;
+            if let Some(colon_rel) = out[abs_cs..close_idx].find(':') {
+                let after_colon = abs_cs + colon_rel + 1;
+                if out[after_colon..close_idx].trim_start().starts_with('"')
+                    && let Some(q1_rel) = out[after_colon..close_idx].find('"')
+                {
+                    let v_start = after_colon + q1_rel + 1;
+                    if let Some(q2_rel) = out[v_start..close_idx].find('"') {
+                        let v_end = v_start + q2_rel;
+                        if &out[v_start..v_end] == "RustWin Cosmic Carbon" {
+                            let safe_prev = previous_color_scheme
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && *s != "RustWin Cosmic Carbon" && !s.contains('"'));
+                            if let Some(prev) = safe_prev {
+                                let mut next = String::with_capacity(out.len() + prev.len());
+                                next.push_str(&out[..v_start]);
+                                next.push_str(prev);
+                                next.push_str(&out[v_end..]);
+                                out = next;
+                                changed = true;
+                            } else {
+                                // Remove `"colorScheme": "RustWin Cosmic Carbon"` cleanly along with adjacent comma
+                                let prop_end_quote = v_end + 1;
+                                let bytes = out.as_bytes();
+                                let mut after = prop_end_quote;
+                                while after < close_idx && bytes[after].is_ascii_whitespace() {
+                                    after += 1;
+                                }
+                                let (rm_start, rm_end) = if after < close_idx && bytes[after] == b',' {
+                                    let mut end = after + 1;
+                                    while end < close_idx && matches!(bytes[end], b' ' | b'\t') {
+                                        end += 1;
+                                    }
+                                    if end < close_idx && bytes[end] == b'\r' {
+                                        end += 1;
+                                    }
+                                    if end < close_idx && bytes[end] == b'\n' {
+                                        end += 1;
+                                    }
+                                    let mut start = abs_cs;
+                                    while start > open_idx + 1 && matches!(bytes[start - 1], b' ' | b'\t') {
+                                        start -= 1;
+                                    }
+                                    (start, end)
+                                } else {
+                                    // Last property in defaults: strip preceding comma if one exists
+                                    let mut start = abs_cs;
+                                    while start > open_idx + 1 && bytes[start - 1].is_ascii_whitespace() {
+                                        start -= 1;
+                                    }
+                                    if start > open_idx + 1 && bytes[start - 1] == b',' {
+                                        start -= 1;
+                                    }
+                                    (start, prop_end_quote)
+                                };
+                                let mut next = String::with_capacity(out.len());
+                                next.push_str(&out[..rm_start]);
+                                next.push_str(&out[rm_end..]);
+                                out = next;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Surgically remove ONLY the `RustWin Cosmic Carbon` object from `"schemes": [...]`
+    if let Some(schemes_pos) = find_json_key(&out, "\"schemes\"")
+        && let Some(bracket_rel) = out[schemes_pos..].find('[')
+        && let Some((arr_open, arr_close)) = matching_bracket_span(&out, schemes_pos + bracket_rel)
+    {
+        let bytes = out.as_bytes();
+        let mut cursor = arr_open + 1;
+        let mut target_span: Option<(usize, usize)> = None;
+        while cursor < arr_close {
+            if bytes[cursor] == b'{'
+                && let Some((obj_start, obj_end)) = matching_brace_span(&out, cursor)
+            {
+                let obj = &out[obj_start..=obj_end];
+                if obj.contains("\"RustWin Cosmic Carbon\"")
+                    && find_json_key(obj, "\"name\"").is_some()
+                {
+                    target_span = Some((obj_start, obj_end));
+                    break;
+                }
+                cursor = obj_end + 1;
+                continue;
+            }
+            cursor += 1;
+        }
+        if let Some((obj_start, obj_end)) = target_span {
+            let mut after = obj_end + 1;
+            while after < arr_close && bytes[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            let (rm_start, rm_end) = if after < arr_close && bytes[after] == b',' {
+                let mut end = after + 1;
+                while end < arr_close && matches!(bytes[end], b' ' | b'\t') {
+                    end += 1;
+                }
+                if end < arr_close && bytes[end] == b'\r' {
+                    end += 1;
+                }
+                if end < arr_close && bytes[end] == b'\n' {
+                    end += 1;
+                }
+                let mut start = obj_start;
+                while start > arr_open + 1 && matches!(bytes[start - 1], b' ' | b'\t') {
+                    start -= 1;
+                }
+                if start > arr_open + 1 && bytes[start - 1] == b'\n' {
+                    start -= 1;
+                    if start > arr_open + 1 && bytes[start - 1] == b'\r' {
+                        start -= 1;
+                    }
+                }
+                (start, end)
+            } else {
+                // Sole or last element in schemes array
+                let mut start = obj_start;
+                while start > arr_open + 1 && bytes[start - 1].is_ascii_whitespace() {
+                    start -= 1;
+                }
+                if start > arr_open + 1 && bytes[start - 1] == b',' {
+                    start -= 1;
+                }
+                let mut end = obj_end + 1;
+                while end < arr_close && matches!(bytes[end], b' ' | b'\t') {
+                    end += 1;
+                }
+                (start, end)
+            };
+            let mut next = String::with_capacity(out.len());
+            next.push_str(&out[..rm_start]);
+            next.push_str(&out[rm_end..]);
+            out = next;
+            changed = true;
+        }
+    }
+
+    (out, changed)
+}
+
 fn apply_windows_terminal_theme() -> Result<String, String> {
     let Some(path) = find_windows_terminal_settings() else {
         if !rustwin_vram::paths::is_confirmed_unprivileged() {
@@ -530,35 +766,39 @@ fn decide_windows_baseline_reset(
         .and_then(parse_reg_dword_u32)
         .is_some_and(rustwin_vram::win_visual::is_rustwin_amber_accent_abgr);
     let wall_is_cosmic = wallpaper_raw.is_some_and(is_cosmic_carbon_wallpaper);
+    // P2-9: Keep accent and wallpaper rollback strictly independent so restoring a missing
+    // wallpaper NEVER overwrites a user's custom non-RustWin Windows accent color.
     BaselineResetDecision {
-        reset_accent_to_blue: accent_is_amber || wall_is_cosmic,
+        reset_accent_to_blue: accent_is_amber,
         reset_wallpaper_to_stock: wall_is_cosmic,
     }
 }
 
-fn apply_clean_windows_baseline(reset_wall: bool, quiet: bool) -> usize {
+fn apply_clean_windows_baseline(reset_accent: bool, reset_wall: bool, quiet: bool) -> usize {
     let mut errs = 0usize;
     let dwm = r"HKCU\Software\Microsoft\Windows\DWM";
     let pers = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
     let explorer_accent = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent";
 
-    for (key, name, val) in [
-        (dwm, "AccentColor", WIN_BLUE_ACCENT_ABGR_DEC),
-        (dwm, "ColorizationColor", WIN_BLUE_COLORIZATION_ARGB_DEC),
-        (dwm, "ColorPrevalence", "0"),
-        (pers, "ColorPrevalence", "0"),
-        (explorer_accent, "AccentColorMenu", WIN_BLUE_ACCENT_ABGR_DEC),
-        (explorer_accent, "StartColorMenu", WIN_BLUE_START_ABGR_DEC),
-    ] {
-        if let Err(e) = reg_dword(key, name, val) {
-            eprintln!("  [ERR] Clean Windows baseline {key}\\{name}: {e}");
-            errs += 1;
+    if reset_accent {
+        for (key, name, val) in [
+            (dwm, "AccentColor", WIN_BLUE_ACCENT_ABGR_DEC),
+            (dwm, "ColorizationColor", WIN_BLUE_COLORIZATION_ARGB_DEC),
+            (dwm, "ColorPrevalence", "0"),
+            (pers, "ColorPrevalence", "0"),
+            (explorer_accent, "AccentColorMenu", WIN_BLUE_ACCENT_ABGR_DEC),
+            (explorer_accent, "StartColorMenu", WIN_BLUE_START_ABGR_DEC),
+        ] {
+            if let Err(e) = reg_dword(key, name, val) {
+                eprintln!("  [ERR] Clean Windows baseline {key}\\{name}: {e}");
+                errs += 1;
+            }
         }
-    }
-    if errs == 0 && !quiet {
-        println!(
-            "  [OK] Windows accent reset to authentic Windows Blue (#0078D4, ColorPrevalence=0)"
-        );
+        if errs == 0 && !quiet {
+            println!(
+                "  [OK] Windows accent reset to authentic Windows Blue (#0078D4, ColorPrevalence=0)"
+            );
+        }
     }
 
     if reset_wall {
@@ -810,18 +1050,22 @@ fn rollback_os_theme_inner(quiet: bool) -> i32 {
         decision.reset_accent_to_blue = true;
     }
     if snapshot_wall_was_cosmic {
-        decision.reset_accent_to_blue = true;
         decision.reset_wallpaper_to_stock = true;
     }
 
-    if decision.reset_accent_to_blue {
+    if decision.reset_accent_to_blue || decision.reset_wallpaper_to_stock {
         if !quiet {
             let prev_str = live_dwm_prev.as_deref().unwrap_or("(unset)");
             println!(
-                "  [INFO] Residual RustWin theme detected (DWM ColorPrevalence={prev_str}); restoring clean Windows baseline..."
+                "  [INFO] Residual RustWin theme detected (accent={}, wallpaper={}, DWM ColorPrevalence={prev_str}); restoring clean Windows baseline...",
+                decision.reset_accent_to_blue, decision.reset_wallpaper_to_stock
             );
         }
-        errs += apply_clean_windows_baseline(decision.reset_wallpaper_to_stock, quiet);
+        errs += apply_clean_windows_baseline(
+            decision.reset_accent_to_blue,
+            decision.reset_wallpaper_to_stock,
+            quiet,
+        );
     } else if !had_snapshot && !quiet {
         println!("  Live Windows theme is already clean (nothing to restore).");
     }
@@ -836,21 +1080,44 @@ fn rollback_os_theme_inner(quiet: bool) -> i32 {
             let _ = fs::remove_file(&snap_path);
         }
     }
-    if let Some(term_path) = find_windows_terminal_settings() {
+    // Surgical Windows Terminal rollback: NEVER blindly overwrite settings.json with a stale backup
+    // (which would destroy newer user profiles/keybindings). Only touch settings.json when it still
+    // references our injected theme, surgically removing only our scheme & restoring prior colorScheme.
+    if let Some(term_path) = find_windows_terminal_settings()
+        && rustwin_vram::paths::has_no_reparse_in_chain(&term_path)
+        && let Ok(current_raw) = fs::read_to_string(&term_path)
+        && current_raw.contains("RustWin Cosmic Carbon")
+    {
         let bak = term_path.with_extension("json.rustwin.bak");
-        if bak.is_file()
-            && rustwin_vram::paths::has_no_reparse_in_chain(&bak)
-            && rustwin_vram::paths::has_no_reparse_in_chain(&term_path)
-        {
-            match fs::copy(&bak, &term_path) {
-                Ok(_) => {
-                    if !quiet {
-                        println!("  [OK] Windows Terminal settings restored from backup");
-                    }
+        let prev_scheme = if bak.is_file() && rustwin_vram::paths::has_no_reparse_in_chain(&bak) {
+            fs::read_to_string(&bak)
+                .ok()
+                .and_then(|s| extract_defaults_color_scheme(&s))
+        } else {
+            None
+        };
+        let (updated, changed) =
+            remove_terminal_scheme_str(&current_raw, prev_scheme.as_deref());
+        if changed {
+            let tmp = term_path.with_extension(format!("json.{}.tmp", std::process::id()));
+            if !rustwin_vram::paths::has_no_reparse_in_chain(&tmp) {
+                eprintln!("  [ERR] Refusing to write Windows Terminal temp file through reparse point");
+                errs += 1;
+            } else if let Err(e) = fs::write(&tmp, updated) {
+                eprintln!("  [ERR] Windows Terminal temp write: {e}");
+                errs += 1;
+            } else if let Err(e) = fs::rename(&tmp, &term_path) {
+                let _ = fs::remove_file(&tmp);
+                eprintln!("  [ERR] Windows Terminal restore commit: {e}");
+                errs += 1;
+            } else {
+                if had_snapshot && bak.is_file() && rustwin_vram::paths::has_no_reparse_in_chain(&bak) {
+                    let _ = fs::remove_file(&bak);
                 }
-                Err(e) => {
-                    eprintln!("  [ERR] Windows Terminal restore: {e}");
-                    errs += 1;
+                if !quiet {
+                    println!(
+                        "  [OK] Windows Terminal: surgically removed RustWin Cosmic Carbon (user profiles preserved)"
+                    );
                 }
             }
         }
@@ -987,14 +1254,24 @@ mod tests {
                 reset_wallpaper_to_stock: false,
             }
         );
-        // Windows Blue + cosmic-carbon wallpaper -> reset both
+        // Custom/Windows Blue accent + cosmic-carbon wallpaper -> reset wallpaper ONLY (preserve user accent!)
         assert_eq!(
             decide_windows_baseline_reset(
                 Some("0xffd47800"),
                 Some(r"C:\ProgramData\RustWin\themes\cosmic-carbon\hero.jpg")
             ),
             BaselineResetDecision {
-                reset_accent_to_blue: true,
+                reset_accent_to_blue: false,
+                reset_wallpaper_to_stock: true,
+            }
+        );
+        assert_eq!(
+            decide_windows_baseline_reset(
+                Some("0xff33aa44"),
+                Some(r"C:\Program Files\RustWin\themes\cosmic-carbon\hero.jpg")
+            ),
+            BaselineResetDecision {
+                reset_accent_to_blue: false,
                 reset_wallpaper_to_stock: true,
             }
         );
@@ -1039,5 +1316,55 @@ mod tests {
                 PathBuf::from(r"C:\Windows\Web\Wallpaper\ThemeA\img20.jpg"),
             ]
         );
+    }
+
+    #[test]
+    fn surgical_terminal_scheme_removal_preserves_newer_user_profiles() {
+        let initial = r#"{
+  "profiles": {
+    "defaults": {
+      "font": { "face": "Cascadia Mono" },
+      "colorScheme": "Campbell"
+    },
+    "list": [
+      { "name": "PowerShell" }
+    ]
+  },
+  "schemes": [
+    { "name": "Campbell" }
+  ]
+}"#;
+        assert_eq!(extract_defaults_color_scheme(initial).as_deref(), Some("Campbell"));
+        let (injected, changed) = inject_terminal_scheme_str(initial).expect("inject");
+        assert!(changed);
+        assert!(injected.contains("\"RustWin Cosmic Carbon\""));
+
+        // User adds a brand-new WSL profile AFTER RustWin applied its theme
+        let with_new_profile = injected.replace(
+            "{ \"name\": \"PowerShell\" }",
+            "{ \"name\": \"PowerShell\" }, { \"name\": \"Ubuntu-24.04\" }",
+        );
+
+        let (restored, removed) = remove_terminal_scheme_str(&with_new_profile, Some("Campbell"));
+        assert!(removed);
+        assert!(!restored.contains("RustWin Cosmic Carbon"));
+        assert!(restored.contains("\"colorScheme\": \"Campbell\""));
+        assert!(restored.contains("\"Ubuntu-24.04\""), "newer user profile must be preserved");
+        assert!(restored.contains("\"Campbell\""));
+
+        // Removing again is a clean no-op
+        let (again, changed2) = remove_terminal_scheme_str(&restored, Some("Campbell"));
+        assert!(!changed2);
+        assert_eq!(again, restored);
+
+        // When no prior colorScheme existed, removes colorScheme key cleanly and leaves empty schemes valid
+        let minimal = "{\"profiles\": {\"defaults\": {}}, \"schemes\": []}";
+        let (min_in, _) = inject_terminal_scheme_str(minimal).expect("inject minimal");
+        let (min_out, min_rem) = remove_terminal_scheme_str(&min_in, None);
+        assert!(min_rem);
+        assert!(!min_out.contains("RustWin Cosmic Carbon"));
+        assert!(!min_out.contains("\"colorScheme\""));
+        assert!(!min_out.contains(",]"));
+        assert!(!min_out.contains(",}"));
     }
 }

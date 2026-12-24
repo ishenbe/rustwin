@@ -401,6 +401,13 @@ enum ThemeSyncHookOutcome {
     FailedOrTimedOut,
 }
 
+fn classify_hook_exit_code(code: Option<u32>) -> ThemeSyncHookOutcome {
+    match code {
+        Some(0) => ThemeSyncHookOutcome::ExecutedOk,
+        _ => ThemeSyncHookOutcome::FailedOrTimedOut,
+    }
+}
+
 fn run_local_theme_sync_hook_detailed(look: LookMode, ui_theme: &str) -> ThemeSyncHookOutcome {
     let hook = local_theme_sync_hook_path();
     if fs::symlink_metadata(&hook).is_err() {
@@ -420,16 +427,13 @@ fn run_local_theme_sync_hook_detailed(look: LookMode, ui_theme: &str) -> ThemeSy
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     if !rustwin_vram::paths::is_confirmed_unprivileged() {
         // Security invariant: NEVER execute a user-writable script at High IL!
-        return if rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
+        // Capture child exit code via GetExitCodeProcess so non-zero/timeout NEVER reports ExecutedOk.
+        return classify_hook_exit_code(rustwin_vram::nt_basis::spawn_medium_integrity_wait_exit(
             &ps_exe,
             &arg_refs,
             true,
             8000,
-        ) {
-            ThemeSyncHookOutcome::ExecutedOk
-        } else {
-            ThemeSyncHookOutcome::FailedOrTimedOut
-        };
+        ));
     }
     let Ok(mut child) = Command::new(&ps_exe)
         .args(&arg_refs)
@@ -1386,5 +1390,11 @@ mod tests {
                 .to_ascii_lowercase()
                 .ends_with(r"\windowspowershell\v1.0\powershell.exe")
         );
+
+        // Hook exit code classification: ONLY exit code 0 counts as ExecutedOk!
+        assert_eq!(classify_hook_exit_code(Some(0)), ThemeSyncHookOutcome::ExecutedOk);
+        assert_eq!(classify_hook_exit_code(Some(1)), ThemeSyncHookOutcome::FailedOrTimedOut);
+        assert_eq!(classify_hook_exit_code(Some(259)), ThemeSyncHookOutcome::FailedOrTimedOut);
+        assert_eq!(classify_hook_exit_code(None), ThemeSyncHookOutcome::FailedOrTimedOut);
     }
 }

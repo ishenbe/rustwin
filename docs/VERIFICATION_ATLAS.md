@@ -1,12 +1,13 @@
 # Verification Atlas — RustWin (RustWin Native `atlas/1` / Ishen 3.0)
 
 > **Protocol:** `atlas/1` (`aimathatlas.org` / Doctrine Ishen 3.0) — No model family audits itself (`anthropic` != `openai` != `google` != `local_openai`). Neutral mechanical oracle outranks LLM prose. Hash-chained `.atlas/entries.jsonl` preserves every `REFUTED` and `DEAD_END` path.
-> **Total claims:** 1 | `MECHANICALLY_VERIFIED`: 0 | `CROSS_FAMILY_AUDITED`: 0 | `SINGLE_FAMILY`: 0 | `CONJECTURED`: 0 | `REFUTED`: 1 | `DEAD_END`: 0 | `OPEN`: 0
+> **Total claims:** 2 | `MECHANICALLY_VERIFIED`: 0 | `CROSS_FAMILY_AUDITED`: 1 | `SINGLE_FAMILY`: 0 | `CONJECTURED`: 0 | `REFUTED`: 1 | `DEAD_END`: 0 | `OPEN`: 0
 
 ## Claims & Verification Matrix
 
 | ID | Status | Claim | Author (Family) | Critic (Family) | Mechanical Oracle | Hash |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `rwa-414e227528` | **CROSS_FAMILY_AUDITED** | v2.4.0-beta.3 hardening closes Medium-IL Tier-3 TokenOwner/DefaultDacl poisoning, IPC caller auth, OOM guard opt-in/comm | `gemini-neon` (google) | `claude-sonnet-5-6` (anthropic) | `rust-test`: **PASS** | `f4b97bfb79` |
 | `rwa-d8c91e34ef` | **REFUTED** | Hardened RustWin native atlas/1 implements length-prefixed 17-field SHA-256 chain integrity, fail-closed RFC 8259 JSON p | `gemini-neon` (google) | `codex-astra` (openai) | `rust-test`: **PASS** | `1a2edc0fd0` |
 
 ## Recorded Dead Ends & Refuted Paths (Do Not Repeat)

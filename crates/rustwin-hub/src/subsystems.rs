@@ -2140,9 +2140,41 @@ pub fn read_active_network_dns() -> NetworkDnsInfo {
     })
 }
 
-/// Applies a 1-click DNS preset (`DHCP`, `1.1.1.1`, `8.8.8.8`) via elevated `rustwind` IPC
+fn extract_netsh_detail(out: &std::process::Output) -> String {
+    let stderr = decode_oem_bytes(&out.stderr);
+    let stdout = decode_oem_bytes(&out.stdout);
+    stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("netsh failed")
+        .to_string()
+}
+
+fn finalize_static_ipv4_dns_results(
+    adapter_name: &str,
+    pri: &str,
+    sec: &str,
+    primary_ok: bool,
+    primary_detail: &str,
+    secondary_ok: bool,
+    secondary_detail: &str,
+) -> Result<String, String> {
+    if !primary_ok {
+        return Err(format!("IPv4 DNS: {primary_detail}"));
+    }
+    if !secondary_ok {
+        return Err(format!(
+            "IPv4 DNS ({adapter_name}): primary {pri} set, but secondary {sec} failed: {secondary_detail}"
+        ));
+    }
+    Ok(format!("IPv4 DNS ({adapter_name}) → {pri}, {sec}"))
+}
+
+/// Applies a 1-click IPv4 DNS preset (`DHCP`, `1.1.1.1`, `8.8.8.8`) via elevated `rustwind` IPC
 /// (at Medium IL) or System32 `netsh.exe` (`CREATE_NO_WINDOW`) when running elevated.
-/// Enforces `validate_dns_preset`, elevation/IPC cascade, and fail-closed journal logging.
+/// Enforces `validate_dns_preset`, elevation/IPC cascade, secondary DNS verification, and fail-closed journal logging.
 pub fn apply_dns_preset(adapter_name: &str, preset: DnsPreset, lang: Lang) -> Result<String, String> {
     validate_dns_preset(adapter_name, preset)?;
     if !rustwin_vram::nt_basis::is_process_elevated() {
@@ -2156,25 +2188,46 @@ pub fn apply_dns_preset(adapter_name: &str, preset: DnsPreset, lang: Lang) -> Re
             rustwin_vram::json_escape(adapter_name),
             preset_key,
         );
-        if let Ok(reply) = rustwin_vram::ipc::send_request(&req, 8000) {
-            if rustwin_vram::ipc::ipc_get_bool(&reply, "ok") == Some(true) {
-                return Ok(
-                    rustwin_vram::ipc::ipc_get_str(&reply, "message").unwrap_or_else(|| {
-                        format!("DNS ({adapter_name}) → {}", preset.label())
-                    }),
-                );
-            }
-            if let Some(err) = rustwin_vram::ipc::ipc_get_str(&reply, "error") {
-                let low = err.to_ascii_lowercase();
-                if !low.contains("admin") && !low.contains("elevat") && !low.contains("unknown") {
-                    return Err(format!("DNS: {err}"));
+        match rustwin_vram::ipc::send_request_to_checked(
+            rustwin_vram::ipc::OS_PIPE_NAME,
+            &req,
+            2000,
+            8000,
+        ) {
+            Ok(reply) => {
+                if rustwin_vram::ipc::ipc_get_bool(&reply, "ok") == Some(true) {
+                    return Ok(
+                        rustwin_vram::ipc::ipc_get_str(&reply, "message").unwrap_or_else(|| {
+                            format!("IPv4 DNS ({adapter_name}) → {}", preset.label())
+                        }),
+                    );
+                }
+                if let Some(err) = rustwin_vram::ipc::ipc_get_str(&reply, "error") {
+                    let low = err.to_ascii_lowercase();
+                    if !low.contains("admin")
+                        && !low.contains("elevat")
+                        && !low.contains("unknown ipc cmd")
+                        && !low.contains("unauthorized_caller")
+                        && !low.contains("run_in_caller")
+                    {
+                        return Err(format!("IPv4 DNS: {err}"));
+                    }
                 }
             }
+            Err(rustwin_vram::ipc::PipeClientError::AfterWrite(_)) => {
+                return Err(tr(
+                    lang,
+                    "IPv4 DNS: запрос отправлен в Supervisor (ожидание ответа истекло — обновите статус)",
+                    "IPv4 DNS: request sent to Supervisor (reply timed out — refresh to verify)",
+                )
+                .into());
+            }
+            Err(rustwin_vram::ipc::PipeClientError::Offline(_)) => {}
         }
         return Err(tr(
             lang,
-            "Нужны права администратора для смены DNS (Supervisor не запущен с правами Админа — нажмите «Админ»)",
-            "Administrator privileges required to change DNS (Supervisor offline/non-elevated — click Admin)",
+            "Нужны права администратора для смены IPv4 DNS (Supervisor не запущен с правами Админа — нажмите «Админ»)",
+            "Administrator privileges required to change IPv4 DNS (Supervisor offline/non-elevated — click Admin)",
         )
         .into());
     }
@@ -2184,7 +2237,7 @@ pub fn apply_dns_preset(adapter_name: &str, preset: DnsPreset, lang: Lang) -> Re
         "network",
         "set_dns",
         adapter_name,
-        "DNS",
+        "IPv4 DNS",
         &cur.dns_servers,
         preset.label(),
     )
@@ -2192,15 +2245,22 @@ pub fn apply_dns_preset(adapter_name: &str, preset: DnsPreset, lang: Lang) -> Re
 
     let netsh = system32_exe("netsh.exe");
     let name_arg = format!("name={adapter_name}");
-    let out = match preset {
-        DnsPreset::Dhcp => Command::new(&netsh)
-            .args(["interface", "ip", "set", "dns", &name_arg, "source=dhcp"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("netsh: {e}"))?,
+    match preset {
+        DnsPreset::Dhcp => {
+            let out = Command::new(&netsh)
+                .args(["interface", "ip", "set", "dns", &name_arg, "source=dhcp"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("netsh: {e}"))?;
+            if out.status.success() {
+                Ok(format!("IPv4 DNS ({adapter_name}) → {}", preset.label()))
+            } else {
+                Err(format!("IPv4 DNS: {}", extract_netsh_detail(&out)))
+            }
+        }
         DnsPreset::Cloudflare | DnsPreset::Google => {
             let pri = preset.primary_ip().unwrap_or("1.1.1.1");
             let sec = preset.secondary_ip().unwrap_or("1.0.0.1");
@@ -2212,34 +2272,41 @@ pub fn apply_dns_preset(adapter_name: &str, preset: DnsPreset, lang: Lang) -> Re
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
                 .map_err(|e| format!("netsh: {e}"))?;
-            if o1.status.success() {
-                let _ = Command::new(&netsh)
-                    .args(["interface", "ip", "add", "dns", &name_arg, sec, "index=2"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status();
+            if !o1.status.success() {
+                let d1 = extract_netsh_detail(&o1);
+                return finalize_static_ipv4_dns_results(
+                    adapter_name,
+                    pri,
+                    sec,
+                    false,
+                    &d1,
+                    false,
+                    "",
+                );
             }
-            o1
+            let o2 = Command::new(&netsh)
+                .args(["interface", "ip", "add", "dns", &name_arg, sec, "index=2"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("netsh secondary: {e}"))?;
+            let d2 = if o2.status.success() {
+                String::new()
+            } else {
+                extract_netsh_detail(&o2)
+            };
+            finalize_static_ipv4_dns_results(
+                adapter_name,
+                pri,
+                sec,
+                true,
+                "",
+                o2.status.success(),
+                &d2,
+            )
         }
-    };
-
-    if out.status.success() {
-        Ok(format!(
-            "DNS ({adapter_name}) → {}",
-            preset.label()
-        ))
-    } else {
-        let stderr = decode_oem_bytes(&out.stderr);
-        let stdout = decode_oem_bytes(&out.stdout);
-        let detail = stderr
-            .lines()
-            .chain(stdout.lines())
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("netsh failed");
-        Err(format!("DNS: {detail}"))
     }
 }
 
@@ -2393,6 +2460,47 @@ GUID схемы питания: 99aabbcc-1122-3344-5566-778899aabbcc  (Макс�
         assert!(validate_dns_preset("", DnsPreset::Dhcp).is_err());
         assert!(validate_dns_preset("Ethernet\" & calc.exe", DnsPreset::Cloudflare).is_err());
         assert!(validate_dns_preset("Eth;rm", DnsPreset::Google).is_err());
+
+        // Static IPv4 DNS must surface secondary failure instead of silently returning Ok
+        let ok = finalize_static_ipv4_dns_results(
+            "Ethernet",
+            "1.1.1.1",
+            "1.0.0.1",
+            true,
+            "",
+            true,
+            "",
+        )
+        .expect("both primary and secondary ok");
+        assert!(ok.starts_with("IPv4 DNS"), "expected explicit IPv4 DNS label, got: {ok}");
+        assert!(ok.contains("1.1.1.1") && ok.contains("1.0.0.1"));
+
+        let sec_err = finalize_static_ipv4_dns_results(
+            "Ethernet",
+            "1.1.1.1",
+            "1.0.0.1",
+            true,
+            "",
+            false,
+            "Access is denied.",
+        )
+        .expect_err("secondary failure must return Err");
+        assert!(sec_err.contains("IPv4 DNS"));
+        assert!(sec_err.contains("secondary 1.0.0.1"));
+        assert!(sec_err.contains("Access is denied."));
+
+        let pri_err = finalize_static_ipv4_dns_results(
+            "Ethernet",
+            "8.8.8.8",
+            "8.8.4.4",
+            false,
+            "Element not found.",
+            false,
+            "",
+        )
+        .expect_err("primary failure must return Err");
+        assert!(pri_err.contains("IPv4 DNS"));
+        assert!(pri_err.contains("Element not found."));
     }
 
     #[test]

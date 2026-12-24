@@ -4,60 +4,60 @@ version = 4
 
 [[package]]
 name = "rustwin-bar"
-version = "2.4.0-beta.3"
+version = "2.4.0-beta.4"
 dependencies = [
  "rustwin-vram",
 ]
 
 [[package]]
 name = "rustwin-cli"
-version = "2.4.0-beta.3"
+version = "2.4.0-beta.4"
 dependencies = [
  "rustwin-vram",
 ]
 
 [[package]]
 name = "rustwin-hub"
-version = "2.4.0-beta.3"
+version = "2.4.0-beta.4"
 dependencies = [
  "rustwin-vram",
 ]
 
 [[package]]
 name = "rustwin-mcp"
-version = "2.4.0-beta.3"
+version = "2.4.0-beta.4"
 dependencies = [
  "rustwin-vram",
 ]
 
 [[package]]
 name = "rustwin-pad"
-version = "2.4.0-beta.3"
+version = "2.4.0-beta.4"
 dependencies = [
  "rustwin-vram",
 ]
 
 [[package]]
 name = "rustwin-palette"
-version = "2.4.0-beta.3"
+version = "2.4.0-beta.4"
 dependencies = [
  "rustwin-vram",
 ]
 
 [[package]]
 name = "rustwin-setup"
-version = "2.4.0-beta.3"
+version = "2.4.0-beta.4"
 dependencies = [
  "rustwin-vram",
 ]
 
 [[package]]
 name = "rustwin-vram"
-version = "2.4.0-beta.3"
+version = "2.4.0-beta.4"
 
 [[package]]
 name = "rustwind"
-version = "2.4.0-beta.3"
+version = "2.4.0-beta.4"
 dependencies = [
  "rustwin-vram",
 ]

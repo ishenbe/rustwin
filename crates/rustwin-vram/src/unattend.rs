@@ -1121,9 +1121,81 @@ pub fn rollback_debloat_hkcu(dry_run: bool) -> Result<Vec<String>, String> {
     Ok(actions)
 }
 
+/// What `rustwin restore` does with one journaled debloat value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JournaledUndo {
+    Restore(u32),
+    Delete,
+    /// Already back, or changed by someone else since we applied it.
+    Keep,
+}
+
+fn journaled_undo_action(current: Option<u32>, applied: u32, before: Option<u32>) -> JournaledUndo {
+    if current != Some(applied) {
+        return JournaledUndo::Keep;
+    }
+    before.map_or(JournaledUndo::Delete, JournaledUndo::Restore)
+}
+
+/// Outcome of [`restore_journaled_debloat`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JournaledRestore {
+    pub restored: usize,
+    /// Machine-wide (HKLM) policies still applied because this process is not elevated.
+    pub admin_left: Vec<&'static str>,
+    pub errors: Vec<String>,
+}
+
+/// Reverts only the values the journal shows RustWin wrote. Unlike [`rollback_debloat_hkcu`], a
+/// value the user set themselves is never deleted.
+pub fn restore_journaled_debloat() -> JournaledRestore {
+    let entries = journal::read_journal();
+    let elevated = is_process_elevated();
+    let mut report = JournaledRestore::default();
+
+    for spec in ALL_DEBLOAT_SPECS {
+        // Earliest record holds the pre-RustWin state.
+        let Some(entry) = entries
+            .iter()
+            .find(|e| e.subsystem == "debloat" && e.op == "reg_set_dword" && e.target == spec.target)
+        else {
+            continue;
+        };
+        let before = (entry.before_type == "REG_DWORD")
+            .then(|| entry.before_val.parse::<u32>().ok())
+            .flatten();
+        let current = read_reg_dword(spec.root, spec.subkey, spec.value_name);
+        let action = journaled_undo_action(current, spec.desired_dword, before);
+        if action == JournaledUndo::Keep {
+            continue;
+        }
+        if spec.scope == "HKLM" && !elevated {
+            report.admin_left.push(spec.target);
+            continue;
+        }
+        let res = match action {
+            JournaledUndo::Restore(v) => write_reg_dword(spec.root, spec.subkey, spec.value_name, v),
+            _ => delete_reg_value(spec.root, spec.subkey, spec.value_name).map(|_| ()),
+        };
+        match res {
+            Ok(()) => report.restored += 1,
+            Err(e) => report.errors.push(format!("{}: {e}", spec.target)),
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journaled_undo_never_touches_values_changed_since_apply() {
+        assert_eq!(journaled_undo_action(Some(0), 0, Some(1)), JournaledUndo::Restore(1));
+        assert_eq!(journaled_undo_action(Some(0), 0, None), JournaledUndo::Delete);
+        assert_eq!(journaled_undo_action(Some(7), 0, Some(1)), JournaledUndo::Keep);
+        assert_eq!(journaled_undo_action(None, 0, Some(1)), JournaledUndo::Keep);
+    }
 
     #[test]
     fn xml_escape_escapes_all_special_chars_and_strips_controls() {

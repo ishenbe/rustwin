@@ -1306,6 +1306,39 @@ pub fn undo_trim_with(
     })
 }
 
+/// Undoes every still-active trim transaction, newest first. Each transaction is visited once, so a
+/// key that cannot be written is reported instead of being retried forever.
+pub fn undo_all_trim_with(
+    backend: &dyn RegBackend,
+    journal: &dyn JournalSink,
+) -> Result<UndoAllReport, String> {
+    let parsed = parse_journal(&journal.read_all()?);
+    let mut total = UndoAllReport::default();
+    for tx in parsed.tx_order.iter().rev() {
+        if !parsed.tx_entries.get(tx).is_some_and(|e| tx_has_undoable_entries(e)) {
+            continue;
+        }
+        let rep = undo_trim_with(backend, journal, Some(tx))?;
+        total.restored += rep.count_restored();
+        total.conflicts += rep.count_conflicts();
+        total.errors += rep.count_errors();
+    }
+    Ok(total)
+}
+
+/// Totals across all transactions; `conflicts` are values the user changed since (left alone).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UndoAllReport {
+    pub restored: usize,
+    pub conflicts: usize,
+    pub errors: usize,
+}
+
+/// `rustwin restore` step: put back every HKCU value `rustwin trim --apply` changed.
+pub fn undo_all_trim() -> Result<UndoAllReport, String> {
+    undo_all_trim_with(&Win32HkcuBackend, &FileJournal::new(trim_journal_path()))
+}
+
 pub fn format_dry_run_json(plan: &[PlannedItem]) -> String {
     let would_change = plan
         .iter()
@@ -1898,6 +1931,28 @@ mod tests {
         assert!(j.contains("\"would_change_count\":1"));
         assert!(j.contains("\"already_trimmed_count\":1"));
         assert!(j.contains(r#"Tip \"A\""#));
+    }
+
+    #[test]
+    fn undo_all_restores_every_transaction_and_terminates_on_write_errors() {
+        let key = r"HKCU\Software\RustWinTest\UndoAll";
+        let entry = |value: &'static str| TrimEntry { key, value, target_value: 0, label: value };
+        let reg = MockReg::default();
+        reg.seed(key, "First", RegReadState::Dword(1));
+        reg.seed(key, "Second", RegReadState::Dword(1));
+        let journal = MockJournal::default();
+        apply_trim_with(&reg, &journal, &[entry("First")]).unwrap();
+        apply_trim_with(&reg, &journal, &[entry("Second")]).unwrap();
+
+        *reg.fail_set_on.borrow_mut() = Some("Second".into());
+        let rep = undo_all_trim_with(&reg, &journal).unwrap();
+        assert_eq!((rep.restored, rep.errors), (1, 1));
+        assert_eq!(reg.read_state(key, "First"), RegReadState::Dword(1));
+
+        *reg.fail_set_on.borrow_mut() = None;
+        let rep = undo_all_trim_with(&reg, &journal).unwrap();
+        assert_eq!((rep.restored, rep.errors), (1, 0));
+        assert_eq!(reg.read_state(key, "Second"), RegReadState::Dword(1));
     }
 
     #[test]

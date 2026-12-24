@@ -20,6 +20,7 @@
 
 mod bundle;
 mod render;
+mod replace;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -2660,6 +2661,11 @@ pub(crate) struct InstallReport {
     pub selected_apps: Vec<String>,
     pub selected_est_mb: u32,
     pub is_upgrade: bool,
+    /// `false` when the daemon was requested but did not answer.
+    pub daemon_ok: bool,
+    /// Outcome of the opt-in replacement steps; `None` when not requested.
+    pub apps_removed: Option<bool>,
+    pub file_manager_set: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -2670,6 +2676,8 @@ struct InstallRequest {
     autostart: Option<bool>,
     look: Option<SetupLook>,
     selected_apps: Vec<String>,
+    remove_apps: bool,
+    file_manager: bool,
     start_daemon: bool,
     launch_hub_immediately: bool,
     launch_onboarding: bool,
@@ -2908,6 +2916,9 @@ where
 
         // P0-2 + P1-2: Preserve existing autostart on upgrade when unspecified, and never create a
         // duplicate `HKLM\...\Run` entry when `RustWin OS Core Supervisor` scheduled task exists.
+        if req.scope == InstallScope::Machine && !req.quiet && req.autostart != Some(false) && !is_upgrade {
+            let _ = replace::register_supervisor_task(&target);
+        }
         let has_supervisor = req.scope == InstallScope::Machine && supervisor_task_exists();
         if let Some(enable_auto) =
             resolve_autostart_action(is_upgrade, req.autostart, req.scope, has_supervisor)
@@ -2959,13 +2970,35 @@ where
             );
         }
 
-        if !req.selected_apps.is_empty()
-            && req.scope == InstallScope::User
-            && rustwin_vram::nt_basis::is_confirmed_unprivileged()
-        {
-            let _ = suite_catalog::write_pending_packs_to(
-                &data_dir.join("pending-packs.txt"),
-                &req.selected_apps,
+        let cli = target.join("rustwin.exe");
+        if !req.selected_apps.is_empty() {
+            if req.scope == InstallScope::User && rustwin_vram::nt_basis::is_confirmed_unprivileged() {
+                let _ = suite_catalog::write_pending_packs_to(
+                    &data_dir.join("pending-packs.txt"),
+                    &req.selected_apps,
+                );
+            } else {
+                // Elevated setup must not write into the user profile itself; the Medium-IL CLI
+                // queues the selection so it survives closing setup without opening Hub.
+                let csv = req.selected_apps.join(",");
+                let _ = replace::run_user_cli(req.scope, &cli, &target, &["queue-packs", &csv], 30_000);
+            }
+        }
+
+        let mut apps_removed = None;
+        let mut file_manager_set = None;
+        if req.remove_apps {
+            on_progress(86, "Удаление встроенных приложений Microsoft...", "Removing Microsoft inbox apps...");
+            apps_removed = Some(
+                replace::run_user_cli(req.scope, &cli, &target, &["inbox-apps", "remove", "--apply"], 600_000)
+                    == Some(0),
+            );
+        }
+        if req.file_manager {
+            on_progress(89, "Скачивание и установка файлового менеджера RustyFiles...", "Downloading and installing the RustyFiles file manager...");
+            file_manager_set = Some(
+                replace::run_user_cli(req.scope, &cli, &target, &["filemanager", "install", "--apply"], 900_000)
+                    == Some(0),
             );
         }
 
@@ -2989,6 +3022,7 @@ where
                 running_before,
             );
 
+        let mut daemon_ok = true;
         if start_daemon {
             on_progress(
                 92,
@@ -3002,6 +3036,7 @@ where
                 }
                 // On a fresh install (ARP/PATH already registered), treat a slow first ping as a
                 // non-fatal warning rather than rolling back a cleanly installed system.
+                daemon_ok = false;
                 on_progress(
                     95,
                     "Служба запускается в фоне...",
@@ -3037,6 +3072,9 @@ where
             selected_apps: req.selected_apps.clone(),
             selected_est_mb,
             is_upgrade,
+            daemon_ok,
+            apps_removed,
+            file_manager_set,
         })
     })();
 
@@ -3052,10 +3090,24 @@ where
     res
 }
 
+/// Stops an uninstall before anything is deleted when `rustwin restore` did not succeed, so the
+/// rollback snapshots survive for another attempt.
+fn require_restored(code: Option<u32>, force: bool, ru: bool) -> Result<(), String> {
+    if force || code == Some(0) {
+        return Ok(());
+    }
+    Err(if ru {
+        "Удаление остановлено, ничего не стёрто: `rustwin restore` не смог вернуть настройки Windows. Запустите `rustwin restore`, посмотрите ошибку и повторите (или `rustwin-setup --uninstall --force`).".into()
+    } else {
+        "Uninstall stopped, nothing was deleted: `rustwin restore` could not restore Windows settings. Run `rustwin restore` to see the error, then retry (or `rustwin-setup --uninstall --force`).".into()
+    })
+}
+
 fn run_uninstall<F>(
     scope: InstallScope,
     ru: bool,
     quiet: bool,
+    force: bool,
     mut on_progress: F,
 ) -> Result<(String, bool), String>
 where
@@ -3100,12 +3152,12 @@ where
                     && cli.is_file()
                     && is_safe_non_reparse_path(&cli)
                 {
-                    let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
-                        &cli,
-                        &["restore"],
-                        true,
-                        10000,
-                    );
+                    let code = replace::run_user_cli(scope, &cli, &target, &["restore"], 60_000);
+                    // A silent uninstall on a headless runner may be unable to start the
+                    // user-level process at all; only a real failure stops it.
+                    if !(quiet && code.is_none()) {
+                        require_restored(code, force, ru)?;
+                    }
                     let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
                         &cli,
                         &["look", "classic"],
@@ -3122,12 +3174,22 @@ where
             }
             InstallScope::User => {
                 if cli.is_file() && is_safe_non_reparse_path(&cli) {
-                    run_cli_user_isolated(&cli, &target, &target_data, &["restore"]);
+                    let code = replace::run_user_cli(scope, &cli, &target, &["restore"], 60_000);
+                    require_restored(code, force, ru)?;
                     run_cli_user_isolated(&cli, &target, &target_data, &["look", "classic"]);
                 }
                 if rustwin_vram::nt_basis::is_confirmed_unprivileged() {
                     let _ = rustwin_vram::mcp_setup::unregister_rustwin_mcp(false);
                 }
+            }
+        }
+
+        // Undo the opt-in replacements. Their journal lives outside the install directory, so a
+        // failure here is reported but stays retryable and does not block the uninstall.
+        let mut replacements_left = false;
+        if (!quiet || running_before.daemon) && cli.is_file() && is_safe_non_reparse_path(&cli) {
+            for args in [["inbox-apps", "restore", "--apply"], ["filemanager", "restore", "--apply"]] {
+                replacements_left |= replace::run_user_cli(scope, &cli, &target, &args, 600_000) != Some(0);
             }
         }
 
@@ -3221,6 +3283,16 @@ where
         } else {
             format!("Uninstalled ({}) cleanly -> 0-diff Stock state", scope.as_str())
         };
+        let msg = if replacements_left {
+            let note = if ru {
+                "Внимание: часть приложений Microsoft или файловый менеджер не восстановлены (верните их из Microsoft Store / «Приложения»)."
+            } else {
+                "Warning: some Microsoft apps or the file manager were not restored (use Microsoft Store / Installed apps)."
+            };
+            format!("{msg} {note}")
+        } else {
+            msg
+        };
         Ok((msg, self_inside_target))
     })();
 
@@ -3268,25 +3340,26 @@ where
     };
 
     on_progress(45, "Выполнение rustwin mode stock...", "Running rustwin mode stock...");
-    if scope == InstallScope::Machine {
-        let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
-            &cli,
-            &["mode", "stock"],
-            true,
-            8000,
-        );
-        on_progress(75, "Выполнение rustwin look classic...", "Running rustwin look classic...");
-        let _ = rustwin_vram::nt_basis::spawn_medium_integrity_wait_timeout(
-            &cli,
-            &["look", "classic"],
-            true,
-            5000,
-        );
-    } else {
-        let target_data = target.join("data");
-        run_cli_user_isolated(&cli, &target, &target_data, &["mode", "stock"]);
-        on_progress(75, "Выполнение rustwin look classic...", "Running rustwin look classic...");
-        run_cli_user_isolated(&cli, &target, &target_data, &["look", "classic"]);
+    let mut failed: Vec<&str> = Vec::new();
+    let steps: [(&str, &[&str]); 4] = [
+        ("mode stock", &["mode", "stock"]),
+        ("look classic", &["look", "classic"]),
+        ("inbox-apps restore", &["inbox-apps", "restore", "--apply"]),
+        ("filemanager restore", &["filemanager", "restore", "--apply"]),
+    ];
+    for (i, (name, args)) in steps.iter().enumerate() {
+        on_progress(45 + 12 * i as u8, "Возврат настроек Windows...", "Restoring Windows settings...");
+        if replace::run_user_cli(scope, &cli, &target, args, 600_000) != Some(0) {
+            failed.push(name);
+        }
+    }
+    if !failed.is_empty() {
+        let list = failed.join(", ");
+        return Err(if ru {
+            format!("Восстановлено не всё, не выполнились шаги: {list}. Повторите или запустите их через rustwin.exe.")
+        } else {
+            format!("Not everything was restored, failed steps: {list}. Retry or run them with rustwin.exe.")
+        });
     }
 
     on_progress(100, "Готово!", "Complete!");
@@ -3337,6 +3410,8 @@ pub(crate) enum BtnAction {
     ScopeUser,
     ScopeMachine,
     ToggleAutoStart,
+    ToggleRemoveApps,
+    ToggleFileManager,
     OpenPacks,
     BackToMain,
     TogglePack(SuitePack),
@@ -3365,6 +3440,9 @@ pub(crate) struct SetupApp {
     pub look: SetupLook,
     pub scope: InstallScope,
     pub autostart: bool,
+    /// Explicit user choice; when `None` only the Full look preselects the replacement.
+    pub remove_apps_choice: Option<bool>,
+    pub file_manager_choice: Option<bool>,
     pub launch_onboarding: bool,
     pub elevated: bool,
     pub source_dir: Option<PathBuf>,
@@ -3402,6 +3480,8 @@ enum ClickEffect {
         expect_sha256: Option<[u8; 32]>,
         ru: bool,
         selected_apps: Vec<String>,
+        remove_apps: Option<bool>,
+        file_manager: Option<bool>,
     },
     StartInstall(InstallRequest),
     ConfirmUninstall {
@@ -3449,6 +3529,8 @@ impl SetupApp {
             look,
             scope,
             autostart,
+            remove_apps_choice: None,
+            file_manager_choice: None,
             launch_onboarding: true,
             elevated,
             source_dir,
@@ -3481,6 +3563,14 @@ impl SetupApp {
             autostart_user_changed,
             self_image,
         }
+    }
+
+    pub(crate) fn remove_apps(&self) -> bool {
+        self.remove_apps_choice.unwrap_or(self.look == SetupLook::Full)
+    }
+
+    pub(crate) fn file_manager(&self) -> bool {
+        self.file_manager_choice.unwrap_or(self.look == SetupLook::Full)
     }
 
     pub(crate) fn t<'a>(&self, ru: &'a str, en: &'a str) -> &'a str {
@@ -3533,6 +3623,8 @@ impl SetupApp {
                         expect_sha256: self.self_image.expect_sha256,
                         ru: self.ru,
                         selected_apps: ordered_selected_app_ids(&self.selected_apps),
+                        remove_apps: self.remove_apps_choice,
+                        file_manager: self.file_manager_choice,
                     };
                 } else {
                     self.scope = InstallScope::Machine;
@@ -3542,6 +3634,12 @@ impl SetupApp {
             BtnAction::ToggleAutoStart => {
                 self.autostart = !self.autostart;
                 self.autostart_user_changed = true;
+            }
+            BtnAction::ToggleRemoveApps => {
+                self.remove_apps_choice = Some(!self.remove_apps());
+            }
+            BtnAction::ToggleFileManager => {
+                self.file_manager_choice = Some(!self.file_manager());
             }
             BtnAction::OpenPacks => {
                 if !self.busy {
@@ -3589,6 +3687,8 @@ impl SetupApp {
                     autostart: self.autostart_user_changed.then_some(self.autostart),
                     look: self.look_user_changed.then_some(self.look),
                     selected_apps,
+                    remove_apps: self.remove_apps(),
+                    file_manager: self.file_manager(),
                     start_daemon: true,
                     launch_hub_immediately: false,
                     launch_onboarding: self.launch_onboarding,
@@ -3741,7 +3841,7 @@ fn handle_click_effect(hwnd: isize, cell: &RefCell<SetupApp>, eff: ClickEffect) 
                 let _ = InvalidateRect(hwnd, null(), 0);
             }
             spawn_worker_thread(hwnd, shared, move |prog| {
-                match run_uninstall(scope, ru, false, prog) {
+                match run_uninstall(scope, ru, false, false, prog) {
                     Ok((msg, self_inside)) => JobOutcome::Uninstalled { msg, self_inside },
                     Err(e) => JobOutcome::Failed(e),
                 }
@@ -3787,6 +3887,8 @@ fn handle_click_effect(hwnd: isize, cell: &RefCell<SetupApp>, eff: ClickEffect) 
             expect_sha256,
             ru,
             selected_apps,
+            remove_apps,
+            file_manager,
         } => {
             let launched = if let Ok(exe) = std::env::current_exe() {
                 let verb = to_wide_nul("runas");
@@ -3801,6 +3903,12 @@ fn handle_click_effect(hwnd: isize, cell: &RefCell<SetupApp>, eff: ClickEffect) 
                 }
                 if let Some(a) = autostart {
                     params_s.push_str(if a { " --autostart" } else { " --no-autostart" });
+                }
+                if let Some(on) = remove_apps {
+                    params_s.push_str(if on { " --remove-apps" } else { " --keep-apps" });
+                }
+                if let Some(on) = file_manager {
+                    params_s.push_str(if on { " --file-manager" } else { " --keep-explorer" });
                 }
                 if let Some(ref digest) = expect_sha256 {
                     params_s.push_str(" --expect-sha256 ");
@@ -4280,6 +4388,9 @@ fn build_test_render_app(
                 selected_apps: sel,
                 selected_est_mb: est_mb,
                 is_upgrade: false,
+                daemon_ok: true,
+                apps_removed: None,
+                file_manager_set: None,
             }));
         }
         other => {
@@ -4289,6 +4400,26 @@ fn build_test_render_app(
         }
     }
     Ok(app)
+}
+
+/// Restarts this setup through the UAC prompt with `--scope machine`. Returns `false` when the
+/// prompt is declined.
+fn relaunch_elevated(args: &[String]) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut params = String::from("--scope machine");
+    for arg in args {
+        params.push(' ');
+        params.push_str(&rustwin_vram::nt_basis::quote_win32_arg(arg));
+    }
+    let verb = to_wide_nul("runas");
+    let file = to_wide_nul(&exe.to_string_lossy());
+    let params = to_wide_nul(&params);
+    // SAFETY: all strings are NUL-terminated and live for the duration of the call.
+    unsafe {
+        ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), params.as_ptr(), null(), SW_SHOWNORMAL) > 32
+    }
 }
 
 fn cli_usage_err(msg: &str) -> ! {
@@ -4320,6 +4451,9 @@ fn main() {
     let mut expect_sha256: Option<[u8; 32]> = None;
     let mut selected_apps: HashSet<&'static str> = HashSet::new();
     let mut quiet = false;
+    let mut force = false;
+    let mut remove_apps: Option<bool> = None;
+    let mut file_manager: Option<bool> = None;
     let mut do_install = false;
     let mut do_uninstall = false;
     let mut pack_bundle: Option<(PathBuf, PathBuf)> = None;
@@ -4349,6 +4483,11 @@ fn main() {
                 continue;
             }
             "--quiet" | "/S" => quiet = true,
+            "--force" => force = true,
+            "--remove-apps" => remove_apps = Some(true),
+            "--keep-apps" => remove_apps = Some(false),
+            "--file-manager" => file_manager = Some(true),
+            "--keep-explorer" => file_manager = Some(false),
             "--autostart" => autostart_explicit = Some(true),
             "--no-autostart" => autostart_explicit = Some(false),
             "--look" => {
@@ -4517,6 +4656,8 @@ fn main() {
             autostart: autostart_explicit,
             look: look_explicit,
             selected_apps: ordered_selected_app_ids(&selected_apps),
+            remove_apps: remove_apps.unwrap_or(false),
+            file_manager: file_manager.unwrap_or(false),
             start_daemon: !quiet,
             launch_hub_immediately: !quiet,
             launch_onboarding: !quiet,
@@ -4551,7 +4692,7 @@ fn main() {
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
-        let code = match run_uninstall(scope, ui_ru, quiet, |_, _, _| {}) {
+        let code = match run_uninstall(scope, ui_ru, quiet, force, |_, _, _| {}) {
             Ok((msg, _)) => {
                 if !quiet {
                     println!("{msg}");
@@ -4567,6 +4708,16 @@ fn main() {
             }
         };
         std::process::exit(code);
+    }
+
+    // A double-clicked setup asks for Administrator rights so the daemon can run elevated.
+    // An existing per-user install is upgraded in place, and a declined prompt installs per user.
+    if !elevated
+        && scope_explicit.is_none()
+        && !detect_is_upgrade(&InstallScope::User.target_dir())
+        && relaunch_elevated(&args)
+    {
+        return;
     }
 
     unsafe {
@@ -4701,7 +4852,7 @@ fn main() {
 
     let paid_incumbents = suite_catalog::detect_paid_incumbents();
 
-    let app = Box::new(RefCell::new(SetupApp::new(
+    let mut setup_app = SetupApp::new(
         dpi,
         cr.width(),
         cr.height(),
@@ -4716,7 +4867,11 @@ fn main() {
         selected_apps,
         paid_incumbents,
         self_image,
-    )));
+    );
+    // An update never preselects a replacement the user did not ask for.
+    setup_app.remove_apps_choice = remove_apps.or(existing_upgrade.then_some(false));
+    setup_app.file_manager_choice = file_manager.or(existing_upgrade.then_some(false));
+    let app = Box::new(RefCell::new(setup_app));
 
     let app_ptr: *const RefCell<SetupApp> = &*app;
     unsafe {

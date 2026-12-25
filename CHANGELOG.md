@@ -6,6 +6,10 @@ All notable changes to **RustWin** are documented in this file.
 
 ## [2.4.0-beta.4] - 2026-12-25 (Public Beta)
 
+- App removal is opt-in and says that app data is deleted; Mail and Calendar is no longer removed (it cannot be reinstalled).
+- Elevated steps use a fixed PowerShell module path and lock down the daemon state folders; uninstall reverts machine-wide debloat policies.
+- Uninstall of an all-users install stops the elevated service itself; restore no longer deletes a shell setting RustWin did not write; the Windows Update repair restarts the services it stopped.
+
 > Verified by unit tests and CI only. The UAC prompt, inbox-app removal and the RustyFiles download have not yet been run end to end on a clean machine.
 
 - `rustwin restore` now also undoes `rustwin trim` and journaled `rustwin debloat` values.

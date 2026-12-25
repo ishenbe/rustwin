@@ -37,7 +37,6 @@ pub const INBOX_APPS: &[&str] = &[
     "Microsoft.WindowsMaps",
     "Microsoft.YourPhone",
     "Microsoft.ZuneVideo",
-    "microsoft.windowscommunicationsapps",
     "MicrosoftCorporationII.MicrosoftFamily",
     "MicrosoftTeams",
     "MSTeams",
@@ -143,7 +142,7 @@ fn powershell(script: &str) -> Result<String, String> {
             script,
         ])
         // A PowerShell 7 parent leaks its module path and breaks the 5.1 Appx module.
-        .env_remove("PSModulePath")
+        .env("PSModulePath", system32(r"WindowsPowerShell\v1.0\Modules"))
         .output()
         .map_err(|e| format!("powershell.exe failed to start: {e}"))?;
     if !out.status.success() {
@@ -168,8 +167,13 @@ fn state_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn read_journal(dir: &Path) -> Vec<AppPackage> {
-    parse_packages(&fs::read_to_string(dir.join("removed-apps.tsv")).unwrap_or_default())
+/// An unreadable journal is an error: treating it as empty would let the next write destroy it.
+fn read_journal(dir: &Path) -> Result<Vec<AppPackage>, String> {
+    match fs::read_to_string(dir.join("removed-apps.tsv")) {
+        Ok(raw) => Ok(parse_packages(&raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("read removal journal: {e}")),
+    }
 }
 
 fn write_journal(dir: &Path, packages: &[AppPackage]) -> Result<(), String> {
@@ -203,7 +207,7 @@ pub fn remove_inbox_apps() -> Result<AppReport, String> {
         return Ok(AppReport::default());
     }
     let dir = state_dir()?;
-    let mut journal = read_journal(&dir);
+    let mut journal = read_journal(&dir)?;
     for p in &installed {
         if !journal.iter().any(|j| j.family.eq_ignore_ascii_case(&p.family)) {
             journal.push(p.clone());
@@ -217,7 +221,7 @@ pub fn remove_inbox_apps() -> Result<AppReport, String> {
 /// Re-registers every journaled app. Apps that cannot be restored stay in the journal.
 pub fn restore_inbox_apps() -> Result<AppReport, String> {
     let dir = state_dir()?;
-    let journal = read_journal(&dir);
+    let journal = read_journal(&dir)?;
     if journal.is_empty() {
         return Ok(AppReport::default());
     }
@@ -342,6 +346,9 @@ pub fn restore_file_manager() -> Result<bool, String> {
         if !status.success() {
             return Err(format!("file manager uninstaller exited with {status}"));
         }
+    }
+    if file_manager_is_default() {
+        return Err("folders still open with RustyFiles after its uninstaller ran".into());
     }
     fs::remove_file(&marker).map_err(|e| format!("remove marker: {e}"))?;
     Ok(true)

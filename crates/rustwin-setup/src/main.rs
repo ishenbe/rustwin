@@ -1909,7 +1909,7 @@ fn remove_owned_target_contents(target: &Path, self_exe: Option<&Path>) -> Resul
 
 /// Cleans ONLY known RustWin state files + empty directories inside `%ProgramData%\RustWin`
 /// (guarded by `is_safe_non_reparse_path`; never calls `remove_dir_all`).
-fn clean_program_data_rustwin(pd_root: &Path) -> Result<(), String> {
+fn clean_program_data_rustwin(pd_root: &Path, keep_journal: bool) -> Result<(), String> {
     if !pd_root.exists() {
         return Ok(());
     }
@@ -1925,6 +1925,15 @@ fn clean_program_data_rustwin(pd_root: &Path) -> Result<(), String> {
         if !is_safe_non_reparse_path(&elev_dir) {
             return Err(format!("Refusing reparse dir: {}", elev_dir.display()));
         }
+        // The journal is the only record of prior values: keep it while anything it lists may still be
+        // applied (restore failed, or it holds changes `restore-machine` does not revert).
+        let journal = elev_dir.join("rustwin-journal.jsonl");
+        let keep_journal = keep_journal
+            || fs::read_to_string(&journal).is_ok_and(|raw| {
+                rustwin_vram::journal::parse_journal_jsonl(&raw)
+                    .iter()
+                    .any(|e| e.subsystem != "debloat")
+            });
         if let Ok(rd) = fs::read_dir(&elev_dir) {
             for entry in rd.flatten() {
                 let p = entry.path();
@@ -1932,6 +1941,7 @@ fn clean_program_data_rustwin(pd_root: &Path) -> Result<(), String> {
                     && is_safe_non_reparse_path(&p)
                     && let Some(name) = p.file_name().and_then(|n| n.to_str())
                     && is_known_rustwin_data_file(&name.to_ascii_lowercase())
+                    && !(keep_journal && name.to_ascii_lowercase().starts_with("rustwin-journal"))
                 {
                     let _ = fs::remove_file(&p);
                 }
@@ -2987,14 +2997,22 @@ where
 
         let mut apps_removed = None;
         let mut file_manager_set = None;
-        if req.remove_apps {
+        let wrong_account = req.scope == InstallScope::Machine
+            && !req.quiet
+            && (req.remove_apps || req.file_manager)
+            && replace::elevated_as_another_user();
+        if wrong_account {
+            apps_removed = req.remove_apps.then_some(false);
+            file_manager_set = req.file_manager.then_some(false);
+        }
+        if req.remove_apps && !wrong_account {
             on_progress(86, "Удаление встроенных приложений Microsoft...", "Removing Microsoft inbox apps...");
             apps_removed = Some(
                 replace::run_user_cli(req.scope, &cli, &target, &["inbox-apps", "remove", "--apply"], 600_000)
                     == Some(0),
             );
         }
-        if req.file_manager {
+        if req.file_manager && !wrong_account {
             on_progress(89, "Скачивание и установка файлового менеджера RustyFiles...", "Downloading and installing the RustyFiles file manager...");
             file_manager_set = Some(
                 replace::run_user_cli(req.scope, &cli, &target, &["filemanager", "install", "--apply"], 900_000)
@@ -3152,6 +3170,9 @@ where
                     && cli.is_file()
                     && is_safe_non_reparse_path(&cli)
                 {
+                    // The elevated daemon rejects a Medium-IL stop request, which would fail the
+                    // restore below, so this elevated process stops it first.
+                    stop_non_pad_processes(&target, ru)?;
                     let code = replace::run_user_cli(scope, &cli, &target, &["restore"], 60_000);
                     // A silent uninstall on a headless runner may be unable to start the
                     // user-level process at all; only a real failure stops it.
@@ -3209,8 +3230,12 @@ where
             "Removing supervisor task, autostart, Start Menu shortcut, PATH & ARP...",
         );
         delete_supervisor_task_best_effort();
+        let mut machine_left = false;
         if scope == InstallScope::Machine {
-            let _ = clean_program_data_rustwin(&program_data_rustwin_dir());
+            if cli.is_file() && is_safe_non_reparse_path(&cli) {
+                machine_left = !replace::restore_machine_policies(&cli);
+            }
+            let _ = clean_program_data_rustwin(&program_data_rustwin_dir(), machine_left);
         }
         restore_legacy_disabled_startup(scope, &target_data);
         set_autostart(scope, &target, false)?;
@@ -3282,6 +3307,16 @@ where
             )
         } else {
             format!("Uninstalled ({}) cleanly -> 0-diff Stock state", scope.as_str())
+        };
+        let msg = if machine_left {
+            let note = if ru {
+                "Внимание: часть системных политик не откачена, журнал сохранён в ProgramData\\RustWin\\elevated."
+            } else {
+                "Warning: some machine-wide policies were not reverted; the journal is kept in ProgramData\\RustWin\\elevated."
+            };
+            format!("{msg} {note}")
+        } else {
+            msg
         };
         let msg = if replacements_left {
             let note = if ru {
@@ -3566,7 +3601,8 @@ impl SetupApp {
     }
 
     pub(crate) fn remove_apps(&self) -> bool {
-        self.remove_apps_choice.unwrap_or(self.look == SetupLook::Full)
+        // Removing apps deletes their local data, so it is always an explicit tick.
+        self.remove_apps_choice.unwrap_or(false)
     }
 
     pub(crate) fn file_manager(&self) -> bool {
@@ -4666,6 +4702,9 @@ fn main() {
         };
         let code = match run_install(&req, |_, _, _| {}) {
             Ok(rep) => {
+                // Unattended callers must see that a requested replacement did not happen.
+                let replace_failed =
+                    rep.apps_removed == Some(false) || rep.file_manager_set == Some(false);
                 if !quiet {
                     println!(
                         "Installed v{VERSION} ({} files, {:.2} MB, look={}) -> {}",
@@ -4675,7 +4714,7 @@ fn main() {
                         rep.target_dir.display()
                     );
                 }
-                0
+                if replace_failed { 3 } else { 0 }
             }
             Err(e) => {
                 eprintln!("rustwin-setup --install error: {e}");
@@ -5049,14 +5088,14 @@ mod tests {
         fs::write(pd.join(r"crashes\rustwin-setup.log"), b"ok").unwrap();
         fs::write(pd.join("persistence-baseline.tsv"), b"x").unwrap();
 
-        clean_program_data_rustwin(&pd).expect("clean program data");
+        clean_program_data_rustwin(&pd, false).expect("clean program data");
         assert!(!pd.exists());
 
         // With unknown file inside, preserves unknown file instead of blanket remove_dir_all
         fs::create_dir_all(&pd).unwrap();
         fs::write(pd.join("custom-admin-note.txt"), b"keep").unwrap();
         fs::write(pd.join("persistence-baseline.tsv"), b"remove").unwrap();
-        clean_program_data_rustwin(&pd).expect("clean with foreign");
+        clean_program_data_rustwin(&pd, false).expect("clean with foreign");
         assert!(pd.join("custom-admin-note.txt").is_file());
         assert!(!pd.join("persistence-baseline.tsv").exists());
 

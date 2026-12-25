@@ -1154,9 +1154,10 @@ pub fn restore_journaled_debloat() -> JournaledRestore {
     let mut report = JournaledRestore::default();
 
     for spec in ALL_DEBLOAT_SPECS {
-        // Earliest record holds the pre-RustWin state.
+        // Apply records only when the value differed, so the latest record is the user's last choice.
         let Some(entry) = entries
             .iter()
+            .rev()
             .find(|e| e.subsystem == "debloat" && e.op == "reg_set_dword" && e.target == spec.target)
         else {
             continue;

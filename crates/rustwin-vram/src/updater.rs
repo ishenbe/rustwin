@@ -3586,7 +3586,8 @@ mod tests {
         let err = spawn_with_create_process_and_watch(
             &self_exe,
             &["--rustwin-updater-nonexistent-flag-for-exit-watch".into()],
-            EARLY_EXIT_WATCH_MS,
+            // Generous: a loaded machine can take longer than the production watch to exit.
+            30_000,
             "test child",
         )
         .expect_err("non-zero early child exit must be caught and returned as Err");

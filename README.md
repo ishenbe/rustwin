@@ -30,7 +30,7 @@ Windows 10 (22H2+) & Windows 11 · **Public Beta** · No Admin required (User sc
 
 ## Optional: replace stock Windows pieces
 
-Both options are checkboxes in the installer. They are preselected only for a fresh install with the **Full RustWin OS** look, and never on an update.
+Both options are checkboxes in the installer, never preselected on an update. RustyFiles is preselected for a fresh **Full RustWin OS** install. App removal is always off until you tick it, because removing an app also deletes its local data, which restoring does not bring back.
 
 | Option | What it does | Undo |
 | --- | --- | --- |

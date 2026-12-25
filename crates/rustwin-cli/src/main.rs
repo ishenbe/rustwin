@@ -2400,6 +2400,15 @@ fn restore_debloat() -> Result<(), String> {
     }
 }
 
+/// Internal (used by an elevated uninstall): reverts the policies recorded by elevated runs.
+fn cmd_restore_machine() -> i32 {
+    let rep = rustwin_vram::unattend::restore_journaled_debloat();
+    for line in rep.admin_left.iter().map(|t| (*t).to_string()).chain(rep.errors.clone()) {
+        eprintln!("  [WARN] Still applied: {line}");
+    }
+    i32::from(!rep.admin_left.is_empty() || !rep.errors.is_empty())
+}
+
 fn cmd_restore() -> i32 {
     println!("=== RustWin Restore ===");
     let restored_wins = rustwin_vram::vdesk::restore_all_desktop_windows();
@@ -2430,6 +2439,10 @@ fn cmd_restore() -> i32 {
         "disable_primary_shell",
         restore_code_to_result("disable_primary_shell", shell_boot::disable_primary_shell()),
     ));
+    // Before the stock-default rollbacks below, which would otherwise look like a user change.
+    steps.push(("trim_undo", restore_trim()));
+    steps.push(("debloat_undo", restore_debloat()));
+
     steps.push((
         "rollback_os_theme",
         restore_code_to_result("rollback_os_theme", theme_os::rollback_os_theme()),
@@ -2483,9 +2496,6 @@ fn cmd_restore() -> i32 {
         "switch_mode",
         restore_code_to_result("switch_mode", os_mode::switch_mode(os_mode::OsMode::Stock)),
     ));
-
-    steps.push(("trim_undo", restore_trim()));
-    steps.push(("debloat_undo", restore_debloat()));
 
     for (name, res) in &steps {
         if let Err(err) = res {
@@ -2544,6 +2554,7 @@ fn main() {
         "usb" => cmd_usb(rest),
         "apps" => cmd_apps(rest),
         "queue-packs" => cmd_queue_packs(rest),
+        "restore-machine" => cmd_restore_machine(),
         "bar" => cmd_bar(rest),
         "desk" => cmd_desk(rest),
         "palette" => cmd_palette(rest),
@@ -5438,9 +5449,18 @@ fn cmd_inbox_apps(args: &[String]) -> i32 {
     }
 }
 
+fn refuse_elevated_file_manager(apply: bool) -> bool {
+    let refused = apply && !rustwin_vram::paths::is_confirmed_unprivileged();
+    if refused {
+        eprintln!("ERROR: run this from a normal (non-Administrator) terminal: it starts programs from your profile.");
+    }
+    refused
+}
+
 fn cmd_filemanager(args: &[String]) -> i32 {
     use rustwin_vram::replace_windows as rw;
     match parse_action_apply(args, "status") {
+        Some((action, apply)) if action != "status" && refuse_elevated_file_manager(apply) => 1,
         Some(("status", _)) => {
             println!(
                 "installed: {}, default for folders: {}",

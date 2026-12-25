@@ -867,8 +867,8 @@ fn hover_hint_for_action(app: &SetupApp, act: BtnAction) -> String {
             .to_string(),
         BtnAction::ToggleRemoveApps => app
             .t(
-                "Удаляет у вашей учётки Clipchamp, новости, Teams, новый Outlook и т.п. Store и Office не трогает. Возврат: rustwin inbox-apps restore",
-                "Removes Clipchamp, News, Teams, new Outlook etc. for your account. Store and Office stay. Undo: rustwin inbox-apps restore",
+                "Удаляет Clipchamp, новости, Teams, Outlook и т.п. вместе с их локальными данными. Приложения можно вернуть, данные нет",
+                "Removes Clipchamp, News, Teams, Outlook etc. with their local data. Apps can be restored, the data cannot",
             )
             .to_string(),
         BtnAction::ToggleFileManager => app

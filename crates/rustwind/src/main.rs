@@ -5363,6 +5363,10 @@ fn main() {
                         json_escape(&card)
                     );
                 };
+                // A request cut off before `dry_run` must not turn a preview into a live repair.
+                if !req.trim_end().ends_with('}') {
+                    return "{\"ok\":false,\"error\":\"incomplete_request\"}".into();
+                }
                 let dry_run = match rustwin_vram::ipc::ipc_get_optional_bool(req, "dry_run") {
                     Ok(v) => v.unwrap_or(false),
                     Err(_) => {

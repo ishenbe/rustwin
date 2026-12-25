@@ -155,8 +155,13 @@ pub fn disable_primary_shell() -> i32 {
     }
 
     let _ = fs::remove_file(&backup);
-    if current_user_shell().is_none() {
+    let Some(current) = current_user_shell() else {
         println!("  [OK] HKCU Winlogon\\Shell already unset (stock explorer.exe active at sign-in).");
+        return 0;
+    };
+    let lower = current.to_ascii_lowercase();
+    if !lower.contains("rustwin") && !lower.contains("rustyfiles-shellguard") {
+        println!("  [OK] HKCU Winlogon\\Shell was not set by RustWin; left as is.");
         return 0;
     }
     match run_silent_result("reg.exe", &["delete", WINLOGON_HKCU, "/v", "Shell", "/f"]) {

@@ -2179,6 +2179,11 @@ fn repair_windows_update() -> DoctorRepairResult {
     let mut actions = Vec::new();
     let mut backups = Vec::new();
     let mut had_mutation_errors = false;
+    let was_running: Vec<&str> = query_services(&["wuauserv", "BITS"])
+        .iter()
+        .zip(["wuauserv", "BITS"])
+        .filter_map(|(s, name)| s.running.then_some(name))
+        .collect();
     for s in &query_services(&["wuauserv", "BITS", "cryptsvc"]) {
         if s.open_error.is_some() {
             had_mutation_errors = true;
@@ -2228,6 +2233,19 @@ fn repair_windows_update() -> DoctorRepairResult {
                         had_mutation_errors = true;
                         actions.push(format!("Failed renaming SoftwareDistribution\\Download: {e}"));
                     }
+                }
+            }
+        }
+    }
+
+    // Put back whatever this repair stopped.
+    for name in was_running {
+        if query_services(&[name]).first().is_some_and(|s| !s.running) {
+            match run_system_exe("sc.exe", &["start", name]) {
+                Ok(_) => actions.push(format!("Restarted {name}")),
+                Err(e) => {
+                    had_mutation_errors = true;
+                    actions.push(format!("Failed restarting {name}: {e}"));
                 }
             }
         }

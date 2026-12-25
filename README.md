@@ -4,7 +4,7 @@
 
 Lightweight Windows 10 & 11 control plane — choose **Familiar Windows**, **Windows Look + All RustWin Tools** (native Windows icons, colors & wallpaper with every RustWin feature ON), or **Full RustWin OS**, with `0.0 MiB` process-dedicated UI VRAM, zero external dependencies, built-in native Rust tools (`build`, `hash`, `du`, `find`, `dev`), and 1-click rollback.
 
-[![Download Latest Beta Installer](https://img.shields.io/badge/Download-RustWin--Setup--v2.4.0--beta.3--win64.exe_(~6_MB)-F6AD35?style=for-the-badge)](https://github.com/ishenbe/rustwin/releases/latest)
+[![Download Latest Beta Installer](https://img.shields.io/badge/Download-RustWin--Setup--v2.4.0--beta.4--win64.exe_(~6_MB)-F6AD35?style=for-the-badge)](https://github.com/ishenbe/rustwin/releases/latest)
 
 Windows 10 (22H2+) & Windows 11 · **Public Beta** · No Admin required (User scope) · Apache-2.0 · 0 telemetry
 
@@ -62,7 +62,7 @@ Modern Windows 10 & 11 workstations juggle **games, IDEs/compilers, local LLMs, 
 
 ### 1. Download & Verify Before Installing
 
-1. Download **`RustWin-Setup-v2.4.0-beta.4-win64.exe`** and **`SHA256SUMS.txt`** from the [v2.4.0-beta.4 release page](https://github.com/ishenbe/rustwin/releases/tag/v2.4.0-beta.4) (a pre-release: "latest" still points to beta.3) (no ZIP extraction, no VC++ Redistributable, no Admin required for User scope).
+1. Download **`RustWin-Setup-v2.4.0-beta.4-win64.exe`** and **`SHA256SUMS.txt`** from the [v2.4.0-beta.4 release page](https://github.com/ishenbe/rustwin/releases/tag/v2.4.0-beta.4) (no ZIP extraction, no VC++ Redistributable, no Admin required for User scope).
 2. Verify the installer SHA-256 hash using built-in Windows PowerShell **before** running it:
 
 ```powershell

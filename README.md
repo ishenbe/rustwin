@@ -62,7 +62,7 @@ Modern Windows 10 & 11 workstations juggle **games, IDEs/compilers, local LLMs, 
 
 ### 1. Download & Verify Before Installing
 
-1. Download **`RustWin-Setup-v2.4.0-beta.4-win64.exe`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/ishenbe/rustwin/releases/latest) (no ZIP extraction, no VC++ Redistributable, no Admin required for User scope).
+1. Download **`RustWin-Setup-v2.4.0-beta.4-win64.exe`** and **`SHA256SUMS.txt`** from the [v2.4.0-beta.4 release page](https://github.com/ishenbe/rustwin/releases/tag/v2.4.0-beta.4) (a pre-release: "latest" still points to beta.3) (no ZIP extraction, no VC++ Redistributable, no Admin required for User scope).
 2. Verify the installer SHA-256 hash using built-in Windows PowerShell **before** running it:
 
 ```powershell

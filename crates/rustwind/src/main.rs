@@ -1130,7 +1130,7 @@ impl Default for ManifestConfig {
             active_border: true,
             hotkeys_profile: "auto".into(),
             snip_annotate: true,
-            snip_ctrl_shift_s: true,
+            snip_ctrl_shift_s: false,
             palette_hotkeys: true,
             renderer_policy: "auto".into(),
             vram_threshold_pct: PRESSURE_VRAM_PCT,
@@ -7371,13 +7371,13 @@ top_bar = true
         assert_eq!(should_sample_telemetry_on_tick(3, false, false), (true, true));
         assert_eq!(should_sample_telemetry_on_tick(1, false, false), (false, false));
 
-        // 4. snip_ctrl_shift_s defaults to true and is allowlisted in per-user overlay
+        // 4. snip_ctrl_shift_s defaults to false (keeps Ctrl+Shift+S Save As free) and is allowlisted in per-user overlay
         let mut cfg = ManifestConfig::default();
-        assert!(cfg.snip_ctrl_shift_s);
-        overlay_user_manifest_str(&mut cfg, "snip_ctrl_shift_s = false\n");
         assert!(!cfg.snip_ctrl_shift_s);
         overlay_user_manifest_str(&mut cfg, "snip_ctrl_shift_s = true\n");
         assert!(cfg.snip_ctrl_shift_s);
+        overlay_user_manifest_str(&mut cfg, "snip_ctrl_shift_s = false\n");
+        assert!(!cfg.snip_ctrl_shift_s);
     }
 
     #[test]

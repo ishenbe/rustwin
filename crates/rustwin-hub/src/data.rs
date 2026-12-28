@@ -873,11 +873,11 @@ pub fn open_file_location(path: &str, lang: Lang) -> Result<String, String> {
     if !p.exists() {
         return Err(format!("{}: {path}", tr(lang, "Файл не найден", "File not found")));
     }
-    let rf = rustwin_vram::paths::sibling_exe("rustyfiles.exe");
-    let ok = if rf.is_file() {
-        let dir = p.parent().unwrap_or(p);
+    let rf = rustwin_vram::paths::resolve_rustyfiles_exe();
+    let ok = if let Some(rf) = rf {
         Command::new(&rf)
-            .arg(dir)
+            .arg("--select")
+            .arg(p)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -909,8 +909,8 @@ pub fn open_folder_path(path: &str, lang: Lang) -> Result<String, String> {
     if !p.is_dir() {
         return Err(format!("{}: {trimmed}", tr(lang, "Папка не найдена", "Folder not found")));
     }
-    let rf = rustwin_vram::paths::sibling_exe("rustyfiles.exe");
-    let ok = if rf.is_file() {
+    let rf = rustwin_vram::paths::resolve_rustyfiles_exe();
+    let ok = if let Some(rf) = rf {
         Command::new(&rf)
             .arg(p)
             .stdin(Stdio::null())
@@ -1124,7 +1124,7 @@ impl Default for RustWinModulesState {
             mcp_exe_present: false,
             daemon_online: false,
             hotkeys_profile: "auto".into(),
-            snip_shortcut: "Ctrl+Shift+S".into(),
+            snip_shortcut: "PrintScreen / Win+Shift+Alt+S".into(),
             palette_shortcut: "Win+Alt+Space".into(),
             bar_shortcut: "Win+Alt+Q".into(),
         }
@@ -1162,6 +1162,7 @@ pub fn parse_modules_from_manifest(raw: &str) -> RustWinModulesState {
     let mut explicit_wings: Option<bool> = None;
     let mut explicit_border: Option<bool> = None;
     let mut explicit_palette_hk: Option<bool> = None;
+    let mut snip_ctrl_shift_s = false;
     for line in raw.lines() {
         let clean = line.split('#').next().unwrap_or("").trim();
         if clean.is_empty() {
@@ -1179,6 +1180,7 @@ pub fn parse_modules_from_manifest(raw: &str) -> RustWinModulesState {
         let is_false = val.eq_ignore_ascii_case("false");
         match key {
             "snip_annotate" if is_true || is_false => st.snip_annotate = is_true,
+            "snip_ctrl_shift_s" if is_true || is_false => snip_ctrl_shift_s = is_true,
             "palette_hotkeys" if is_true || is_false => explicit_palette_hk = Some(is_true),
             "clipboard_history" if is_true || is_false => st.clipboard_history = is_true,
             "stage_a_floating_wings" if is_true || is_false => explicit_wings = Some(is_true),
@@ -1208,8 +1210,10 @@ pub fn parse_modules_from_manifest(raw: &str) -> RustWinModulesState {
     let off = st.hotkeys_profile.eq_ignore_ascii_case("off");
     st.snip_shortcut = if off || !st.snip_annotate {
         "—".into()
-    } else {
+    } else if snip_ctrl_shift_s {
         "Ctrl+Shift+S".into()
+    } else {
+        "PrintScreen / Win+Shift+Alt+S".into()
     };
     st.palette_shortcut = if off || !st.palette_hotkeys {
         "—".into()

@@ -110,7 +110,10 @@ impl IconRequest {
 /// Maps a `PaletteItem`'s action to its cache key & icon source (`None` = use text badge pill).
 pub fn icon_request_of_action(action: &ItemAction) -> Option<IconRequest> {
     match action {
-        ItemAction::ShellOpen(p) | ItemAction::ShellOpenElevated(p) | ItemAction::OpenFolder(p) => {
+        ItemAction::ShellOpen(p)
+        | ItemAction::ShellOpenElevated(p)
+        | ItemAction::OpenFolder(p)
+        | ItemAction::JumpFileDialog { dir: p, .. } => {
             let key = p.to_string_lossy().to_ascii_lowercase();
             (!key.is_empty()).then(|| IconRequest::Path { key, path: p.clone() })
         }

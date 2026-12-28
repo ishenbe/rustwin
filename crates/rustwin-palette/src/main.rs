@@ -31,9 +31,9 @@ use icons::{PaletteIconStore, WM_APP_ICON_READY};
 use items::{
     FreqMap, ItemAction, ItemKind, PaletteItem, PaletteMode, build_transform_items,
     close_window_gracefully, collect_ai_actions, collect_clipboard_items, collect_curated_actions,
-    collect_curated_actions_fast, collect_discovered_apps, collect_local_files,
-    collect_open_windows, current_foreground_window, delete_clipboard_entry, execute_action,
-    filter_items_with_freq, format_timer_duration, load_freq_map, pulse_osd_event,
+    collect_curated_actions_fast, collect_dialog_jump_items, collect_discovered_apps,
+    collect_local_files, collect_open_windows, current_foreground_window, delete_clipboard_entry,
+    execute_action, filter_items_with_freq, format_timer_duration, load_freq_map, pulse_osd_event,
     record_item_launch, resolved_intent_to_palette_item, to_wide_nul, toggle_clipboard_pin,
 };
 use rustwin_vram::intent::{IntentItem, build_catalog, resolve_smart};
@@ -1107,6 +1107,7 @@ fn paint_palette(hwnd: isize, state: &AppState) {
                 PaletteMode::Windows => if ru { "ОКНА" } else { "WINDOWS" },
                 PaletteMode::Clipboard => if ru { "БУФЕР" } else { "CLIP" },
                 PaletteMode::Ai => "AI HUB",
+                PaletteMode::DialogJump(_) => if ru { "ПРЫЖОК" } else { "JUMP" },
             }
         };
         let mode_col = if state.transform_mode {
@@ -1117,6 +1118,7 @@ fn paint_palette(hwnd: isize, state: &AppState) {
                 PaletteMode::Windows => p.col_cyan,
                 PaletteMode::Clipboard => p.col_green,
                 PaletteMode::Ai => p.col_coral,
+                PaletteMode::DialogJump(_) => p.col_amber,
             }
         };
         let pad_x = state.scale(16);
@@ -1177,6 +1179,13 @@ fn paint_palette(hwnd: isize, state: &AppState) {
                         "Быстрый запуск локальных ИИ-модулей и подготовки GPU…"
                     } else {
                         "Quick launch local AI modules & GPU prep…"
+                    }
+                }
+                PaletteMode::DialogJump(_) => {
+                    if ru {
+                        "Прыжок в папку в Open/Save диалоге (недавние RustyFiles, Fonts, диски)…"
+                    } else {
+                        "Jump Open/Save dialog to folder (recent RustyFiles, Fonts, drives)…"
                     }
                 }
             };
@@ -1381,6 +1390,8 @@ fn paint_palette(hwnd: isize, state: &AppState) {
                 (PaletteMode::Windows, false) => "↑↓ Select · Enter Focus · Shift+Del Close · Esc",
                 (PaletteMode::Unified, true) => "Enter Открыть · Ctrl+Enter Папка · Ctrl+Shift Админ · Esc",
                 (PaletteMode::Unified, false) => "Enter Open · Ctrl+Enter Folder · Ctrl+Shift Admin · Esc",
+                (PaletteMode::DialogJump(_), true) => "↑↓ Папка · Enter Прыжок в диалоге / Открыть · Esc Закрыть",
+                (PaletteMode::DialogJump(_), false) => "↑↓ Folder · Enter Jump in Dialog / Open · Esc Close",
             }
         };
         let right_hint = if state.ai_thinking {
@@ -2009,7 +2020,15 @@ fn main() {
         scratchpad::run_floating_scratchpad();
         return;
     }
-    let mode = if args.iter().any(|a| a == "--windows" || a == "-w") {
+    let fg_before = current_foreground_window();
+    let mode = if let Some(pos) = args.iter().position(|a| a == "--dialog-jump") {
+        let target = args
+            .get(pos + 1)
+            .and_then(|s| s.parse::<isize>().ok())
+            .filter(|&h| h != 0)
+            .unwrap_or(fg_before);
+        PaletteMode::DialogJump(target)
+    } else if args.iter().any(|a| a == "--windows" || a == "-w") {
         PaletteMode::Windows
     } else if args.iter().any(|a| a == "--clip" || a == "-c") {
         PaletteMode::Clipboard
@@ -2039,7 +2058,6 @@ fn main() {
         }
     }
 
-    let fg_before = current_foreground_window();
     if once_json {
         // Diagnostic snapshot keeps complete synchronous collection so automated checks see every source.
         let (windows, curated, clip_items, intent_catalog, freq_map) = match mode {
@@ -2070,6 +2088,13 @@ fn main() {
                 Vec::new(),
                 Arc::new(Vec::new()),
                 FreqMap::new(),
+            ),
+            PaletteMode::DialogJump(target_hwnd) => (
+                Vec::new(),
+                collect_dialog_jump_items(target_hwnd),
+                Vec::new(),
+                Arc::new(Vec::new()),
+                load_freq_map(),
             ),
         };
         if !initial_query.is_empty() {
@@ -2117,6 +2142,7 @@ fn main() {
         PaletteMode::Windows => (collect_open_windows(fg_before), Vec::new()),
         PaletteMode::Clipboard => (Vec::new(), Vec::new()),
         PaletteMode::Ai => (Vec::new(), collect_ai_actions()),
+        PaletteMode::DialogJump(target_hwnd) => (Vec::new(), collect_dialog_jump_items(target_hwnd)),
     };
     let clip_items = Vec::new();
     let intent_catalog = Arc::new(Vec::new());

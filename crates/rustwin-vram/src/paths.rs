@@ -190,6 +190,14 @@ pub fn is_safe_elevated_install_dir(dir: &Path) -> bool {
         && crate::crash_guard::is_under_trusted_root(&canon_dir, &canon_pf)
 }
 
+/// Returns `true` when the active RustWin `install_dir()` resides under `%ProgramFiles%`
+/// (Machine-scope install whose baseline `data\rustwin-os.toml` is Admin-protected).
+pub fn is_machine_program_files_install() -> bool {
+    let inst = install_dir();
+    crate::crash_guard::known_program_files()
+        .is_some_and(|pf| crate::crash_guard::is_under_trusted_root(&inst, &pf))
+}
+
 /// Enumerates all mounted local fixed drives (`DRIVE_FIXED`) via `GetLogicalDrives()` + `GetDriveTypeW`.
 /// Never touches disconnected SMB/network drives or optical/removable slots that can stall for 10-30s.
 pub fn local_fixed_drives() -> Vec<char> {
@@ -345,7 +353,7 @@ fn known_local_app_data() -> Option<PathBuf> {
     path.filter(|p| is_local_drive_path(p))
 }
 
-fn is_local_drive_path(p: &Path) -> bool {
+pub(crate) fn is_local_drive_path(p: &Path) -> bool {
     if !p.is_absolute() {
         return false;
     }
@@ -361,19 +369,25 @@ fn is_local_drive_path(p: &Path) -> bool {
 /// Returns `%LOCALAPPDATA%\RustWin` as the portable per-user installation root.
 /// Prefers `SHGetKnownFolderPath(FOLDERID_LocalAppData)` so untrusted env-var overrides
 /// cannot redirect per-user roots; falls back to env only if the Known Folder API fails.
-pub fn local_appdata_root() -> PathBuf {
+/// Returns the current user's verified `LocalAppData` directory via `SHGetKnownFolderPath`
+/// (never trusting spoofed `LOCALAPPDATA` env vars under elevated execution).
+pub fn user_local_appdata_dir() -> PathBuf {
     if let Some(local) = known_local_app_data() {
-        return local.join("RustWin");
+        return local;
     }
     if crate::nt_basis::is_confirmed_unprivileged()
         && let Ok(v) = std::env::var("LOCALAPPDATA")
     {
         let p = PathBuf::from(v.trim());
         if is_local_drive_path(&p) {
-            return p.join("RustWin");
+            return p;
         }
     }
-    user_profile_dir().join("AppData").join("Local").join("RustWin")
+    user_profile_dir().join("AppData").join("Local")
+}
+
+pub fn local_appdata_root() -> PathBuf {
+    user_local_appdata_dir().join("RustWin")
 }
 
 fn is_cargo_build_dir(p: &Path) -> bool {
@@ -724,6 +738,164 @@ pub fn discover_shell_exe() -> Option<PathBuf> {
     }
     let fallback = sibling_exe("rustyfiles.exe");
     fallback.is_file().then_some(fallback)
+}
+
+/// Extracts an absolute local `rustyfiles.exe` path from a Windows shell `command` string.
+/// Rejects UNC shares (`\\server\...`), relative paths, unexpanded `%ENV%` literals, and any
+/// executable whose basename is not `rustyfiles.exe`.
+pub fn parse_registered_rustyfiles_exe(cmd: &str) -> Option<PathBuf> {
+    let val = cmd.trim();
+    if val.is_empty() {
+        return None;
+    }
+    let exe_str = if let Some(rest) = val.strip_prefix('"') {
+        rest.split_once('"')?.0.trim()
+    } else {
+        let low = val.to_ascii_lowercase();
+        if let Some(idx) = low.find("rustyfiles.exe") {
+            let end = idx + "rustyfiles.exe".len();
+            if end == val.len() || val.as_bytes()[end].is_ascii_whitespace() {
+                val[..end].trim()
+            } else {
+                val.split_whitespace().next().unwrap_or("")
+            }
+        } else {
+            val.split_whitespace().next().unwrap_or("")
+        }
+    };
+    if exe_str.is_empty()
+        || exe_str.contains('%')
+        || exe_str.starts_with(r"\\")
+        || exe_str.starts_with("//")
+    {
+        return None;
+    }
+    let path = PathBuf::from(exe_str);
+    if !path.is_absolute() {
+        return None;
+    }
+    let is_rf = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("rustyfiles.exe"));
+    is_rf.then_some(path)
+}
+
+fn is_safe_named_exe(path: &Path, expected_name: &str) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(expected_name))
+        && is_safe_local_path(path, false)
+}
+
+fn hkcu_registered_rustyfiles_exe() -> Option<PathBuf> {
+    for key in [
+        r"Software\Classes\Directory\shell\open\command",
+        r"Software\Classes\Folder\shell\open\command",
+        r"Software\Classes\rustyfiles.Archive\shell\open\command",
+    ] {
+        if let Some(crate::policy::RegVal::Sz(cmd)) = crate::policy::hkcu_query(key, "")
+            && let Some(p) = parse_registered_rustyfiles_exe(&cmd)
+            && is_safe_named_exe(&p, "rustyfiles.exe")
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Discovers an installed local `rustyfiles.exe` for read-only metadata/status inspection
+/// (supports decoupled installs where RustWin lives under `Program Files\RustWin` and
+/// RustyFiles lives in its own folder or `%LOCALAPPDATA%\rustyfiles\current`).
+/// Never consults user-writable sources for elevated execution — use [`resolve_rustyfiles_exe`]
+/// whenever spawning `rustyfiles.exe`.
+pub fn discover_rustyfiles_exe_readonly() -> Option<PathBuf> {
+    let sib = sibling_exe("rustyfiles.exe");
+    if is_safe_named_exe(&sib, "rustyfiles.exe") {
+        return Some(sib);
+    }
+    if let Some(shell_exe) = discover_shell_exe()
+        && is_safe_named_exe(&shell_exe, "rustyfiles.exe")
+    {
+        return Some(shell_exe);
+    }
+    if let Some(reg) = hkcu_registered_rustyfiles_exe() {
+        return Some(reg);
+    }
+    if let Some(local) = crate::replace_windows::file_manager_exe()
+        && is_safe_named_exe(&local, "rustyfiles.exe")
+    {
+        return Some(local);
+    }
+    None
+}
+
+/// Single-source-of-truth resolver for executing `rustyfiles.exe`:
+/// 1. Sibling `rustyfiles.exe` in `install_dir()` (trusted even when elevated).
+/// 2. Fail-closed LPE guard: ONLY when `is_confirmed_unprivileged()` checks:
+///    - `RUSTYFILES_EXE` env override (safe local `rustyfiles.exe` only)
+///    - `HKCU\...\Winlogon\Shell --host "..."`
+///    - `HKCU\Software\Classes\{Directory,Folder,rustyfiles.Archive}\shell\open\command`
+///    - `%LOCALAPPDATA%\rustyfiles\current\rustyfiles.exe`
+pub fn resolve_rustyfiles_exe() -> Option<PathBuf> {
+    let sib = sibling_exe("rustyfiles.exe");
+    if is_safe_named_exe(&sib, "rustyfiles.exe") {
+        return Some(sib);
+    }
+    if !crate::nt_basis::is_confirmed_unprivileged() {
+        return None;
+    }
+    if let Ok(env_p) = std::env::var("RUSTYFILES_EXE") {
+        let p = PathBuf::from(env_p.trim());
+        if is_safe_named_exe(&p, "rustyfiles.exe") {
+            return Some(p);
+        }
+    }
+    discover_rustyfiles_exe_readonly()
+}
+
+/// Resolves `rustyfiles-shellguard.exe` next to `install_dir()` or next to [`resolve_rustyfiles_exe`].
+pub fn resolve_shellguard_exe() -> Option<PathBuf> {
+    let sib = sibling_exe("rustyfiles-shellguard.exe");
+    if is_safe_named_exe(&sib, "rustyfiles-shellguard.exe") {
+        return Some(sib);
+    }
+    let rf = resolve_rustyfiles_exe()?;
+    let guard = rf.parent()?.join("rustyfiles-shellguard.exe");
+    is_safe_named_exe(&guard, "rustyfiles-shellguard.exe").then_some(guard)
+}
+
+/// Read-only resolver for `rustyfiles-shellguard.exe` (status display & Stage B validation).
+pub fn discover_shellguard_exe_readonly() -> Option<PathBuf> {
+    let sib = sibling_exe("rustyfiles-shellguard.exe");
+    if is_safe_named_exe(&sib, "rustyfiles-shellguard.exe") {
+        return Some(sib);
+    }
+    let rf = discover_rustyfiles_exe_readonly()?;
+    let guard = rf.parent()?.join("rustyfiles-shellguard.exe");
+    is_safe_named_exe(&guard, "rustyfiles-shellguard.exe").then_some(guard)
+}
+
+/// Returns deduplicated, non-reparse-validated directories where RustyFiles / RustWin metadata
+/// files (`settings-catalogue.tsv`, `folder_history.json`) may reside.
+pub fn discover_rustyfiles_data_dirs() -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(5);
+    push_unique_clean_candidate(&mut out, data_dir());
+    if let Some(u) = per_user_data_dir() {
+        push_unique_clean_candidate(&mut out, u);
+    }
+    if let Some(rf) = discover_rustyfiles_exe_readonly()
+        && let Some(dir) = rf.parent()
+    {
+        push_unique_clean_candidate(&mut out, dir.join("data"));
+    }
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        push_unique_clean_candidate(&mut out, PathBuf::from(roaming.trim()).join("rustyfiles"));
+    }
+    if let Some(local) = known_local_app_data() {
+        push_unique_clean_candidate(&mut out, local.join("rustyfiles"));
+    }
+    out
 }
 
 /// Returns candidate directories where RustWin themes & private fonts may reside.
@@ -1184,5 +1356,37 @@ mod tests {
             false,
         );
         assert_eq!(unc_cands, vec![usr.join("rustwin-os.toml")]);
+    }
+
+    #[test]
+    fn registered_rustyfiles_exe_parser_accepts_local_and_rejects_hostile_commands() {
+        assert_eq!(
+            parse_registered_rustyfiles_exe(r#""C:\Apps\Rusty Files\rustyfiles.exe" "%1""#),
+            Some(PathBuf::from(r"C:\Apps\Rusty Files\rustyfiles.exe"))
+        );
+        assert_eq!(
+            parse_registered_rustyfiles_exe(
+                r#"C:\Users\Alice\AppData\Local\rustyfiles\current\rustyfiles.exe %1"#
+            ),
+            Some(PathBuf::from(
+                r"C:\Users\Alice\AppData\Local\rustyfiles\current\rustyfiles.exe"
+            ))
+        );
+        // Hostile / non-RustyFiles inputs must all fail closed.
+        for bad in [
+            "",
+            "   ",
+            r#""C:\Windows\explorer.exe" "%1""#,
+            r#""\\evil\share\rustyfiles.exe" "%1""#,
+            r"rustyfiles.exe %1",
+            r#""%LOCALAPPDATA%\rustyfiles\rustyfiles.exe" "%1""#,
+            r#""C:\Apps\rustyfiles.exe.bat" "%1""#,
+        ] {
+            assert_eq!(
+                parse_registered_rustyfiles_exe(bad),
+                None,
+                "must reject hostile/invalid command: {bad}"
+            );
+        }
     }
 }

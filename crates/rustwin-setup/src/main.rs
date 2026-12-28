@@ -47,6 +47,9 @@ const MANIFEST_FILE: &str = "installed-manifest.txt";
 const SUPERVISOR_TASK_NAME: &str = "RustWin OS Core Supervisor";
 const MB_OK: u32 = 0x0000_0000;
 const MB_YESNO: u32 = 0x0000_0004;
+const MB_YESNOCANCEL: u32 = 0x0000_0003;
+const MB_ICONQUESTION: u32 = 0x0000_0020;
+const IDCANCEL: i32 = 2;
 const MB_ICONERROR: u32 = 0x0000_0010;
 const MB_ICONWARNING: u32 = 0x0000_0030;
 const MB_DEFBUTTON2: u32 = 0x0000_0100;
@@ -1692,7 +1695,11 @@ fn remove_empty_dir_safe(dir: &Path) -> Result<(), String> {
 
 /// Removes ONLY RustWin-owned files inside `target` (never blanket `remove_dir_all` over unknown user files).
 /// Returns `(self_inside_target, preserved_unknown_entries)`.
-fn remove_owned_target_contents(target: &Path, self_exe: Option<&Path>) -> Result<(bool, usize), String> {
+fn remove_owned_target_contents(
+    target: &Path,
+    self_exe: Option<&Path>,
+    keep_data: bool,
+) -> Result<(bool, usize), String> {
     if !target.exists() {
         return Ok((false, 0));
     }
@@ -1760,7 +1767,7 @@ fn remove_owned_target_contents(target: &Path, self_exe: Option<&Path>) -> Resul
 
     // Add known RustWin runtime state files inside `target\data` (never deletes arbitrary user files)
     let data_dir = target.join("data");
-    if data_dir.is_dir() {
+    if !keep_data && data_dir.is_dir() {
         if !is_safe_non_reparse_path(&data_dir) {
             return Err(format!("Refusing reparse data dir: {}", data_dir.display()));
         }
@@ -2693,6 +2700,61 @@ struct InstallRequest {
     launch_onboarding: bool,
     quiet: bool,
     ru: bool,
+    /// Re-register everything as on a first install and drop a leftover per-user copy.
+    reinstall: bool,
+    /// The unelevated launcher saw a per-user install (invisible to another admin account).
+    user_install_seen: bool,
+}
+
+/// True for the installed copy of setup itself. The updater's `Staging` subfolder does not count.
+fn runs_from_install_dir(exe: &Path) -> bool {
+    exe.parent().is_some_and(|parent| {
+        [InstallScope::User, InstallScope::Machine]
+            .iter()
+            .any(|scope| {
+                parent
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&scope.target_dir().to_string_lossy())
+            })
+    })
+}
+
+fn pad_association_exists() -> bool {
+    Command::new(system32_dir().join("reg.exe"))
+        .args(["query", r"HKCU\Software\Classes\RustWinPad.File\shell\open\command"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Removes the per-user copy once the machine install is in place. Settings, Windows changes and
+/// opt-in replacements stay, because the new install keeps using them.
+fn remove_old_user_copy(self_exe: &Path, user_target: &Path) -> bool {
+    replace::run_user_cli(
+        InstallScope::Machine,
+        self_exe,
+        user_target,
+        &["--uninstall", "--scope", "user", "--quiet", "--reinstall"],
+        120_000,
+    ) == Some(0)
+}
+
+/// The elevated supervisor task is (re)created on a fresh install, and on an update that already
+/// had it or the older Run-key autostart. A user who turned autostart off keeps it off.
+fn should_register_supervisor(
+    scope: InstallScope,
+    quiet: bool,
+    autostart: Option<bool>,
+    is_upgrade: bool,
+    had_autostart: bool,
+) -> bool {
+    scope == InstallScope::Machine
+        && !quiet
+        && autostart != Some(false)
+        && (!is_upgrade || had_autostart)
 }
 
 fn run_install<F>(req: &InstallRequest, mut on_progress: F) -> Result<InstallReport, String>
@@ -2707,6 +2769,23 @@ where
     // buffer BEFORE touching disk or stopping any process.
     if let Some(ref expected) = req.self_image.expect_sha256 {
         bundle::verify_sha256_bytes(&req.self_image.bytes, expected)?;
+    }
+
+    // Starts PowerShell, so ask once and only when the answer matters.
+    let another_user = req.scope == InstallScope::Machine
+        && (req.reinstall && req.user_install_seen
+            || !req.quiet && (req.remove_apps || req.file_manager))
+        && replace::elevated_as_another_user();
+    // The second test needs no PowerShell, so it still holds when the account query fails.
+    if req.reinstall
+        && req.user_install_seen
+        && (another_user || !detect_is_upgrade(&InstallScope::User.target_dir()))
+    {
+        return Err(if req.ru {
+            "Найдена установка «только для меня», а права администратора введены от другой учётной записи. Запустите установщик из учётной записи администратора.".into()
+        } else {
+            "A per-user install exists, but Administrator rights came from another account. Run setup from an administrator account.".into()
+        });
     }
 
     let target = req.scope.target_dir();
@@ -2751,6 +2830,22 @@ where
     );
     request_close_pad_first(&target, req.quiet, req.ru)?;
 
+    // A reinstall for all users first removes a per-user copy (settings stay), so there are never
+    // two installs. If the new one then fails, running setup again finishes the job.
+    let user_target = InstallScope::User.target_dir();
+    let old_copy = req.reinstall
+        && req.scope == InstallScope::Machine
+        && !another_user
+        && detect_is_upgrade(&user_target);
+    let mcp_was_registered = old_copy
+        && rustwin_vram::mcp_setup::detect_ai_clients()
+            .iter()
+            .any(|c| c.already_registered);
+    let pad_was_associated = old_copy && pad_association_exists();
+    if old_copy {
+        request_close_pad_first(&user_target, req.quiet, req.ru)?;
+    }
+
     // P0-3 + P1-1: Stop `rustwind.exe` FIRST via IPC (up to 8s wait), then stop remaining processes.
     on_progress(
         18,
@@ -2760,6 +2855,17 @@ where
     let mut backed_up_bins: Vec<String> = Vec::new();
     let res = (|| -> Result<InstallReport, String> {
         stop_non_pad_processes(&target, req.ru)?;
+        if old_copy {
+            on_progress(24, "Удаление старой копии...", "Removing the old copy...");
+            stop_non_pad_processes(&user_target, req.ru)?;
+            if !remove_old_user_copy(&req.self_image.path, &user_target) {
+                return Err(if req.ru {
+                    "Не удалось убрать копию «только для меня», установка не начата.".into()
+                } else {
+                    "Could not remove the per-user copy; nothing was installed.".into()
+                });
+            }
+        }
 
         let data_dir = target.join("data");
         if !is_safe_non_reparse_path(&data_dir) {
@@ -2926,8 +3032,19 @@ where
 
         // P0-2 + P1-2: Preserve existing autostart on upgrade when unspecified, and never create a
         // duplicate `HKLM\...\Run` entry when `RustWin OS Core Supervisor` scheduled task exists.
-        if req.scope == InstallScope::Machine && !req.quiet && req.autostart != Some(false) && !is_upgrade {
+        let had_autostart = is_upgrade
+            && (supervisor_task_exists() || is_autostart_enabled_in_registry(req.scope));
+        if should_register_supervisor(
+            req.scope,
+            req.quiet,
+            req.autostart,
+            is_upgrade && !req.reinstall,
+            had_autostart,
+        ) {
             let _ = replace::register_supervisor_task(&target);
+        }
+        if req.scope == InstallScope::Machine && req.autostart == Some(false) {
+            delete_supervisor_task_best_effort();
         }
         let has_supervisor = req.scope == InstallScope::Machine && supervisor_task_exists();
         if let Some(enable_auto) =
@@ -2997,10 +3114,7 @@ where
 
         let mut apps_removed = None;
         let mut file_manager_set = None;
-        let wrong_account = req.scope == InstallScope::Machine
-            && !req.quiet
-            && (req.remove_apps || req.file_manager)
-            && replace::elevated_as_another_user();
+        let wrong_account = another_user && (req.remove_apps || req.file_manager);
         if wrong_account {
             apps_removed = req.remove_apps.then_some(false);
             file_manager_set = req.file_manager.then_some(false);
@@ -3078,6 +3192,16 @@ where
             }
         }
 
+        if old_copy {
+            // Associations and AI clients pointed at the removed per-user folder.
+            if pad_was_associated {
+                let _ = replace::run_user_cli(req.scope, &cli, &target, &["pad", "--register"], 60_000);
+            }
+            if mcp_was_registered {
+                let _ = replace::run_user_cli(req.scope, &cli, &target, &["mcp-setup", "--apply", "--registered-only"], 60_000);
+            }
+        }
+
         let sel_refs: Vec<&str> = req.selected_apps.iter().map(String::as_str).collect();
         let selected_est_mb = suite_catalog::estimate_total_mb(&sel_refs);
         on_progress(100, "Готово!", "Complete!");
@@ -3126,6 +3250,9 @@ fn run_uninstall<F>(
     ru: bool,
     quiet: bool,
     force: bool,
+    // Replacing this copy with another one: remove files and registrations only, keep settings,
+    // Windows changes, opt-in replacements and MCP entries.
+    for_reinstall: bool,
     mut on_progress: F,
 ) -> Result<(String, bool), String>
 where
@@ -3137,6 +3264,9 @@ where
 
     let target = scope.target_dir();
     validate_target_dir(&target)?;
+    // Beside a machine install, the per-user data folder and Windows changes belong to it.
+    let for_reinstall = for_reinstall
+        || (scope == InstallScope::User && detect_is_upgrade(&InstallScope::Machine.target_dir()));
 
     // Snapshot running components BEFORE stopping anything so failure recovery can restore them.
     let running_before = snapshot_running_components(&target);
@@ -3160,6 +3290,7 @@ where
         let cli = target.join("rustwin.exe");
         let target_data = target.join("data");
         match scope {
+            _ if for_reinstall => {}
             InstallScope::Machine => {
                 // Security: NEVER call Medium-IL user-profile mutations directly from elevated High-IL!
                 // During silent unattended Machine-scope uninstall (`--quiet`) when no daemon is running
@@ -3208,7 +3339,11 @@ where
         // Undo the opt-in replacements. Their journal lives outside the install directory, so a
         // failure here is reported but stays retryable and does not block the uninstall.
         let mut replacements_left = false;
-        if (!quiet || running_before.daemon) && cli.is_file() && is_safe_non_reparse_path(&cli) {
+        if !for_reinstall
+            && (!quiet || running_before.daemon)
+            && cli.is_file()
+            && is_safe_non_reparse_path(&cli)
+        {
             for args in [["inbox-apps", "restore", "--apply"], ["filemanager", "restore", "--apply"]] {
                 replacements_left |= replace::run_user_cli(scope, &cli, &target, &args, 600_000) != Some(0);
             }
@@ -3229,15 +3364,19 @@ where
             "Очистка планировщика, автозапуска, ярлыков, PATH и ARP...",
             "Removing supervisor task, autostart, Start Menu shortcut, PATH & ARP...",
         );
-        delete_supervisor_task_best_effort();
+        if !(for_reinstall && scope == InstallScope::User) {
+            delete_supervisor_task_best_effort();
+        }
         let mut machine_left = false;
         if scope == InstallScope::Machine {
-            if cli.is_file() && is_safe_non_reparse_path(&cli) {
+            if !for_reinstall && cli.is_file() && is_safe_non_reparse_path(&cli) {
                 machine_left = !replace::restore_machine_policies(&cli);
             }
             let _ = clean_program_data_rustwin(&program_data_rustwin_dir(), machine_left);
         }
-        restore_legacy_disabled_startup(scope, &target_data);
+        if !for_reinstall {
+            restore_legacy_disabled_startup(scope, &target_data);
+        }
         set_autostart(scope, &target, false)?;
         remove_start_menu_shortcut(scope);
         let _ = sync_env_path(scope, &target, false);
@@ -3253,9 +3392,10 @@ where
         );
         let self_exe = std::env::current_exe().ok();
         let (self_inside_target, preserved) =
-            remove_owned_target_contents(&target, self_exe.as_deref())?;
+            remove_owned_target_contents(&target, self_exe.as_deref(), for_reinstall)?;
 
         if self_inside_target
+            && !for_reinstall
             && let Some(ref s) = self_exe
         {
             let sys32 = system32_dir();
@@ -3478,6 +3618,8 @@ pub(crate) struct SetupApp {
     /// Explicit user choice; when `None` only the Full look preselects the replacement.
     pub remove_apps_choice: Option<bool>,
     pub file_manager_choice: Option<bool>,
+    reinstall: bool,
+    user_install_seen: bool,
     pub launch_onboarding: bool,
     pub elevated: bool,
     pub source_dir: Option<PathBuf>,
@@ -3517,6 +3659,8 @@ enum ClickEffect {
         selected_apps: Vec<String>,
         remove_apps: Option<bool>,
         file_manager: Option<bool>,
+        reinstall: bool,
+        user_install_seen: bool,
     },
     StartInstall(InstallRequest),
     ConfirmUninstall {
@@ -3567,6 +3711,8 @@ impl SetupApp {
             remove_apps_choice: None,
             file_manager_choice: None,
             launch_onboarding: true,
+            reinstall: false,
+            user_install_seen: false,
             elevated,
             source_dir,
             selected_apps,
@@ -3661,6 +3807,8 @@ impl SetupApp {
                         selected_apps: ordered_selected_app_ids(&self.selected_apps),
                         remove_apps: self.remove_apps_choice,
                         file_manager: self.file_manager_choice,
+                        reinstall: self.reinstall,
+                        user_install_seen: self.user_install_seen,
                     };
                 } else {
                     self.scope = InstallScope::Machine;
@@ -3727,9 +3875,11 @@ impl SetupApp {
                     file_manager: self.file_manager(),
                     start_daemon: true,
                     launch_hub_immediately: false,
-                    launch_onboarding: self.launch_onboarding,
+                    launch_onboarding: self.launch_onboarding && !self.reinstall,
                     quiet: false,
                     ru: self.ru,
+                    reinstall: self.reinstall,
+                    user_install_seen: self.user_install_seen,
                 });
             }
             BtnAction::DoRestoreWindows => {
@@ -3877,7 +4027,7 @@ fn handle_click_effect(hwnd: isize, cell: &RefCell<SetupApp>, eff: ClickEffect) 
                 let _ = InvalidateRect(hwnd, null(), 0);
             }
             spawn_worker_thread(hwnd, shared, move |prog| {
-                match run_uninstall(scope, ru, false, false, prog) {
+                match run_uninstall(scope, ru, false, false, false, prog) {
                     Ok((msg, self_inside)) => JobOutcome::Uninstalled { msg, self_inside },
                     Err(e) => JobOutcome::Failed(e),
                 }
@@ -3925,6 +4075,8 @@ fn handle_click_effect(hwnd: isize, cell: &RefCell<SetupApp>, eff: ClickEffect) 
             selected_apps,
             remove_apps,
             file_manager,
+            reinstall,
+            user_install_seen,
         } => {
             let launched = if let Ok(exe) = std::env::current_exe() {
                 let verb = to_wide_nul("runas");
@@ -3945,6 +4097,10 @@ fn handle_click_effect(hwnd: isize, cell: &RefCell<SetupApp>, eff: ClickEffect) 
                 }
                 if let Some(on) = file_manager {
                     params_s.push_str(if on { " --file-manager" } else { " --keep-explorer" });
+                }
+                params_s.push_str(if reinstall { " --reinstall" } else { " --update-only" });
+                if user_install_seen {
+                    params_s.push_str(" --has-user-install");
                 }
                 if let Some(ref digest) = expect_sha256 {
                     params_s.push_str(" --expect-sha256 ");
@@ -4458,6 +4614,38 @@ fn relaunch_elevated(args: &[String]) -> bool {
     }
 }
 
+fn ask_full_reinstall(ru: bool) -> i32 {
+    let (title, body) = if ru {
+        (
+            "RustWin уже установлен",
+            "Сделать полную переустановку? (рекомендуется)\n\nДа — остановить все службы RustWin, заново поставить файлы и зарегистрировать их с правами администратора, убрать лишнюю копию «только для меня». Настройки и заметки сохраняются.\n\nНет — только обновить файлы.",
+        )
+    } else {
+        (
+            "RustWin is already installed",
+            "Do a full reinstall? (recommended)\n\nYes: stop all RustWin services, lay the files down again, register them with Administrator rights and remove a leftover per-user copy. Settings and notes are kept.\n\nNo: only update the files.",
+        )
+    };
+    let title = to_wide_nul(title);
+    let body = to_wide_nul(body);
+    // SAFETY: both strings are NUL-terminated and outlive the modal call.
+    unsafe { MessageBoxW(0, body.as_ptr(), title.as_ptr(), MB_YESNOCANCEL | MB_ICONQUESTION) }
+}
+
+/// Drops `--scope <value>` so an elevated relaunch can choose the machine scope.
+fn strip_scope_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--scope" {
+            let _ = iter.next();
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
 fn cli_usage_err(msg: &str) -> ! {
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
@@ -4491,6 +4679,9 @@ fn main() {
     let mut remove_apps: Option<bool> = None;
     let mut file_manager: Option<bool> = None;
     let mut do_install = false;
+    let mut reinstall = false;
+    let mut update_only = false;
+    let mut user_install_seen = false;
     let mut do_uninstall = false;
     let mut pack_bundle: Option<(PathBuf, PathBuf)> = None;
     let mut test_render: Option<(String, PathBuf)> = None;
@@ -4501,6 +4692,9 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--install" => do_install = true,
+            "--reinstall" => reinstall = true,
+            "--update-only" => update_only = true,
+            "--has-user-install" => user_install_seen = true,
             "--uninstall" => do_uninstall = true,
             "--pack-bundle" => {
                 let (Some(s), Some(o)) = (args.get(i + 1), args.get(i + 2)) else {
@@ -4699,6 +4893,9 @@ fn main() {
             launch_onboarding: !quiet,
             quiet,
             ru: ui_ru,
+            reinstall,
+            user_install_seen: user_install_seen
+                || detect_is_upgrade(&InstallScope::User.target_dir()),
         };
         let code = match run_install(&req, |_, _, _| {}) {
             Ok(rep) => {
@@ -4731,7 +4928,7 @@ fn main() {
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
-        let code = match run_uninstall(scope, ui_ru, quiet, force, |_, _, _| {}) {
+        let code = match run_uninstall(scope, ui_ru, quiet, force, reinstall, |_, _, _| {}) {
             Ok((msg, _)) => {
                 if !quiet {
                     println!("{msg}");
@@ -4749,13 +4946,67 @@ fn main() {
         std::process::exit(code);
     }
 
+    // Over an existing install, offer to start from scratch: an in-place update only swaps files.
+    let mut args = args;
+    let has_user_install = detect_is_upgrade(&InstallScope::User.target_dir());
+    let has_existing = has_user_install || detect_is_upgrade(&InstallScope::Machine.target_dir());
+    let from_install_dir = runs_from_install_dir(&self_image.path);
+    if has_user_install && !user_install_seen {
+        user_install_seen = true;
+        args.push("--has-user-install".into());
+    }
+    if !reinstall && !update_only && has_existing && !from_install_dir {
+        match ask_full_reinstall(ui_ru) {
+            IDCANCEL => return,
+            IDYES => {
+                reinstall = true;
+                args.push("--reinstall".into());
+                // A full reinstall picks the install type again, with Administrator rights.
+                if !elevated {
+                    if relaunch_elevated(&strip_scope_args(&args)) {
+                        return;
+                    }
+                    // Declined UAC: a per-user copy beside a machine install would leave both.
+                    if detect_is_upgrade(&InstallScope::Machine.target_dir()) {
+                        show_error_messagebox(0, ui_ru, if ui_ru {
+                            "Полная переустановка отменена: без прав администратора нельзя заменить установленный RustWin."
+                        } else {
+                            "Full reinstall cancelled: replacing the installed RustWin needs Administrator rights."
+                        });
+                        return;
+                    }
+                }
+            }
+            // Remembered so an elevated relaunch does not ask again.
+            _ => {
+                args.push("--update-only".into());
+            }
+        }
+    }
+
     // A double-clicked setup asks for Administrator rights so the daemon can run elevated.
     // An existing per-user install is upgraded in place, and a declined prompt installs per user.
     if !elevated
         && scope_explicit.is_none()
+        && !reinstall
         && !detect_is_upgrade(&InstallScope::User.target_dir())
         && relaunch_elevated(&args)
     {
+        return;
+    }
+    // Without Administrator rights a machine install cannot be updated, and continuing would
+    // add a second, per-user copy beside it.
+    if !elevated
+        && detect_is_upgrade(&InstallScope::Machine.target_dir())
+        && !detect_is_upgrade(&InstallScope::User.target_dir())
+    {
+        if scope_explicit.is_none() || !relaunch_elevated(&strip_scope_args(&args)) {
+            show_error_messagebox(0, ui_ru, if ui_ru {
+                "RustWin установлен для всех пользователей: для изменения нужны права администратора."
+            } else {
+                "RustWin is installed for all users: changing it needs Administrator rights."
+            });
+        }
         return;
     }
 
@@ -4875,16 +5126,26 @@ fn main() {
         let _ = GetClientRect(hwnd, &mut cr);
     }
 
-    let existing_target = scope.target_dir();
+    // A reinstall for all users takes its starting choices from the per-user copy it replaces.
+    let existing_scope = if reinstall && !detect_is_upgrade(&scope.target_dir()) && has_user_install {
+        InstallScope::User
+    } else {
+        scope
+    };
+    let existing_target = existing_scope.target_dir();
     let existing_upgrade = detect_is_upgrade(&existing_target);
     let initial_look = look_explicit
-        .or_else(|| existing_upgrade.then(|| read_existing_look(scope, &existing_target)).flatten())
+        .or_else(|| {
+            existing_upgrade
+                .then(|| read_existing_look(existing_scope, &existing_target))
+                .flatten()
+        })
         .unwrap_or(SetupLook::Classic);
     let initial_autostart = autostart_explicit
         .or_else(|| {
             existing_upgrade.then(|| {
-                is_autostart_enabled_in_registry(scope)
-                    || (scope == InstallScope::Machine && supervisor_task_exists())
+                is_autostart_enabled_in_registry(existing_scope)
+                    || (existing_scope == InstallScope::Machine && supervisor_task_exists())
             })
         })
         .unwrap_or(true);
@@ -4910,6 +5171,13 @@ fn main() {
     // An update never preselects a replacement the user did not ask for.
     setup_app.remove_apps_choice = remove_apps.or(existing_upgrade.then_some(false));
     setup_app.file_manager_choice = file_manager.or(existing_upgrade.then_some(false));
+    setup_app.reinstall = reinstall;
+    setup_app.user_install_seen = user_install_seen;
+    if reinstall {
+        // Apply exactly what the wizard shows, even where it came from the old copy.
+        setup_app.look_user_changed = true;
+        setup_app.autostart_user_changed = true;
+    }
     let app = Box::new(RefCell::new(setup_app));
 
     let app_ptr: *const RefCell<SetupApp> = &*app;
@@ -5055,7 +5323,7 @@ mod tests {
         fs::write(target.join("user-precious-notes.txt"), b"DO NOT DELETE").unwrap();
 
         let (self_in, preserved) =
-            remove_owned_target_contents(&target, None).expect("owned cleanup");
+            remove_owned_target_contents(&target, None, false).expect("owned cleanup");
         assert!(!self_in);
         assert_eq!(preserved, 1);
         // Owned files & empty RustWin subdirs MUST be deleted
@@ -5070,7 +5338,7 @@ mod tests {
 
         // Removing the foreign file and running cleanup again removes `target` cleanly (0-diff)
         fs::remove_file(target.join("user-precious-notes.txt")).unwrap();
-        let (_, preserved2) = remove_owned_target_contents(&target, None).expect("empty cleanup");
+        let (_, preserved2) = remove_owned_target_contents(&target, None, false).expect("empty cleanup");
         assert_eq!(preserved2, 0);
         assert!(!target.exists());
 
@@ -5632,5 +5900,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn supervisor_task_survives_updates_and_respects_disabled_autostart() {
+        let m = InstallScope::Machine;
+        assert!(should_register_supervisor(m, false, None, false, false));
+        assert!(should_register_supervisor(m, false, None, true, true));
+        assert!(!should_register_supervisor(m, false, None, true, false));
+        assert!(!should_register_supervisor(m, false, Some(false), true, true));
+        assert!(!should_register_supervisor(m, true, None, false, false));
+        assert!(!should_register_supervisor(InstallScope::User, false, None, false, false));
+    }
+
+    #[test]
+    fn only_the_installed_copy_counts_as_running_from_the_install_folder() {
+        let user = InstallScope::User.target_dir();
+        assert!(runs_from_install_dir(&user.join("rustwin-setup.exe")));
+        assert!(!runs_from_install_dir(&user.join(r"Staging\update-1\RustWin-Setup.exe")));
+        assert!(!runs_from_install_dir(Path::new(r"C:\Users\a\Downloads\setup.exe")));
+    }
+
+    #[test]
+    fn replacing_a_copy_keeps_its_data_folder() {
+        let dir = std::env::temp_dir().join(format!("rw-keepdata-{}", std::process::id()));
+        let _ = fs::create_dir_all(dir.join("data"));
+        fs::write(dir.join(MANIFEST_FILE), "rustwin.exe\n").unwrap();
+        fs::write(dir.join("rustwin.exe"), b"x").unwrap();
+        fs::write(dir.join(r"data\rustwin-os.toml"), "look_mode = \"full\"\n").unwrap();
+        remove_owned_target_contents(&dir, None, true).unwrap();
+        assert!(!dir.join("rustwin.exe").exists());
+        assert!(dir.join(r"data\rustwin-os.toml").exists());
+        remove_owned_target_contents(&dir, None, false).unwrap();
+        assert!(!dir.join(r"data\rustwin-os.toml").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elevated_relaunch_drops_the_old_scope() {
+        let args: Vec<String> = ["--scope", "user", "--reinstall", "--scope"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(strip_scope_args(&args), vec!["--reinstall".to_string()]);
     }
 }

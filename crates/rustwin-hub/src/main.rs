@@ -1580,6 +1580,7 @@ pub(crate) enum ClassicApplet {
     PerfmonRel,
     DevMgmt,
     DevicesPrinters,
+    Fonts,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1722,6 +1723,8 @@ pub(crate) enum HitAction {
     OpenRecovery,
     OpenDataDir,
     CheckUpdatesOnline,
+    ExportSettings,
+    ImportSettings,
     ApplyUpdateNow,
     OpenUpdateUrl,
     SelectStartup(String),
@@ -2451,6 +2454,7 @@ struct HubApp {
     subsystem_mutation_result: Arc<Mutex<VecDeque<(String, bool, u8)>>>,
     update_state: Arc<Mutex<about::UpdateUiState>>,
     update_busy: Arc<AtomicBool>,
+    settings_dialog: Option<std::process::Child>,
     install_scope: rustwin_vram::updater::UpdateScope,
 }
 
@@ -2503,6 +2507,26 @@ impl HubApp {
         let iy = row_top + (row_h - sz) / 2;
         let ok = unsafe { DrawIconEx(hdc, x, iy, hicon, sz, sz, 0, 0, DI_NORMAL) != 0 };
         if ok { sz + self.dip(6) } else { 0 }
+    }
+
+    /// The CLI owns the file dialog and reports the result, so the Hub never blocks on it.
+    fn run_settings_file_cli(&mut self, verb: &str) {
+        if self
+            .settings_dialog
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+        {
+            return;
+        }
+        let cli = rustwin_vram::paths::install_dir().join("rustwin.exe");
+        let spawned = std::process::Command::new(cli)
+            .args(["settings", verb, "--dialog"])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn();
+        match spawned {
+            Ok(child) => self.settings_dialog = Some(child),
+            Err(_) => self.set_toast("rustwin.exe not found", true),
+        }
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -3432,7 +3456,9 @@ impl HubApp {
                         match rustwin_vram::updater::launch_verified_installer(
                             &art,
                             scope,
-                            true,
+                            // Open the setup window: a silent file swap cannot offer the replacements or a
+                            // full reinstall.
+                            false,
                         ) {
                             Ok(()) => about::UpdateUiState::Launched {
                                 tag: art.tag,
@@ -3723,6 +3749,30 @@ impl HubApp {
         }
     }
 
+    fn start_connectivity_scan_bg(&mut self) {
+        if self.tools_state.conn_loading || self.hwnd == 0 {
+            return;
+        }
+        self.tools_state.conn_loading = true;
+        let slot = Arc::clone(&self.tools_state.conn_bg);
+        let hwnd = self.hwnd;
+        if std::thread::Builder::new()
+            .name("rustwin-hub-conn-scan".into())
+            .spawn(move || {
+                let snap = tools_panel::collect_connectivity_snapshot();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(snap);
+                }
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_DONE, 20, 0);
+                }
+            })
+            .is_err()
+        {
+            self.tools_state.conn_loading = false;
+        }
+    }
+
     fn start_active_tools_section_scan_bg(&mut self, force: bool) {
         match self.tools_state.section {
             tools_panel::ToolsSection::System => {
@@ -3739,6 +3789,11 @@ impl HubApp {
                 if force || (!self.tools_state.diag_loaded && !self.tools_state.diag_loading) {
                     let need_pulse = force || self.tools_state.diag_snapshot.net_pulse.is_none();
                     self.start_diagnostics_scan_bg(need_pulse);
+                }
+            }
+            tools_panel::ToolsSection::Connectivity => {
+                if force || (!self.tools_state.conn_loaded && !self.tools_state.conn_loading) {
+                    self.start_connectivity_scan_bg();
                 }
             }
         }
@@ -4307,6 +4362,247 @@ impl HubApp {
                             };
                         if let Ok(mut g) = slot.lock() {
                             g.push_back((msg, is_err, 13));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+            }
+            tools_panel::ToolsAction::WifiScan => {
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-wifi-scan".into())
+                    .spawn(move || {
+                        let (msg, is_err) = match rustwin_vram::os_native::wifi_trigger_scan() {
+                            Ok(()) => (
+                                tr(lang, "Сканирование Wi-Fi запущено", "Wi-Fi scan triggered")
+                                    .to_string(),
+                                false,
+                            ),
+                            Err(e) => (e, true),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 18));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+            }
+            tools_panel::ToolsAction::WifiConnect(profile) => {
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-wifi-conn".into())
+                    .spawn(move || {
+                        let (msg, is_err) =
+                            match rustwin_vram::os_native::wifi_connect_profile(&profile) {
+                                Ok(m) => (m, false),
+                                Err(e) => (e, true),
+                            };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 18));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+            }
+            tools_panel::ToolsAction::WifiDisconnect => {
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-wifi-disc".into())
+                    .spawn(move || {
+                        let (msg, is_err) = match rustwin_vram::os_native::wifi_disconnect_all() {
+                            Ok(m) => (m, false),
+                            Err(e) => (e, true),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 18));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+            }
+            tools_panel::ToolsAction::BtSetDiscoverable(enable) => {
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-bt-disc".into())
+                    .spawn(move || {
+                        let (msg, is_err) =
+                            match rustwin_vram::os_native::set_bluetooth_discoverable(enable) {
+                                Ok(n) => (
+                                    if lang == Lang::Ru {
+                                        format!(
+                                            "Bluetooth видимость {}: обновлено радиомодулей: {n}",
+                                            if enable { "ВКЛ" } else { "ВЫКЛ" }
+                                        )
+                                    } else {
+                                        format!(
+                                            "Bluetooth discoverable {}: updated {n} radio(s)",
+                                            if enable { "ON" } else { "OFF" }
+                                        )
+                                    },
+                                    false,
+                                ),
+                                Err(e) => (e, true),
+                            };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 18));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+            }
+            tools_panel::ToolsAction::VpnToggle { name, connect } => {
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-vpn-toggle".into())
+                    .spawn(move || {
+                        let res = if connect {
+                            rustwin_vram::os_native::connect_ras_vpn(&name)
+                        } else {
+                            rustwin_vram::os_native::disconnect_ras_vpn(&name)
+                        };
+                        let (msg, is_err) = match res {
+                            Ok(m) => (m, false),
+                            Err(e) => (e, true),
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 18));
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                            }
+                        }
+                    });
+            }
+            tools_panel::ToolsAction::EnvSetScope(scope) => {
+                self.tools_state.env_scope = scope;
+            }
+            tools_panel::ToolsAction::CopyEnvValue { name, value } => {
+                if copy_text_to_clipboard(&value) {
+                    self.set_toast(
+                        if lang == Lang::Ru {
+                            format!("Скопировано значение {name}")
+                        } else {
+                            format!("Copied value of {name}")
+                        },
+                        false,
+                    );
+                }
+            }
+            tools_panel::ToolsAction::FontsOpenFolder { user } => {
+                match rustwin_vram::fonts_core::open_fonts_folder(user) {
+                    Ok(dir) => self.set_toast(
+                        if lang == Lang::Ru {
+                            format!("Открыта папка шрифтов: {}", dir.display())
+                        } else {
+                            format!("Opened Fonts folder: {}", dir.display())
+                        },
+                        false,
+                    ),
+                    Err(e) => self.set_toast(e, true),
+                }
+            }
+            tools_panel::ToolsAction::FontsInstallPick => {
+                static FONT_DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+                if FONT_DIALOG_OPEN.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let title = tr(lang, "Выберите шрифт для установки", "Select Font to Install");
+                if std::thread::Builder::new()
+                    .name("rustwin-hub-font-install".into())
+                    .spawn(move || {
+                        struct ClearGuard;
+                        impl Drop for ClearGuard {
+                            fn drop(&mut self) {
+                                FONT_DIALOG_OPEN.store(false, Ordering::Release);
+                            }
+                        }
+                        let _guard = ClearGuard;
+                        // Pass `owner_hwnd: 0` from worker STA thread so COM modal Show() never
+                        // performs cross-thread AttachThreadInput / EnableWindow on Hub's UI thread.
+                        let picked = rustwin_vram::file_dialog::pick_open_file(
+                            &rustwin_vram::file_dialog::FileDialogSpec {
+                                owner_hwnd: 0,
+                                title,
+                                filters: &[rustwin_vram::file_dialog::FileFilter {
+                                    name: "Fonts (*.ttf;*.otf;*.ttc;*.otc;*.fon)",
+                                    spec: "*.ttf;*.otf;*.ttc;*.otc;*.fon",
+                                }],
+                                default_ext: Some("ttf"),
+                                initial_file_name: None,
+                                initial_dir: None,
+                            },
+                        );
+                        if let Some(src) = picked {
+                            let (msg, is_err) =
+                                match rustwin_vram::fonts_core::install_user_font(&src) {
+                                    Ok(dest) => (
+                                        if lang == Lang::Ru {
+                                            format!("Шрифт установлен: {}", dest.display())
+                                        } else {
+                                            format!("Installed font: {}", dest.display())
+                                        },
+                                        false,
+                                    ),
+                                    Err(e) => (e, true),
+                                };
+                            if let Ok(mut g) = slot.lock() {
+                                g.push_back((msg, is_err, 18));
+                            }
+                            if hwnd != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(hwnd, WM_APP_SUBSYSTEM_MUTATION_DONE, 0, 0);
+                                }
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    FONT_DIALOG_OPEN.store(false, Ordering::Release);
+                }
+            }
+            tools_panel::ToolsAction::FontUninstall(filename) => {
+                let hwnd = self.hwnd;
+                let slot = Arc::clone(&self.subsystem_mutation_result);
+                let _ = std::thread::Builder::new()
+                    .name("rustwin-hub-font-uninstall".into())
+                    .spawn(move || {
+                        let (msg, is_err) =
+                            match rustwin_vram::fonts_core::uninstall_user_font(&filename) {
+                                Ok(removed) => (
+                                    if lang == Lang::Ru {
+                                        format!("Пользовательский шрифт удалён: {}", removed.display())
+                                    } else {
+                                        format!("Removed user font: {}", removed.display())
+                                    },
+                                    false,
+                                ),
+                                Err(e) => (e, true),
+                            };
+                        if let Ok(mut g) = slot.lock() {
+                            g.push_back((msg, is_err, 18));
                         }
                         if hwnd != 0 {
                             unsafe {
@@ -6847,6 +7143,8 @@ impl HubApp {
                     Err(e) => self.set_toast(e, true),
                 }
             }
+            HitAction::ExportSettings => self.run_settings_file_cli("export"),
+            HitAction::ImportSettings => self.run_settings_file_cli("import"),
             HitAction::CheckUpdatesOnline => {
                 self.start_update_check_bg();
             }
@@ -15421,8 +15719,9 @@ impl HubApp {
             (ClassicApplet::DevMgmt, "devmgmt.msc"),
             (
                 ClassicApplet::DevicesPrinters,
-                tr(lang, "Устройства и принтеры", "Devices & Printers"),
+                tr(lang, "Принтеры", "Printers"),
             ),
+            (ClassicApplet::Fonts, tr(lang, "Шрифты", "Fonts")),
         ];
         let app_gap = self.dip(6);
         let app_n = applets.len() as i32;
@@ -18467,10 +18766,30 @@ fn classic_applet_command_spec(applet: ClassicApplet) -> (std::path::PathBuf, Ve
             subsystems::system32_exe("control.exe"),
             vec!["/name".into(), "Microsoft.DevicesAndPrinters".into()],
         ),
+        ClassicApplet::Fonts => (
+            subsystems::system32_exe("control.exe"),
+            vec!["/name".into(), "Microsoft.Fonts".into()],
+        ),
     }
 }
 
+fn system_fonts_dir_path() -> std::path::PathBuf {
+    if let Some(w) = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot")) {
+        let p = std::path::PathBuf::from(w).join("Fonts");
+        if p.is_dir() {
+            return p;
+        }
+    }
+    std::path::PathBuf::from(r"C:\Windows\Fonts")
+}
+
 fn launch_classic_applet(applet: ClassicApplet) -> Result<(), String> {
+    if applet == ClassicApplet::Fonts {
+        let dir = system_fonts_dir_path();
+        if dir.is_dir() && rustwin_vram::paths::has_no_reparse_in_chain(&dir) {
+            return open_shell_target(&dir.to_string_lossy());
+        }
+    }
     let (exe, args) = classic_applet_command_spec(applet);
     Command::new(&exe)
         .args(&args)
@@ -19040,6 +19359,11 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                                 app.tools_state.section = tools_panel::ToolsSection::Diagnostics;
                                 app.tools_state.scroll = 0;
                             }
+                            9 => {
+                                app.system_subtab = SystemSubTab::Tools;
+                                app.tools_state.section = tools_panel::ToolsSection::Connectivity;
+                                app.tools_state.scroll = 0;
+                            }
                             _ => app.system_subtab = SystemSubTab::Overview,
                         }
                     }
@@ -19369,6 +19693,19 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                             }
                         }
                     }
+                    20 => {
+                        if let Some(fresh) = app
+                            .tools_state
+                            .conn_bg
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take())
+                        {
+                            app.tools_state.conn_snapshot = fresh;
+                            app.tools_state.conn_loaded = true;
+                        }
+                        app.tools_state.conn_loading = false;
+                    }
                     _ => {}
                 }
             }
@@ -19431,6 +19768,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                                 g.force_refresh.store(true, Ordering::Release);
                             }
                         }
+                        18 => app.start_connectivity_scan_bg(),
                         _ => {}
                     }
                 }
@@ -20721,7 +21059,8 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                                             tools_panel::ToolsAction::FsPastePath,
                                         ));
                                     }
-                                    tools_panel::ToolsSection::Diagnostics => {}
+                                    tools_panel::ToolsSection::Diagnostics
+                                    | tools_panel::ToolsSection::Connectivity => {}
                                 },
                                 VK_BACK => match app.tools_state.section {
                                     tools_panel::ToolsSection::System => {
@@ -20732,7 +21071,8 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                                     tools_panel::ToolsSection::FsPrivacy => {
                                         app.tools_state.fs_target_path.pop();
                                     }
-                                    tools_panel::ToolsSection::Diagnostics => {}
+                                    tools_panel::ToolsSection::Diagnostics
+                                    | tools_panel::ToolsSection::Connectivity => {}
                                 },
                                 VK_ESCAPE => match app.tools_state.section {
                                     tools_panel::ToolsSection::System => {
@@ -20744,7 +21084,8 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                                     tools_panel::ToolsSection::FsPrivacy => {
                                         app.tools_state.fs_target_path.clear();
                                     }
-                                    tools_panel::ToolsSection::Diagnostics => {}
+                                    tools_panel::ToolsSection::Diagnostics
+                                    | tools_panel::ToolsSection::Connectivity => {}
                                 },
                                 VK_RETURN
                                     if app.tools_state.section
@@ -20938,6 +21279,9 @@ fn parse_launch_target(
     match raw.trim().to_ascii_lowercase().as_str() {
         "netdisk" | "disks" | "disk" | "trim" | "defrag" | "optimize" | "smart" | "ports"
         | "диски" | "трим" => (HubTab::System, Some(SystemSubTab::NetDisk), None),
+        "services" | "service" | "службы" => {
+            (HubTab::System, Some(SystemSubTab::Services), None)
+        }
         "crashes" | "bsod" | "minidump" | "сбои" => {
             (HubTab::System, Some(SystemSubTab::Crashes), None)
         }
@@ -20956,6 +21300,12 @@ fn parse_launch_target(
             HubTab::System,
             Some(SystemSubTab::Tools),
             Some(tools_panel::ToolsSection::Diagnostics),
+        ),
+        "connectivity" | "wifi" | "wi-fi" | "bluetooth" | "bt" | "vpn" | "env" | "fonts"
+        | "font" | "шрифты" | "вайфай" | "блютуз" => (
+            HubTab::System,
+            Some(SystemSubTab::Tools),
+            Some(tools_panel::ToolsSection::Connectivity),
         ),
         _ => (HubTab::parse(raw), None, None),
     }
@@ -21023,6 +21373,10 @@ fn parse_launch_args(args: &[String]) -> LaunchOptions {
             "--settings" | "--control" => tab = HubTab::Settings,
             "--startup" => tab = HubTab::Startup,
             "--system" => tab = HubTab::System,
+            "--services" => {
+                tab = HubTab::System;
+                system_subtab = Some(SystemSubTab::Services);
+            }
             "--netdisk" | "--disks" | "--trim" | "--defrag" | "--smart" | "--ports" => {
                 tab = HubTab::System;
                 system_subtab = Some(SystemSubTab::NetDisk);
@@ -21045,6 +21399,11 @@ fn parse_launch_args(args: &[String]) -> LaunchOptions {
                 tab = HubTab::System;
                 system_subtab = Some(SystemSubTab::Tools);
                 tools_section = Some(tools_panel::ToolsSection::Diagnostics);
+            }
+            "--connectivity" | "--wifi" | "--bluetooth" | "--vpn" | "--fonts" | "--env" => {
+                tab = HubTab::System;
+                system_subtab = Some(SystemSubTab::Tools);
+                tools_section = Some(tools_panel::ToolsSection::Connectivity);
             }
             "--about" | "--help" | "--hotkeys" => tab = HubTab::About,
             "--check-updates" => {
@@ -21173,6 +21532,7 @@ fn try_focus_existing_hub(
             tools_panel::ToolsSection::System => 6,
             tools_panel::ToolsSection::FsPrivacy => 7,
             tools_panel::ToolsSection::Diagnostics => 8,
+            tools_panel::ToolsSection::Connectivity => 9,
         },
     };
     let bytes = [tab as u8, sub_byte];
@@ -21351,6 +21711,7 @@ fn maybe_run_diagnostic_cli() -> bool {
                     tools_panel::ToolsSection::FsPrivacy
                 }
                 "system-tools-diag" => tools_panel::ToolsSection::Diagnostics,
+                "system-tools-conn" => tools_panel::ToolsSection::Connectivity,
                 _ => tools_panel::ToolsSection::System,
             };
             let (tab, apps_subtab, system_subtab) = match tab_arg.as_str() {
@@ -21378,7 +21739,8 @@ fn maybe_run_diagnostic_cli() -> bool {
                 "system-tools"
                 | "system-tools-privacy"
                 | "system-tools-privacy-demo"
-                | "system-tools-diag" => {
+                | "system-tools-diag"
+                | "system-tools-conn" => {
                     (HubTab::System, AppsSubTab::Modules, SystemSubTab::Tools)
                 }
                 "about-update-available"
@@ -21607,6 +21969,11 @@ fn maybe_run_diagnostic_cli() -> bool {
                     tools_panel::ToolsSection::Diagnostics => {
                         tools_panel::ToolsState::with_diagnostics(
                             tools_panel::collect_diagnostics_snapshot(true),
+                        )
+                    }
+                    tools_panel::ToolsSection::Connectivity => {
+                        tools_panel::ToolsState::with_connectivity(
+                            tools_panel::collect_connectivity_snapshot(),
                         )
                     }
                 }
@@ -21883,6 +22250,7 @@ fn maybe_run_diagnostic_cli() -> bool {
                 subsystem_mutation_result: Arc::new(Mutex::new(VecDeque::new())),
                 update_state: Arc::new(Mutex::new(test_update_state)),
                 update_busy: Arc::new(AtomicBool::new(false)),
+                settings_dialog: None,
                 install_scope: rustwin_vram::updater::detect_current_install_scope(),
             };
 
@@ -22325,12 +22693,15 @@ fn main() {
         subsystem_mutation_result: Arc::new(Mutex::new(VecDeque::new())),
         update_state: Arc::new(Mutex::new(about::UpdateUiState::Idle)),
         update_busy: Arc::new(AtomicBool::new(false)),
+        settings_dialog: None,
         install_scope: rustwin_vram::updater::detect_current_install_scope(),
     }));
     app.borrow_mut().apply_dwm_chrome();
     if initial_tab == HubTab::System {
         app.borrow().start_cache_scan_bg();
-        if opts.system_subtab == Some(SystemSubTab::NetDisk) {
+        if opts.system_subtab == Some(SystemSubTab::Services) {
+            app.borrow_mut().start_services_scan_bg();
+        } else if opts.system_subtab == Some(SystemSubTab::NetDisk) {
             app.borrow_mut().start_net_disk_scan_bg(None);
         } else if opts.system_subtab == Some(SystemSubTab::Crashes) {
             app.borrow_mut().start_events_scan_bg();
@@ -22645,6 +23016,7 @@ mod tests {
             ClassicApplet::PerfmonRel,
             ClassicApplet::DevMgmt,
             ClassicApplet::DevicesPrinters,
+            ClassicApplet::Fonts,
         ];
         for app in all {
             let (exe, args) = classic_applet_command_spec(app);

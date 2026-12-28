@@ -3,7 +3,7 @@
 //! Zero external crates, <15-20 MB RAM, 0 MiB RTX VRAM (pure Win32/GDI/RichEdit50W):
 //! - Reentrancy-safe Win32 state design: `STATE` RefCell is NEVER borrowed across Win32 calls that
 //!   send or pump messages (`SendMessageW`, `ShowWindow`, `MoveWindow`, `SetFocus`, `MessageBoxW`,
-//!   `GetOpenFileNameW`, `GetSaveFileNameW`).
+//!   `IFileOpenDialog`, `IFileSaveDialog`).
 //! - True 1:1 RichEdit CR-offset indexing (`strip_crlf_for_richedit`) so `Ln/Col`, `Ctrl+F`, and
 //!   `Ctrl+G` stay exact across any line count.
 //! - True Windows 11 Dark Titlebar + Solar Amber border (`#D99A28`) + Cosmic Void canvas (`#0A0807`).
@@ -279,11 +279,6 @@ const MB_ICONERROR: u32 = 0x0000_0010;
 const IDYES: i32 = 6;
 const IDCANCEL: i32 = 2;
 
-const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
-const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
-const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
-const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
-
 const DT_LEFT: u32 = 0x0000;
 const DT_RIGHT: u32 = 0x0002;
 const DT_VCENTER: u32 = 0x0004;
@@ -393,33 +388,6 @@ struct CharFormatW {
 }
 
 #[repr(C)]
-struct OpenFileNameW {
-    l_struct_size: u32,
-    hwnd_owner: isize,
-    h_instance: isize,
-    lpstr_filter: *const u16,
-    lpstr_custom_filter: *mut u16,
-    n_max_cust_filter: u32,
-    n_filter_index: u32,
-    lpstr_file: *mut u16,
-    n_max_file: u32,
-    lpstr_file_title: *mut u16,
-    n_max_file_title: u32,
-    lpstr_initial_dir: *const u16,
-    lpstr_title: *const u16,
-    flags: u32,
-    n_file_offset: u16,
-    n_file_extension: u16,
-    lpstr_def_ext: *const u16,
-    l_cust_data: isize,
-    lpfn_hook: isize,
-    lp_template_name: *const u16,
-    pv_reserved: *mut c_void,
-    dw_reserved: u32,
-    flags_ex: u32,
-}
-
-#[repr(C)]
 struct IconInfo {
     f_icon: i32,
     x_hotspot: u32,
@@ -526,12 +494,6 @@ unsafe extern "system" {
         iPitchAndFamily: u32,
         pszFaceName: *const u16,
     ) -> isize;
-}
-
-#[link(name = "comdlg32")]
-unsafe extern "system" {
-    fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
-    fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -1542,68 +1504,85 @@ fn save_to_path(path: &Path) -> bool {
 }
 
 fn prompt_open_path(hwnd: isize, ru: bool) -> Option<PathBuf> {
-    let mut file_buf = vec![0u16; 4096];
-    let filter_str = if ru {
-        "Текст и код (*.txt;*.log;*.md;*.json;*.toml;*.rs;*.ini)\0*.txt;*.log;*.md;*.json;*.toml;*.rs;*.ini;*.cfg;*.ps1\0Все файлы (*.*)\0*.*\0\0"
+    let filters = if ru {
+        [
+            rustwin_vram::file_dialog::FileFilter {
+                name: "Текст и код (*.txt;*.log;*.md;*.json;*.toml;*.rs;*.ini)",
+                spec: "*.txt;*.log;*.md;*.json;*.toml;*.rs;*.ini;*.cfg;*.ps1",
+            },
+            rustwin_vram::file_dialog::FileFilter {
+                name: "Все файлы (*.*)",
+                spec: "*.*",
+            },
+        ]
     } else {
-        "Text & Code (*.txt;*.log;*.md;*.json;*.toml;*.rs;*.ini)\0*.txt;*.log;*.md;*.json;*.toml;*.rs;*.ini;*.cfg;*.ps1\0All Files (*.*)\0*.*\0\0"
+        [
+            rustwin_vram::file_dialog::FileFilter {
+                name: "Text & Code (*.txt;*.log;*.md;*.json;*.toml;*.rs;*.ini)",
+                spec: "*.txt;*.log;*.md;*.json;*.toml;*.rs;*.ini;*.cfg;*.ps1",
+            },
+            rustwin_vram::file_dialog::FileFilter {
+                name: "All Files (*.*)",
+                spec: "*.*",
+            },
+        ]
     };
-    let filter: Vec<u16> = filter_str.encode_utf16().collect();
-    let title = wide(if ru {
-        "Открыть файл — RustWin Pad"
-    } else {
-        "Open File — RustWin Pad"
-    });
-    let mut ofn: OpenFileNameW = unsafe { zeroed() };
-    ofn.l_struct_size = size_of::<OpenFileNameW>() as u32;
-    ofn.hwnd_owner = hwnd;
-    ofn.lpstr_filter = filter.as_ptr();
-    ofn.lpstr_file = file_buf.as_mut_ptr();
-    ofn.n_max_file = file_buf.len() as u32;
-    ofn.lpstr_title = title.as_ptr();
-    ofn.flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
-    if ok == 0 {
-        return None;
-    }
-    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
-    Some(PathBuf::from(std::ffi::OsString::from_wide(&file_buf[..end])))
+    let spec = rustwin_vram::file_dialog::FileDialogSpec {
+        owner_hwnd: hwnd,
+        title: if ru {
+            "Открыть файл — RustWin Pad"
+        } else {
+            "Open File — RustWin Pad"
+        },
+        filters: &filters,
+        default_ext: None,
+        initial_file_name: None,
+        initial_dir: None,
+    };
+    rustwin_vram::file_dialog::pick_open_file(&spec)
 }
 
 fn prompt_save_path(hwnd: isize, current: Option<&Path>, ru: bool) -> Option<PathBuf> {
-    let mut file_buf = vec![0u16; 4096];
-    if let Some(p) = current {
-        let cur_w: Vec<u16> = p.as_os_str().encode_wide().collect();
-        let n = cur_w.len().min(file_buf.len() - 1);
-        file_buf[..n].copy_from_slice(&cur_w[..n]);
-    }
-    let filter_str = if ru {
-        "Текстовые файлы (*.txt)\0*.txt\0Все файлы (*.*)\0*.*\0\0"
+    let filters = if ru {
+        [
+            rustwin_vram::file_dialog::FileFilter {
+                name: "Текстовые файлы (*.txt)",
+                spec: "*.txt",
+            },
+            rustwin_vram::file_dialog::FileFilter {
+                name: "Все файлы (*.*)",
+                spec: "*.*",
+            },
+        ]
     } else {
-        "Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0\0"
+        [
+            rustwin_vram::file_dialog::FileFilter {
+                name: "Text Files (*.txt)",
+                spec: "*.txt",
+            },
+            rustwin_vram::file_dialog::FileFilter {
+                name: "All Files (*.*)",
+                spec: "*.*",
+            },
+        ]
     };
-    let filter: Vec<u16> = filter_str.encode_utf16().collect();
-    let def_ext = wide("txt");
-    let title = wide(if ru {
-        "Сохранить файл — RustWin Pad"
-    } else {
-        "Save File — RustWin Pad"
-    });
-    let mut ofn: OpenFileNameW = unsafe { zeroed() };
-    ofn.l_struct_size = size_of::<OpenFileNameW>() as u32;
-    ofn.hwnd_owner = hwnd;
-    ofn.lpstr_filter = filter.as_ptr();
-    ofn.lpstr_file = file_buf.as_mut_ptr();
-    ofn.n_max_file = file_buf.len() as u32;
-    ofn.lpstr_title = title.as_ptr();
-    ofn.lpstr_def_ext = def_ext.as_ptr();
-    ofn.flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
-    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
-    if ok == 0 {
-        return None;
-    }
-    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
-    Some(PathBuf::from(std::ffi::OsString::from_wide(&file_buf[..end])))
+    let initial_name = current
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned());
+    let initial_dir = current.and_then(|p| p.parent());
+    let spec = rustwin_vram::file_dialog::FileDialogSpec {
+        owner_hwnd: hwnd,
+        title: if ru {
+            "Сохранить файл — RustWin Pad"
+        } else {
+            "Save File — RustWin Pad"
+        },
+        filters: &filters,
+        default_ext: Some("txt"),
+        initial_file_name: initial_name.as_deref(),
+        initial_dir,
+    };
+    rustwin_vram::file_dialog::pick_save_file(&spec)
 }
 
 fn do_save(force_as: bool) -> bool {
@@ -3159,7 +3138,6 @@ mod tests {
     #[test]
     fn win32_abi_struct_sizes_match_win64() {
         assert_eq!(size_of::<CharFormatW>(), 92);
-        assert_eq!(size_of::<OpenFileNameW>(), 152);
         assert_eq!(size_of::<WndClassExW>(), 80);
         assert_eq!(size_of::<Msg>(), 48);
         assert_eq!(size_of::<CharRange>(), 8);

@@ -412,8 +412,8 @@ pub fn tip_spec(key: TipKey, lang: Lang) -> TipSpec {
             title: tr(lang, "Скриншотер и редактор", "Snip & Annotate"),
             body: tr(
                 lang,
-                "Выделение области экрана, стрелки, подписи, размытие и распознавание текста (OCR) с мгновенным копированием в буфер (Ctrl+Shift+S).",
-                "Capture any screen region with arrows, highlights, blur, and OCR text capture straight to the clipboard (Ctrl+Shift+S).",
+                "Выделение области экрана, стрелки, подписи, размытие и распознавание текста (OCR) с мгновенным копированием в буфер (PrintScreen / Win+Shift+Alt+S).",
+                "Capture any screen region with arrows, highlights, blur, and OCR text capture straight to the clipboard (PrintScreen / Win+Shift+Alt+S).",
             ),
             safety: TipSafety::Reversible,
         },

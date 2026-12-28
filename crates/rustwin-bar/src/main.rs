@@ -15,6 +15,7 @@ mod dock_slots;
 mod hw_worker;
 mod osd;
 mod quick_settings;
+mod taskbar_menu;
 mod telemetry;
 mod theme;
 
@@ -84,7 +85,7 @@ const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
-const WM_TOGGLE_QS: u32 = 0x8004; // WM_APP + 4
+pub(crate) const WM_TOGGLE_QS: u32 = 0x8004; // WM_APP + 4
 const WM_RELOAD_LOOK: u32 = 0x8005; // WM_APP + 5 (instant Dual-Look / Panic Rescue sync)
 const WM_APP_OSD_READY: u32 = 0x8006; // WM_APP + 6 (push-driven OSD wake from Local\RustWinOsdEvent)
 const WM_APP_DESK_SWITCHED: u32 = 0x8007; // WM_APP + 7 (async virtual desktop switch result)
@@ -413,7 +414,7 @@ fn sibling_exe(name: &str) -> PathBuf {
     rustwin_vram::paths::sibling_exe(name)
 }
 
-fn spawn_tool(exe_name: &str, args: &[&str], hidden: bool) {
+pub(crate) fn spawn_tool(exe_name: &str, args: &[&str], hidden: bool) {
     let exe = sibling_exe(exe_name);
     if !exe.is_file() {
         return;
@@ -531,7 +532,11 @@ fn release_legacy_top_workarea() {
 enum PillId {
     Brand,
     Desk(u8),
+    TaskMgr,
+    SnipOcr,
+    Doctor,
     Windows,
+    #[cfg(feature = "ai-ecosystem")]
     AiHub,
     Net,
     Vram,
@@ -673,7 +678,11 @@ fn pill_id_tag(id: PillId) -> u16 {
     match id {
         PillId::Brand => 1,
         PillId::Desk(d) => 100 + u16::from(d),
+        PillId::TaskMgr => 9,
+        PillId::SnipOcr => 10,
+        PillId::Doctor => 11,
         PillId::Windows => 2,
+        #[cfg(feature = "ai-ecosystem")]
         PillId::AiHub => 3,
         PillId::Net => 4,
         PillId::Vram => 5,
@@ -816,7 +825,7 @@ struct BarState {
     ui_theme: UiTheme,
     ui_font: String,
     cached_comfort: comfort::ComfortConfig,
-    comfort_mtime: Option<std::time::SystemTime>,
+    comfort_stamp: Option<(std::time::SystemTime, u64)>,
     pal: ThemePalette,
     faces: FontFaces,
     last_audio: AudioInfo,
@@ -926,89 +935,27 @@ impl BarState {
     }
 
     fn build_left_layout(&mut self, width: i32, height: i32) {
-        self.left_pills.clear();
-        if width <= 0 || height <= 0 {
-            return;
-        }
-        let p = self.pal;
-        let pad = self.scale(6);
-        let gap = self.scale(4);
-        let pill_h = self.scale(34).min((height - self.scale(6)).max(18));
-        let top = (height - pill_h) / 2;
-        let bot = top + pill_h;
-        let mut x = pad;
-
-        // 1. Ishenbe Brand emblem pill (opens Command Palette / Right-click Task Manager)
-        let brand_w = self.scale(32);
-        self.left_pills.push(PillSlot {
-            id: PillId::Brand,
-            rc: Rect { left: x, top, right: x + brand_w, bottom: bot },
-            text: String::new(),
-            color: p.accent,
-            mono: false,
-            active: false,
-        });
-        x += brand_w + gap;
-
-        // 2. 6 Instant Virtual Desktops (`1..6`)
-        let desk_w = self.scale(20);
-        let desk_gap = self.scale(2);
-        let remaining_after_brand = width - x - pad;
-        let max_desks: u8 = if remaining_after_brand >= desk_w * 6 + desk_gap * 5 { 6 } else { 4 };
-        for d in 1..=max_desks {
-            if x + desk_w > width - pad {
-                break;
-            }
-            let act = self.active_desk == d;
-            self.left_pills.push(PillSlot {
-                id: PillId::Desk(d),
-                rc: Rect { left: x, top, right: x + desk_w, bottom: bot },
-                text: d.to_string(),
-                color: if act { p.accent_ink } else { p.muted },
-                mono: true,
-                active: act,
-            });
-            x += desk_w + desk_gap;
-        }
-        x += gap;
-
-        // 3. Instant DWM Window Switcher (`ОКНА`) & AI Hub (`AI`)
-        let win_w = self.scale(48);
-        if x + win_w <= width - pad {
-            self.left_pills.push(PillSlot {
-                id: PillId::Windows,
-                rc: Rect { left: x, top, right: x + win_w, bottom: bot },
-                text: if rustwin_vram::paths::is_ui_russian() { "ОКНА" } else { "WINS" }.into(),
-                color: p.secondary,
-                mono: false,
-                active: false,
-            });
-            x += win_w + gap;
-        }
-
-        let ai_txt = if self.tel.ai_online > 0 {
-            format!("AI {}", self.tel.ai_online)
-        } else {
-            "AI".into()
-        };
-        let ai_w = self.scale(46);
-        if x + ai_w <= width - pad {
-            self.left_pills.push(PillSlot {
-                id: PillId::AiHub,
-                rc: Rect { left: x, top, right: x + ai_w, bottom: bot },
-                text: ai_txt,
-                color: if self.tel.ai_online > 0 { p.green } else { p.violet },
-                mono: true,
-                active: false,
-            });
-        }
+        self.left_pills = build_left_pills_pure(
+            width,
+            height,
+            self.dpi,
+            self.pal,
+            self.active_desk,
+            self.cached_comfort.bar_virtual_desktops,
+            self.cached_comfort.night_enabled,
+            self.right_rect.is_some(),
+            self.tel.vram_pct,
+            self.tel.gpu_temp_c,
+            #[cfg(feature = "ai-ecosystem")]
+            self.tel.ai_online,
+            rustwin_vram::paths::is_ui_russian(),
+        );
     }
 
     fn refresh_comfort_cache(&mut self) -> bool {
-        let p = data_dir().join("display-comfort.toml");
-        let mt = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
-        if mt != self.comfort_mtime || self.comfort_mtime.is_none() {
-            self.comfort_mtime = mt;
+        let stamp = comfort_file_stamp();
+        if stamp != self.comfort_stamp || self.comfort_stamp.is_none() {
+            self.comfort_stamp = stamp;
             self.cached_comfort = comfort::load_comfort_config();
             return true;
         }
@@ -1338,6 +1285,7 @@ unsafe fn sync_bottom_wings(cell: &RefCell<BarState>, force_apply: bool) {
             is_dark,
             stage_a_wings,
             look_classic,
+            is_stock,
             net_active,
             mic_visible,
         )) = cell.try_borrow().map(|st| {
@@ -1353,6 +1301,7 @@ unsafe fn sync_bottom_wings(cell: &RefCell<BarState>, force_apply: bool) {
                 st.ui_theme.is_dark(),
                 st.tel.stage_a_floating_wings,
                 st.tel.look_mode == LookMode::Classic,
+                st.tel.mode.eq_ignore_ascii_case("stock"),
                 hw_worker::format_net_speed_compact(st.net_down_kbps, st.net_up_kbps).is_some(),
                 st.mic_muted.is_some(),
             )
@@ -1378,7 +1327,7 @@ unsafe fn sync_bottom_wings(cell: &RefCell<BarState>, force_apply: bool) {
             None
         } else {
             lay.left_slot.map(|s| {
-                let ideal_w = sc(326).min(s.width());
+                let ideal_w = sc(if lay.right_slot.is_some() { 274 } else { 344 }).min(s.width());
                 SlotRect { left: s.right - ideal_w, top: s.top, right: s.right, bottom: s.bottom }
             })
         };
@@ -1393,6 +1342,23 @@ unsafe fn sync_bottom_wings(cell: &RefCell<BarState>, force_apply: bool) {
         };
 
         let eff_yielded = yielded || look_classic || (lay.dock_detected && !lay.dock_visible);
+        let mut visible_wings = Vec::with_capacity(2);
+        if !eff_yielded {
+            if let Some(lr) = fit_left {
+                visible_wings.push(lr);
+            }
+            if let Some(rr) = fit_right {
+                visible_wings.push(rr);
+            }
+        }
+        // Replace Explorer's 2-item empty-taskbar context menu whenever Explorer's taskbar is the
+        // visible bottom bar (Stage A / Classic Look / fallback) and no fullscreen app is active.
+        // Exclude visible rustwin-bar wings so pill RMB clicks reach rustwin-bar directly.
+        taskbar_menu::refresh_explorer_empty_rects(
+            dpi,
+            !lay.dock_detected && !yielded && !is_stock,
+            &visible_wings,
+        );
         let changed = prev_left != fit_left || prev_right != fit_right || prev_docked != lay.dock_detected;
         if let Ok(mut st) = cell.try_borrow_mut() {
             st.layout = Some(lay);
@@ -1699,10 +1665,10 @@ fn paint_wing(hwnd: isize, state: &mut BarState, is_left: bool) {
     }
 }
 
-unsafe fn toggle_qs_panel(cell: &RefCell<BarState>) {
+unsafe fn toggle_qs_panel(cell: &RefCell<BarState>, anchor_left_wing: bool) {
     // Take `qs` out and snapshot telemetry BEFORE calling `qs.toggle(...)` so NO `RefMut<BarState>`
     // borrow is ever alive across Win32 `ShowWindow`/`SetForegroundWindow` re-entry!
-    let Some((mut qs, anchor_x, mode, border_on, gpu_sum, ai_online)) = cell
+    let Some((mut qs, anchor_x, mode, border_on, gpu_sum, ai_online, active_desk)) = cell
         .try_borrow_mut()
         .ok()
         .and_then(|mut state| {
@@ -1715,7 +1681,13 @@ unsafe fn toggle_qs_panel(cell: &RefCell<BarState>) {
                 Some(t) if t > 0 => format!("GPU {t}°C · {free_g:.1}G {free_lbl}"),
                 _ => format!("VRAM {free_g:.1}G {free_lbl}"),
             };
-            let anchor_x = state.right_rect.map_or(0, |r| r.right);
+            let anchor_x = if anchor_left_wing {
+                state
+                    .left_rect
+                    .map_or(0, |lr| lr.left + state.scale(412))
+            } else {
+                state.right_rect.map_or(0, |r| r.right)
+            };
             Some((
                 qs,
                 anchor_x,
@@ -1723,25 +1695,30 @@ unsafe fn toggle_qs_panel(cell: &RefCell<BarState>) {
                 state.tel.active_border_enabled,
                 gpu_sum,
                 state.tel.ai_online,
+                state.active_desk,
             ))
         })
     else {
         return;
     };
-    qs.toggle(anchor_x, &mode, border_on, &gpu_sum, ai_online);
+    qs.toggle(anchor_x, &mode, border_on, &gpu_sum, ai_online, active_desk);
     if let Ok(mut state) = cell.try_borrow_mut() {
         state.qs = Some(qs);
     }
 }
 
+#[cfg(feature = "ai-ecosystem")]
 fn ai_hub_click_should_focus_running(ai_online: u8) -> bool {
     ai_online > 0
 }
 
-unsafe fn handle_pill_click(id: PillId, cell: &RefCell<BarState>) {
+unsafe fn handle_pill_click(id: PillId, is_left_wing: bool, cell: &RefCell<BarState>) {
     unsafe {
         match id {
             PillId::Brand => spawn_tool("rustwin-palette.exe", &[], false),
+            PillId::TaskMgr => spawn_tool("rustwin.exe", &["taskmgr"], true),
+            PillId::SnipOcr => spawn_tool("rustwin-palette.exe", &["--snip"], false),
+            PillId::Doctor => spawn_tool("rustwin-hub.exe", &["--tab", "doctor"], false),
             PillId::Desk(d) => {
                 // Run named-pipe virtual desktop switch off the Win32 WndProc UI thread so the bar
                 // never stalls if `rustwind` is busy; notifies `hwnd_right` via `WM_APP_DESK_SWITCHED`.
@@ -1781,6 +1758,7 @@ unsafe fn handle_pill_click(id: PillId, cell: &RefCell<BarState>) {
                 }
             }
             PillId::Windows => spawn_tool("rustwin-palette.exe", &["--windows"], false),
+            #[cfg(feature = "ai-ecosystem")]
             PillId::AiHub => {
                 let ai_online = cell.try_borrow().ok().map_or(0, |st| st.tel.ai_online);
                 if ai_hub_click_should_focus_running(ai_online) {
@@ -1821,7 +1799,7 @@ unsafe fn handle_pill_click(id: PillId, cell: &RefCell<BarState>) {
                 }
             }
             PillId::Dnd => spawn_tool("rustwin.exe", &["notify", "dnd", "toggle"], true),
-            PillId::QuickSettings => toggle_qs_panel(cell),
+            PillId::QuickSettings => toggle_qs_panel(cell, is_left_wing),
         }
     }
 }
@@ -1831,9 +1809,12 @@ fn handle_pill_rclick(id: PillId) {
         PillId::Brand | PillId::QuickSettings | PillId::Dnd | PillId::Net => {
             spawn_tool("rustwin.exe", &["settings-ui"], true)
         }
-        PillId::Mic => spawn_tool("rustwin-hub.exe", &["--doctor"], false),
+        PillId::TaskMgr | PillId::Doctor => spawn_tool("rustwin.exe", &["ram-rescue"], true),
+        PillId::SnipOcr => spawn_tool("rustwin.exe", &["ocr", "snip"], true),
+        PillId::Mic => spawn_tool("rustwin-hub.exe", &["--tab", "doctor"], false),
         PillId::Desk(_) => spawn_tool("rustwin.exe", &["desk", "show-all"], true),
         PillId::Windows => spawn_tool("rustwin-palette.exe", &["--clip"], false),
+        #[cfg(feature = "ai-ecosystem")]
         PillId::AiHub => spawn_tool("rustwin-palette.exe", &["--ai"], false),
         PillId::Vram => spawn_tool("rustwin.exe", &["vram", "trim"], true),
     }
@@ -2019,6 +2000,8 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                         }
                         if let Some(toast) = state.qs.as_mut().and_then(|q| q.take_pending_toast()) {
                             let cfg = comfort::load_comfort_config();
+                            state.comfort_stamp = comfort_file_stamp();
+                            state.cached_comfort = cfg.clone();
                             state.apply_theme_and_font(cfg.ui_theme, cfg.ui_font);
                             state.rebuild_layouts();
                             let (ld, rd) = state.check_and_mark_wings_dirty();
@@ -2151,6 +2134,11 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                 }
                 0
             }
+            taskbar_menu::WM_APP_TASKBAR_MENU if !is_left => {
+                let (sx, sy) = taskbar_menu::unpack_screen_coords(wparam, lparam);
+                taskbar_menu::show_menu(hwnd, sx, sy);
+                0
+            }
             WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED if !is_left => {
                 let _ = rustwin_vram::win_visual::refresh_win_visual();
                 let hl = cell.try_borrow_mut().map_or(0, |mut state| {
@@ -2209,7 +2197,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                 0
             }
             WM_TOGGLE_QS => {
-                toggle_qs_panel(cell);
+                toggle_qs_panel(cell, false);
                 0
             }
             WM_RELOAD_LOOK if !is_left => {
@@ -2218,10 +2206,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                 let _ = rustwin_vram::win_visual::refresh_win_visual();
                 let hl = cell.try_borrow_mut().map_or(0, |mut state| {
                     let _ = refresh_look_from_disk(&mut state.tel, true);
-                    let comfort_path = data_dir().join("display-comfort.toml");
-                    state.comfort_mtime = std::fs::metadata(&comfort_path)
-                        .and_then(|m| m.modified())
-                        .ok();
+                    state.comfort_stamp = comfort_file_stamp();
                     state.cached_comfort = comfort::load_comfort_config();
                     let (next_theme, next_font) = if let Some(ref mut qs) = state.qs {
                         qs.sync_external_comfort()
@@ -2316,21 +2301,28 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                         .map(|p| p.id)
                 });
                 if let Some(id) = hit {
-                    handle_pill_click(id, cell);
+                    handle_pill_click(id, is_left, cell);
                 }
                 0
             }
             WM_RBUTTONDOWN => {
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                let hit = cell.try_borrow().ok().and_then(|state| {
-                    (if is_left { &state.left_pills } else { &state.right_pills })
-                        .iter()
-                        .find(|p| x >= p.rc.left && x <= p.rc.right && y >= p.rc.top && y <= p.rc.bottom)
-                        .map(|p| p.id)
-                });
+                let (hit, hwnd_r) = cell
+                    .try_borrow()
+                    .ok()
+                    .map(|state| {
+                        let p = (if is_left { &state.left_pills } else { &state.right_pills })
+                            .iter()
+                            .find(|p| x >= p.rc.left && x <= p.rc.right && y >= p.rc.top && y <= p.rc.bottom)
+                            .map(|p| p.id);
+                        (p, state.hwnd_right)
+                    })
+                    .unwrap_or((None, 0));
                 if let Some(id) = hit {
                     handle_pill_rclick(id);
+                } else if hwnd_r != 0 {
+                    let _ = PostMessageW(hwnd_r, taskbar_menu::WM_APP_TASKBAR_MENU, 0, 0);
                 }
                 0
             }
@@ -2376,6 +2368,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                         state.hwnd_left = 0;
                     }
                 } else {
+                    taskbar_menu::uninstall_hook();
                     let _ = KillTimer(hwnd, TIMER_REFRESH_ID);
                     let _ = KillTimer(hwnd, TIMER_OSD_ID);
                     let (hl, mut watcher) = cell.try_borrow_mut().map_or((0, None), |mut st| {
@@ -2507,9 +2500,7 @@ fn main() {
         let init_cfg = comfort::load_comfort_config();
         let init_faces = resolve_fonts(init_cfg.ui_theme, &init_cfg.ui_font, loaded_fonts);
         let init_pal = init_cfg.ui_theme.palette();
-        let init_comfort_mtime = std::fs::metadata(data_dir().join("display-comfort.toml"))
-            .and_then(|m| m.modified())
-            .ok();
+        let init_comfort_stamp = comfort_file_stamp();
         let hw = hw_worker::HwWorker::spawn();
         let init_snap = hw.snapshot();
         let init_audio = init_snap.audio;
@@ -2537,7 +2528,7 @@ fn main() {
             ui_theme: init_cfg.ui_theme,
             ui_font: init_cfg.ui_font.clone(),
             cached_comfort: init_cfg,
-            comfort_mtime: init_comfort_mtime,
+            comfort_stamp: init_comfort_stamp,
             pal: init_pal,
             faces: init_faces,
             last_audio: init_audio,
@@ -2587,6 +2578,7 @@ fn main() {
         let _ = SetWindowLongPtrW(hwnd_l, GWLP_USERDATA, state_raw as isize);
 
         sync_bottom_wings(&*state_raw, true);
+        taskbar_menu::install_hook(hwnd_r);
         let _ = UpdateWindow(hwnd_r);
         let _ = UpdateWindow(hwnd_l);
         let _ = SetTimer(hwnd_r, TIMER_REFRESH_ID, 1500, null());
@@ -2600,12 +2592,239 @@ fn main() {
             let _ = TranslateMessage(&msg);
             let _ = DispatchMessageW(&msg);
         }
+        taskbar_menu::uninstall_hook();
         let _ = SetWindowLongPtrW(hwnd_r, GWLP_USERDATA, 0);
         let _ = SetWindowLongPtrW(hwnd_l, GWLP_USERDATA, 0);
         hw.shutdown();
         drop(Box::from_raw(state_raw));
         ai_stop.store(true, Ordering::Relaxed);
     }
+}
+
+fn comfort_file_stamp() -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(data_dir().join("display-comfort.toml")).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_left_pills_pure(
+    width: i32,
+    height: i32,
+    dpi: i32,
+    p: ThemePalette,
+    active_desk: u8,
+    bar_virtual_desktops: bool,
+    night_on: bool,
+    right_wing_visible: bool,
+    vram_pct: u32,
+    gpu_temp_c: Option<u32>,
+    #[cfg(feature = "ai-ecosystem")] ai_online: u8,
+    ru: bool,
+) -> Vec<PillSlot> {
+    let mut out = Vec::with_capacity(8);
+    if width <= 0 || height <= 0 {
+        return out;
+    }
+    let sc = |px: i32| (px * dpi.max(96) + 48) / 96;
+    let pad = sc(4);
+    let gap = sc(3);
+    let pill_h = sc(34).min((height - sc(6)).max(18));
+    let top = (height - pill_h) / 2;
+    let bot = top + pill_h;
+    let mut x = pad;
+
+    // 1. RustWin Brand emblem pill (LMB: Command Palette, RMB: Hub Settings)
+    let brand_w = sc(30);
+    if x + brand_w > width - pad {
+        return out;
+    }
+    out.push(PillSlot {
+        id: PillId::Brand,
+        rc: Rect { left: x, top, right: x + brand_w, bottom: bot },
+        text: String::new(),
+        color: p.accent,
+        mono: false,
+        active: false,
+    });
+    x += brand_w + gap;
+
+    if bar_virtual_desktops {
+        // Opt-in legacy Virtual Desktops (`1..4` or `1..6`), toggled from Quick Settings
+        let desk_w = sc(20);
+        let desk_gap = sc(2);
+        let remaining_after_brand = width - x - pad;
+        let max_desks: u8 = if remaining_after_brand >= desk_w * 6 + desk_gap * 5 { 6 } else { 4 };
+        for d in 1..=max_desks {
+            if x + desk_w > width - pad {
+                break;
+            }
+            let act = active_desk == d;
+            out.push(PillSlot {
+                id: PillId::Desk(d),
+                rc: Rect { left: x, top, right: x + desk_w, bottom: bot },
+                text: d.to_string(),
+                color: if act { p.accent_ink } else { p.muted },
+                mono: true,
+                active: act,
+            });
+            x += desk_w + desk_gap;
+        }
+        x += gap;
+    } else if !right_wing_visible {
+        // Primary everyday services when the right wing has no dock gap (typical Stage A dock):
+        // Sized with generous horizontal padding for Onest-SemiBold & JetBrainsMono across 96..216 DPI.
+        // 1. Quick Settings (`ПУЛЬТ` / `QUICK`) — Sound, Brightness, Night Light, Themes, RAM Rescue & Workspaces
+        let qs_w = sc(52);
+        if x + qs_w <= width - pad {
+            out.push(PillSlot {
+                id: PillId::QuickSettings,
+                rc: Rect { left: x, top, right: x + qs_w, bottom: bot },
+                text: match (ru, night_on) {
+                    (true, true) => "ПУЛ·Н".into(),
+                    (true, false) => "ПУЛЬТ".into(),
+                    (false, true) => "QS·N".into(),
+                    (false, false) => "QUICK".into(),
+                },
+                color: p.accent_ink,
+                mono: false,
+                active: true,
+            });
+            x += qs_w + gap;
+        }
+
+        // 2. Live compact GPU/VRAM pill -> LMB: Task Manager & Processes, RMB: VRAM Trim
+        //    Compact `G 27°` / `G 16%` fits cleanly inside 52 DIPs with JetBrainsMono (no ellipsis at any DPI).
+        let gpu_txt = match gpu_temp_c {
+            Some(tc) if tc > 0 => format!("G {tc}°"),
+            _ => format!("G {vram_pct}%"),
+        };
+        let gpu_col = if vram_pct >= 90 || gpu_temp_c.is_some_and(|t| t >= 83) {
+            p.coral
+        } else if vram_pct >= 75 || gpu_temp_c.is_some_and(|t| t >= 72) {
+            p.accent
+        } else {
+            p.green
+        };
+        let gpu_w = sc(52);
+        if x + gpu_w <= width - pad {
+            out.push(PillSlot {
+                id: PillId::Vram,
+                rc: Rect { left: x, top, right: x + gpu_w, bottom: bot },
+                text: gpu_txt,
+                color: gpu_col,
+                mono: true,
+                active: false,
+            });
+            x += gpu_w + gap;
+        }
+
+        // 3. Snip / Instant Screen OCR (LMB: Snip & Annotate, RMB: Screen OCR)
+        let snip_w = sc(50);
+        if x + snip_w <= width - pad {
+            out.push(PillSlot {
+                id: PillId::SnipOcr,
+                rc: Rect { left: x, top, right: x + snip_w, bottom: bot },
+                text: if ru { "СНИП" } else { "OCR" }.into(),
+                color: p.secondary,
+                mono: false,
+                active: false,
+            });
+            x += snip_w + gap;
+        }
+
+        // 4. RustWin Doctor / RAM Rescue (LMB: Hub Doctor tab, RMB: 1-click RAM Rescue)
+        let doc_w = sc(62);
+        if x + doc_w <= width - pad {
+            out.push(PillSlot {
+                id: PillId::Doctor,
+                rc: Rect { left: x, top, right: x + doc_w, bottom: bot },
+                text: if ru { "ДОКТОР" } else { "DOC" }.into(),
+                color: p.green,
+                mono: false,
+                active: false,
+            });
+            x += doc_w + gap;
+        }
+    } else {
+        // Right wing is visible (already carries `ПУЛЬТ`, `GPU`, `МИК`, `УВЕД`) ->
+        // fill left wing with distinct non-duplicate daily utilities!
+        let task_w = sc(64);
+        if x + task_w <= width - pad {
+            out.push(PillSlot {
+                id: PillId::TaskMgr,
+                rc: Rect { left: x, top, right: x + task_w, bottom: bot },
+                text: if ru { "ЗАДАЧИ" } else { "TASKS" }.into(),
+                color: p.text,
+                mono: false,
+                active: false,
+            });
+            x += task_w + gap;
+        }
+
+        let snip_w = sc(50);
+        if x + snip_w <= width - pad {
+            out.push(PillSlot {
+                id: PillId::SnipOcr,
+                rc: Rect { left: x, top, right: x + snip_w, bottom: bot },
+                text: if ru { "СНИП" } else { "OCR" }.into(),
+                color: p.secondary,
+                mono: false,
+                active: false,
+            });
+            x += snip_w + gap;
+        }
+
+        let doc_w = sc(62);
+        if x + doc_w <= width - pad {
+            out.push(PillSlot {
+                id: PillId::Doctor,
+                rc: Rect { left: x, top, right: x + doc_w, bottom: bot },
+                text: if ru { "ДОКТОР" } else { "DOC" }.into(),
+                color: p.green,
+                mono: false,
+                active: false,
+            });
+            x += doc_w + gap;
+        }
+    }
+
+    // Optional DWM Window Switcher when extra room remains
+    let win_w = sc(52);
+    if x + win_w <= width - pad {
+        out.push(PillSlot {
+            id: PillId::Windows,
+            rc: Rect { left: x, top, right: x + win_w, bottom: bot },
+            text: if ru { "ОКНА" } else { "WINS" }.into(),
+            color: p.secondary,
+            mono: false,
+            active: false,
+        });
+        x += win_w + gap;
+    }
+
+    #[cfg(feature = "ai-ecosystem")]
+    {
+        let ai_txt = if ai_online > 0 {
+            format!("AI {ai_online}")
+        } else {
+            "AI".into()
+        };
+        let ai_w = sc(46);
+        if x + ai_w <= width - pad {
+            out.push(PillSlot {
+                id: PillId::AiHub,
+                rc: Rect { left: x, top, right: x + ai_w, bottom: bot },
+                text: ai_txt,
+                color: if ai_online > 0 { p.green } else { p.violet },
+                mono: true,
+                active: false,
+            });
+        }
+    }
+    #[cfg(not(feature = "ai-ecosystem"))]
+    let _ = x;
+
+    out
 }
 
 #[cfg(test)]
@@ -2867,10 +3086,117 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(feature = "ai-ecosystem")]
     #[test]
     fn ai_hub_pill_left_click_never_cold_starts_when_offline() {
         assert!(!ai_hub_click_should_focus_running(0));
         assert!(ai_hub_click_should_focus_running(1));
         assert!(ai_hub_click_should_focus_running(3));
+    }
+
+    #[test]
+    fn left_wing_hides_virtual_desktops_by_default_and_fits_useful_services_across_dpis() {
+        let pal = UiTheme::SolarForge.palette();
+        for dpi in [96i32, 120, 144, 173, 216] {
+            let sc = |px: i32| (px * dpi + 48) / 96;
+            // Exact narrow Stage A dock gap (149 base units) with right wing hidden:
+            // Must fit Brand + QuickSettings (`ПУЛЬТ`/`QUICK`) + live GPU pill with 0 desktops & 0 overlap!
+            for ru in [true, false] {
+                let w = sc(149);
+                let h = sc(48);
+                let pills = build_left_pills_pure(
+                    w,
+                    h,
+                    dpi,
+                    pal,
+                    1,
+                    false,
+                    false,
+                    false,
+                    16,
+                    Some(27),
+                    #[cfg(feature = "ai-ecosystem")]
+                    0,
+                    ru,
+                );
+                assert_eq!(pills.len(), 3, "dpi={dpi} ru={ru}: expected 3 pills in 149u slot");
+                assert_eq!(pills[0].id, PillId::Brand);
+                assert_eq!(pills[1].id, PillId::QuickSettings);
+                assert_eq!(pills[2].id, PillId::Vram);
+                assert!(
+                    pills.iter().all(|p| !matches!(p.id, PillId::Desk(_))),
+                    "virtual desktops must be hidden from bar by default"
+                );
+                for win in pills.windows(2) {
+                    assert!(win[0].rc.right < win[1].rc.left, "dpi={dpi}: pills overlap");
+                }
+                assert!(pills.last().unwrap().rc.right <= w - sc(4) + 1);
+            }
+
+            // Wide slot (344 base units) with right wing hidden: fits Brand + QS + GPU + Snip + Doctor + Wins
+            let wide_pills = build_left_pills_pure(
+                sc(344),
+                sc(48),
+                dpi,
+                pal,
+                1,
+                false,
+                false,
+                false,
+                42,
+                Some(55),
+                #[cfg(feature = "ai-ecosystem")]
+                0,
+                true,
+            );
+            assert!(wide_pills.iter().any(|p| p.id == PillId::SnipOcr));
+            assert!(wide_pills.iter().any(|p| p.id == PillId::Doctor));
+            assert!(wide_pills.iter().all(|p| !matches!(p.id, PillId::Desk(_))));
+
+            // When right wing IS visible, left wing avoids duplicating QuickSettings/Vram and shows Tasks/Snip/Doctor
+            let split_pills = build_left_pills_pure(
+                sc(274),
+                sc(48),
+                dpi,
+                pal,
+                1,
+                false,
+                false,
+                true,
+                16,
+                Some(27),
+                #[cfg(feature = "ai-ecosystem")]
+                0,
+                true,
+            );
+            assert!(split_pills.iter().any(|p| p.id == PillId::TaskMgr));
+            assert!(split_pills.iter().any(|p| p.id == PillId::SnipOcr));
+            assert!(split_pills.iter().any(|p| p.id == PillId::Doctor));
+            assert!(split_pills.iter().all(|p| p.id != PillId::QuickSettings));
+
+            // Opt-in `bar_virtual_desktops = true` restores 1..4 (narrow) / 1..6 (wide) cleanly
+            let opt_in_narrow = build_left_pills_pure(
+                sc(149),
+                sc(48),
+                dpi,
+                pal,
+                2,
+                true,
+                false,
+                false,
+                16,
+                Some(27),
+                #[cfg(feature = "ai-ecosystem")]
+                0,
+                true,
+            );
+            assert_eq!(
+                opt_in_narrow
+                    .iter()
+                    .filter(|p| matches!(p.id, PillId::Desk(_)))
+                    .count(),
+                4
+            );
+        }
     }
 }

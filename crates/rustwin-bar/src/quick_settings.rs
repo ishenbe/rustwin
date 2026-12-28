@@ -70,7 +70,9 @@ const SWP_NOZORDER: u32 = 0x0004;
 const IDC_ARROW: usize = 32512;
 const IDC_HAND: usize = 32649;
 const MF_STRING: u32 = 0x0000;
+const MF_GRAYED: u32 = 0x0001;
 const MF_CHECKED: u32 = 0x0008;
+const MF_SEPARATOR: u32 = 0x0800;
 const TPM_RETURNCMD: u32 = 0x0100;
 const TPM_NONOTIFY: u32 = 0x0080;
 const TPM_LEFTALIGN: u32 = 0x0000;
@@ -522,6 +524,19 @@ fn zone_hint_text(zone: Option<HitZone>, ddc_supported: bool, ru: bool) -> Strin
             "Warm screen color temperature (6500K day — 3000K night)"
         }
         .into(),
+        Some(HitZone::DeskPick(d)) => {
+            if ru {
+                format!("Переключить рабочий стол #{d} (опционально · Win+{d})")
+            } else {
+                format!("Switch to virtual workspace #{d} (optional · Win+{d})")
+            }
+        }
+        Some(HitZone::DeskPinBar) => if ru {
+            "Показать или скрыть кнопки столов 1–6 на нижней панели"
+        } else {
+            "Show or hide workspace 1–6 pills on the bottom taskbar"
+        }
+        .into(),
         Some(HitZone::ThemePick(theme)) => {
             if ru {
                 format!("Тема оформления: {}", theme.display_name())
@@ -614,6 +629,8 @@ enum HitZone {
     SliderPlus(SliderKind),
     SliderMute,
     SliderMic,
+    DeskPick(u8),
+    DeskPinBar,
     ThemePick(UiTheme),
     UtilAwake,
     UtilScreenOff,
@@ -626,7 +643,7 @@ enum HitZone {
     FootUpdate,
 }
 
-const FOCUS_ORDER: [HitZone; 27] = [
+const FOCUS_ORDER: [HitZone; 34] = [
     HitZone::TileNight,
     HitZone::TileMode,
     HitZone::TileBorder,
@@ -639,6 +656,13 @@ const FOCUS_ORDER: [HitZone; 27] = [
     HitZone::SliderTrack(SliderKind::Volume),
     HitZone::SliderTrack(SliderKind::Brightness),
     HitZone::SliderTrack(SliderKind::Night),
+    HitZone::DeskPick(1),
+    HitZone::DeskPick(2),
+    HitZone::DeskPick(3),
+    HitZone::DeskPick(4),
+    HitZone::DeskPick(5),
+    HitZone::DeskPick(6),
+    HitZone::DeskPinBar,
     HitZone::ThemePick(UiTheme::System),
     HitZone::ThemePick(UiTheme::SolarForge),
     HitZone::ThemePick(UiTheme::NebulaGlass),
@@ -703,6 +727,7 @@ struct QsInner {
     border_enabled: bool,
     gpu_summary: String,
     ai_online: u8,
+    active_desk: u8,
     hover: Option<HitZone>,
     focused: Option<HitZone>,
     dragging: Option<SliderKind>,
@@ -761,11 +786,11 @@ impl QsInner {
     fn build_zones(&mut self) {
         self.zones.clear();
         let pad = self.scale(14);
-        let gap = self.scale(10);
+        let gap = self.scale(8);
         let inner_w = self.width - pad * 2;
         let tile_w = (inner_w - gap) / 2;
-        let tile_h = self.scale(66);
-        let y_tiles = self.scale(44);
+        let tile_h = self.scale(60);
+        let y_tiles = self.scale(40);
 
         // 2x2 Glowing Icon Toggle Tiles
         self.zones.push(ZoneRect {
@@ -787,16 +812,16 @@ impl QsInner {
         });
 
         // Audio Output Device Switcher Pill
-        let y_aud = y_tiles2 + tile_h + self.scale(10);
-        let aud_h = self.scale(40);
+        let y_aud = y_tiles2 + tile_h + self.scale(8);
+        let aud_h = self.scale(36);
         self.zones.push(ZoneRect {
             zone: HitZone::AudioOutput,
             rc: Rect { left: pad, top: y_aud, right: pad + inner_w, bottom: y_aud + aud_h },
         });
 
         // Native Bluetooth + VPN + Microphone Mute Connectivity Strip (with live net-speed header above)
-        let y_net = y_aud + aud_h + self.scale(30);
-        let net_h = self.scale(32);
+        let y_net = y_aud + aud_h + self.scale(26);
+        let net_h = self.scale(30);
         let net_gap = self.scale(6);
         let net_w = (inner_w - net_gap * 2) / 3;
         self.zones.push(ZoneRect {
@@ -823,9 +848,9 @@ impl QsInner {
         });
 
         // 3 Big Phone-Style Pill Sliders (Volume, Brightness, Night Warmth)
-        let mut sy = y_net + net_h + self.scale(10);
-        let sl_h = self.scale(46);
-        let sl_gap = self.scale(10);
+        let mut sy = y_net + net_h + self.scale(8);
+        let sl_h = self.scale(44);
+        let sl_gap = self.scale(7);
         let btn_w = self.scale(34);
         let b_gap = self.scale(6);
 
@@ -878,9 +903,18 @@ impl QsInner {
             sy += sl_h + sl_gap;
         }
 
+        // Optional Virtual Workspaces Strip (`1..6` + `На панель` / `On bar` toggle) tucked cleanly inside Quick Settings
+        let wy = sy;
+        let wh = self.scale(30);
+        let w_gap = self.scale(4);
+        let pin_w = self.scale(96);
+        for zr in layout_workspace_zones(pad, inner_w, wy, wh, w_gap, pin_w) {
+            self.zones.push(zr);
+        }
+
         // 6 Live Theme Swatch Capsules (Windows Native + 4 Dark + Daylight Studio)
-        let ty = sy + self.scale(2);
-        let th = self.scale(34);
+        let ty = wy + wh + self.scale(8);
+        let th = self.scale(32);
         let t_gap = self.scale(4);
         let tw = (inner_w - t_gap * 5) / 6;
         for (i, theme) in [
@@ -911,8 +945,8 @@ impl QsInner {
         }
 
         // 5 Sculpted Footer Quick-Action Pills (4 standard + wider `↻ Обновить` / `↻ Update` pill)
-        let fy = uy + uh + self.scale(10);
-        let fh = self.scale(40);
+        let fy = uy + uh + self.scale(8);
+        let fh = self.scale(38);
         let f_gap = self.scale(6);
         let upd_w = self.scale(94);
         for zr in layout_footer_zones(pad, inner_w, fy, fh, f_gap, upd_w) {
@@ -1060,6 +1094,38 @@ unsafe fn draw_specular_edge(hdc: isize, rc: Rect, inset: i32, pen: isize) {
         let _ = LineTo(hdc, rc.right - inset, rc.top + 1);
         let _ = SelectObject(hdc, old);
     }
+}
+
+/// Computes non-overlapping, DPI-exact rects for the compact Virtual Workspaces strip
+/// (`1..6` + `На панель` / `On bar` pin toggle) inside Quick Settings.
+fn layout_workspace_zones(
+    pad: i32,
+    inner_w: i32,
+    wy: i32,
+    wh: i32,
+    w_gap: i32,
+    pin_w: i32,
+) -> [ZoneRect; 7] {
+    let desks_w = (inner_w - pin_w - w_gap * 6).max(6);
+    let desk_w = (desks_w / 6).max(1);
+    let mut out = [ZoneRect {
+        zone: HitZone::DeskPick(1),
+        rc: Rect { left: pad, top: wy, right: pad + desk_w, bottom: wy + wh },
+    }; 7];
+    let mut x = pad;
+    for (i, slot) in out.iter_mut().enumerate().take(6) {
+        let right = x + desk_w;
+        *slot = ZoneRect {
+            zone: HitZone::DeskPick((i + 1) as u8),
+            rc: Rect { left: x, top: wy, right, bottom: wy + wh },
+        };
+        x = right + w_gap;
+    }
+    out[6] = ZoneRect {
+        zone: HitZone::DeskPinBar,
+        rc: Rect { left: x, top: wy, right: pad + inner_w, bottom: wy + wh },
+    };
+    out
 }
 
 /// Computes non-overlapping, DPI-exact rects for the 4 utility pills (`Awake`, `Screen Off`,
@@ -1518,7 +1584,7 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 st.font_title,
                 p.text,
                 title,
-                Rect { left: rc.left + st.scale(40), top: rc.top + st.scale(12), right: rc.right - st.scale(22), bottom: rc.top + st.scale(34) },
+                Rect { left: rc.left + st.scale(40), top: rc.top + st.scale(10), right: rc.right - st.scale(22), bottom: rc.top + st.scale(31) },
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
             draw_txt(
@@ -1526,7 +1592,7 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 st.font_sub,
                 if active { accent } else { p.muted },
                 &sub,
-                Rect { left: rc.left + st.scale(40), top: rc.top + st.scale(36), right: rc.right - st.scale(10), bottom: rc.bottom - st.scale(8) },
+                Rect { left: rc.left + st.scale(40), top: rc.top + st.scale(32), right: rc.right - st.scale(10), bottom: rc.bottom - st.scale(6) },
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         }
@@ -1825,9 +1891,9 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 label,
                 Rect {
                     left: trc.left + st.scale(12),
-                    top: trc.top + st.scale(3),
+                    top: trc.top + st.scale(2),
                     right: trc.right - st.scale(68),
-                    bottom: trc.top + st.scale(22),
+                    bottom: trc.top + st.scale(20),
                 },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
@@ -1838,9 +1904,9 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 &val_str,
                 Rect {
                     left: trc.right - st.scale(66),
-                    top: trc.top + st.scale(3),
+                    top: trc.top + st.scale(2),
                     right: trc.right - st.scale(12),
-                    bottom: trc.top + st.scale(22),
+                    bottom: trc.top + st.scale(20),
                 },
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
             );
@@ -1850,7 +1916,7 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
             let rail_l = trc.left + rail_inset;
             let rail_r = (trc.right - rail_inset).max(rail_l + 4);
             let rail_span = (rail_r - rail_l).max(1);
-            let rail_cy = trc.top + st.scale(33);
+            let rail_cy = trc.top + st.scale(30);
             let rail_half_h = st.scale(3).max(2);
             let rail_rad = rail_half_h * 2;
             let _ = SelectObject(mem_dc, pen_b);
@@ -1934,6 +2000,46 @@ fn paint_qs(hwnd: isize, st: &QsInner) {
                 let _ = DeleteObject(br_k);
                 let _ = DeleteObject(pen_k);
             }
+        }
+
+        // Compact Virtual Workspaces Strip (`1..6` + optional `На панель` / `On bar` pin toggle)
+        for d in 1..=6u8 {
+            let Some(drc) = st.zone_rect(HitZone::DeskPick(d)) else { continue };
+            let active = st.active_desk == d;
+            let hov = st.hover == Some(HitZone::DeskPick(d)) || st.focused == Some(HitZone::DeskPick(d));
+            let _ = SelectObject(mem_dc, if active || hov { pen_acc } else { pen_b });
+            let _ = SelectObject(mem_dc, if active { br_acc_t } else if hov { br_hov } else { br_tile });
+            let _ = RoundRect(mem_dc, drc.left, drc.top, drc.right, drc.bottom, small_rad, small_rad);
+            let lbl = d.to_string();
+            draw_txt(
+                mem_dc,
+                st.font_val,
+                if active { p.accent } else if hov { p.text } else { p.muted },
+                &lbl,
+                drc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        if let Some(prc) = st.zone_rect(HitZone::DeskPinBar) {
+            let pinned = st.comfort.cfg.bar_virtual_desktops;
+            let hov = st.hover == Some(HitZone::DeskPinBar) || st.focused == Some(HitZone::DeskPinBar);
+            let _ = SelectObject(mem_dc, if pinned || hov { pen_sec } else { pen_b });
+            let _ = SelectObject(mem_dc, if pinned { br_sec_t } else if hov { br_hov } else { br_tile });
+            let _ = RoundRect(mem_dc, prc.left, prc.top, prc.right, prc.bottom, small_rad, small_rad);
+            let pin_lbl = match (ru, pinned) {
+                (true, true) => "Столы: ВКЛ",
+                (true, false) => "Столы: СКР",
+                (false, true) => "Bar: ON",
+                (false, false) => "Bar: OFF",
+            };
+            draw_txt(
+                mem_dc,
+                st.font_sub,
+                if pinned { p.secondary } else if hov { p.text } else { p.muted },
+                pin_lbl,
+                Rect { left: prc.left + st.scale(4), top: prc.top, right: prc.right - st.scale(4), bottom: prc.bottom },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
         }
 
         // 6 Live Theme Swatch Pills (Windows Native + 4 Dark + Daylight Studio)
@@ -2241,7 +2347,8 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
         let mut screen_off_after = false;
         let mut new_border_col: Option<(u32, bool)> = None;
         let mut audio_menu_req = None;
-        let mut ms_settings_uri: Option<&'static str> = None;
+        let mut bt_menu_req: Option<Rect> = None;
+        let mut vpn_menu_req: Option<Rect> = None;
         if let Ok(mut st) = cell.try_borrow_mut() {
             match zone {
                 HitZone::TileNight => {
@@ -2291,12 +2398,22 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
                     }
                 }
                 HitZone::ConnBt => {
-                    ms_settings_uri = Some("ms-settings:bluetooth");
-                    hide_after = true;
+                    if let Some(rc) = st.zone_rect(HitZone::ConnBt) {
+                        st.menu_open = true;
+                        bt_menu_req = Some(rc);
+                    } else {
+                        spawn_helper("rustwin-hub.exe", &["--tab", "bluetooth"], false);
+                        hide_after = true;
+                    }
                 }
                 HitZone::ConnVpn => {
-                    ms_settings_uri = Some("ms-settings:network-vpn");
-                    hide_after = true;
+                    if let Some(rc) = st.zone_rect(HitZone::ConnVpn) {
+                        st.menu_open = true;
+                        vpn_menu_req = Some(rc);
+                    } else {
+                        spawn_helper("rustwin-hub.exe", &["--tab", "vpn"], false);
+                        hide_after = true;
+                    }
                 }
                 HitZone::ConnMic | HitZone::SliderMic => {
                     let ru = rustwin_vram::paths::is_ui_russian();
@@ -2315,6 +2432,40 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
                         }
                         .into(),
                         if next_muted { st.pal.coral } else { st.pal.green },
+                    ));
+                }
+                HitZone::DeskPick(d) => {
+                    let ru = rustwin_vram::paths::is_ui_russian();
+                    st.active_desk = d;
+                    st.pending_toast = Some((
+                        if ru { "РАБОЧИЙ СТОЛ" } else { "WORKSPACE" }.into(),
+                        format!("#{d}"),
+                        st.pal.accent,
+                    ));
+                    let _ = std::thread::Builder::new()
+                        .name("rustwin-qs-desk-switch".into())
+                        .spawn(move || {
+                            let ok = rustwin_vram::ipc::switch_desktop_via_ipc(d)
+                                .is_ok_and(|r| r.contains("\"ok\":true"));
+                            if !ok {
+                                spawn_helper("rustwin.exe", &["desk", "switch", &d.to_string()], true);
+                            }
+                        });
+                }
+                HitZone::DeskPinBar => {
+                    let ru = rustwin_vram::paths::is_ui_russian();
+                    let next = !st.comfort.cfg.bar_virtual_desktops;
+                    st.comfort.cfg.bar_virtual_desktops = next;
+                    save_comfort_config(&st.comfort.cfg);
+                    st.pending_toast = Some((
+                        if ru { "РАБОЧИЕ СТОЛЫ НА ПАНЕЛИ" } else { "TASKBAR WORKSPACES" }.into(),
+                        match (ru, next) {
+                            (true, true) => "ПОКАЗАНЫ".into(),
+                            (true, false) => "СКРЫТЫ (В ПУЛЬТЕ)".into(),
+                            (false, true) => "SHOWN".into(),
+                            (false, false) => "HIDDEN (IN QUICK SETTINGS)".into(),
+                        },
+                        if next { st.pal.secondary } else { st.pal.accent },
                     ));
                 }
                 HitZone::ThemePick(theme) => {
@@ -2439,8 +2590,260 @@ unsafe fn activate_zone(hwnd: isize, cell: &RefCell<QsInner>, zone: HitZone) {
                 }
             }
         }
-        if let Some(uri) = ms_settings_uri {
-            open_ms_settings(uri);
+        if let Some(rc) = bt_menu_req {
+            let ru = rustwin_vram::paths::is_ui_russian();
+            let snap = rustwin_vram::os_native::query_bluetooth_snapshot();
+            let any_disc = snap.radios.iter().any(|r| r.discoverable);
+            let hmenu = CreatePopupMenu();
+            let mut cmd_chosen: i32 = 0;
+            if hmenu != 0 {
+                if !snap.available {
+                    let lbl = to_wide_nul(if ru {
+                        "Bluetooth-адаптер не обнаружен"
+                    } else {
+                        "No Bluetooth adapter detected"
+                    });
+                    let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, lbl.as_ptr());
+                } else {
+                    let disc_lbl = to_wide_nul(if ru {
+                        if any_disc {
+                            "Выключить видимость Bluetooth"
+                        } else {
+                            "Включить видимость Bluetooth"
+                        }
+                    } else if any_disc {
+                        "Disable Bluetooth Discoverable"
+                    } else {
+                        "Enable Bluetooth Discoverable"
+                    });
+                    let _ = AppendMenuW(
+                        hmenu,
+                        MF_STRING | if any_disc { MF_CHECKED } else { 0 },
+                        1,
+                        disc_lbl.as_ptr(),
+                    );
+                    if !snap.devices.is_empty() {
+                        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+                        for dev in snap.devices.iter().take(6) {
+                            let mark = if dev.connected { "●" } else { "○" };
+                            let line = format!("{mark} {} ({})", dev.name.replace('&', "&&"), dev.category);
+                            let w = to_wide_nul(&line);
+                            let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, w.as_ptr());
+                        }
+                    }
+                }
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+                let hub_w = to_wide_nul(if ru {
+                    "Открыть Bluetooth в RustWin Hub →"
+                } else {
+                    "Open Bluetooth in RustWin Hub →"
+                });
+                let _ = AppendMenuW(hmenu, MF_STRING, 2, hub_w.as_ptr());
+                let win_w = to_wide_nul(if ru {
+                    "Мастер сопряжения Windows…"
+                } else {
+                    "Windows Pairing Settings…"
+                });
+                let _ = AppendMenuW(hmenu, MF_STRING, 3, win_w.as_ptr());
+                let mut pt = QsPoint { x: rc.left, y: rc.bottom };
+                let _ = ClientToScreen(hwnd, &mut pt);
+                cmd_chosen = TrackPopupMenu(
+                    hmenu,
+                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN,
+                    pt.x,
+                    pt.y,
+                    0,
+                    hwnd,
+                    null(),
+                );
+                let _ = DestroyMenu(hmenu);
+            }
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.menu_open = false;
+                st.opened_at = Instant::now();
+                match cmd_chosen {
+                    1 => {
+                        let next_disc = !any_disc;
+                        let _ = std::thread::Builder::new()
+                            .name("rustwin-qs-bt-disc".into())
+                            .spawn(move || {
+                                if let Err(e) = rustwin_vram::os_native::set_bluetooth_discoverable(next_disc) {
+                                    let _ = rustwin_vram::ipc::push_osd_via_ipc("BLUETOOTH", &e, 100, "amber");
+                                }
+                            });
+                        st.pending_toast = Some((
+                            "BLUETOOTH".into(),
+                            if ru {
+                                if next_disc { "ВИДИМОСТЬ ВКЛ…" } else { "ВИДИМОСТЬ ВЫКЛ…" }
+                            } else if next_disc {
+                                "DISCOVERABLE ON…"
+                            } else {
+                                "DISCOVERABLE OFF…"
+                            }
+                            .into(),
+                            if next_disc { st.pal.green } else { st.pal.secondary },
+                        ));
+                    }
+                    2 => {
+                        spawn_helper("rustwin-hub.exe", &["--tab", "bluetooth"], false);
+                        hide_after = true;
+                    }
+                    3 => {
+                        open_ms_settings("ms-settings:bluetooth");
+                        hide_after = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(rc) = vpn_menu_req {
+            let ru = rustwin_vram::paths::is_ui_russian();
+            let vpns = rustwin_vram::os_native::list_vpn_profiles();
+            let wifis = rustwin_vram::os_native::list_wifi_networks().unwrap_or_default();
+            let hmenu = CreatePopupMenu();
+            let mut cmd_chosen: i32 = 0;
+            let mut ras_targets: Vec<(String, bool)> = Vec::new();
+            let mut wifi_targets: Vec<(String, bool)> = Vec::new();
+            if hmenu != 0 {
+                if vpns.is_empty() {
+                    let lbl = to_wide_nul(if ru {
+                        "VPN-профилей нет"
+                    } else {
+                        "No VPN profiles found"
+                    });
+                    let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, lbl.as_ptr());
+                } else {
+                    for v in vpns.iter().take(6) {
+                        if v.kind == "ras" {
+                            let id = 100 + ras_targets.len();
+                            ras_targets.push((v.name.clone(), v.connected));
+                            let lbl = format!("VPN: {}", v.name.replace('&', "&&"));
+                            let w = to_wide_nul(&lbl);
+                            let _ = AppendMenuW(
+                                hmenu,
+                                MF_STRING | if v.connected { MF_CHECKED } else { 0 },
+                                id,
+                                w.as_ptr(),
+                            );
+                        } else {
+                            let mark = if v.connected { "●" } else { "○" };
+                            let lbl = format!("{mark} {} ({})", v.name.replace('&', "&&"), v.kind);
+                            let w = to_wide_nul(&lbl);
+                            let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, w.as_ptr());
+                        }
+                    }
+                }
+                if !wifis.is_empty() {
+                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+                    for wf in wifis.iter().take(5) {
+                        if !wf.profile_name.is_empty() || wf.connected {
+                            let id = 200 + wifi_targets.len();
+                            let key = if !wf.profile_name.is_empty() {
+                                wf.profile_name.clone()
+                            } else {
+                                wf.ssid.clone()
+                            };
+                            wifi_targets.push((key, wf.connected));
+                            let lbl = format!("Wi-Fi: {} ({}%)", wf.ssid.replace('&', "&&"), wf.signal_pct);
+                            let w = to_wide_nul(&lbl);
+                            let _ = AppendMenuW(
+                                hmenu,
+                                MF_STRING | if wf.connected { MF_CHECKED } else { 0 },
+                                id,
+                                w.as_ptr(),
+                            );
+                        }
+                    }
+                }
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+                let hub_w = to_wide_nul(if ru {
+                    "Открыть Сеть / VPN / Wi-Fi в Hub →"
+                } else {
+                    "Open Network / VPN / Wi-Fi in Hub →"
+                });
+                let _ = AppendMenuW(hmenu, MF_STRING, 1, hub_w.as_ptr());
+                let win_w = to_wide_nul(if ru {
+                    "Параметры VPN Windows…"
+                } else {
+                    "Windows VPN Settings…"
+                });
+                let _ = AppendMenuW(hmenu, MF_STRING, 2, win_w.as_ptr());
+                let mut pt = QsPoint { x: rc.left, y: rc.bottom };
+                let _ = ClientToScreen(hwnd, &mut pt);
+                cmd_chosen = TrackPopupMenu(
+                    hmenu,
+                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN,
+                    pt.x,
+                    pt.y,
+                    0,
+                    hwnd,
+                    null(),
+                );
+                let _ = DestroyMenu(hmenu);
+            }
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.menu_open = false;
+                st.opened_at = Instant::now();
+                if cmd_chosen == 1 {
+                    spawn_helper("rustwin-hub.exe", &["--tab", "vpn"], false);
+                    hide_after = true;
+                } else if cmd_chosen == 2 {
+                    open_ms_settings("ms-settings:network-vpn");
+                    hide_after = true;
+                } else if (100..200).contains(&cmd_chosen)
+                    && let Some((name, connected)) = ras_targets.get((cmd_chosen - 100) as usize)
+                {
+                    let name_owned = name.clone();
+                    let was_conn = *connected;
+                    let _ = std::thread::Builder::new()
+                        .name("rustwin-qs-vpn".into())
+                        .spawn(move || {
+                            let res = if was_conn {
+                                rustwin_vram::os_native::disconnect_ras_vpn(&name_owned)
+                            } else {
+                                rustwin_vram::os_native::connect_ras_vpn(&name_owned)
+                            };
+                            if let Err(e) = res {
+                                let _ = rustwin_vram::ipc::push_osd_via_ipc("VPN", &e, 100, "amber");
+                            }
+                        });
+                    st.pending_toast = Some((
+                        "VPN".into(),
+                        if was_conn {
+                            format!("{name}: OFF")
+                        } else {
+                            format!("{name}: ON…")
+                        },
+                        if was_conn { st.pal.secondary } else { st.pal.green },
+                    ));
+                } else if cmd_chosen >= 200
+                    && let Some((profile, connected)) = wifi_targets.get((cmd_chosen - 200) as usize)
+                {
+                    let prof_owned = profile.clone();
+                    let was_conn = *connected;
+                    let _ = std::thread::Builder::new()
+                        .name("rustwin-qs-wifi".into())
+                        .spawn(move || {
+                            let res = if was_conn {
+                                rustwin_vram::os_native::wifi_disconnect_all()
+                            } else {
+                                rustwin_vram::os_native::wifi_connect_profile(&prof_owned)
+                            };
+                            if let Err(e) = res {
+                                let _ = rustwin_vram::ipc::push_osd_via_ipc("WI-FI", &e, 100, "amber");
+                            }
+                        });
+                    st.pending_toast = Some((
+                        "WI-FI".into(),
+                        if was_conn {
+                            format!("{profile}: OFF")
+                        } else {
+                            format!("{profile}: ON…")
+                        },
+                        if was_conn { st.pal.secondary } else { st.pal.green },
+                    ));
+                }
+            }
         }
         if let Some((outputs, rc)) = audio_menu_req {
             let hmenu = CreatePopupMenu();
@@ -2948,6 +3351,7 @@ impl QuickSettingsFlyout {
                 border_enabled: true,
                 gpu_summary: String::new(),
                 ai_online: 0,
+                active_desk: 1,
                 hover: None,
                 focused: None,
                 dragging: None,
@@ -3082,6 +3486,7 @@ impl QuickSettingsFlyout {
         border_enabled: bool,
         gpu_summary: &str,
         ai_online: u8,
+        active_desk: u8,
     ) {
         let currently_vis = unsafe { (*self.inner).try_borrow().is_ok_and(|st| st.visible) };
         if currently_vis {
@@ -3147,6 +3552,7 @@ impl QuickSettingsFlyout {
                 st.border_enabled = border_enabled;
                 st.gpu_summary = gpu_summary.to_string();
                 st.ai_online = ai_online;
+                st.active_desk = active_desk.clamp(1, 6);
                 st.hover = None;
                 st.focused = None;
                 st.dragging = None;
@@ -3212,7 +3618,8 @@ impl QuickSettingsFlyout {
                 let diff = st.comfort.cfg.night_enabled != cfg.night_enabled
                     || st.comfort.cfg.night_strength != cfg.night_strength;
                 let style_diff = st.comfort.cfg.ui_theme != cfg.ui_theme
-                    || st.comfort.cfg.ui_font != cfg.ui_font;
+                    || st.comfort.cfg.ui_font != cfg.ui_font
+                    || st.comfort.cfg.bar_virtual_desktops != cfg.bar_virtual_desktops;
                 st.comfort.cfg = cfg.clone();
                 st.pal = cfg.ui_theme.palette();
                 (diff, st.visible && (diff || style_diff))
@@ -3426,5 +3833,63 @@ mod tests {
             quick_settings_look_sync_arg(UiTheme::System, UiTheme::System),
             None
         );
+    }
+
+    #[test]
+    fn workspace_row_and_full_qs_stack_fit_without_overlap_across_dpis() {
+        for d in 1..=6u8 {
+            assert!(FOCUS_ORDER.contains(&HitZone::DeskPick(d)));
+            assert!(!zone_hint_text(Some(HitZone::DeskPick(d)), false, true).is_empty());
+            assert!(!zone_hint_text(Some(HitZone::DeskPick(d)), false, false).is_empty());
+        }
+        assert!(FOCUS_ORDER.contains(&HitZone::DeskPinBar));
+        assert!(!zone_hint_text(Some(HitZone::DeskPinBar), false, true).is_empty());
+        assert!(!zone_hint_text(Some(HitZone::DeskPinBar), false, false).is_empty());
+
+        for dpi in [96i32, 120, 144, 173, 216] {
+            let sc = |px: i32| (px * dpi + 48) / 96;
+            let w = sc(BASE_W);
+            let h = sc(BASE_H);
+            let pad = sc(14);
+            let inner_w = w - pad * 2;
+            let rects = layout_workspace_zones(pad, inner_w, sc(422), sc(30), sc(4), sc(96));
+            assert_eq!(rects[0].rc.left, pad);
+            assert_eq!(rects[6].zone, HitZone::DeskPinBar);
+            assert_eq!(rects[6].rc.right, pad + inner_w);
+            for i in 0..6 {
+                assert!(rects[i].rc.right - rects[i].rc.left >= sc(34), "dpi={dpi}: desk {i} too narrow");
+                assert_eq!(rects[i].rc.right + sc(4), rects[i + 1].rc.left, "dpi={dpi}: gap mismatch");
+            }
+            assert!(rects[6].rc.right - rects[6].rc.left >= sc(90), "dpi={dpi}: pin pill too narrow");
+
+            // Verify slider hover halo stays strictly inside the slider capsule (zero bottom clip)
+            let sl_h = sc(44);
+            let rail_cy = sc(30);
+            let halo_r = sc(8).max(5) + sc(2).max(2);
+            assert!(
+                rail_cy + halo_r < sl_h,
+                "dpi={dpi}: slider hover halo overflows capsule bottom ({} + {} > {})",
+                rail_cy,
+                halo_r,
+                sl_h - 1
+            );
+
+            // Verify vertical stack from tiles through footer + hint separator fits strictly inside BASE_H
+            let y_tiles2 = sc(40) + sc(60) + sc(8);
+            let y_aud = y_tiles2 + sc(60) + sc(8);
+            let y_net = y_aud + sc(36) + sc(26);
+            let sy_end = y_net + sc(30) + sc(8) + 3 * (sl_h + sc(7));
+            let wy = sy_end;
+            let ty = wy + sc(30) + sc(8);
+            let uy = ty + sc(32) + sc(8);
+            let fy = uy + sc(34) + sc(8);
+            let footer_bot = fy + sc(38);
+            let hint_top = footer_bot + sc(10);
+            let hint_bot = h - sc(4);
+            assert!(
+                hint_bot - hint_top >= sc(22),
+                "dpi={dpi}: insufficient vertical room for hint bar ({hint_top}..{hint_bot}, h={h})"
+            );
+        }
     }
 }

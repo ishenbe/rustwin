@@ -1,20 +1,19 @@
 <div align="center">
 
-# RustWin OS (`v2.4.0-beta.4` · Public Beta)
+# RustWin OS (`v2.4.0`)
 
 Lightweight Windows 10 & 11 control plane — choose **Familiar Windows**, **Windows Look + All RustWin Tools** (native Windows icons, colors & wallpaper with every RustWin feature ON), or **Full RustWin OS**, with `0.0 MiB` process-dedicated UI VRAM, zero external dependencies, built-in native Rust tools (`build`, `hash`, `du`, `find`, `dev`), and 1-click rollback.
 
-[![Download Latest Beta Installer](https://img.shields.io/badge/Download-RustWin--Setup--v2.4.0--beta.4--win64.exe_(~6_MB)-F6AD35?style=for-the-badge)](https://github.com/ishenbe/rustwin/releases/latest)
+[![Download Latest Installer](https://img.shields.io/badge/Download-RustWin--Setup--v2.4.0--win64.exe_(~6_MB)-F6AD35?style=for-the-badge)](https://github.com/ishenbe/rustwin/releases/latest)
 
-Windows 10 (22H2+) & Windows 11 · **Public Beta** · No Admin required (User scope) · Apache-2.0 · 0 telemetry
+Windows 10 (22H2+) & Windows 11 · No Admin required (User scope) · Apache-2.0 · 0 telemetry
 
-[![Status: Public Beta](https://img.shields.io/badge/Status-Public%20Beta-blue.svg)](https://github.com/ishenbe/rustwin/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-orange.svg)](LICENSE)
 [![External Crates: 0](https://img.shields.io/badge/External%20Crates-0-brightgreen.svg)](Cargo.lock)
 [![CI & 0-Diff Gate](https://github.com/ishenbe/rustwin/actions/workflows/ci.yml/badge.svg)](https://github.com/ishenbe/rustwin/actions/workflows/ci.yml)
 [![Amazon Kani Proofs](https://github.com/ishenbe/rustwin/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/ishenbe/rustwin/actions/workflows/formal-verify.yml)
 
-> **Public Beta Notice:** RustWin OS is actively developed in **Public Beta** (`v2.4.0-beta.4`) while everyday UX, built-in native Rust utilities, and deeper AI integrations are finalized ahead of the full stable release. Every build passes strict CI, `0-diff` uninstall, and `15/15` Amazon Kani proofs.
+> **Release `v2.4.0`:** covered by unit tests and CI. The full reinstall, the Administrator prompt, Microsoft app removal and the RustyFiles download have not yet been run end to end on a clean machine. Every build passes strict CI, `0-diff` uninstall, and `15/15` Amazon Kani proofs.
 
 <br/>
 
@@ -62,18 +61,18 @@ Modern Windows 10 & 11 workstations juggle **games, IDEs/compilers, local LLMs, 
 
 ### 1. Download & Verify Before Installing
 
-1. Download **`RustWin-Setup-v2.4.0-beta.4-win64.exe`** and **`SHA256SUMS.txt`** from the [v2.4.0-beta.4 release page](https://github.com/ishenbe/rustwin/releases/tag/v2.4.0-beta.4) (no ZIP extraction, no VC++ Redistributable, no Admin required for User scope).
+1. Download **`RustWin-Setup-v2.4.0-win64.exe`** and **`SHA256SUMS.txt`** from the [v2.4.0 release page](https://github.com/ishenbe/rustwin/releases/tag/v2.4.0) (no ZIP extraction, no VC++ Redistributable, no Admin required for User scope).
 2. Verify the installer SHA-256 hash using built-in Windows PowerShell **before** running it:
 
 ```powershell
-Get-FileHash .\RustWin-Setup-v2.4.0-beta.4-win64.exe -Algorithm SHA256
+Get-FileHash .\RustWin-Setup-v2.4.0-win64.exe -Algorithm SHA256
 ```
 
-Compare the printed hash against the `RustWin-Setup-v2.4.0-beta.4-win64.exe` line in `SHA256SUMS.txt`.
+Compare the printed hash against the `RustWin-Setup-v2.4.0-win64.exe` line in `SHA256SUMS.txt`.
 
-> **Windows SmartScreen Notice:** Community beta binaries are currently unsigned while free open-source Authenticode signing via the **SignPath Foundation** is pending onboarding ([CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)). After verifying the SHA-256 hash above, if SmartScreen shows *"Windows protected your PC"*, click **More info → Run anyway** — or compile directly from source with **0 external crates**.
+> **Windows SmartScreen Notice:** Community binaries are currently unsigned while free open-source Authenticode signing via the **SignPath Foundation** is pending onboarding ([CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)). After verifying the SHA-256 hash above, if SmartScreen shows *"Windows protected your PC"*, click **More info → Run anyway** — or compile directly from source with **0 external crates**.
 
-3. Double-click `RustWin-Setup-v2.4.0-beta.4-win64.exe` and pick one of the 3 visual modes: **Familiar Windows** (default), **Windows + All RustWin**, or **Full RustWin OS**.
+3. Double-click `RustWin-Setup-v2.4.0-win64.exe` and pick one of the 3 visual modes: **Familiar Windows** (default), **Windows + All RustWin**, or **Full RustWin OS**.
 
 ### 2. Everyday CLI Shortcuts
 
@@ -109,7 +108,7 @@ Or click the **`↻ Updates`** pill in the RustWin Hub header (`Hub → About �
 
 ## How RustWin Compares (By Mechanism)
 
-| Capability | Stock Windows 10/11 | Microsoft PowerToys | Third-Party Debloat Scripts | **RustWin OS `v2.4.0-beta.4`** |
+| Capability | Stock Windows 10/11 | Microsoft PowerToys | Third-Party Debloat Scripts | **RustWin OS `v2.4.0`** |
 |---|---|---|---|---|
 | **UI rendering & GPU VRAM** | WebView2 / WinUI / XAML surfaces | .NET / WinUI 3 / XAML | CLI / PowerShell scripts | **`0.0 MiB` process-dedicated UI VRAM** (Pure Win32 GDI + 32bpp DIBs; DWM still composites windows) |
 | **Runtime & dependency chain** | Proprietary OS stack | .NET runtime, WinAppSDK & NuGet packages | External scripts / registry files | **`0` external Rust crates** (`Cargo.lock`), `+crt-static` (`0` `VCRUNTIME140.dll`), `DependentLoadFlags = 0x0800` |
@@ -121,9 +120,9 @@ Or click the **`↻ Updates`** pill in the RustWin Hub header (`Hub → About �
 
 ---
 
-## What's New & Highlights in `v2.4.0-beta.4` (Public Beta)
+## What's New & Highlights in `v2.4.0`
 
-**New in beta.4:** the installer can remove Microsoft inbox apps and set up RustyFiles as the file manager, asks for Administrator rights, and `rustwin restore` also undoes `trim` and `debloat`. Full notes: [CHANGELOG](CHANGELOG.md). The sections below describe the beta.3 work it builds on.
+**New in 2.4.0:** a full reinstall option in setup, settings export and import on the Hub About page, and in-app updates that open the setup window. Since beta.4 the installer can remove Microsoft inbox apps and set up RustyFiles as the file manager, asks for Administrator rights, and `rustwin restore` also undoes `trim` and `debloat`. Full notes: [CHANGELOG](CHANGELOG.md). The sections below describe the beta.3 work it builds on.
 
 - **Automatic Emergency RAM / Commit Survival Guard (`rustwind` + `rustwin ram-rescue`):**
   - Continuously monitors both **Physical RAM %** and **Windows Commit Charge (`ullAvailPageFile`)** every ~2s (`0` `OpenProcess` calls while healthy) to stop `dwm.exe` out-of-memory crashes (`0xc00001ad`) before the desktop freezes: purges Standby/Modified lists (only when the service runs elevated, i.e. installed for all users), yields active local AI leases (`gpu-lease/1`), trims background browser/Electron/WebView2 working sets (strictly protecting foreground window, shell, games & anti-cheats), and triggers urgent OSD alerts.

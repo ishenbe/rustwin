@@ -201,6 +201,7 @@ pub enum PaletteMode {
     Windows,
     Clipboard,
     Ai,
+    DialogJump(isize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +253,7 @@ pub enum ItemAction {
     OpenParentFolder(PathBuf),
     OpenUri(String),
     OpenFolder(PathBuf),
+    JumpFileDialog { target_hwnd: isize, dir: PathBuf },
     RunRustwin(Vec<String>),
     RunSibling { exe: String, args: Vec<String> },
     ConfirmThenRustwin { prompt: String, args: Vec<String> },
@@ -442,62 +444,92 @@ fn collect_ai_actions_for(ru: bool) -> Vec<PaletteItem> {
             action: ItemAction::RunRustwin(args.iter().map(|s| (*s).to_string()).collect()),
         });
     };
-    push_cmd(
-        "AI Mission Control (AI Universe · AI-OS · Mei v2)",
-        ">ai-ui · GPU VRAM, локальные LLM и агенты",
-        "AI Mission Control (AI Universe · AI-OS · Mei v2)",
-        ">ai-ui · GPU VRAM, local LLMs & agents",
-        &["ai-ui"],
-        680,
-    );
-    push_cmd(
-        "Подготовить GPU для AI / LLM (освободить VRAM)",
-        ">ai prepare-gpu · Сброс десктопной VRAM в WARP / trim",
-        "Prepare GPU for AI / LLM (free VRAM)",
-        ">ai prepare-gpu · Trim desktop VRAM to WARP",
-        &["ai", "prepare-gpu"],
-        670,
-    );
-    push_cmd(
-        "Запустить AI Universe (hub-rs :8780)",
-        ">ai launch universe · Главный оркестратор агентов",
-        "Launch AI Universe (hub-rs :8780)",
-        ">ai launch universe · Primary agent orchestrator",
-        &["ai", "launch", "universe"],
-        665,
-    );
-    push_cmd(
-        "Запустить AI-OS Daemon + Dashboard (:8765 / :8770)",
-        ">ai launch aios · FastAPI + Next.js Control Plane",
-        "Launch AI-OS Daemon + Dashboard (:8765 / :8770)",
-        ">ai launch aios · FastAPI + Next.js Control Plane",
-        &["ai", "launch", "aios"],
-        660,
-    );
-    push_cmd(
-        "Запустить Mei v2 WebUI (0 MiB VRAM)",
-        ">ai launch mei webui · Безопасный старт без GPU-конфликта",
-        "Launch Mei v2 WebUI (0 MiB VRAM)",
-        ">ai launch mei webui · Safe launch without GPU contention",
-        &["ai", "launch", "mei", "webui"],
-        655,
-    );
-    push_cmd(
-        "Запустить Mei v2 Headless LLM (BerryLM / LFM3)",
-        ">ai launch mei headless · Локальный инференс на GPU",
-        "Launch Mei v2 Headless LLM (BerryLM / LFM3)",
-        ">ai launch mei headless · Local GPU inference",
-        &["ai", "launch", "mei", "headless"],
-        653,
-    );
-    push_cmd(
-        "Запустить Ishenbe Browser MCP Daemon (:9333)",
-        ">ai launch ishenbe-daemon · Brave fast-path + 0-VRAM auto",
-        "Launch Ishenbe Browser MCP Daemon (:9333)",
-        ">ai launch ishenbe-daemon · Fast-path browser + 0-VRAM auto",
-        &["ai", "launch", "ishenbe-daemon"],
-        650,
-    );
+    #[cfg(feature = "ai-ecosystem")]
+    {
+        push_cmd(
+            "AI Mission Control (AI Universe · AI-OS · Mei v2)",
+            ">ai-ui · GPU VRAM, локальные LLM и агенты",
+            "AI Mission Control (AI Universe · AI-OS · Mei v2)",
+            ">ai-ui · GPU VRAM, local LLMs & agents",
+            &["ai-ui"],
+            680,
+        );
+        push_cmd(
+            "Подготовить GPU для AI / LLM (освободить VRAM)",
+            ">ai prepare-gpu · Сброс десктопной VRAM в WARP / trim",
+            "Prepare GPU for AI / LLM (free VRAM)",
+            ">ai prepare-gpu · Trim desktop VRAM to WARP",
+            &["ai", "prepare-gpu"],
+            670,
+        );
+        push_cmd(
+            "Запустить AI Universe (hub-rs :8780)",
+            ">ai launch universe · Главный оркестратор агентов",
+            "Launch AI Universe (hub-rs :8780)",
+            ">ai launch universe · Primary agent orchestrator",
+            &["ai", "launch", "universe"],
+            665,
+        );
+        push_cmd(
+            "Запустить AI-OS Daemon + Dashboard (:8765 / :8770)",
+            ">ai launch aios · FastAPI + Next.js Control Plane",
+            "Launch AI-OS Daemon + Dashboard (:8765 / :8770)",
+            ">ai launch aios · FastAPI + Next.js Control Plane",
+            &["ai", "launch", "aios"],
+            660,
+        );
+        push_cmd(
+            "Запустить Mei v2 WebUI (0 MiB VRAM)",
+            ">ai launch mei webui · Безопасный старт без GPU-конфликта",
+            "Launch Mei v2 WebUI (0 MiB VRAM)",
+            ">ai launch mei webui · Safe launch without GPU contention",
+            &["ai", "launch", "mei", "webui"],
+            655,
+        );
+        push_cmd(
+            "Запустить Mei v2 Headless LLM (BerryLM / LFM3)",
+            ">ai launch mei headless · Локальный инференс на GPU",
+            "Launch Mei v2 Headless LLM (BerryLM / LFM3)",
+            ">ai launch mei headless · Local GPU inference",
+            &["ai", "launch", "mei", "headless"],
+            653,
+        );
+        push_cmd(
+            "Запустить Ishenbe Browser MCP Daemon (:9333)",
+            ">ai launch ishenbe-daemon · Brave fast-path + 0-VRAM auto",
+            "Launch Ishenbe Browser MCP Daemon (:9333)",
+            ">ai launch ishenbe-daemon · Fast-path browser + 0-VRAM auto",
+            &["ai", "launch", "ishenbe-daemon"],
+            650,
+        );
+    }
+    #[cfg(not(feature = "ai-ecosystem"))]
+    {
+        push_cmd(
+            "Оптимизировать GPU VRAM (освободить память для локальных LLM)",
+            ">vram trim · Сброс десктопной VRAM в WARP / trim",
+            "Trim Desktop GPU VRAM (free memory for local LLMs)",
+            ">vram trim · Reclaim desktop VRAM cleanly",
+            &["vram", "trim"],
+            675,
+        );
+        push_cmd(
+            "Диспетчер GPU и VRAM (RustWin Hub)",
+            ">taskmgr · Живой мониторинг GPU, VRAM и процессов",
+            "GPU & VRAM Task Manager (RustWin Hub)",
+            ">taskmgr · Live GPU, VRAM & process monitor",
+            &["taskmgr"],
+            665,
+        );
+        push_cmd(
+            "Диагностика и самолечение ОС (RustWin Doctor)",
+            ">doctor · Проверка GPU, служб, прав и конфигурации",
+            "OS Health & Self-Heal (RustWin Doctor)",
+            ">doctor · Audit GPU, services, permissions & config",
+            &["doctor"],
+            655,
+        );
+    }
     out
 }
 
@@ -629,6 +661,45 @@ fn collect_curated_actions_core(ru: bool) -> Vec<PaletteItem> {
             .into(),
         base_rank: 636,
         action: ItemAction::RunRustwin(vec!["build".into(), "--doctor".into()]),
+    });
+    let sys_fonts_dir = system_fonts_dir();
+    out.push(PaletteItem {
+        kind: ItemKind::OsAction,
+        title: if ru {
+            "Шрифты системы (C:\\Windows\\Fonts)"
+        } else {
+            "System Fonts (C:\\Windows\\Fonts)"
+        }
+        .into(),
+        subtitle: if ru {
+            ">fonts · Открыть системную папку шрифтов Windows"
+        } else {
+            ">fonts · Open Windows system Fonts folder"
+        }
+        .into(),
+        search_blob: ">fonts fonts font шрифты шрифт папка шрифтов ttf otf ttc windows fonts c:\\windows\\fonts установить шрифт"
+            .into(),
+        base_rank: 635,
+        action: ItemAction::OpenFolder(sys_fonts_dir),
+    });
+    out.push(PaletteItem {
+        kind: ItemKind::OsAction,
+        title: if ru {
+            "Шрифты пользователя (User Fonts)"
+        } else {
+            "User Fonts (LocalAppData)"
+        }
+        .into(),
+        subtitle: if ru {
+            ">fonts user · Открыть папку шрифтов текущего пользователя"
+        } else {
+            ">fonts user · Open per-user installed Fonts folder"
+        }
+        .into(),
+        search_blob: ">fonts user fonts шрифты пользователя пользовательские шрифты local fonts установленные шрифты"
+            .into(),
+        base_rank: 633,
+        action: ItemAction::RunRustwin(vec!["fonts".into(), "open".into(), "--user".into()]),
     });
     let mut push_cmd = |kind: ItemKind,
                         title_ru: &str,
@@ -790,6 +861,7 @@ fn collect_curated_actions_core(ru: bool) -> Vec<PaletteItem> {
         &["pad"],
         640,
     );
+    #[cfg(feature = "ai-ecosystem")]
     if rustwin_vram::paths::is_ai_ecosystem_enabled() {
         push_cmd(
             ItemKind::OsAction,
@@ -1070,6 +1142,16 @@ pub fn collect_curated_actions() -> Vec<PaletteItem> {
     out
 }
 
+fn system_fonts_dir() -> PathBuf {
+    if let Some(w) = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot")) {
+        let p = PathBuf::from(w).join("Fonts");
+        if p.is_dir() {
+            return p;
+        }
+    }
+    PathBuf::from(r"C:\Windows\Fonts")
+}
+
 fn known_folder_path(id: &KnownFolderGuid) -> Option<PathBuf> {
     let mut ptr: *mut u16 = std::ptr::null_mut();
     // SAFETY: `SHGetKnownFolderPath` allocates a NUL-terminated UTF-16 string freed via `CoTaskMemFree`.
@@ -1336,6 +1418,10 @@ pub fn item_freq_key(action: &ItemAction) -> Option<String> {
         ItemAction::OpenFolder(p) | ItemAction::OpenParentFolder(p) => {
             let s = p.to_string_lossy().to_ascii_lowercase();
             (!s.is_empty()).then(|| format!("dir:{s}"))
+        }
+        ItemAction::JumpFileDialog { dir, .. } => {
+            let s = dir.to_string_lossy().to_ascii_lowercase();
+            (!s.is_empty()).then(|| format!("jump:{s}"))
         }
         ItemAction::RunRustwin(args) | ItemAction::ConfirmThenRustwin { args, .. } => {
             let s = args.join(" ").to_ascii_lowercase();
@@ -2778,6 +2864,7 @@ pub fn filter_items_with_freq(
         }
     }
 
+    #[cfg(feature = "ai-ecosystem")]
     if rustwin_vram::paths::is_ai_ecosystem_enabled()
         && let Some(rest) = trimmed.strip_prefix('?')
     {
@@ -2905,7 +2992,7 @@ pub fn filter_items_with_freq(
 
     let (source, effective_query) = match mode {
         PaletteMode::Clipboard => (clip_items, trimmed),
-        PaletteMode::Windows | PaletteMode::Ai => (all_items, trimmed),
+        PaletteMode::Windows | PaletteMode::Ai | PaletteMode::DialogJump(_) => (all_items, trimmed),
         PaletteMode::Unified => {
             if let Some(cq) = trimmed.strip_prefix('@') {
                 (clip_items, cq.trim())
@@ -3364,6 +3451,27 @@ pub fn execute_action(action: &ItemAction, fg_before: isize) {
             let _ = rustwin_vram::ipc::push_osd_via_ipc(title, &msg, 100, "cyan");
             pulse_osd_event();
         }
+        ItemAction::JumpFileDialog { target_hwnd, dir } => {
+            let ru = rustwin_vram::paths::is_ui_russian();
+            if *target_hwnd != 0 && rustwin_vram::dialog_jump::is_classic_file_dialog(*target_hwnd) {
+                match rustwin_vram::dialog_jump::jump_dialog_to_dir(*target_hwnd, dir) {
+                    Ok(()) => {
+                        let title = if ru { "ПРЫЖОК В ПАПКУ" } else { "DIALOG JUMP" };
+                        let val = dir.display().to_string();
+                        let _ = rustwin_vram::ipc::push_osd_via_ipc(title, &val, 100, "cyan");
+                        pulse_osd_event();
+                    }
+                    Err(e) => {
+                        let title = if ru { "ОШИБКА ПРЫЖКА" } else { "DIALOG JUMP ERROR" };
+                        let _ = rustwin_vram::ipc::push_osd_via_ipc(title, &e, 100, "amber");
+                        pulse_osd_event();
+                    }
+                }
+            } else {
+                // Foreground was not a #32770 file dialog: open the chosen folder directly!
+                execute_action(&ItemAction::OpenFolder(dir.clone()), fg_before);
+            }
+        }
         ItemAction::LockWorkstation => {
             #[link(name = "user32")]
             unsafe extern "system" {
@@ -3374,6 +3482,46 @@ pub fn execute_action(action: &ItemAction, fg_before: isize) {
             }
         }
     }
+}
+
+/// Collects quick-jump folders (RustyFiles history + User dirs + Fonts + local drives)
+/// for the zero-injection `#32770` Open/Save File Dialog Companion (`Win+Alt+F`).
+pub fn collect_dialog_jump_items(target_hwnd: isize) -> Vec<PaletteItem> {
+    let ru = rustwin_vram::paths::is_ui_russian();
+    let is_dlg = target_hwnd != 0 && rustwin_vram::dialog_jump::is_classic_file_dialog(target_hwnd);
+    let folders = rustwin_vram::dialog_jump::collect_quick_jump_folders();
+    let mut out = Vec::with_capacity(folders.len());
+    for (idx, f) in folders.into_iter().enumerate() {
+        let src_tag = match (f.source, ru) {
+            ("recent", true) => "Недавняя папка",
+            ("recent", false) => "Recent folder",
+            ("quick", true) => "Быстрая папка",
+            ("quick", false) => "Quick folder",
+            ("drive", true) => "Локальный диск",
+            _ => "Local drive",
+        };
+        let hint = if is_dlg {
+            if ru { "Enter -> прыжок в диалоге" } else { "Enter -> jump in dialog" }
+        } else if ru {
+            "Enter -> открыть папку"
+        } else {
+            "Enter -> open folder"
+        };
+        let path_str = f.path.display().to_string();
+        let search_blob = format!("{} {} {}", f.name, path_str, src_tag);
+        out.push(PaletteItem {
+            kind: ItemKind::Folder,
+            title: f.name,
+            subtitle: format!("{src_tag} · {path_str} · {hint}"),
+            search_blob,
+            base_rank: (1200 - (idx as i32 * 10)).max(100),
+            action: ItemAction::JumpFileDialog {
+                target_hwnd,
+                dir: f.path,
+            },
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3835,5 +3983,22 @@ mod tests {
         assert_eq!(capped.len(), 2);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn curated_actions_include_system_and_user_fonts_in_ru_and_en() {
+        for ru in [true, false] {
+            let items = collect_curated_actions_core(ru);
+            let hits_en = filter_items(PaletteMode::Unified, "fonts", &items, &[], &[]);
+            assert!(
+                hits_en.iter().any(|h| matches!(&h.action, ItemAction::OpenFolder(p) if p.ends_with("Fonts"))),
+                "ru={ru}: querying 'fonts' must surface OpenFolder(...\\Fonts)"
+            );
+            let hits_ru = filter_items(PaletteMode::Unified, "шрифты", &items, &[], &[]);
+            assert!(
+                hits_ru.iter().any(|h| matches!(&h.action, ItemAction::OpenFolder(p) if p.ends_with("Fonts"))),
+                "ru={ru}: querying 'шрифты' must surface OpenFolder(...\\Fonts)"
+            );
+        }
     }
 }

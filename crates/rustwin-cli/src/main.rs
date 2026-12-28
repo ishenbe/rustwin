@@ -15,6 +15,7 @@ mod display;
 mod doctor_guard;
 mod drift;
 mod fixes;
+mod fonts;
 mod hardware;
 mod health;
 #[cfg(feature = "ai-ecosystem")]
@@ -29,6 +30,7 @@ mod security;
 #[cfg(feature = "ai-ecosystem")]
 mod semantic;
 mod services;
+mod settings_file;
 mod settings_os;
 mod shell_boot;
 mod space;
@@ -200,6 +202,8 @@ USAGE:
                                          Contextual Workspace Profiles & declarative portable TOML config
   rustwin security-status [--json]       Read-only Registry/SCM security hygiene snapshot (Firewall, Defender, SmartScreen, CFA, ASR)
   rustwin arc <pack|unpack|list|test>    Run the pure-Rust multithreaded archiver directly
+  rustwin pkg [inspect|list|extract] <file.pkg> [out_dir] [--json]
+                                         Zero-dependency Apple XAR (.pkg) inspector, lister & safe extractor
   rustwin restore                        1-click rollback to stock Windows Explorer & HKCU defaults
   (Optional --features ai-ecosystem adds: ai, ai-ui, ask, search, sem, voice, intent, browser)
 "
@@ -2400,13 +2404,62 @@ fn restore_debloat() -> Result<(), String> {
     }
 }
 
+/// Removes RustWin-owned HKLM IFEO `Debugger` redirects (`taskmgr.exe`, `resmon.exe`,
+/// `SndVol.exe`, `notepad.exe`) across both 64-bit and `WOW6432Node` views.
+/// Never touches third-party debuggers; when non-elevated, reports remaining keys in `admin_left`.
+fn cleanup_rustwin_ifeo_debuggers() -> (usize, Vec<String>, Vec<String>) {
+    let elevated = rustwin_vram::nt_basis::is_process_elevated();
+    let mut removed = 0usize;
+    let mut admin_left = Vec::new();
+    let mut errors = Vec::new();
+    for root in [
+        r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options",
+        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options",
+    ] {
+        for exe in ["taskmgr.exe", "resmon.exe", "SndVol.exe", "notepad.exe"] {
+            let key = format!(r"{root}\{exe}");
+            let Some(dbg) = sys::reg_query_value(&key, Some("Debugger")) else {
+                continue;
+            };
+            if !dbg.to_ascii_lowercase().contains("rustwin") {
+                continue;
+            }
+            if !elevated {
+                admin_left.push(format!("{key}\\Debugger"));
+                continue;
+            }
+            match sys::run_silent_result("reg.exe", &["delete", &key, "/v", "Debugger", "/f"]) {
+                Ok(_) => removed += 1,
+                Err(e) => errors.push(format!("{key}\\Debugger: {e}")),
+            }
+        }
+    }
+    (removed, admin_left, errors)
+}
+
 /// Internal (used by an elevated uninstall): reverts the policies recorded by elevated runs.
 fn cmd_restore_machine() -> i32 {
     let rep = rustwin_vram::unattend::restore_journaled_debloat();
-    for line in rep.admin_left.iter().map(|t| (*t).to_string()).chain(rep.errors.clone()) {
+    let (ifeo_removed, ifeo_admin_left, ifeo_errors) = cleanup_rustwin_ifeo_debuggers();
+    if ifeo_removed > 0 {
+        println!("  [OK] Removed {ifeo_removed} RustWin IFEO Debugger redirect(s)");
+    }
+    for line in rep
+        .admin_left
+        .iter()
+        .map(|t| (*t).to_string())
+        .chain(rep.errors.clone())
+        .chain(ifeo_admin_left.iter().cloned())
+        .chain(ifeo_errors.iter().cloned())
+    {
         eprintln!("  [WARN] Still applied: {line}");
     }
-    i32::from(!rep.admin_left.is_empty() || !rep.errors.is_empty())
+    i32::from(
+        !rep.admin_left.is_empty()
+            || !rep.errors.is_empty()
+            || !ifeo_admin_left.is_empty()
+            || !ifeo_errors.is_empty(),
+    )
 }
 
 fn cmd_restore() -> i32 {
@@ -2456,8 +2509,45 @@ fn cmd_restore() -> i32 {
         restore_code_to_result("vram_restore", vram::restore_all()),
     ));
 
-    let rf = rustwin_vram::paths::sibling_exe("rustyfiles.exe");
-    let rf_res = if rf.is_file() {
+    let (ifeo_removed, ifeo_admin_left, ifeo_errors) = cleanup_rustwin_ifeo_debuggers();
+    if ifeo_removed > 0 {
+        println!("  [OK] Removed {ifeo_removed} RustWin IFEO Debugger redirect(s)");
+    }
+    for key in &ifeo_admin_left {
+        println!("  [WARN] Still applied (needs Administrator): {key}");
+    }
+    let ifeo_res = if ifeo_errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ifeo_errors.join("; "))
+    };
+    steps.push(("ifeo_cleanup", ifeo_res));
+
+    // Directly clean RustyFiles Open/Save COM dialog CLSIDs in HKCU whenever they point at
+    // `rustyfiles_dialog.dll` (works even if elevated or if an older RustyFiles lacks `--disable-dialogs`).
+    let mut dialog_clsids_removed = 0usize;
+    for clsid in [
+        "{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}",
+        "{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}",
+    ] {
+        let inproc = format!(r"HKCU\Software\Classes\CLSID\{clsid}\InprocServer32");
+        if let Some(dll) = sys::reg_query_value(&inproc, None)
+            && dll.trim().to_ascii_lowercase().ends_with("rustyfiles_dialog.dll")
+        {
+            let clsid_key = format!(r"HKCU\Software\Classes\CLSID\{clsid}");
+            if sys::run_silent_result("reg.exe", &["delete", &clsid_key, "/f"]).is_ok() {
+                dialog_clsids_removed += 1;
+            }
+        }
+    }
+    if dialog_clsids_removed > 0 {
+        println!(
+            "  [OK] Unregistered {dialog_clsids_removed} RustyFiles HKCU Open/Save COM dialog CLSID(s)"
+        );
+    }
+
+    let rf = rustwin_vram::paths::resolve_rustyfiles_exe();
+    let rf_res = if let Some(rf) = rf {
         match Command::new(&rf).arg("--unset-default").status() {
             Ok(s) if s.success() => {
                 println!("  [OK] Default file manager restored to Windows Explorer");
@@ -2474,6 +2564,13 @@ fn cmd_restore() -> i32 {
                 Err(msg)
             }
         }
+    } else if rustwin_vram::paths::discover_rustyfiles_exe_readonly().is_some()
+        && !rustwin_vram::paths::is_confirmed_unprivileged()
+    {
+        println!(
+            "  [WARN] RustyFiles default file manager unset skipped while elevated (LPE guard); re-run `rustyfiles.exe --unset-default` from a non-elevated prompt if needed."
+        );
+        Ok(())
     } else {
         Ok(())
     };
@@ -2932,10 +3029,36 @@ fn main() {
         "desktop" => ui::launch_desktop_studio_window(8777),
         "pad" => pad_assoc::run_pad_cmd(rest),
         "calc" => calc::run_calc_cmd(rest),
-        "clip" => clip::run_clip_cmd(rest),
+        "clip" => {
+            if matches!(rest.first().map(String::as_str), Some("ui" | "picker" | "--ui")) {
+                let pal = rustwin_vram::paths::sibling_exe("rustwin-palette.exe");
+                if pal.is_file() {
+                    if !rustwin_vram::paths::is_confirmed_unprivileged() {
+                        let _ = rustwin_vram::nt_basis::spawn_medium_integrity(
+                            &pal,
+                            &["--clip"],
+                            false,
+                        );
+                    } else {
+                        let _ = std::process::Command::new(&pal)
+                            .arg("--clip")
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
+                    }
+                    0
+                } else {
+                    clip::run_clip_cmd(&[])
+                }
+            } else {
+                clip::run_clip_cmd(rest)
+            }
+        }
         "audio" => hardware::run_audio_cmd(rest),
         "brightness" => hardware::run_brightness_cmd(rest),
         "night" => hardware::run_night_cmd(rest),
+        "fonts" => fonts::run_fonts_cmd(rest),
         "hardware" => {
             println!("{}", hardware::hardware_json());
             0
@@ -3121,25 +3244,8 @@ fn main() {
             }
         }
         "health" => health::run_health_cmd(rest),
-        "arc" => {
-            // Direct exec of rustyfiles.exe (no cmd.exe shell injection!)
-            let tmp = rustwin_vram::paths::tmp_dir();
-            let _ = fs::create_dir_all(&tmp);
-            let rf = rustwin_vram::paths::sibling_exe("rustyfiles.exe");
-            let status = Command::new(&rf)
-                .arg("archive")
-                .args(rest)
-                .env("TEMP", &tmp)
-                .env("TMP", &tmp)
-                .status();
-            match status {
-                Ok(s) => s.code().unwrap_or(1),
-                Err(e) => {
-                    eprintln!("ERROR launching rustyfiles archive: {e}");
-                    1
-                }
-            }
-        }
+        "arc" => cmd_arc(rest),
+        "pkg" => cmd_pkg(rest),
         "restore" => cmd_restore(),
         "-V" | "--version" | "version" => {
             println!("rustwin {}", env!("CARGO_PKG_VERSION"));
@@ -5035,6 +5141,7 @@ fn cmd_mcp_setup(rest: &[String]) -> i32 {
     let want_uninstall = rest.iter().any(|a| a == "--uninstall");
     let want_print_rules = rest.iter().any(|a| a == "--print-rules");
     let want_dry_run = rest.iter().any(|a| a == "--dry-run");
+    let registered_only = rest.iter().any(|a| a == "--registered-only");
 
     let exe_override = match extract_flag_value(rest, "--exe") {
         Ok(v) => v.map(PathBuf::from),
@@ -5061,7 +5168,7 @@ fn cmd_mcp_setup(rest: &[String]) -> i32 {
             pos.push(a.as_str());
         } else if !matches!(
             a.as_str(),
-            "--json" | "--apply" | "--uninstall" | "--print-rules" | "--dry-run"
+            "--json" | "--apply" | "--uninstall" | "--print-rules" | "--dry-run" | "--registered-only"
         ) && !a.starts_with("--exe=")
         {
             let msg = format!(
@@ -5121,7 +5228,12 @@ fn cmd_mcp_setup(rest: &[String]) -> i32 {
 
     if want_apply {
         let mcp_exe = exe_override.unwrap_or_else(|| rustwin_vram::paths::sibling_exe("rustwin-mcp.exe"));
-        return match rustwin_vram::mcp_setup::register_rustwin_mcp(&mcp_exe, want_dry_run) {
+        let register = if registered_only {
+            rustwin_vram::mcp_setup::update_registered_rustwin_mcp
+        } else {
+            rustwin_vram::mcp_setup::register_rustwin_mcp
+        };
+        return match register(&mcp_exe, want_dry_run) {
             Ok(actions) => {
                 if want_json {
                     let items: Vec<String> = actions
@@ -6649,11 +6761,13 @@ fn resolve_hub_tab(arg: Option<&str>) -> &'static str {
         "settings" | "prefs" | "control" => "settings",
         "startup" | "autostart" => "startup",
         "system" | "basis" | "health" => "system",
+        "services" | "service" => "services",
         "netdisk" | "disks" | "disk" | "trim" | "defrag" | "optimize" | "smart" | "ports" => "netdisk",
         "tools" | "locksmith" | "privacy" | "awake" | "hung" => "tools",
         "crashes" | "bsod" | "minidump" => "crashes",
         "privacy-fs" | "usb" | "metadata" | "shred" | "fs-privacy" => "privacy-fs",
         "diag" | "rammap" | "hosts" | "autoruns" => "diag",
+        "connectivity" | "wifi" | "wi-fi" | "bluetooth" | "bt" | "vpn" | "env" | "fonts" | "font" => "connectivity",
         "doctor" => "doctor",
         "about" | "hotkeys" => "about",
         _ => "processes",
@@ -9838,6 +9952,320 @@ fn cmd_dev(args: &[String]) -> i32 {
 }
 
 #[cfg(test)]
+fn parse_reg_command_exe(reg_stdout: &str) -> Option<PathBuf> {
+    for line in reg_stdout.lines() {
+        let trimmed = line.trim();
+        let val = if let Some(idx) = trimmed.find("REG_EXPAND_SZ") {
+            let raw = trimmed[idx + "REG_EXPAND_SZ".len()..].trim();
+            if raw.contains('%') {
+                // Never pass unexpanded %VAR% tokens as literal paths.
+                continue;
+            }
+            raw
+        } else if let Some(idx) = trimmed.find("REG_SZ") {
+            trimmed[idx + "REG_SZ".len()..].trim()
+        } else {
+            continue;
+        };
+        if val.is_empty() {
+            continue;
+        }
+        let exe_str = if let Some(rest) = val.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("")
+        } else {
+            val.split_whitespace().next().unwrap_or("")
+        };
+        if exe_str.is_empty() || exe_str.starts_with(r"\\") || exe_str.starts_with("//") {
+            continue;
+        }
+        let path = PathBuf::from(exe_str);
+        if !path.is_absolute() {
+            continue;
+        }
+        let is_rf = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("rustyfiles.exe"));
+        if is_rf {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn resolve_rustyfiles_arc_exe() -> Option<PathBuf> {
+    rustwin_vram::paths::resolve_rustyfiles_exe()
+}
+
+fn arc_pkg_fallback_args(rest: &[String]) -> Option<Vec<String>> {
+    let sub = rest.first()?.as_str();
+    let pkg_sub = match sub {
+        "list" => "list",
+        "unpack" => "extract",
+        _ => return None,
+    };
+    let archive = rest.get(1)?;
+    if archive.starts_with('-') || !archive.to_ascii_lowercase().ends_with(".pkg") {
+        return None;
+    }
+    if rest[2..].iter().any(|a| a.starts_with('-')) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(rest.len());
+    out.push(pkg_sub.to_string());
+    out.extend(rest[1..].iter().cloned());
+    Some(out)
+}
+
+fn cmd_arc(rest: &[String]) -> i32 {
+    if let Some(rf) = resolve_rustyfiles_arc_exe() {
+        let tmp = rustwin_vram::paths::tmp_dir();
+        let _ = fs::create_dir_all(&tmp);
+        let status = Command::new(&rf)
+            .arg("archive")
+            .args(rest)
+            .env("TEMP", &tmp)
+            .env("TMP", &tmp)
+            .status();
+        return match status {
+            Ok(s) => s.code().unwrap_or(1),
+            Err(e) => {
+                eprintln!("ERROR launching {} archive: {e}", rf.display());
+                1
+            }
+        };
+    }
+    if let Some(pkg_args) = arc_pkg_fallback_args(rest) {
+        return cmd_pkg(&pkg_args);
+    }
+    eprintln!(
+        "rustwin arc: rustyfiles.exe not found (checked install dir, HKCU default file manager, and %LOCALAPPDATA%\\rustyfiles\\current).\n\
+         Install RustyFiles via `rustwin filemanager install --apply`, or use `rustwin pkg <inspect|list|extract> <file.pkg>` for .pkg files."
+    );
+    1
+}
+
+fn pkg_default_extract_dir(archive: &std::path::Path) -> PathBuf {
+    let stem_dir = archive.with_extension("");
+    if stem_dir != archive && !stem_dir.as_os_str().is_empty() {
+        stem_dir
+    } else {
+        let mut s = archive.as_os_str().to_os_string();
+        s.push("_extracted");
+        PathBuf::from(s)
+    }
+}
+
+fn cmd_pkg(rest: &[String]) -> i32 {
+    const PKG_USAGE: &str = "\
+Usage:
+  rustwin pkg [inspect] <file.pkg> [--json]
+  rustwin pkg list <file.pkg> [--json]
+  rustwin pkg extract <file.pkg> [out_dir] [--json]
+";
+    let mut want_json = false;
+    let mut pos: Vec<&str> = Vec::new();
+    for arg in rest {
+        match arg.as_str() {
+            "--json" => want_json = true,
+            "-h" | "--help" | "help" => {
+                print!("{PKG_USAGE}");
+                return 0;
+            }
+            a if a.starts_with('-') => {
+                let msg = format!("unknown flag '{a}'");
+                if want_json {
+                    println!(
+                        "{{\"ok\":false,\"error\":\"{}\"}}",
+                        rustwin_vram::json_escape(&msg)
+                    );
+                } else {
+                    eprintln!("ERROR: {msg}\n\n{PKG_USAGE}");
+                }
+                return 2;
+            }
+            a => pos.push(a),
+        }
+    }
+    if pos.is_empty() {
+        print!("{PKG_USAGE}");
+        return 0;
+    }
+
+    let (sub, file_arg, out_arg) = match pos[0] {
+        "inspect" | "info" | "list" | "ls" | "extract" | "unpack" | "x" => {
+            let Some(f) = pos.get(1).copied() else {
+                eprintln!("ERROR: missing <file.pkg>\n\n{PKG_USAGE}");
+                return 2;
+            };
+            let max_args = if matches!(pos[0], "extract" | "unpack" | "x") { 3 } else { 2 };
+            if pos.len() > max_args {
+                eprintln!("ERROR: too many positional arguments\n\n{PKG_USAGE}");
+                return 2;
+            }
+            (pos[0], f, pos.get(2).copied())
+        }
+        f => {
+            if pos.len() > 1 {
+                eprintln!("ERROR: unexpected argument '{}'\n\n{PKG_USAGE}", pos[1]);
+                return 2;
+            }
+            ("inspect", f, None)
+        }
+    };
+    let path = std::path::Path::new(file_arg);
+
+    match sub {
+        "inspect" | "info" => match rustwin_vram::pkg_xar::inspect_pkg_file(path) {
+            Ok(info) => {
+                if want_json {
+                    let body = info.to_json();
+                    let inner = body.strip_prefix('{').unwrap_or(&body);
+                    println!("{{\"ok\":true,{inner}");
+                } else {
+                    println!("File:        {}", info.path);
+                    println!("Size:        {} bytes", info.file_bytes);
+                    println!("Kind:        {} (magic: {})", info.kind.as_str(), info.magic_hex);
+                    println!("Description: {}", info.kind.description());
+                    println!(
+                        "Extractable: {}",
+                        if info.kind.can_extract_natively() {
+                            "yes (native zero-crate Apple XAR)"
+                        } else {
+                            "no"
+                        }
+                    );
+                    if let (Some(n), Some(bytes)) = (info.entry_count, info.total_uncompressed_bytes) {
+                        println!("Entries:     {n} ({bytes} bytes uncompressed)");
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                if want_json {
+                    println!(
+                        "{{\"ok\":false,\"error\":\"{}\"}}",
+                        rustwin_vram::json_escape(&e)
+                    );
+                } else {
+                    eprintln!("ERROR: {e}");
+                }
+                1
+            }
+        },
+        "list" | "ls" => {
+            let info = match rustwin_vram::pkg_xar::inspect_pkg_header(path) {
+                Ok(i) => i,
+                Err(e) => {
+                    if want_json {
+                        println!(
+                            "{{\"ok\":false,\"error\":\"{}\"}}",
+                            rustwin_vram::json_escape(&e)
+                        );
+                    } else {
+                        eprintln!("ERROR: {e}");
+                    }
+                    return 1;
+                }
+            };
+            if !info.kind.can_extract_natively() {
+                let msg = format!(
+                    "Unsupported .pkg container '{}': {}",
+                    info.kind.as_str(),
+                    info.kind.description()
+                );
+                if want_json {
+                    println!(
+                        "{{\"ok\":false,\"inspection\":{},\"error\":\"{}\"}}",
+                        info.to_json(),
+                        rustwin_vram::json_escape(&msg)
+                    );
+                } else {
+                    eprintln!("ERROR: {msg}");
+                }
+                return 1;
+            }
+            match rustwin_vram::pkg_xar::list_xar_file(path) {
+                Ok(entries) => {
+                    if want_json {
+                        let items: Vec<String> = entries.iter().map(|e| e.to_json()).collect();
+                        println!(
+                            "{{\"ok\":true,\"path\":\"{}\",\"count\":{},\"entries\":[{}]}}",
+                            rustwin_vram::json_escape(&path.display().to_string()),
+                            entries.len(),
+                            items.join(",")
+                        );
+                    } else {
+                        for e in &entries {
+                            let kind = if e.is_dir { "DIR " } else { "FILE" };
+                            println!("{kind} {:>10}  {}", e.size, e.path);
+                        }
+                        println!("Total: {} entries", entries.len());
+                    }
+                    0
+                }
+                Err(e) => {
+                    if want_json {
+                        println!(
+                            "{{\"ok\":false,\"error\":\"{}\"}}",
+                            rustwin_vram::json_escape(&e)
+                        );
+                    } else {
+                        eprintln!("ERROR: {e}");
+                    }
+                    1
+                }
+            }
+        }
+        "extract" | "unpack" | "x" => {
+            let out_dir = out_arg
+                .map(PathBuf::from)
+                .unwrap_or_else(|| pkg_default_extract_dir(path));
+            match rustwin_vram::pkg_xar::extract_xar_file(
+                path,
+                &out_dir,
+                rustwin_vram::pkg_xar::DEFAULT_MAX_EXTRACT_BYTES,
+            ) {
+                Ok(rep) => {
+                    if want_json {
+                        println!(
+                            "{{\"ok\":true,\"dest\":\"{}\",\"report\":{}}}",
+                            rustwin_vram::json_escape(&out_dir.display().to_string()),
+                            rep.to_json()
+                        );
+                    } else {
+                        println!(
+                            "OK: extracted {} files, {} dirs ({} bytes, {} skipped) -> {}",
+                            rep.files_extracted,
+                            rep.dirs_created,
+                            rep.bytes_written,
+                            rep.skipped_unsupported,
+                            out_dir.display()
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    if want_json {
+                        println!(
+                            "{{\"ok\":false,\"error\":\"{}\"}}",
+                            rustwin_vram::json_escape(&e)
+                        );
+                    } else {
+                        eprintln!("ERROR: {e}");
+                    }
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!("ERROR: unknown pkg action '{sub}'\n\n{PKG_USAGE}");
+            2
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
@@ -10756,5 +11184,76 @@ mod tests {
         std::fs::write(tmp.join("rustwin-hub.exe"), b"x").expect("write");
         assert_eq!(count_stale_prev_files(&[tmp.clone(), tmp.clone()]), 4);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn arc_reg_command_parser_accepts_local_rustyfiles_and_rejects_hostile_paths() {
+        let reg_quoted = "\r\nHKEY_CURRENT_USER\\Software\\Classes\\Folder\\shell\\open\\command\r\n    (Default)    REG_SZ    \"C:\\Apps\\RustyFiles\\rustyfiles.exe\" \"%1\"\r\n";
+        assert_eq!(
+            parse_reg_command_exe(reg_quoted),
+            Some(PathBuf::from(r"C:\Apps\RustyFiles\rustyfiles.exe"))
+        );
+
+        let reg_unquoted = "    (Default)    REG_SZ    C:\\Users\\Alice\\AppData\\Local\\rustyfiles\\current\\rustyfiles.exe %1\r\n";
+        assert_eq!(
+            parse_reg_command_exe(reg_unquoted),
+            Some(PathBuf::from(
+                r"C:\Users\Alice\AppData\Local\rustyfiles\current\rustyfiles.exe"
+            ))
+        );
+
+        // Non-rustyfiles handler rejected
+        let reg_other = "    (Default)    REG_SZ    \"C:\\Windows\\explorer.exe\" \"%1\"\r\n";
+        assert_eq!(parse_reg_command_exe(reg_other), None);
+
+        // UNC / network share path rejected (no SMB hijack)
+        let reg_unc = "    (Default)    REG_SZ    \"\\\\evil\\share\\rustyfiles.exe\" \"%1\"\r\n";
+        assert_eq!(parse_reg_command_exe(reg_unc), None);
+
+        // Relative path rejected
+        let reg_rel = "    (Default)    REG_SZ    rustyfiles.exe \"%1\"\r\n";
+        assert_eq!(parse_reg_command_exe(reg_rel), None);
+
+        // Empty / garbage rejected
+        assert_eq!(parse_reg_command_exe(""), None);
+    }
+
+    #[test]
+    fn pkg_default_dir_and_arc_fallback_helpers() {
+        assert_eq!(
+            pkg_default_extract_dir(std::path::Path::new(r"C:\dl\sample.pkg")),
+            PathBuf::from(r"C:\dl\sample")
+        );
+        assert_eq!(
+            pkg_default_extract_dir(std::path::Path::new(r"C:\dl\noext")),
+            PathBuf::from(r"C:\dl\noext_extracted")
+        );
+
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            arc_pkg_fallback_args(&s(&["list", r"C:\tmp\app.PKG"])),
+            Some(s(&["list", r"C:\tmp\app.PKG"]))
+        );
+        assert_eq!(
+            arc_pkg_fallback_args(&s(&["unpack", "app.pkg", "out_dir"])),
+            Some(s(&["extract", "app.pkg", "out_dir"]))
+        );
+        assert_eq!(
+            arc_pkg_fallback_args(&s(&["pack", "a.zip", "src"])),
+            None
+        );
+        assert_eq!(
+            arc_pkg_fallback_args(&s(&["list", "a.zip"])),
+            None
+        );
+        assert_eq!(
+            arc_pkg_fallback_args(&s(&["unpack", "a.pkg", "--password", "pw"])),
+            None
+        );
+        // Unexpanded REG_EXPAND_SZ must be rejected
+        assert_eq!(
+            parse_reg_command_exe("    (Default)    REG_EXPAND_SZ    \"%LOCALAPPDATA%\\rustyfiles\\rustyfiles.exe\" \"%1\""),
+            None
+        );
     }
 }

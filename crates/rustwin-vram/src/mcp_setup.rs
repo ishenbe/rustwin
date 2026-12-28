@@ -127,10 +127,12 @@ fn detect_ai_clients_in_with_claude_dir(
     let antigravity_dir = userprofile.join(".gemini").join("antigravity");
     let antigravity_cfg = antigravity_dir.join("mcp_config.json");
 
+    #[cfg(feature = "ai-ecosystem")]
     let mei_dir = userprofile.join(".mei");
+    #[cfg(feature = "ai-ecosystem")]
     let mei_cfg = mei_dir.join("mcp_servers.json");
 
-    let specs: [(&'static str, &'static str, PathBuf, &'static str, bool); 9] = [
+    let specs: Vec<(&'static str, &'static str, PathBuf, &'static str, bool)> = vec![
         (
             "claude_desktop",
             "Claude Desktop",
@@ -187,6 +189,7 @@ fn detect_ai_clients_in_with_claude_dir(
             FORMAT_JSON_MCP_SERVERS,
             antigravity_dir.is_dir(),
         ),
+        #[cfg(feature = "ai-ecosystem")]
         (
             "mei_v2",
             "Mei v2",
@@ -277,6 +280,13 @@ pub fn validate_mcp_exe_path(mcp_exe: &Path) -> Result<String, String> {
 ///   `<path>.<pid>.tmp` + `fs::rename`.
 pub fn register_rustwin_mcp(mcp_exe: &Path, dry_run: bool) -> Result<Vec<String>, String> {
     let clients = detect_ai_clients();
+    register_rustwin_mcp_for_clients(&clients, mcp_exe, dry_run)
+}
+
+/// Re-points only the clients that already have the RustWin entry, after the install moved.
+pub fn update_registered_rustwin_mcp(mcp_exe: &Path, dry_run: bool) -> Result<Vec<String>, String> {
+    let mut clients = detect_ai_clients();
+    clients.retain(|c| c.already_registered);
     register_rustwin_mcp_for_clients(&clients, mcp_exe, dry_run)
 }
 
@@ -1686,7 +1696,10 @@ mod tests {
         fs::write(&codex_cfg, orig_codex).unwrap();
 
         let detected = detect_ai_clients_in(&appdata, &profile);
+        #[cfg(feature = "ai-ecosystem")]
         assert_eq!(detected.len(), 9);
+        #[cfg(not(feature = "ai-ecosystem"))]
+        assert_eq!(detected.len(), 8);
         assert!(detected.iter().find(|c| c.id == "claude_desktop").unwrap().detected);
         assert!(detected.iter().find(|c| c.id == "codex").unwrap().detected);
         assert!(!detected.iter().find(|c| c.id == "cursor").unwrap().detected);
@@ -1694,7 +1707,10 @@ mod tests {
         assert!(!detected.iter().find(|c| c.id == "vscode").unwrap().detected);
         assert!(!detected.iter().find(|c| c.id == "gemini_cli").unwrap().detected);
         assert!(!detected.iter().find(|c| c.id == "antigravity").unwrap().detected);
+        #[cfg(feature = "ai-ecosystem")]
         assert!(!detected.iter().find(|c| c.id == "mei_v2").unwrap().detected);
+        #[cfg(not(feature = "ai-ecosystem"))]
+        assert!(detected.iter().all(|c| c.id != "mei_v2"));
         assert!(!detected.iter().find(|c| c.id == "claude_code").unwrap().detected);
 
         // Dry-run does not touch disk

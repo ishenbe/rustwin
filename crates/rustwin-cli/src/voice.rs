@@ -1409,7 +1409,7 @@ mod tests {
         assert!(hz.executed);
 
         let bt = execute_voice_command("подключить беспроводные наушники", true);
-        assert_eq!(bt.action, "open.setting.setting.bluetooth");
+        assert_eq!(bt.action, "cmd.setting.bluetooth");
 
         let o = execute_voice_command("распознай текст с экрана", true);
         assert_eq!(o.action, "ocr.snip");

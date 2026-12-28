@@ -106,8 +106,8 @@ jobs:
           foreach ($bin in $allCoreBins) {
             $bytes = [System.IO.File]::ReadAllBytes((Join-Path $PWD "target\release\$bin"))
             $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
-            foreach ($forbidden in @('Win+Shift+Alt+M','rustwind-ipc-mei-lite','ai_universe_online','D:\RustWin',$PWD.Path,'C:\Users\','Mei.exe')) {
-              if ($ascii.Contains($forbidden)) {
+            foreach ($forbidden in @('Win+Shift+Alt+M','rustwind-ipc-mei-lite','ai_universe_online','D:\RustWin',$PWD.Path,'C:\Users\','Mei.exe','AI Universe','hub-rs','Mei v2','BerryLM','ishenbe-browser','Ishenbe Browser','Ishen VPN','LFM3','EmbeddingGemma','MeiV2','studio-hub')) {
+              if ($ascii.IndexOf($forbidden, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
                 throw "GATE G6 FAILED: clean Core binary $bin leaked forbidden string '$forbidden'"
               }
             }

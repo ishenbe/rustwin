@@ -14,6 +14,11 @@ pub const APP_KEY: &str = r"HKCU\Software\Classes\Applications\rustwin-pad.exe";
 pub const APP_CMD_KEY: &str = r"HKCU\Software\Classes\Applications\rustwin-pad.exe\shell\open\command";
 pub const APP_SUPPORTED_TYPES_KEY: &str =
     r"HKCU\Software\Classes\Applications\rustwin-pad.exe\SupportedTypes";
+pub const REGISTERED_APPS_KEY: &str = r"HKCU\Software\RegisteredApplications";
+pub const PAD_CAPABILITIES_SUBKEY: &str = r"Software\RustWin\Pad\Capabilities";
+pub const PAD_CAPABILITIES_KEY: &str = r"HKCU\Software\RustWin\Pad\Capabilities";
+pub const PAD_CAPABILITIES_ASSOC_KEY: &str =
+    r"HKCU\Software\RustWin\Pad\Capabilities\FileAssociations";
 pub const TXT_SHELL_NEW_KEY: &str = r"HKCU\Software\Classes\.txt\ShellNew";
 pub const EXTENSIONS: &[&str] = &[".txt", ".log", ".ini", ".cfg", ".toml", ".md", ".json"];
 
@@ -80,7 +85,18 @@ fn pad_exe() -> PathBuf {
 }
 
 fn snapshot_path() -> PathBuf {
-    rustwin_vram::paths::data_dir().join("rustwin-pad-assoc-snapshot.tsv")
+    rustwin_vram::paths::per_user_data_dir()
+        .unwrap_or_else(rustwin_vram::paths::data_dir)
+        .join("rustwin-pad-assoc-snapshot.tsv")
+}
+
+fn find_existing_snapshot() -> Option<PathBuf> {
+    let primary = snapshot_path();
+    if primary.is_file() {
+        return Some(primary);
+    }
+    let fallback = rustwin_vram::paths::data_dir().join("rustwin-pad-assoc-snapshot.tsv");
+    fallback.is_file().then_some(fallback)
 }
 
 fn ensure_snapshot() -> Result<(), String> {
@@ -103,7 +119,57 @@ fn ensure_snapshot() -> Result<(), String> {
     Ok(())
 }
 
+/// Returns `true` when `FileExts\<ext>\OpenWithList` has no existing `MRUList` (empty or absent),
+/// so seeding `a = rustwin-pad.exe`, `MRUList = a` cannot overwrite any user's prior app preference
+/// (e.g. VS Code on `.md`/`.json`), while resolving Windows 11's `Unknown`/`OpenWith.exe` fallback
+/// when multiple `OpenWithProgids` exist without a signed `UserChoice`.
+fn should_seed_open_with_mru(existing_mru: Option<&str>, has_active_userchoice: bool) -> bool {
+    !has_active_userchoice && existing_mru.is_none_or(|m| m.trim().is_empty())
+}
+
+fn seed_empty_open_with_mru(ext: &str) -> bool {
+    let has_uc = rustwin_vram::nt_basis::active_file_userchoice_progid(ext).is_some();
+    let owl_key = format!(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\OpenWithList"
+    );
+    let existing_mru = reg_query_value(&owl_key, Some("MRUList"));
+    if !should_seed_open_with_mru(existing_mru.as_deref(), has_uc) {
+        return false;
+    }
+    let ok_a = run_silent_result(
+        "reg.exe",
+        &["add", &owl_key, "/v", "a", "/t", "REG_SZ", "/d", "rustwin-pad.exe", "/f"],
+    )
+    .is_ok();
+    let ok_mru = run_silent_result(
+        "reg.exe",
+        &["add", &owl_key, "/v", "MRUList", "/t", "REG_SZ", "/d", "a", "/f"],
+    )
+    .is_ok();
+    ok_a && ok_mru
+}
+
+fn cleanup_seeded_open_with_mru(ext: &str) {
+    let owl_key = format!(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\OpenWithList"
+    );
+    let mru = reg_query_value(&owl_key, Some("MRUList"));
+    let val_a = reg_query_value(&owl_key, Some("a"));
+    if mru.as_deref().map(str::trim) == Some("a")
+        && val_a
+            .as_deref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("rustwin-pad.exe"))
+    {
+        let _ = run_silent_result("reg.exe", &["delete", &owl_key, "/v", "a", "/f"]);
+        let _ = run_silent_result("reg.exe", &["delete", &owl_key, "/v", "MRUList", "/f"]);
+    }
+}
+
 pub fn register_associations() -> i32 {
+    register_associations_with_opts(false)
+}
+
+pub fn register_associations_with_opts(heal_dead_appx: bool) -> i32 {
     let exe = pad_exe();
     let exe_s = exe.to_string_lossy().into_owned();
     if !exe.is_file() {
@@ -157,6 +223,49 @@ pub fn register_associations() -> i32 {
         eprintln!("ERROR: failed to set Applications open command: {e}");
         return 1;
     }
+    // Register under HKCU\Software\RegisteredApplications so Windows Default Apps UI discovers RustWin Pad.
+    let _ = run_silent_result(
+        "reg.exe",
+        &[
+            "add",
+            PAD_CAPABILITIES_KEY,
+            "/v",
+            "ApplicationName",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "RustWin Pad",
+            "/f",
+        ],
+    );
+    let _ = run_silent_result(
+        "reg.exe",
+        &[
+            "add",
+            PAD_CAPABILITIES_KEY,
+            "/v",
+            "ApplicationDescription",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "Zero-VRAM native Win32 text & code editor for RustWin OS",
+            "/f",
+        ],
+    );
+    let _ = run_silent_result(
+        "reg.exe",
+        &[
+            "add",
+            REGISTERED_APPS_KEY,
+            "/v",
+            "RustWinPad",
+            "/t",
+            "REG_SZ",
+            "/d",
+            PAD_CAPABILITIES_SUBKEY,
+            "/f",
+        ],
+    );
     for ext in EXTENSIONS {
         if let Err(e) = run_silent_result(
             "reg.exe",
@@ -164,15 +273,20 @@ pub fn register_associations() -> i32 {
         ) {
             eprintln!("WARN: failed to register SupportedTypes {ext}: {e}");
         }
+        let _ = run_silent_result(
+            "reg.exe",
+            &["add", PAD_CAPABILITIES_ASSOC_KEY, "/v", ext, "/t", "REG_SZ", "/d", PROG_ID, "/f"],
+        );
     }
 
-    // Preserve native "New -> Text Document" without touching FileExts\.txt\UserChoice
+    // Preserve native "New -> Text Document" without touching healthy FileExts UserChoice
     if let Err(e) = ensure_txt_shell_new() {
         eprintln!("ERROR: failed to ensure .txt\\ShellNew: {e}");
         return 1;
     }
 
     let mut ok = 0usize;
+    let mut healed_dead = 0usize;
     for ext in EXTENSIONS {
         let ext_key = format!(r"HKCU\Software\Classes\{ext}");
         let owp = format!(r"HKCU\Software\Classes\{ext}\OpenWithProgids");
@@ -180,21 +294,76 @@ pub fn register_associations() -> i32 {
             let _ = run_silent_result("reg.exe", &["add", &owp, "/v", PROG_ID, "/t", "REG_NONE", "/f"]);
             ok += 1;
         }
+        if heal_dead_appx && rustwin_vram::nt_basis::dead_appx_file_userchoice(ext).is_some() {
+            let uc = format!(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice");
+            let ucl = format!(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoiceLatest");
+            let r1 = run_silent_result("reg.exe", &["delete", &uc, "/f"]).is_ok();
+            let r2 = run_silent_result("reg.exe", &["delete", &ucl, "/f"]).is_ok();
+            if r1 || r2 {
+                healed_dead += 1;
+            }
+        }
+        // When no UserChoice exists and OpenWithList is empty (common after uninstalling UWP Notepad
+        // and removing dead AppX UserChoice), Windows 11 falls back to OpenWith.exe whenever 2+
+        // OpenWithProgids exist (e.g. VSCode + RustWinPad). Seeding an empty OpenWithList MRU
+        // resolves cleanly to RustWinPad.File without touching extensions that already have an MRU.
+        let _ = seed_empty_open_with_mru(ext);
+    }
+    if heal_dead_appx && rustwin_vram::nt_basis::dead_appx_url_userchoice("ms-screenclip").is_some() {
+        let sc = r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\ms-screenclip\UserChoice";
+        let scl = r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\ms-screenclip\UserChoiceLatest";
+        let r1 = run_silent_result("reg.exe", &["delete", sc, "/f"]).is_ok();
+        let r2 = run_silent_result("reg.exe", &["delete", scl, "/f"]).is_ok();
+        if r1 || r2 {
+            println!("  [OK] Cleared dead uninstalled AppX UserChoice/UserChoiceLatest on ms-screenclip");
+        }
     }
     notify_assoc_changed();
+
+    // Honest post-check via real Shlwapi.dll::AssocQueryStringW
+    let mut active_pad = 0usize;
+    let mut broken_or_other: Vec<String> = Vec::new();
+    for ext in EXTENSIONS {
+        let resolved = rustwin_vram::nt_basis::query_assoc_executable(ext);
+        let points_to_pad = resolved.as_deref().is_some_and(|e| {
+            e.to_ascii_lowercase().ends_with("rustwin-pad.exe") && std::path::Path::new(e).is_file()
+        });
+        if points_to_pad {
+            active_pad += 1;
+        } else {
+            let label = resolved.unwrap_or_else(|| "<none>".into());
+            let dead = rustwin_vram::nt_basis::dead_appx_file_userchoice(ext)
+                .map(|p| format!(" [DEAD AppX UserChoice: {p}]"))
+                .unwrap_or_default();
+            broken_or_other.push(format!("{ext} -> {label}{dead}"));
+        }
+    }
     println!(
-        "  [OK] Registered RustWin Pad as HKCU handler for {ok}/{} text/code extensions ({})",
+        "  [OK] Registered RustWin Pad HKCU classes + RegisteredApplications for {ok}/{} extensions ({})",
         EXTENSIONS.len(),
         EXTENSIONS.join(", ")
     );
-    println!("  [OK] Ensured .txt\\ShellNew (NullFile) + FriendlyAppName + SupportedTypes + SHCNE_ASSOCCHANGED");
+    if healed_dead > 0 {
+        println!("  [OK] Cleared {healed_dead} dead uninstalled AppX UserChoice override(s)");
+    }
+    println!(
+        "  [VERIFY] Live AssocQueryStringW -> RustWin Pad active for {active_pad}/{} extension(s)",
+        EXTENSIONS.len()
+    );
+    for note in &broken_or_other {
+        println!("  [WARN] Effective handler overridden/broken: {note}");
+    }
+    if !broken_or_other.is_empty() && !heal_dead_appx {
+        println!("  [HINT] Re-run `rustwin pad --register --heal-dead-appx` to clear dead uninstalled AppX UserChoice keys.");
+    }
     println!("  [OK] Snapshot saved -> {}", snapshot_path().display());
     0
 }
 
 pub fn unregister_associations() -> i32 {
-    let p = snapshot_path();
-    if let Ok(text) = fs::read_to_string(&p) {
+    if let Some(p) = find_existing_snapshot()
+        && let Ok(text) = fs::read_to_string(&p)
+    {
         for line in text.lines() {
             let Some((ext, prev)) = line.split_once('\t') else {
                 continue;
@@ -217,9 +386,12 @@ pub fn unregister_associations() -> i32 {
     for ext in EXTENSIONS {
         let owp = format!(r"HKCU\Software\Classes\{ext}\OpenWithProgids");
         let _ = run_silent_result("reg.exe", &["delete", &owp, "/v", PROG_ID, "/f"]);
+        cleanup_seeded_open_with_mru(ext);
     }
     let _ = run_silent_result("reg.exe", &["delete", &format!(r"HKCU\Software\Classes\{PROG_ID}"), "/f"]);
     let _ = run_silent_result("reg.exe", &["delete", APP_KEY, "/f"]);
+    let _ = run_silent_result("reg.exe", &["delete", REGISTERED_APPS_KEY, "/v", "RustWinPad", "/f"]);
+    let _ = run_silent_result("reg.exe", &["delete", r"HKCU\Software\RustWin\Pad", "/f"]);
     notify_assoc_changed();
     println!("  [OK] Restored pre-RustWin Pad HKCU file associations");
     0
@@ -227,7 +399,8 @@ pub fn unregister_associations() -> i32 {
 
 pub fn run_pad_cmd(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--register") {
-        return register_associations();
+        let heal = args.iter().any(|a| a == "--heal-dead-appx");
+        return register_associations_with_opts(heal);
     }
     if args.iter().any(|a| a == "--unregister") {
         return unregister_associations();
@@ -290,5 +463,10 @@ mod tests {
         assert_eq!(TXT_SHELL_NEW_KEY, r"HKCU\Software\Classes\.txt\ShellNew");
         assert!(!APP_KEY.to_ascii_lowercase().contains("userchoice"));
         assert!(!PROG_ID_CMD_KEY.to_ascii_lowercase().contains("userchoice"));
+        // OpenWithList MRU seeding runs ONLY when MRUList is empty/absent AND no UserChoice exists
+        assert!(should_seed_open_with_mru(None, false));
+        assert!(should_seed_open_with_mru(Some("  "), false));
+        assert!(!should_seed_open_with_mru(Some("abc"), false));
+        assert!(!should_seed_open_with_mru(None, true));
     }
 }

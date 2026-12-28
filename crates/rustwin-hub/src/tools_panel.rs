@@ -9,11 +9,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use rustwin_vram::env_autoruns::{AutorunRisk, DeepAutorunEntry, EnvScope};
+use rustwin_vram::env_autoruns::{AutorunRisk, DeepAutorunEntry, EnvScope, EnvVarEntry};
+use rustwin_vram::fonts_core::FontEntry;
 use rustwin_vram::fs_privacy::{TraceCategory, UsbSecurityPosture};
 use rustwin_vram::locksmith::FileLockHolder;
 use rustwin_vram::minidump_ram::RamCompositionSnapshot;
 use rustwin_vram::net_diag::{HostsEntry, NetworkPulse, PingSummary};
+use rustwin_vram::os_native::{BluetoothSnapshot, VpnProfile, WifiNetwork};
 use rustwin_vram::power_tools::{AwakeGuard, CbsFaultSummary, PendingRebootReport};
 use rustwin_vram::privacy_ports::{PrivacyAccessEntry, PrivacyDevice, PrivacySnapshot};
 use rustwin_vram::radar::HungWindowInfo;
@@ -45,6 +47,7 @@ pub enum ToolsSection {
     System,
     FsPrivacy,
     Diagnostics,
+    Connectivity,
 }
 
 /// Read-only live OS utilities snapshot collected off-thread (or synchronously in `--test-render`).
@@ -74,6 +77,40 @@ pub(crate) struct DiagnosticsSnapshot {
     pub autoruns: Vec<DeepAutorunEntry>,
     pub env_user_count: usize,
     pub env_sys_count: usize,
+}
+
+/// Read-only live snapshot for `Сеть, Env и Шрифты` / `Network, Env & Fonts`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ConnectivitySnapshot {
+    pub wifi: Vec<WifiNetwork>,
+    pub wifi_error: Option<String>,
+    pub bt: BluetoothSnapshot,
+    pub vpns: Vec<VpnProfile>,
+    pub env_user: Vec<EnvVarEntry>,
+    pub env_sys: Vec<EnvVarEntry>,
+    pub fonts: Vec<FontEntry>,
+}
+
+/// Collects live read-only Wi-Fi, Bluetooth, VPN, Env Vars, and installed Fonts snapshot.
+pub(crate) fn collect_connectivity_snapshot() -> ConnectivitySnapshot {
+    let (wifi, wifi_error) = match rustwin_vram::os_native::list_wifi_networks() {
+        Ok(list) => (list, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let bt = rustwin_vram::os_native::query_bluetooth_snapshot();
+    let vpns = rustwin_vram::os_native::list_vpn_profiles();
+    let env_user = rustwin_vram::env_autoruns::list_env_vars(EnvScope::User);
+    let env_sys = rustwin_vram::env_autoruns::list_env_vars(EnvScope::System);
+    let fonts = rustwin_vram::fonts_core::list_fonts(false);
+    ConnectivitySnapshot {
+        wifi,
+        wifi_error,
+        bt,
+        vpns,
+        env_user,
+        env_sys,
+        fonts,
+    }
 }
 
 /// Collects a full live snapshot of Privacy ConsentStore, Firmware/PendingReboot/CBS, and Hung Windows.
@@ -170,6 +207,24 @@ pub(crate) enum ToolsAction {
         line_no: usize,
         enable: bool,
     },
+    WifiScan,
+    WifiConnect(String),
+    WifiDisconnect,
+    BtSetDiscoverable(bool),
+    VpnToggle {
+        name: String,
+        connect: bool,
+    },
+    EnvSetScope(EnvScope),
+    CopyEnvValue {
+        name: String,
+        value: String,
+    },
+    FontsOpenFolder {
+        user: bool,
+    },
+    FontsInstallPick,
+    FontUninstall(String),
 }
 
 type LocksmithResultSlot = Arc<Mutex<Option<Result<Vec<FileLockHolder>, String>>>>;
@@ -195,6 +250,11 @@ pub(crate) struct ToolsState {
     pub diag_loading: bool,
     pub diag_loaded: bool,
     pub diag_bg: Arc<Mutex<Option<DiagnosticsSnapshot>>>,
+    pub conn_snapshot: ConnectivitySnapshot,
+    pub conn_loading: bool,
+    pub conn_loaded: bool,
+    pub conn_bg: Arc<Mutex<Option<ConnectivitySnapshot>>>,
+    pub env_scope: EnvScope,
     pub net_pulse_bg: Arc<Mutex<Option<NetworkPulse>>>,
     pub ram_trimming: bool,
     pub net_pinging: bool,
@@ -229,6 +289,11 @@ impl Default for ToolsState {
             diag_loading: false,
             diag_loaded: false,
             diag_bg: Arc::new(Mutex::new(None)),
+            conn_snapshot: ConnectivitySnapshot::default(),
+            conn_loading: false,
+            conn_loaded: false,
+            conn_bg: Arc::new(Mutex::new(None)),
+            env_scope: EnvScope::User,
             net_pulse_bg: Arc::new(Mutex::new(None)),
             ram_trimming: false,
             net_pinging: false,
@@ -273,6 +338,15 @@ impl ToolsState {
         }
     }
 
+    pub fn with_connectivity(conn_snapshot: ConnectivitySnapshot) -> Self {
+        Self {
+            section: ToolsSection::Connectivity,
+            conn_snapshot,
+            conn_loaded: true,
+            ..Self::default()
+        }
+    }
+
     pub fn is_awake(&self) -> bool {
         self.awake_guard.is_some()
     }
@@ -282,6 +356,7 @@ impl ToolsState {
             ToolsSection::System => self.loading,
             ToolsSection::FsPrivacy => self.fs_loading,
             ToolsSection::Diagnostics => self.diag_loading,
+            ToolsSection::Connectivity => self.conn_loading,
         }
     }
 
@@ -606,21 +681,25 @@ pub(crate) fn paint(
         (ToolsSection::FsPrivacy, tr(lang, "Файлы и USB", "Files & USB")),
         (
             ToolsSection::Diagnostics,
-            tr(lang, "RAM, Сеть и Автозапуск", "RAM, Net & Autoruns"),
+            tr(lang, "RAM и Автозапуск", "RAM & Autoruns"),
+        ),
+        (
+            ToolsSection::Connectivity,
+            tr(lang, "Сеть, Env и Шрифты", "Net, Env & Fonts"),
         ),
     ];
     let pill_gap = dip(dpi, 6);
     let pill_h = dip(dpi, 28);
     let pill_y = strip_rc.top + (hdr_h - pill_h) / 2;
     let avail_w = (right_limit - (strip_rc.left + pad)).max(180);
-    let mut widths = [0i32; 3];
+    let mut widths = [0i32; 4];
     for (i, (_, lbl)) in pills.iter().enumerate() {
-        widths[i] = (measure_text_width(hdc, f_small, lbl) + dip(dpi, 24)).max(dip(dpi, 96));
+        widths[i] = (measure_text_width(hdc, f_small, lbl) + dip(dpi, 22)).max(dip(dpi, 84));
     }
-    let total_pills_w = widths[0] + widths[1] + widths[2] + pill_gap * 2;
+    let total_pills_w: i32 = widths.iter().sum::<i32>() + pill_gap * 3;
     if total_pills_w > avail_w {
-        let usable = (avail_w - pill_gap * 2).max(120);
-        let sum_raw = (widths[0] + widths[1] + widths[2]).max(1);
+        let usable = (avail_w - pill_gap * 3).max(120);
+        let sum_raw: i32 = widths.iter().sum::<i32>().max(1);
         for w in &mut widths {
             *w = ((*w as i64 * usable as i64) / sum_raw as i64).max(40) as i32;
         }
@@ -677,6 +756,642 @@ pub(crate) fn paint(
                 hover_pt, hits, tips,
             );
         }
+        ToolsSection::Connectivity => {
+            paint_connectivity_cards(
+                state, hdc, clipped_canvas, cards_area, p, f_sub, f_body, f_small, f_mono_s, dpi, lang,
+                hover_pt, hits, tips,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_connectivity_cards(
+    state: &mut ToolsState,
+    hdc: isize,
+    canvas: PixelCanvas,
+    area: Rect,
+    p: &Palette,
+    f_sub: isize,
+    f_body: isize,
+    f_small: isize,
+    f_mono_s: isize,
+    dpi: u32,
+    lang: Lang,
+    hover_pt: (i32, i32),
+    hits: &mut Vec<HitZone>,
+    tips: &mut Vec<TipZone>,
+) {
+    let gap = dip(dpi, 10);
+    let pad = dip(dpi, 12);
+    let rad = dip(dpi, 10);
+    let row_h = dip(dpi, 28);
+    let row_gap = dip(dpi, 4);
+
+    let wifi_rows = state.conn_snapshot.wifi.len().min(6);
+    let wifi_body = if wifi_rows > 0 {
+        wifi_rows as i32 * (row_h + row_gap)
+    } else {
+        dip(dpi, 28)
+    };
+    let wifi_h = dip(dpi, 54) + wifi_body + pad;
+
+    let bt_devs = state.conn_snapshot.bt.devices.len().min(6);
+    let bt_body = if bt_devs > 0 {
+        bt_devs as i32 * (row_h + row_gap)
+    } else {
+        dip(dpi, 28)
+    };
+    let bt_h = dip(dpi, 54) + bt_body + pad;
+
+    let vpn_rows = state.conn_snapshot.vpns.len().min(6);
+    let vpn_body = if vpn_rows > 0 {
+        vpn_rows as i32 * (row_h + row_gap)
+    } else {
+        dip(dpi, 28)
+    };
+    let vpn_h = dip(dpi, 54) + vpn_body + pad;
+
+    let active_envs = match state.env_scope {
+        EnvScope::User => &state.conn_snapshot.env_user,
+        EnvScope::System => &state.conn_snapshot.env_sys,
+    };
+    let env_rows = active_envs.len().min(10);
+    let env_body = if env_rows > 0 {
+        env_rows as i32 * (row_h + row_gap)
+    } else {
+        dip(dpi, 28)
+    };
+    let env_h = dip(dpi, 54) + env_body + pad;
+
+    let user_fonts: Vec<&FontEntry> = state
+        .conn_snapshot
+        .fonts
+        .iter()
+        .filter(|f| f.scope == "user")
+        .collect();
+    let sys_fonts_count = state.conn_snapshot.fonts.len().saturating_sub(user_fonts.len());
+    let mut font_display: Vec<&FontEntry> = user_fonts.iter().copied().take(8).collect();
+    if font_display.len() < 10 {
+        let rem = 10 - font_display.len();
+        font_display.extend(
+            state
+                .conn_snapshot
+                .fonts
+                .iter()
+                .filter(|f| f.scope == "system")
+                .take(rem),
+        );
+    }
+    let font_rows = font_display.len();
+    let font_body = if font_rows > 0 {
+        font_rows as i32 * (row_h + row_gap)
+    } else {
+        dip(dpi, 28)
+    };
+    let font_h = dip(dpi, 56) + font_body + pad;
+
+    let total_nat_h = wifi_h + gap + bt_h + gap + vpn_h + gap + env_h + gap + font_h + dip(dpi, 12);
+    let max_scroll = (total_nat_h - area.height()).max(0);
+    state.max_scroll = max_scroll;
+    state.scroll = state.scroll.clamp(0, max_scroll);
+
+    let sb_reserve = if max_scroll > 0 { dip(dpi, 10) } else { 0 };
+    let content_w = (area.width() - sb_reserve).max(200);
+    let clip_rc = Rect::new(area.left, area.top, content_w, area.height());
+    let hits_start = hits.len();
+    let tips_start = tips.len();
+    let clip_rgn = unsafe { CreateRectRgn(clip_rc.left, clip_rc.top, clip_rc.right, clip_rc.bottom) };
+    if clip_rgn != 0 {
+        unsafe {
+            let _ = SelectClipRgn(hdc, clip_rgn);
+        }
+    }
+
+    let mut cy = area.top - state.scroll;
+
+    // ── Card 1: Wi-Fi (wlanapi.dll) ───────────────────────────────────────────
+    let wifi_rc = Rect::new(area.left, cy, content_w, wifi_h);
+    draw_round_box(hdc, wifi_rc, p.surface, p.border, rad);
+    draw_top_specular(hdc, wifi_rc, p.specular, rad);
+    let _ = canvas;
+    let btn_h = dip(dpi, 26);
+    let scan_w = dip(dpi, 104);
+    let disc_w = dip(dpi, 104);
+    let scan_rc = Rect::new(wifi_rc.right - pad - scan_w, wifi_rc.top + dip(dpi, 10), scan_w, btn_h);
+    let disc_rc = Rect::new(scan_rc.left - dip(dpi, 6) - disc_w, scan_rc.top, disc_w, btn_h);
+    draw_action_btn(
+        hdc,
+        f_small,
+        p,
+        dpi,
+        hover_pt,
+        scan_rc,
+        tr(lang, "Сканировать", "Scan Wi-Fi"),
+        p.accent,
+        contrasting_ink(p.accent),
+        Some(ToolsAction::WifiScan),
+        hits,
+    );
+    draw_action_btn(
+        hdc,
+        f_small,
+        p,
+        dpi,
+        hover_pt,
+        disc_rc,
+        tr(lang, "Отключить", "Disconnect"),
+        p.pill_bg,
+        p.text,
+        Some(ToolsAction::WifiDisconnect),
+        hits,
+    );
+    draw_text(
+        hdc,
+        f_sub,
+        p.text,
+        tr(lang, "Wi-Fi сети (нативный wlanapi.dll)", "Wi-Fi Networks (native wlanapi.dll)"),
+        Rect::new(wifi_rc.left + pad, wifi_rc.top + dip(dpi, 10), (disc_rc.left - wifi_rc.left - pad * 2).max(0), dip(dpi, 22)),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    let mut ry = wifi_rc.top + dip(dpi, 46);
+    if wifi_rows == 0 {
+        let msg = state.conn_snapshot.wifi_error.as_deref().unwrap_or(tr(
+            lang,
+            "Wi-Fi адаптер отсутствует или сети не найдены (ПК на Ethernet)",
+            "No Wi-Fi adapter or networks found (Ethernet workstation)",
+        ));
+        draw_text(
+            hdc,
+            f_small,
+            p.muted,
+            msg,
+            Rect::new(wifi_rc.left + pad, ry, content_w - pad * 2, dip(dpi, 24)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    } else {
+        for net in state.conn_snapshot.wifi.iter().take(6) {
+            let rrc = Rect::new(wifi_rc.left + pad, ry, content_w - pad * 2, row_h);
+            draw_round_box(hdc, rrc, p.surface_alt, p.border, dip(dpi, 6));
+            let act_w = dip(dpi, 96);
+            let act_rc = Rect::new(rrc.right - act_w - dip(dpi, 4), rrc.top + dip(dpi, 2), act_w, row_h - dip(dpi, 4));
+            if net.connected {
+                draw_round_box(hdc, act_rc, p.green, p.green, dip(dpi, 5));
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    contrasting_ink(p.green),
+                    tr(lang, "ПОДКЛЮЧЁН", "CONNECTED"),
+                    act_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            } else if !net.profile_name.is_empty() {
+                draw_action_btn(
+                    hdc,
+                    f_small,
+                    p,
+                    dpi,
+                    hover_pt,
+                    act_rc,
+                    tr(lang, "Подключить", "Connect"),
+                    p.pill_bg,
+                    p.text,
+                    Some(ToolsAction::WifiConnect(net.profile_name.clone())),
+                    hits,
+                );
+            } else {
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    p.muted,
+                    tr(lang, "Нет профиля", "Unsaved"),
+                    act_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            let sec = if net.secured { "WPA" } else { "OPEN" };
+            let line = format!("{}  ·  {}%  ·  {sec}", net.ssid, net.signal_pct);
+            draw_text(
+                hdc,
+                f_body,
+                p.text,
+                &line,
+                Rect::new(rrc.left + dip(dpi, 10), rrc.top, act_rc.left - rrc.left - dip(dpi, 16), row_h),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            ry += row_h + row_gap;
+        }
+    }
+    cy += wifi_h + gap;
+
+    // ── Card 2: Bluetooth (BluetoothAPIs.dll) ─────────────────────────────────
+    let bt_rc = Rect::new(area.left, cy, content_w, bt_h);
+    draw_round_box(hdc, bt_rc, p.surface, p.border, rad);
+    draw_top_specular(hdc, bt_rc, p.specular, rad);
+    let any_disc = state.conn_snapshot.bt.radios.iter().any(|r| r.discoverable);
+    let disc_btn_w = dip(dpi, 152);
+    let bt_btn_rc = Rect::new(bt_rc.right - pad - disc_btn_w, bt_rc.top + dip(dpi, 10), disc_btn_w, btn_h);
+    if state.conn_snapshot.bt.available {
+        draw_action_btn(
+            hdc,
+            f_small,
+            p,
+            dpi,
+            hover_pt,
+            bt_btn_rc,
+            if any_disc {
+                tr(lang, "Видимость: ВКЛ", "Discoverable: ON")
+            } else {
+                tr(lang, "Видимость: ВЫКЛ", "Discoverable: OFF")
+            },
+            if any_disc { p.green } else { p.pill_bg },
+            if any_disc { contrasting_ink(p.green) } else { p.text },
+            Some(ToolsAction::BtSetDiscoverable(!any_disc)),
+            hits,
+        );
+    }
+    let radio_summary = if let Some(r) = state.conn_snapshot.bt.radios.first() {
+        format!("Bluetooth · {} ({})", r.name, r.address)
+    } else if state.conn_snapshot.bt.available {
+        tr(lang, "Bluetooth (адаптер активен)", "Bluetooth (radio active)").to_string()
+    } else {
+        tr(lang, "Bluetooth (адаптер не обнаружен)", "Bluetooth (no radio detected)").to_string()
+    };
+    draw_text(
+        hdc,
+        f_sub,
+        p.text,
+        &radio_summary,
+        Rect::new(bt_rc.left + pad, bt_rc.top + dip(dpi, 10), (bt_btn_rc.left - bt_rc.left - pad * 2).max(0), dip(dpi, 22)),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    let mut bry = bt_rc.top + dip(dpi, 46);
+    if bt_devs == 0 {
+        draw_text(
+            hdc,
+            f_small,
+            p.muted,
+            tr(lang, "Сопряжённых Bluetooth-устройств не найдено", "No paired Bluetooth devices found"),
+            Rect::new(bt_rc.left + pad, bry, content_w - pad * 2, dip(dpi, 24)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    } else {
+        for dev in state.conn_snapshot.bt.devices.iter().take(6) {
+            let rrc = Rect::new(bt_rc.left + pad, bry, content_w - pad * 2, row_h);
+            draw_round_box(hdc, rrc, p.surface_alt, p.border, dip(dpi, 6));
+            let badge_w = dip(dpi, 94);
+            let brc = Rect::new(rrc.right - badge_w - dip(dpi, 4), rrc.top + dip(dpi, 3), badge_w, row_h - dip(dpi, 6));
+            let bcol = if dev.connected { p.green } else { p.pill_bg };
+            draw_round_box(hdc, brc, bcol, p.border, dip(dpi, 5));
+            draw_text(
+                hdc,
+                f_mono_s,
+                if dev.connected { contrasting_ink(p.green) } else { p.muted },
+                if dev.connected { tr(lang, "АКТИВНО", "CONNECTED") } else { tr(lang, "СОПРЯЖЕНО", "PAIRED") },
+                brc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            let line = format!("{}  ·  {}  ·  {}", dev.name, dev.category, dev.address);
+            draw_text(
+                hdc,
+                f_body,
+                p.text,
+                &line,
+                Rect::new(rrc.left + dip(dpi, 10), rrc.top, brc.left - rrc.left - dip(dpi, 16), row_h),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            bry += row_h + row_gap;
+        }
+    }
+    cy += bt_h + gap;
+
+    // ── Card 3: VPN (rasapi32.dll) ────────────────────────────────────────────
+    let vpn_rc = Rect::new(area.left, cy, content_w, vpn_h);
+    draw_round_box(hdc, vpn_rc, p.surface, p.border, rad);
+    draw_top_specular(hdc, vpn_rc, p.specular, rad);
+    draw_text(
+        hdc,
+        f_sub,
+        p.text,
+        tr(lang, "VPN профили (нативный rasapi32.dll)", "VPN Profiles (native rasapi32.dll)"),
+        Rect::new(vpn_rc.left + pad, vpn_rc.top + dip(dpi, 10), content_w - pad * 2, dip(dpi, 22)),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    let mut vry = vpn_rc.top + dip(dpi, 46);
+    if vpn_rows == 0 {
+        draw_text(
+            hdc,
+            f_small,
+            p.muted,
+            tr(lang, "VPN-подключения RAS/TUN не настроены", "No RAS/TUN VPN profiles configured"),
+            Rect::new(vpn_rc.left + pad, vry, content_w - pad * 2, dip(dpi, 24)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    } else {
+        for vpn in state.conn_snapshot.vpns.iter().take(6) {
+            let rrc = Rect::new(vpn_rc.left + pad, vry, content_w - pad * 2, row_h);
+            draw_round_box(hdc, rrc, p.surface_alt, p.border, dip(dpi, 6));
+            let act_w = dip(dpi, 108);
+            let act_rc = Rect::new(rrc.right - act_w - dip(dpi, 4), rrc.top + dip(dpi, 2), act_w, row_h - dip(dpi, 4));
+            if vpn.kind == "ras" {
+                draw_action_btn(
+                    hdc,
+                    f_small,
+                    p,
+                    dpi,
+                    hover_pt,
+                    act_rc,
+                    if vpn.connected {
+                        tr(lang, "Отключить", "Disconnect")
+                    } else {
+                        tr(lang, "Подключить", "Connect")
+                    },
+                    if vpn.connected { p.coral } else { p.accent },
+                    contrasting_ink(if vpn.connected { p.coral } else { p.accent }),
+                    Some(ToolsAction::VpnToggle {
+                        name: vpn.name.clone(),
+                        connect: !vpn.connected,
+                    }),
+                    hits,
+                );
+            } else {
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    if vpn.connected { p.green } else { p.muted },
+                    if vpn.connected { "TUN UP" } else { "TUN" },
+                    act_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            let line = format!("{}  ·  {} ({})", vpn.name, vpn.kind.to_ascii_uppercase(), vpn.device);
+            draw_text(
+                hdc,
+                f_body,
+                p.text,
+                &line,
+                Rect::new(rrc.left + dip(dpi, 10), rrc.top, act_rc.left - rrc.left - dip(dpi, 16), row_h),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            vry += row_h + row_gap;
+        }
+    }
+    cy += vpn_h + gap;
+
+    // ── Card 4: Environment Variables (HKCU / HKLM) ───────────────────────────
+    let env_rc = Rect::new(area.left, cy, content_w, env_h);
+    draw_round_box(hdc, env_rc, p.surface, p.border, rad);
+    draw_top_specular(hdc, env_rc, p.specular, rad);
+    let scope_w = dip(dpi, 94);
+    let sys_btn = Rect::new(env_rc.right - pad - scope_w, env_rc.top + dip(dpi, 10), scope_w, btn_h);
+    let usr_btn = Rect::new(sys_btn.left - dip(dpi, 6) - scope_w, sys_btn.top, scope_w, btn_h);
+    draw_action_btn(
+        hdc,
+        f_small,
+        p,
+        dpi,
+        hover_pt,
+        usr_btn,
+        &format!("User ({})", state.conn_snapshot.env_user.len()),
+        if state.env_scope == EnvScope::User { p.accent } else { p.pill_bg },
+        if state.env_scope == EnvScope::User { contrasting_ink(p.accent) } else { p.text },
+        Some(ToolsAction::EnvSetScope(EnvScope::User)),
+        hits,
+    );
+    draw_action_btn(
+        hdc,
+        f_small,
+        p,
+        dpi,
+        hover_pt,
+        sys_btn,
+        &format!("System ({})", state.conn_snapshot.env_sys.len()),
+        if state.env_scope == EnvScope::System { p.accent } else { p.pill_bg },
+        if state.env_scope == EnvScope::System { contrasting_ink(p.accent) } else { p.text },
+        Some(ToolsAction::EnvSetScope(EnvScope::System)),
+        hits,
+    );
+    let env_hdr = if active_envs.len() > 10 {
+        let extra = active_envs.len() - 10;
+        if lang == Lang::Ru {
+            format!("Переменные среды (показано 10 из {}, +{extra} ещё)", active_envs.len())
+        } else {
+            format!("Environment Variables (showing 10 of {}, +{extra} more)", active_envs.len())
+        }
+    } else {
+        tr(lang, "Переменные среды (PATH / Environment)", "Environment Variables (PATH / Env)")
+            .to_string()
+    };
+    draw_text(
+        hdc,
+        f_sub,
+        p.text,
+        &env_hdr,
+        Rect::new(env_rc.left + pad, env_rc.top + dip(dpi, 10), (usr_btn.left - env_rc.left - pad * 2).max(0), dip(dpi, 22)),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    let mut ery = env_rc.top + dip(dpi, 46);
+    if env_rows == 0 {
+        draw_text(
+            hdc,
+            f_small,
+            p.muted,
+            tr(lang, "Переменные не найдены", "No environment variables found"),
+            Rect::new(env_rc.left + pad, ery, content_w - pad * 2, dip(dpi, 24)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    } else {
+        for ev in active_envs.iter().take(10) {
+            let rrc = Rect::new(env_rc.left + pad, ery, content_w - pad * 2, row_h);
+            draw_round_box(hdc, rrc, p.surface_alt, p.border, dip(dpi, 6));
+            let copy_w = dip(dpi, 112);
+            let crc = Rect::new(rrc.right - copy_w - dip(dpi, 4), rrc.top + dip(dpi, 2), copy_w, row_h - dip(dpi, 4));
+            draw_action_btn(
+                hdc,
+                f_small,
+                p,
+                dpi,
+                hover_pt,
+                crc,
+                tr(lang, "Копировать", "Copy"),
+                p.pill_bg,
+                p.text,
+                Some(ToolsAction::CopyEnvValue {
+                    name: ev.name.clone(),
+                    value: ev.value.clone(),
+                }),
+                hits,
+            );
+            let name_w = dip(dpi, 210).min(((crc.left - rrc.left) / 3).max(60));
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.cyan,
+                &ev.name,
+                Rect::new(rrc.left + dip(dpi, 10), rrc.top, name_w, row_h),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_text(
+                hdc,
+                f_mono_s,
+                p.muted,
+                &ev.value,
+                Rect::new(rrc.left + dip(dpi, 16) + name_w, rrc.top, (crc.left - rrc.left - name_w - dip(dpi, 22)).max(60), row_h),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            ery += row_h + row_gap;
+        }
+    }
+    cy += env_h + gap;
+
+    // ── Card 5: Installed Fonts (System + User + COM Installer) ───────────────
+    let font_rc = Rect::new(area.left, cy, content_w, font_h);
+    draw_round_box(hdc, font_rc, p.surface, p.border, rad);
+    draw_top_specular(hdc, font_rc, p.specular, rad);
+    let inst_w = dip(dpi, 132);
+    let open_w = dip(dpi, 118);
+    let inst_rc = Rect::new(font_rc.right - pad - inst_w, font_rc.top + dip(dpi, 10), inst_w, btn_h);
+    let open_rc = Rect::new(inst_rc.left - dip(dpi, 6) - open_w, inst_rc.top, open_w, btn_h);
+    draw_action_btn(
+        hdc,
+        f_small,
+        p,
+        dpi,
+        hover_pt,
+        inst_rc,
+        tr(lang, "+ Установить шрифт", "+ Install Font"),
+        p.accent,
+        contrasting_ink(p.accent),
+        Some(ToolsAction::FontsInstallPick),
+        hits,
+    );
+    draw_action_btn(
+        hdc,
+        f_small,
+        p,
+        dpi,
+        hover_pt,
+        open_rc,
+        tr(lang, "Папка шрифтов", "Fonts Folder"),
+        p.pill_bg,
+        p.text,
+        Some(ToolsAction::FontsOpenFolder { user: false }),
+        hits,
+    );
+    let font_extra = state.conn_snapshot.fonts.len().saturating_sub(font_rows);
+    let font_hdr = if lang == Lang::Ru {
+        if font_extra > 0 {
+            format!(
+                "Шрифты Windows ({} всего: {} сист., {} польз. · +{font_extra} ещё)",
+                state.conn_snapshot.fonts.len(),
+                sys_fonts_count,
+                user_fonts.len()
+            )
+        } else {
+            format!(
+                "Шрифты Windows ({} всего: {} сист., {} польз.)",
+                state.conn_snapshot.fonts.len(),
+                sys_fonts_count,
+                user_fonts.len()
+            )
+        }
+    } else if font_extra > 0 {
+        format!(
+            "Windows Fonts ({} total: {} system, {} user · +{font_extra} more)",
+            state.conn_snapshot.fonts.len(),
+            sys_fonts_count,
+            user_fonts.len()
+        )
+    } else {
+        format!(
+            "Windows Fonts ({} total: {} system, {} user)",
+            state.conn_snapshot.fonts.len(),
+            sys_fonts_count,
+            user_fonts.len()
+        )
+    };
+    draw_text(
+        hdc,
+        f_sub,
+        p.text,
+        &font_hdr,
+        Rect::new(font_rc.left + pad, font_rc.top + dip(dpi, 10), (open_rc.left - font_rc.left - pad * 2).max(0), dip(dpi, 22)),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    let mut fry = font_rc.top + dip(dpi, 48);
+    if font_rows == 0 {
+        draw_text(
+            hdc,
+            f_small,
+            p.muted,
+            tr(lang, "Шрифты ещё не просканированы", "Fonts not scanned yet"),
+            Rect::new(font_rc.left + pad, fry, content_w - pad * 2, dip(dpi, 24)),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    } else {
+        for fe in font_display {
+            let rrc = Rect::new(font_rc.left + pad, fry, content_w - pad * 2, row_h);
+            draw_round_box(hdc, rrc, p.surface_alt, p.border, dip(dpi, 6));
+            let act_w = dip(dpi, 84);
+            let act_rc = Rect::new(rrc.right - act_w - dip(dpi, 4), rrc.top + dip(dpi, 2), act_w, row_h - dip(dpi, 4));
+            if fe.scope == "user" {
+                draw_action_btn(
+                    hdc,
+                    f_small,
+                    p,
+                    dpi,
+                    hover_pt,
+                    act_rc,
+                    tr(lang, "Удалить", "Remove"),
+                    p.coral,
+                    contrasting_ink(p.coral),
+                    Some(ToolsAction::FontUninstall(fe.name.clone())),
+                    hits,
+                );
+            } else {
+                draw_text(
+                    hdc,
+                    f_mono_s,
+                    p.muted,
+                    "SYSTEM",
+                    act_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            let kb = (fe.bytes / 1024).max(1);
+            let badge = if fe.scope == "user" { "USR" } else { "SYS" };
+            let line = format!("[{badge}] {}  ·  {kb} KiB", fe.name);
+            draw_text(
+                hdc,
+                f_body,
+                p.text,
+                &line,
+                Rect::new(rrc.left + dip(dpi, 10), rrc.top, act_rc.left - rrc.left - dip(dpi, 16), row_h),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            fry += row_h + row_gap;
+        }
+    }
+
+    clip_hits_to_rect(hits, hits_start, clip_rc);
+    clip_tips_to_rect(tips, tips_start, clip_rc);
+    if clip_rgn != 0 {
+        unsafe {
+            let _ = SelectClipRgn(hdc, 0);
+            let _ = DeleteObject(clip_rgn);
+        }
+    }
+    if max_scroll > 0 {
+        let sb_x = area.right - dip(dpi, 6);
+        draw_scrollbar(
+            hdc,
+            Rect::new(sb_x, area.top, dip(dpi, 4), area.height()),
+            state.scroll as usize,
+            area.height() as usize,
+            total_nat_h as usize,
+            p.track,
+            p.border,
+        );
     }
 }
 

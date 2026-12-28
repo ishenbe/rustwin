@@ -9,5 +9,9 @@ license.workspace = true
 name = "rustwin-palette"
 path = "src/main.rs"
 
+[features]
+default = []
+ai-ecosystem = ["rustwin-vram/ai-ecosystem"]
+
 [dependencies]
 rustwin-vram = { path = "../rustwin-vram" }

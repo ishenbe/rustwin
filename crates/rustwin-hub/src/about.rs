@@ -1089,23 +1089,6 @@ pub(crate) fn paint_about(ctx: &mut AboutCtx<'_>) {
         log_btn_w,
         dip(dpi, 28),
     );
-    draw_text(
-        hdc,
-        ctx.f_title,
-        p.text,
-        &format!(
-            "RustWin OS v{version} · {}",
-            tr(lang, "Справка, хоткеи и лицензия", "About, Hotkeys & License")
-        ),
-        Rect::new(
-            top_rc.left + ip,
-            y,
-            (btn_rc.left - (top_rc.left + ip) - dip(dpi, 12)).max(dip(dpi, 120)),
-            dip(dpi, 28),
-        ),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-    );
-
     draw_about_btn(
         ctx,
         btn_rc,
@@ -1119,6 +1102,45 @@ pub(crate) fn paint_about(ctx: &mut AboutCtx<'_>) {
         },
         HitAction::OpenDataDir,
     );
+    let mut settings_left = btn_rc.left;
+    for (label, action) in [
+        (tr(lang, "Импорт настроек", "Import settings"), HitAction::ImportSettings),
+        (tr(lang, "Экспорт настроек", "Export settings"), HitAction::ExportSettings),
+    ] {
+        let w = measure_text_width(hdc, ctx.f_small, label) + dip(dpi, 24);
+        let rc = Rect::new(settings_left - dip(dpi, 8) - w, y, w, dip(dpi, 28));
+        draw_about_btn(
+            ctx,
+            rc,
+            label,
+            AboutBtnStyle {
+                bg: p.pill_bg,
+                hover_bg: p.hover,
+                border: p.border,
+                hover_border: p.accent,
+                fg: p.cyan,
+            },
+            action,
+        );
+        settings_left = rc.left;
+    }
+    draw_text(
+        hdc,
+        ctx.f_title,
+        p.text,
+        &format!(
+            "RustWin OS v{version} · {}",
+            tr(lang, "Справка, хоткеи и лицензия", "About, Hotkeys & License")
+        ),
+        Rect::new(
+            top_rc.left + ip,
+            y,
+            (settings_left - (top_rc.left + ip) - dip(dpi, 12)).max(dip(dpi, 120)),
+            dip(dpi, 28),
+        ),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+
     y += dip(dpi, 34);
 
     let cached_paths = cached_about_paths();

@@ -16,7 +16,10 @@ pub const DESKTOP_COUNT: u8 = 6;
 pub const DESKTOP_NAMES: [&str; 6] = [
     "Основной",
     "Код / IDE",
+    #[cfg(feature = "ai-ecosystem")]
     "AI / Мэй",
+    #[cfg(not(feature = "ai-ecosystem"))]
+    "AI / Compute",
     "3D / UE5",
     "Медиа",
     "Фон",

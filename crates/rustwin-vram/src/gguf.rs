@@ -71,6 +71,15 @@ pub struct GgufModelInfo {
     pub shard_count: u32,
     pub total_weight_bytes: u64,
     pub n_layers: u32,
+    /// Number of physical layers that actually allocate token-scaling attention KV cache.
+    /// Equal to `n_layers` for standard transformers; smaller for hybrid linear-attention/SSM/Dory2 models.
+    pub kv_layer_count: u32,
+    /// Exact sum of KV heads across all attention layers (handles heterogeneous per-layer KV head arrays).
+    pub total_kv_heads_across_layers: u64,
+    /// Looped-depth recurrence count (1 for standard models; e.g. 4 for NVIDIA Dory2.0 with last-loop KV cache).
+    pub recurrent_loops: u32,
+    /// Fixed per-sequence recurrent/SSM/linear-attention state bytes (constant w.r.t. context length).
+    pub recurrent_state_bytes: u64,
     pub n_embd: u32,
     pub n_head: u32,
     pub n_head_kv: u32,
@@ -84,17 +93,35 @@ impl GgufModelInfo {
         self.total_weight_bytes as f64 / (1024.0 * 1024.0)
     }
 
-    /// Exact GQA KV-cache footprint in MiB for `ctx_tokens` and `kv_quant`.
+    /// Fixed-size recurrent / linear-attention (e.g. Gated DeltaProduct, Mamba/SSM) state footprint in MiB.
+    pub fn recurrent_state_mib(&self) -> f64 {
+        self.recurrent_state_bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    /// Exact GQA / hybrid attention KV-cache footprint in MiB for `ctx_tokens` and `kv_quant`.
+    /// For looped hybrids with last-loop KV caching (e.g. NVIDIA Dory2.0), KV scales only with
+    /// physical full-attention layers (`total_kv_heads_across_layers`) and stays invariant to `recurrent_loops`.
     pub fn kv_cache_mib(&self, ctx_tokens: u32, kv_quant: KvQuant) -> f64 {
-        if self.n_layers == 0 || self.n_head_kv == 0 || ctx_tokens == 0 {
+        if ctx_tokens == 0 {
             return 0.0;
         }
+        let total_kv_heads = if self.total_kv_heads_across_layers > 0 {
+            self.total_kv_heads_across_layers
+        } else if self.n_layers > 0 && self.n_head_kv > 0 {
+            let eff_layers = if self.kv_layer_count > 0 {
+                self.kv_layer_count
+            } else {
+                self.n_layers
+            };
+            u64::from(eff_layers).saturating_mul(u64::from(self.n_head_kv))
+        } else {
+            return 0.0;
+        };
         let k_dim = u64::from(self.head_dim_k.max(1));
         let v_dim = u64::from(self.head_dim_v.max(1));
-        let elems_per_token_per_layer = u64::from(self.n_head_kv).saturating_mul(k_dim + v_dim);
-        let total_elems = u64::from(self.n_layers)
+        let total_elems = total_kv_heads
             .saturating_mul(u64::from(ctx_tokens))
-            .saturating_mul(elems_per_token_per_layer);
+            .saturating_mul(k_dim.saturating_add(v_dim));
         (total_elems as f64 * kv_quant.bytes_per_elem()) / (1024.0 * 1024.0)
     }
 
@@ -140,6 +167,7 @@ pub struct GgufFitReport {
     pub kv_quant: KvQuant,
     pub weights_mib: f64,
     pub kv_cache_mib: f64,
+    pub recurrent_state_mib: f64,
     pub runtime_overhead_mib: f64,
     pub total_required_mib: f64,
     pub gpu_name: String,
@@ -168,7 +196,7 @@ impl GgufFitReport {
             })
             .collect();
         format!(
-            "{{\"ok\":true,\"verdict\":\"{}\",\"summary\":\"{}\",\"model\":{{\"name\":\"{}\",\"architecture\":\"{}\",\"quant\":\"{}\",\"shards\":{},\"layers\":{},\"n_embd\":{},\"n_head\":{},\"n_head_kv\":{},\"train_ctx\":{}}},\"context_tokens\":{},\"kv_quant\":\"{}\",\"weights_mib\":{:.1},\"kv_cache_mib\":{:.1},\"runtime_overhead_mib\":{:.1},\"total_required_mib\":{:.1},\"gpu_name\":\"{}\",\"gpu_total_mib\":{},\"gpu_used_mib\":{},\"gpu_free_mib\":{},\"reclaimable_desktop_mib\":{:.1},\"recommended_ngl\":{},\"reclaim_candidates\":[{}]}}",
+            "{{\"ok\":true,\"verdict\":\"{}\",\"summary\":\"{}\",\"model\":{{\"name\":\"{}\",\"architecture\":\"{}\",\"quant\":\"{}\",\"shards\":{},\"layers\":{},\"kv_layers\":{},\"recurrent_loops\":{},\"n_embd\":{},\"n_head\":{},\"n_head_kv\":{},\"train_ctx\":{}}},\"context_tokens\":{},\"kv_quant\":\"{}\",\"weights_mib\":{:.1},\"kv_cache_mib\":{:.1},\"recurrent_state_mib\":{:.1},\"runtime_overhead_mib\":{:.1},\"total_required_mib\":{:.1},\"gpu_name\":\"{}\",\"gpu_total_mib\":{},\"gpu_used_mib\":{},\"gpu_free_mib\":{},\"reclaimable_desktop_mib\":{:.1},\"recommended_ngl\":{},\"reclaim_candidates\":[{}]}}",
             self.verdict.as_str(),
             json_escape(&self.summary),
             json_escape(&self.model.name),
@@ -176,6 +204,8 @@ impl GgufFitReport {
             json_escape(&self.model.quant_label),
             self.model.shard_count,
             self.model.n_layers,
+            self.model.kv_layer_count,
+            self.model.recurrent_loops,
             self.model.n_embd,
             self.model.n_head,
             self.model.n_head_kv,
@@ -184,6 +214,7 @@ impl GgufFitReport {
             self.kv_quant.as_str(),
             self.weights_mib,
             self.kv_cache_mib,
+            self.recurrent_state_mib,
             self.runtime_overhead_mib,
             self.total_required_mib,
             json_escape(&self.gpu_name),
@@ -396,6 +427,49 @@ fn read_u64_scalar<R: Read>(r: &mut R, vtype: u32, g: &mut HeaderGuard) -> Resul
     Ok(res)
 }
 
+/// Reads a GGUF `ARRAY` (`vtype == 9`) of integer scalars up to `max_keep` elements (used for
+/// per-layer hybrid KV head arrays such as `dory2.attention.head_count_kv`, `nemotron_h`, `jamba`, `lfm2`).
+/// Negative signed elements clamp to 0 without desyncing the stream; oversized arrays fail closed or skip safely.
+fn read_u64_array_capped<R: Read + Seek>(
+    r: &mut R,
+    g: &mut HeaderGuard,
+    max_keep: usize,
+) -> Result<Option<Vec<u64>>, String> {
+    let elem_type = read_u32_le(r)?;
+    let count = read_u64_le(r)?;
+    g.account(12)?;
+    if count > MAX_ARRAY_LEN {
+        return Err(format!(
+            "GGUF array exceeds safety cap ({count} > {MAX_ARRAY_LEN})"
+        ));
+    }
+    let Some(elem_sz) = fixed_scalar_size(elem_type) else {
+        for _ in 0..count {
+            skip_gguf_value(r, elem_type, 1, g)?;
+        }
+        return Ok(None);
+    };
+    let is_int_type = matches!(elem_type, 0..=5 | 10 | 11);
+    if !is_int_type || count == 0 || count > max_keep as u64 {
+        let total = count
+            .checked_mul(elem_sz)
+            .ok_or("GGUF array byte size overflow")?;
+        skip_bytes(r, total, g)?;
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        match read_u64_scalar(r, elem_type, g)? {
+            ScalarRead::Uint(v) => out.push(v),
+            ScalarRead::ConsumedNonUint => out.push(0),
+            ScalarRead::NotScalar => {
+                return Err(format!("unexpected non-scalar GGUF array element type {elem_type}"));
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
 fn file_type_label(ft: u32) -> &'static str {
     match ft {
         0 => "F32",
@@ -510,6 +584,7 @@ pub fn parse_gguf_header_reader<R: Read + Seek>(
     let mut name = String::new();
     let mut file_type: Option<u32> = None;
     let mut ints: Vec<(String, u64)> = Vec::new();
+    let mut kv_heads_per_layer: Option<(String, Vec<u64>)> = None;
 
     for _ in 0..kv_count {
         let key_opt = read_gguf_string_capped(reader, &mut guard, MAX_KEY_LEN)?;
@@ -545,13 +620,35 @@ pub fn parse_gguf_header_reader<R: Read + Seek>(
                 }
             }
         }
+        if key.ends_with(".attention.head_count_kv") && vtype == 9 {
+            if let Some(arr) = read_u64_array_capped(reader, &mut guard, 512)? {
+                kv_heads_per_layer = Some((key, arr));
+            }
+            continue;
+        }
         let want_int = key.ends_with(".block_count")
             || key.ends_with(".embedding_length")
             || key.ends_with(".attention.head_count")
             || key.ends_with(".attention.head_count_kv")
             || key.ends_with(".attention.key_length")
             || key.ends_with(".attention.value_length")
-            || key.ends_with(".context_length");
+            || key.ends_with(".context_length")
+            || key.ends_with(".recurrent_loops")
+            || key.ends_with(".n_recurrent_loops")
+            || key.ends_with(".loop_count")
+            || key.ends_with(".recurrent_layers")
+            || key.ends_with(".n_recurrent_layers")
+            || key.ends_with(".full_attention_layers")
+            || key.ends_with(".linear_attention_layers")
+            || key.ends_with(".linear_num_value_heads")
+            || key.ends_with(".linear_value_head_dim")
+            || key.ends_with(".linear_key_head_dim")
+            || key.ends_with(".linear_conv_kernel_dim")
+            || key.ends_with(".ssm.conv_kernel")
+            || key.ends_with(".ssm.state_size")
+            || key.ends_with(".ssm.inner_size")
+            || key.ends_with(".ssm.group_count")
+            || key.ends_with(".ssm.time_step_rank");
         if want_int {
             match read_u64_scalar(reader, vtype, &mut guard)? {
                 ScalarRead::Uint(v) => {
@@ -581,10 +678,42 @@ pub fn parse_gguf_header_reader<R: Read + Seek>(
     let n_layers = lookup("block_count");
     let n_embd = lookup("embedding_length");
     let n_head = lookup("attention.head_count");
-    let n_head_kv = match lookup("attention.head_count_kv") {
-        0 => n_head,
-        v => v,
-    };
+    let (n_head_kv, kv_layer_count, total_kv_heads_across_layers) =
+        if let Some((_, ref arr)) = kv_heads_per_layer {
+            let mut active_layers = 0u32;
+            let mut sum_heads = 0u64;
+            let mut max_heads = 0u64;
+            for &h in arr {
+                if h > 0 {
+                    active_layers = active_layers.saturating_add(1);
+                    sum_heads = sum_heads.saturating_add(h);
+                    if h > max_heads {
+                        max_heads = h;
+                    }
+                }
+            }
+            (
+                max_heads.min(u64::from(u32::MAX)) as u32,
+                active_layers,
+                sum_heads,
+            )
+        } else {
+            let scalar_kv = match lookup("attention.head_count_kv") {
+                0 => n_head,
+                v => v,
+            };
+            let explicit_full = lookup("full_attention_layers");
+            let eff_kv_layers = if explicit_full > 0 && explicit_full <= n_layers {
+                explicit_full
+            } else {
+                n_layers
+            };
+            (
+                scalar_kv,
+                eff_kv_layers,
+                u64::from(eff_kv_layers).saturating_mul(u64::from(scalar_kv)),
+            )
+        };
     let default_head_dim = if n_head > 0 && n_embd > 0 {
         n_embd / n_head
     } else {
@@ -599,6 +728,60 @@ pub fn parse_gguf_header_reader<R: Read + Seek>(
         v => v,
     };
     let train_context_len = lookup("context_length");
+
+    // Looped hybrid depth (e.g., NVIDIA Dory2.0: 1..4 recurrent loops with last-loop KV caching).
+    let recurrent_loops = lookup("recurrent_loops")
+        .max(lookup("n_recurrent_loops"))
+        .max(lookup("loop_count"))
+        .max(1);
+
+    // Fixed per-sequence recurrent state (constant w.r.t. context length) for Gated DeltaProduct (GDP)
+    // and Mamba/SSM hybrid layers. Computed in FP32 (4 B/elem) to match llama.cpp recurrent state buffers.
+    let lin_v_heads = lookup("linear_num_value_heads");
+    let lin_v_dim = lookup("linear_value_head_dim");
+    let lin_k_dim = lookup("linear_key_head_dim");
+    let lin_conv_k = lookup("linear_conv_kernel_dim").max(lookup("ssm.conv_kernel"));
+    let ssm_state = lookup("ssm.state_size");
+    let ssm_inner = lookup("ssm.inner_size");
+    let non_kv_layers = n_layers.saturating_sub(kv_layer_count);
+    let lin_layers_explicit = lookup("linear_attention_layers");
+    let recurrent_state_bytes = if lin_v_heads > 0 && lin_v_dim > 0 && lin_k_dim > 0 {
+        // GDP/linear-attention recurrent matrix state S: H_v * d_k * d_v + short conv state H_v * d_v * (conv_k - 1).
+        let eff_lin_layers = if lin_layers_explicit > 0 {
+            lin_layers_explicit.min(n_layers)
+        } else if non_kv_layers > 0 {
+            // Hybrid blocks with interleaved MLP layers (e.g. Dory2.0: ~half of non-KV layers are linear attention)
+            // or pure linear-attention non-KV layers: use exact non_kv_layers upper bound if no explicit count.
+            non_kv_layers
+        } else {
+            0
+        };
+        let state_elems = u64::from(lin_v_heads)
+            .saturating_mul(u64::from(lin_k_dim))
+            .saturating_mul(u64::from(lin_v_dim));
+        let conv_elems = u64::from(lin_v_heads)
+            .saturating_mul(u64::from(lin_v_dim))
+            .saturating_mul(u64::from(lin_conv_k.saturating_sub(1)));
+        u64::from(eff_lin_layers)
+            .saturating_mul(state_elems.saturating_add(conv_elems))
+            .saturating_mul(4)
+    } else if ssm_state > 0 && ssm_inner > 0 {
+        let eff_ssm_layers = if lin_layers_explicit > 0 {
+            lin_layers_explicit.min(n_layers)
+        } else if non_kv_layers > 0 {
+            non_kv_layers
+        } else {
+            n_layers
+        };
+        let state_elems = u64::from(ssm_inner).saturating_mul(u64::from(ssm_state));
+        let conv_elems =
+            u64::from(ssm_inner).saturating_mul(u64::from(lin_conv_k.saturating_sub(1)));
+        u64::from(eff_ssm_layers)
+            .saturating_mul(state_elems.saturating_add(conv_elems))
+            .saturating_mul(4)
+    } else {
+        0
+    };
 
     if arch.is_empty() {
         arch = "unknown".into();
@@ -620,6 +803,10 @@ pub fn parse_gguf_header_reader<R: Read + Seek>(
         shard_count,
         total_weight_bytes,
         n_layers,
+        kv_layer_count,
+        total_kv_heads_across_layers,
+        recurrent_loops,
+        recurrent_state_bytes,
         n_embd,
         n_head,
         n_head_kv,
@@ -777,8 +964,9 @@ pub fn evaluate_gguf_fit(
 ) -> GgufFitReport {
     let weights_mib = model.weights_mib();
     let kv_cache_mib = model.kv_cache_mib(context_tokens, kv_quant);
+    let recurrent_state_mib = model.recurrent_state_mib();
     let runtime_overhead_mib = model.runtime_overhead_mib();
-    let total_required_mib = weights_mib + kv_cache_mib + runtime_overhead_mib;
+    let total_required_mib = weights_mib + kv_cache_mib + recurrent_state_mib + runtime_overhead_mib;
 
     let Some(adapter) = vram.adapter.as_ref() else {
         return GgufFitReport {
@@ -794,6 +982,7 @@ pub fn evaluate_gguf_fit(
             kv_quant,
             weights_mib,
             kv_cache_mib,
+            recurrent_state_mib,
             runtime_overhead_mib,
             total_required_mib,
             gpu_name: "No DXGI GPU".into(),
@@ -822,6 +1011,7 @@ pub fn evaluate_gguf_fit(
             kv_quant,
             weights_mib,
             kv_cache_mib,
+            recurrent_state_mib,
             runtime_overhead_mib,
             total_required_mib,
             gpu_name: adapter.name.clone(),
@@ -890,7 +1080,8 @@ pub fn evaluate_gguf_fit(
     } else {
         // Compute safe partial offload strictly against `usable_now` (never assume desktop hogs are already closed — Fable P1).
         let budget_for_layers = (usable_now - runtime_overhead_mib).max(0.0);
-        let per_layer_mib = ((weights_mib + kv_cache_mib) / f64::from(total_layers)).max(1.0);
+        let per_layer_mib =
+            ((weights_mib + kv_cache_mib + recurrent_state_mib) / f64::from(total_layers)).max(1.0);
         let ngl = ((budget_for_layers / per_layer_mib).floor() as u32).min(total_layers);
         let tip = match kv_quant {
             KvQuant::Fp16 => "try --kv q8 or lower --ctx",
@@ -915,6 +1106,7 @@ pub fn evaluate_gguf_fit(
         kv_quant,
         weights_mib,
         kv_cache_mib,
+        recurrent_state_mib,
         runtime_overhead_mib,
         total_required_mib,
         gpu_name: adapter.name.clone(),
@@ -1201,5 +1393,122 @@ mod tests {
                 "CLI validator must still reject {bad_cli}"
             );
         }
+    }
+
+    #[test]
+    fn parses_dory2_looped_hybrid_kv_array_and_fixed_gdp_state() {
+        // Exact NVIDIA Nemotron-Labs Dory2.0 4B geometry from config.json:
+        // 52 physical layers: ONLY 6 full_attention (indices 5,12,19,26,33,42 with 8 KV heads),
+        // 20 linear_attention (Gated DeltaProduct), 26 MLP, 4 recurrent loops (last-loop KV caching).
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&774u64.to_le_bytes());
+        buf.extend_from_slice(&14u64.to_le_bytes()); // kv_count
+
+        let push_u32 = |b: &mut Vec<u8>, k: &str, v: u32| {
+            push_str(b, k);
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        };
+
+        push_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, "dory2");
+
+        push_str(&mut buf, "general.name");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, "NVIDIA-Nemotron-Labs-Dory2.0-4B");
+
+        push_u32(&mut buf, "general.file_type", 15); // Q4_K_M
+        push_u32(&mut buf, "dory2.block_count", 52);
+        push_u32(&mut buf, "dory2.embedding_length", 3072);
+        push_u32(&mut buf, "dory2.attention.head_count", 24);
+        push_u32(&mut buf, "dory2.attention.key_length", 128);
+        push_u32(&mut buf, "dory2.context_length", 262144);
+        push_u32(&mut buf, "dory2.n_recurrent_loops", 4);
+        push_u32(&mut buf, "dory2.linear_attention_layers", 20);
+        push_u32(&mut buf, "dory2.linear_num_value_heads", 96);
+        push_u32(&mut buf, "dory2.linear_value_head_dim", 32);
+        push_u32(&mut buf, "dory2.linear_key_head_dim", 64);
+
+        // Per-layer head_count_kv array: 52 entries, ONLY 6 full-attention layers have 8 KV heads!
+        push_str(&mut buf, "dory2.attention.head_count_kv");
+        buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        buf.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        buf.extend_from_slice(&52u64.to_le_bytes());
+        let full_attn = [5usize, 12, 19, 26, 33, 42];
+        for idx in 0..52 {
+            let v: u32 = if full_attn.contains(&idx) { 8 } else { 0 };
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut cur = Cursor::new(buf);
+        let weight_bytes = 2750u64 * 1024 * 1024; // ~2.7 GiB Q4_K_M
+        let info = parse_gguf_header_reader(&mut cur, "dory2-4b-q4km.gguf", 1, weight_bytes)
+            .expect("Dory2.0 looped hybrid GGUF must parse cleanly");
+
+        assert_eq!(info.architecture, "dory2");
+        assert_eq!(info.n_layers, 52);
+        assert_eq!(info.kv_layer_count, 6);
+        assert_eq!(info.total_kv_heads_across_layers, 48); // 6 * 8
+        assert_eq!(info.recurrent_loops, 4);
+
+        // Exact 6-layer FP16 KV @ 65536 ctx: 6 * 65536 * 8 * (128+128) * 2 B = 1536.0 MiB
+        // (invariant to n_recurrent_loops=4 via last-loop KV cache; 8.67x smaller than naive 52-layer 13312 MiB!)
+        let kv_64k = info.kv_cache_mib(65536, KvQuant::Fp16);
+        assert!((kv_64k - 1536.0).abs() < 0.01, "got kv_64k={kv_64k}");
+
+        // Fixed GDP recurrent state: 20 * 96 * 64 * 32 * 4 B = 15.0 MiB regardless of ctx!
+        assert!((info.recurrent_state_mib() - 15.0).abs() < 0.01);
+
+        let rep = evaluate_gguf_fit(info, &mock_vram(16384, 4500, vec![]), 65536, KvQuant::Fp16);
+        assert_eq!(rep.verdict, FitVerdict::FitsNow);
+        let js = rep.to_json();
+        assert!(js.contains("\"kv_layers\":6"));
+        assert!(js.contains("\"recurrent_loops\":4"));
+        assert!(js.contains("\"recurrent_state_mib\":15.0"));
+    }
+
+    #[test]
+    fn hybrid_kv_array_handles_negative_i32_and_rejects_oversized_hostile_array() {
+        // Adversarial 1: signed i32 array containing negative entries must clamp negatives to 0 without desync
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&3u64.to_le_bytes());
+        push_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, "dory2");
+        push_str(&mut buf, "dory2.attention.head_count_kv");
+        buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        buf.extend_from_slice(&5u32.to_le_bytes()); // INT32
+        buf.extend_from_slice(&3u64.to_le_bytes());
+        buf.extend_from_slice(&(-1i32).to_le_bytes());
+        buf.extend_from_slice(&4i32.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        push_str(&mut buf, "dory2.block_count");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+
+        let mut cur = Cursor::new(buf);
+        let parsed = parse_gguf_header_reader(&mut cur, "neg-arr.gguf", 1, 1024).unwrap();
+        assert_eq!(parsed.n_layers, 3);
+        assert_eq!(parsed.kv_layer_count, 1);
+        assert_eq!(parsed.total_kv_heads_across_layers, 4);
+
+        // Adversarial 2: hostile array count > MAX_ARRAY_LEN must fail closed without OOM
+        let mut bad = Vec::new();
+        bad.extend_from_slice(b"GGUF");
+        bad.extend_from_slice(&3u32.to_le_bytes());
+        bad.extend_from_slice(&1u64.to_le_bytes());
+        bad.extend_from_slice(&1u64.to_le_bytes());
+        push_str(&mut bad, "dory2.attention.head_count_kv");
+        bad.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        bad.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        bad.extend_from_slice(&(MAX_ARRAY_LEN + 1).to_le_bytes());
+        let mut cur_bad = Cursor::new(bad);
+        assert!(parse_gguf_header_reader(&mut cur_bad, "oom-arr.gguf", 1, 1024).is_err());
     }
 }

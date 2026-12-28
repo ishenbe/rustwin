@@ -16,8 +16,8 @@ use std::ffi::{OsStr, c_void};
 use std::fs::File;
 use std::io::Write;
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use rustwin_vram::clipboard_io::{
@@ -96,10 +96,6 @@ const CMD_COPY_IMAGE: usize = 1001;
 const CMD_RUN_OCR: usize = 1002;
 const CMD_SAVE_FILE: usize = 1003;
 const CMD_CLOSE: usize = 1004;
-
-const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
-const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
-const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
 
 const QUNS_BUSY: i32 = 2;
 const QUNS_RUNNING_D3D_FULL_SCREEN: i32 = 3;
@@ -186,33 +182,6 @@ struct BitmapInfoHeader {
 struct BitmapInfo {
     bmi_header: BitmapInfoHeader,
     bmi_colors: [u32; 3],
-}
-
-#[repr(C)]
-struct OpenFileNameW {
-    l_struct_size: u32,
-    hwnd_owner: isize,
-    h_instance: isize,
-    lpstr_filter: *const u16,
-    lpstr_custom_filter: *mut u16,
-    n_max_cust_filter: u32,
-    n_filter_index: u32,
-    lpstr_file: *mut u16,
-    n_max_file: u32,
-    lpstr_file_title: *mut u16,
-    n_max_file_title: u32,
-    lpstr_initial_dir: *const u16,
-    lpstr_title: *const u16,
-    flags: u32,
-    n_file_offset: u16,
-    n_file_extension: u16,
-    lpstr_def_ext: *const u16,
-    l_cust_data: isize,
-    lpfn_hook: isize,
-    lp_template_name: *const u16,
-    pv_reserved: *mut c_void,
-    dw_reserved: u32,
-    flags_ex: u32,
 }
 
 #[link(name = "kernel32")]
@@ -334,11 +303,6 @@ unsafe extern "system" {
 #[link(name = "shell32")]
 unsafe extern "system" {
     fn SHQueryUserNotificationState(pquns: *mut i32) -> i32;
-}
-
-#[link(name = "comdlg32")]
-unsafe extern "system" {
-    fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
 }
 
 fn to_wide_nul(s: &str) -> Vec<u16> {
@@ -601,33 +565,27 @@ pub fn encode_bgra_to_bmp(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8
 }
 
 fn save_pin_image_dialog(owner: isize, width: u32, height: u32, bgra: &[u8]) {
-    let mut file_buf = vec![0u16; 520];
-    let default_name = to_wide_nul("rustwin-pin.png");
-    let copy_len = default_name.len().min(file_buf.len());
-    file_buf[..copy_len].copy_from_slice(&default_name[..copy_len]);
-
-    let filter: Vec<u16> = OsStr::new("PNG Image (*.png)\0*.png\0Bitmap (*.bmp)\0*.bmp\0\0")
-        .encode_wide()
-        .collect();
-    let title = to_wide_nul("Save Pinned Screenshot");
-    let def_ext = to_wide_nul("png");
-
-    let mut ofn: OpenFileNameW = unsafe { zeroed() };
-    ofn.l_struct_size = size_of::<OpenFileNameW>() as u32;
-    ofn.hwnd_owner = owner;
-    ofn.lpstr_filter = filter.as_ptr();
-    ofn.n_filter_index = 1;
-    ofn.lpstr_file = file_buf.as_mut_ptr();
-    ofn.n_max_file = file_buf.len() as u32;
-    ofn.lpstr_title = title.as_ptr();
-    ofn.flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    ofn.lpstr_def_ext = def_ext.as_ptr();
-
-    if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
+    let filters = [
+        rustwin_vram::file_dialog::FileFilter {
+            name: "PNG Image (*.png)",
+            spec: "*.png",
+        },
+        rustwin_vram::file_dialog::FileFilter {
+            name: "Bitmap (*.bmp)",
+            spec: "*.bmp",
+        },
+    ];
+    let spec = rustwin_vram::file_dialog::FileDialogSpec {
+        owner_hwnd: owner,
+        title: "Save Pinned Screenshot",
+        filters: &filters,
+        default_ext: Some("png"),
+        initial_file_name: Some("rustwin-pin.png"),
+        initial_dir: None,
+    };
+    let Some(path) = rustwin_vram::file_dialog::pick_save_file(&spec) else {
         return;
-    }
-    let nul_pos = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
-    let path = PathBuf::from(std::ffi::OsString::from_wide(&file_buf[..nul_pos]));
+    };
     if path.as_os_str().is_empty() {
         return;
     }

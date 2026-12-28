@@ -41,6 +41,7 @@ const VK_4: u32 = 0x34;
 const VK_5: u32 = 0x35;
 const VK_6: u32 = 0x36;
 const VK_A: u32 = 0x41;
+const VK_F: u32 = 0x46;
 #[cfg(feature = "ai-ecosystem")]
 const VK_H: u32 = 0x48;
 const VK_I: u32 = 0x49;
@@ -112,6 +113,7 @@ const HOTKEY_SNIP_PRIMARY: i32 = 40;
 const HOTKEY_SNIP_FALLBACK: i32 = 41;
 const HOTKEY_SNIP_PRTSC: i32 = 42;
 pub(crate) const HK_PANIC_CLASSIC: i32 = 43;
+const HOTKEY_DIALOG_JUMP: i32 = 44;
 pub(crate) const PANIC_CLASSIC_MODS: u32 = MOD_CONTROL | MOD_WIN | MOD_NOREPEAT;
 pub(crate) const PANIC_CLASSIC_VK: u32 = VK_ESCAPE;
 
@@ -174,7 +176,7 @@ impl Default for HotkeyModuleFlags {
     fn default() -> Self {
         Self {
             snip_annotate: true,
-            snip_ctrl_shift_s: true,
+            snip_ctrl_shift_s: false,
             palette_hotkeys: true,
             ai_ecosystem: false,
         }
@@ -204,7 +206,11 @@ pub fn filter_bindings_for_modules(
             if !flags.palette_hotkeys
                 && matches!(
                     *id,
-                    HOTKEY_PALETTE | HOTKEY_WINDOW_SWITCHER | HOTKEY_OCR_SNIP | HOTKEY_SCRATCHPAD
+                    HOTKEY_PALETTE
+                        | HOTKEY_WINDOW_SWITCHER
+                        | HOTKEY_OCR_SNIP
+                        | HOTKEY_SCRATCHPAD
+                        | HOTKEY_DIALOG_JUMP
                 )
             {
                 return false;
@@ -260,6 +266,7 @@ pub fn build_bindings(effective: HotkeyProfile) -> Vec<(i32, &'static str, u32, 
                 (HOTKEY_SAME_APP_CYCLE, "Win+Alt+` (Same-App Cycle)", win_alt, VK_OEM_3),
                 (HOTKEY_PLAIN_PASTE, "Win+Ctrl+Alt+V (Plain Paste)", win_ctrl_alt, VK_V),
                 (HOTKEY_SCRATCHPAD, "Win+Alt+J (Scratchpad)", win_alt, VK_J),
+                (HOTKEY_DIALOG_JUMP, "Win+Alt+F (Dialog Jump)", win_alt, VK_F),
                 (HOTKEY_SNIP_PRIMARY, "Ctrl+Shift+S (Snip Editor)", ctrl_shift, VK_S),
                 (HOTKEY_SNIP_FALLBACK, "Win+Shift+Alt+S (Snip Editor)", win_shift_alt, VK_S),
                 #[cfg(feature = "ai-ecosystem")]
@@ -305,6 +312,7 @@ pub fn build_bindings(effective: HotkeyProfile) -> Vec<(i32, &'static str, u32, 
             (HOTKEY_SAME_APP_CYCLE, "Win+Alt+` (Same-App Cycle)", win_alt, VK_OEM_3),
             (HOTKEY_PLAIN_PASTE, "Win+Ctrl+Alt+V (Plain Paste)", win_ctrl_alt, VK_V),
             (HOTKEY_SCRATCHPAD, "Win+Alt+J (Scratchpad)", win_alt, VK_J),
+            (HOTKEY_DIALOG_JUMP, "Win+Alt+F (Dialog Jump)", win_alt, VK_F),
             (HOTKEY_SNIP_PRIMARY, "Ctrl+Shift+S (Snip Editor)", ctrl_shift, VK_S),
             (HOTKEY_SNIP_FALLBACK, "Win+Shift+Alt+S (Snip Editor)", win_shift_alt, VK_S),
             #[cfg(feature = "ai-ecosystem")]
@@ -433,7 +441,7 @@ impl Default for HotkeySnapshot {
             effective: HotkeyProfile::Auto,
             altgr_detected: false,
             snip_annotate: true,
-            snip_ctrl_shift_s: true,
+            snip_ctrl_shift_s: false,
             palette_hotkeys: true,
             registered_count: 0,
             failed_count: 0,
@@ -765,6 +773,15 @@ impl HotkeyGuard {
                                 }
                             }
                             HOTKEY_OCR_SNIP => spawn_helper("rustwin-palette.exe", &["--ocr"], false),
+                            HOTKEY_DIALOG_JUMP => {
+                                let fg = rustwin_vram::dialog_jump::foreground_window_hwnd();
+                                let fg_s = fg.to_string();
+                                spawn_helper(
+                                    "rustwin-palette.exe",
+                                    &["--dialog-jump", &fg_s],
+                                    false,
+                                );
+                            }
                             HOTKEY_PIN_TOPMOST => {
                                 let _ = win_ops.toggle_pin_foreground(
                                     anticheat_flag.load(Ordering::Acquire),
@@ -929,7 +946,7 @@ mod tests {
     #[test]
     fn safe_profile_never_binds_ctrl_alt_letters_or_ctrl_shift_space() {
         let safe = build_bindings(HotkeyProfile::Safe);
-        let expected_len = if cfg!(feature = "ai-ecosystem") { 19 } else { 17 };
+        let expected_len = if cfg!(feature = "ai-ecosystem") { 20 } else { 18 };
         assert_eq!(safe.len(), expected_len);
         let ctrl_alt = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
         let ctrl_shift = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
@@ -972,6 +989,7 @@ mod tests {
         assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_SAME_APP_CYCLE && m == win_alt && v == VK_OEM_3));
         assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_PLAIN_PASTE && m == win_ctrl_alt && v == VK_V));
         assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_SCRATCHPAD && m == win_alt && v == VK_J));
+        assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_DIALOG_JUMP && m == win_alt && v == VK_F));
         assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_SNIP_PRIMARY && m == ctrl_shift && v == VK_S));
         assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_SNIP_FALLBACK && m == win_shift_alt && v == VK_S));
         assert_eq!(
@@ -1037,7 +1055,8 @@ mod tests {
 
     #[test]
     fn snip_annotate_and_palette_hotkeys_toggles_gate_exact_bindings() {
-        assert!(HotkeyModuleFlags::default().snip_ctrl_shift_s);
+        // Default keeps Ctrl+Shift+S free for Save As across all apps; opt-in via snip_ctrl_shift_s=true.
+        assert!(!HotkeyModuleFlags::default().snip_ctrl_shift_s);
         for profile in [HotkeyProfile::Safe, HotkeyProfile::Classic] {
             let all = filter_bindings_for_modules(
                 build_bindings(profile),
@@ -1095,7 +1114,11 @@ mod tests {
             assert!(no_palette.iter().all(|&(id, _, _, _)| {
                 !matches!(
                     id,
-                    HOTKEY_PALETTE | HOTKEY_WINDOW_SWITCHER | HOTKEY_OCR_SNIP | HOTKEY_SCRATCHPAD
+                    HOTKEY_PALETTE
+                        | HOTKEY_WINDOW_SWITCHER
+                        | HOTKEY_OCR_SNIP
+                        | HOTKEY_SCRATCHPAD
+                        | HOTKEY_DIALOG_JUMP
                 )
             }));
             assert!(no_palette.iter().any(|&(id, _, _, _)| id == HOTKEY_SNIP_PRIMARY));

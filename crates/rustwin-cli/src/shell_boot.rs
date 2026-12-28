@@ -11,25 +11,56 @@ use crate::sys::{reg_query_value, run_silent_result};
 
 const WINLOGON_HKCU: &str = r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
 
-fn shellguard_exe() -> PathBuf {
-    rustwin_vram::paths::sibling_exe("rustyfiles-shellguard.exe")
+fn exec_shellguard_exe() -> Option<PathBuf> {
+    rustwin_vram::paths::resolve_shellguard_exe()
 }
 
-fn host_exe() -> PathBuf {
-    rustwin_vram::paths::sibling_exe("rustyfiles.exe")
+fn exec_host_exe() -> Option<PathBuf> {
+    rustwin_vram::paths::resolve_rustyfiles_exe()
+}
+
+fn display_shellguard_exe() -> PathBuf {
+    rustwin_vram::paths::resolve_shellguard_exe()
+        .or_else(rustwin_vram::paths::discover_shellguard_exe_readonly)
+        .unwrap_or_else(|| rustwin_vram::paths::sibling_exe("rustyfiles-shellguard.exe"))
+}
+
+fn display_host_exe() -> PathBuf {
+    rustwin_vram::paths::resolve_rustyfiles_exe()
+        .or_else(rustwin_vram::paths::discover_rustyfiles_exe_readonly)
+        .unwrap_or_else(|| rustwin_vram::paths::sibling_exe("rustyfiles.exe"))
+}
+
+fn shell_state_dir(host: &std::path::Path) -> PathBuf {
+    let inst = rustwin_vram::paths::install_dir();
+    if let Some(parent) = host.parent()
+        && !parent
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&inst.to_string_lossy())
+    {
+        return parent.join("data");
+    }
+    data_dir()
 }
 
 fn shell_backup_path() -> PathBuf {
     data_dir().join("winlogon-shell-backup.txt")
 }
 
-pub fn expected_shell_command() -> String {
+fn format_shell_command(sg: &std::path::Path, state: &std::path::Path, host: &std::path::Path) -> String {
     format!(
         "\"{}\" --state-dir \"{}\" --host \"{}\"",
-        shellguard_exe().display(),
-        data_dir().display(),
-        host_exe().display()
+        sg.display(),
+        state.display(),
+        host.display()
     )
+}
+
+#[cfg(test)]
+pub fn expected_shell_command() -> String {
+    let host = display_host_exe();
+    let state = shell_state_dir(&host);
+    format_shell_command(&display_shellguard_exe(), &state, &host)
 }
 
 pub fn current_user_shell() -> Option<String> {
@@ -38,9 +69,22 @@ pub fn current_user_shell() -> Option<String> {
 
 pub fn enable_primary_shell() -> i32 {
     println!("=== RustWin Stage B: Enabling Primary OS Shell (HKCU Winlogon\\Shell) ===");
-    let sg = shellguard_exe();
-    let host = host_exe();
-    let state = data_dir();
+    let (Some(sg), Some(host)) = (exec_shellguard_exe(), exec_host_exe()) else {
+        if !rustwin_vram::paths::is_confirmed_unprivileged() {
+            eprintln!(
+                "  [ERR] Refusing to execute user-writable rustyfiles-shellguard.exe from an elevated (Administrator) process (LPE guard).\n\
+                 HKCU Winlogon\\Shell is per-user — re-run `rustwin shell --enable-primary` from a normal (non-elevated) terminal."
+            );
+        } else {
+            eprintln!(
+                "  [ERR] Required RustyFiles binaries missing (checked {} and {}).",
+                display_shellguard_exe().display(),
+                display_host_exe().display()
+            );
+        }
+        return 1;
+    };
+    let state = shell_state_dir(&host);
     let sg_s = sg.to_string_lossy().into_owned();
     let host_s = host.to_string_lossy().into_owned();
     let state_s = state.to_string_lossy().into_owned();
@@ -78,7 +122,7 @@ pub fn enable_primary_shell() -> i32 {
         }
     }
 
-    let cmd = expected_shell_command();
+    let cmd = format_shell_command(&sg, &state, &host);
     let before_val = if prev_now.is_empty() {
         rustwin_vram::journal::VALUE_ABSENT
     } else {
@@ -182,8 +226,8 @@ pub fn print_shell_status() {
         Some(v) => println!("  HKCU Winlogon\\Shell: {v}"),
         None => println!("  HKCU Winlogon\\Shell: (unset -> stock explorer.exe)"),
     }
-    let sg = shellguard_exe();
-    let host = host_exe();
+    let sg = display_shellguard_exe();
+    let host = display_host_exe();
     println!("  Shellguard binary:   {} ({})", sg.display(), if sg.is_file() { "present" } else { "MISSING" });
     println!("  Host binary:         {} ({})", host.display(), if host.is_file() { "present" } else { "MISSING" });
 }

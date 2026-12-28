@@ -455,16 +455,27 @@ Start-Sleep -Milliseconds 500
 Get-Process -Name rustwind -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName 'RustWin OS Core Supervisor' -Confirm:$false -ErrorAction SilentlyContinue
 
-Write-Host '[2/6] Restoring IFEO taskmgr.exe & notepad.exe...' -ForegroundColor Cyan
-$tmPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe'
-if (Test-Path -LiteralPath $tmPath) {{
-    Remove-ItemProperty -Path $tmPath -Name 'Debugger' -ErrorAction SilentlyContinue
-    $props = (Get-Item -LiteralPath $tmPath -ErrorAction SilentlyContinue).Property
-    if (-not $props -or $props.Count -eq 0) {{
-        Remove-Item -LiteralPath $tmPath -ErrorAction SilentlyContinue
+Write-Host '[2/6] Restoring IFEO taskmgr.exe, resmon.exe, SndVol.exe & notepad.exe (x64 + WOW6432Node)...' -ForegroundColor Cyan
+foreach ($ifeoRoot in @(
+    'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options',
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+)) {{
+    foreach ($ifeoExe in @('taskmgr.exe', 'resmon.exe', 'SndVol.exe')) {{
+        $subPath = Join-Path $ifeoRoot $ifeoExe
+        if (Test-Path -LiteralPath $subPath) {{
+            $dbgVal = (Get-ItemProperty -LiteralPath $subPath -Name 'Debugger' -ErrorAction SilentlyContinue).Debugger
+            if ($dbgVal -and "$dbgVal" -match 'rustwin') {{
+                Remove-ItemProperty -LiteralPath $subPath -Name 'Debugger' -ErrorAction SilentlyContinue
+                $props = (Get-Item -LiteralPath $subPath -ErrorAction SilentlyContinue).Property
+                if (-not $props -or $props.Count -eq 0) {{
+                    Remove-Item -LiteralPath $subPath -ErrorAction SilentlyContinue
+                }}
+            }}
+        }}
     }}
 }}
 Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe' -Name 'Debugger' -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe' -Name 'Debugger' -ErrorAction SilentlyContinue
 if (Test-Path -LiteralPath $BackupNotepad) {{
     & reg.exe import $BackupNotepad 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) {{ $errCount++; Write-Warning "reg import failed for $BackupNotepad" }}
@@ -686,6 +697,9 @@ mod tests {
         assert!(restore.contains("fsutil.exe behavior set memoryusage 1"));
         assert!(!restore.contains("memoryusage 0"));
         assert!(restore.contains("ifeo-notepad-backup.reg"));
+        assert!(restore.contains("WOW6432Node"));
+        assert!(restore.contains("resmon.exe"));
+        assert!(restore.contains("SndVol.exe"));
         assert!(restore.contains("Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\notepad.exe' -Name 'Debugger'"));
         assert!(restore.contains("reg.exe add"));
         assert!(restore.contains("Stop-Process -Force"));

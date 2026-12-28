@@ -4,6 +4,25 @@ All notable changes to **RustWin** are documented in this file.
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-28
+
+### Added
+- **Full Reinstall & Settings Bundle:** Setup offers a full reinstall over an existing copy (stops RustWin processes, replaces binaries, registers the elevated service, cleans leftover per-user installs while keeping settings). Settings can be exported to and imported from one file (`rustwin settings export|import`, Hub About page).
+- **Native Taskbar Context Menu (`rustwin-bar`):** Right-clicking empty Windows taskbar glass (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) or empty bar wings opens a native Win32 RustWin menu (Task Manager, System Settings, Network/VPN/BT/Fonts, Audio, Doctor, Quick Settings, Theme Toggle, plus opt-in Windows Taskbar Settings), using a lock-free `WH_MOUSE_LL` that subtracts Start, app icons, Widgets, tray icons, and visible wings.
+- **Hub Connectivity, Env Vars & Native Font Manager (`rustwin-hub`, `rustwin fonts`):** Added the `Net, Env & Fonts` Tools section (`--tab connectivity|wifi|bluetooth|vpn|fonts|env`) with native `wlanapi.dll` Wi-Fi, Bluetooth, RAS/TUN VPN, User/System environment variables, and COM `IFileOpenDialog` font installation (`rustwin fonts list|open|install|uninstall`).
+- **Quick Settings Native BT / VPN / Wi-Fi Menus (`rustwin-bar`):** Native `TrackPopupMenu` flyouts for Bluetooth discoverability/devices, RAS VPN connect/disconnect, and Wi-Fi profiles directly from Quick Settings, plus everyday service pills on the left wing (virtual desktops moved to opt-in toggle).
+- **Zero-Injection `#32770` File Dialog Quick-Jump (`Win+Alt+F`):** Navigate standard Open/Save dialogs (including Win10/11 `IFileSaveDialog` `FloatNotifySink` edit boxes) to recent/bookmarked folders from `rustwin-palette` without DLL injection.
+- **Native Rust RustyFiles Theme Sync (`rustwin look`):** Pure-Rust theme/preset sync (`os_mode.rs`) with Medium-IL worker delegation, mutex + reparse-point checks, and legacy `.json` preset migration, replacing the PowerShell `theme-sync-hook.ps1`.
+- **Archive/PKG Inspector & Dead-AppX Healing:** Pure-Rust XAR/`.pkg` inspector (`pkg_xar.rs`), `rustwin pad --register --heal-dead-appx` recovery for broken Windows Notepad/Paint/Photos AppX associations, and 16+ Settings intents routed to native RustWin Hub / Palette tabs.
+- **GGUF / VRAM Diagnostics & MCP Setup Improvements:** Expanded GGUF model fit parser (`gguf.rs`) and `rustwin mcp-setup` safety checks.
+
+### Changed & Fixed
+- In-app updates open the setup window instead of replacing files silently (updating from `2.4.0-beta.4` or older still uses the old silent path; run the downloaded installer once).
+- Hardened `Gate G6` binary hygiene scan in CI to case-insensitive ASCII checks across all 8 clean Core EXEs.
+- Fixed cold-start `System -> Services` scan in Hub, non-blocking Medium-IL GUI launch for `rustwin fonts open` / `rustwin clip ui`, and `144 DPI` Russian button layout in Hub Tools.
+
+> Verified by unit tests (738 default / 757 `--all-features`), strict `clippy -D warnings`, Gates G1/G2/G6/G7, 144 DPI offscreen GDI renders, and dual independent code audits. Clean-machine full reinstall E2E and live interactive hotkeys are verified on CI / post-deploy.
+
 ## [2.4.0-beta.4] - 2026-12-25 (Public Beta)
 
 - App removal is opt-in and says that app data is deleted; Mail and Calendar is no longer removed (it cannot be reinstalled).

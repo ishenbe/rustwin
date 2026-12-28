@@ -1260,6 +1260,190 @@ fn extract_cmdline_exe(cmd: &str) -> Option<&str> {
     }
 }
 
+const ASSOCF_NOTRUNCATE: u32 = 0x0000_0020;
+const ASSOCSTR_EXECUTABLE: u32 = 2;
+const ASSOCSTR_PROGID: u32 = 20;
+
+#[link(name = "shlwapi")]
+unsafe extern "system" {
+    fn AssocQueryStringW(
+        flags: u32,
+        str_kind: u32,
+        psz_assoc: *const u16,
+        psz_extra: *const u16,
+        psz_out: *mut u16,
+        pcch_out: *mut u32,
+    ) -> i32;
+}
+
+fn assoc_query_string(assoc: &str, str_kind: u32) -> Option<String> {
+    let assoc_w: Vec<u16> = assoc.encode_utf16().chain(Some(0)).collect();
+    let mut len: u32 = 0;
+    // SAFETY: Standard 2-pass `AssocQueryStringW` size probe followed by buffer fill.
+    let hr0 = unsafe {
+        AssocQueryStringW(
+            ASSOCF_NOTRUNCATE,
+            str_kind,
+            assoc_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut len,
+        )
+    };
+    if len == 0 || (hr0 < 0 && hr0 != 0x8007_007Au32 as i32 && hr0 != 1) {
+        return None;
+    }
+    let cap = (len as usize).min(4096);
+    let mut buf = vec![0u16; cap];
+    let mut out_len = cap as u32;
+    let hr1 = unsafe {
+        AssocQueryStringW(
+            ASSOCF_NOTRUNCATE,
+            str_kind,
+            assoc_w.as_ptr(),
+            std::ptr::null(),
+            buf.as_mut_ptr(),
+            &mut out_len,
+        )
+    };
+    if hr1 < 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Queries the real effective Windows Shell handler executable for a file extension (`.txt`, `.log`)
+/// or URI scheme (`ms-screenclip`) using `Shlwapi.dll::AssocQueryStringW(ASSOCSTR_EXECUTABLE)`.
+pub fn query_assoc_executable(assoc: &str) -> Option<String> {
+    assoc_query_string(assoc, ASSOCSTR_EXECUTABLE)
+}
+
+/// Queries the real effective Windows Shell ProgID for a file extension or URI scheme using
+/// `Shlwapi.dll::AssocQueryStringW(ASSOCSTR_PROGID)`.
+pub fn query_assoc_progid(assoc: &str) -> Option<String> {
+    assoc_query_string(assoc, ASSOCSTR_PROGID)
+}
+
+/// Returns `true` when `exe` represents a broken / fallback `OpenWith.exe` handler or a missing file.
+pub fn is_broken_assoc_executable(exe: Option<&str>) -> bool {
+    let Some(raw) = exe.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let low = raw.to_ascii_lowercase();
+    if low.ends_with("\\openwith.exe") || low == "openwith.exe" {
+        return true;
+    }
+    !Path::new(raw).is_file()
+}
+
+/// Returns `true` when an `AppX*` ProgID exists as an installed UWP/MSIX class registration
+/// under `HKCU\Software\Classes\<prog_id>` or `HKLM\SOFTWARE\Classes\<prog_id>` (either via
+/// `Application\AppUserModelID`, `Shell\open\command`, or `Shell\open\DelegateExecute`).
+///
+/// NOTE: `AssocQueryStringW(ASSOCSTR_EXECUTABLE)` returns `0x80070483` (`None`) even for healthy
+/// UWP/MSIX handlers (e.g. `ms-windows-store`, Photos, Snipping Tool) because UWP apps activate
+/// via `DelegateExecute`/`AppUserModelID`, not a Win32 `.exe` path. Always verify class existence
+/// before treating an `AppX*` UserChoice as dead!
+pub fn is_appx_progid_alive(prog_id: &str) -> bool {
+    let pid = prog_id.trim();
+    if pid.is_empty() || pid.contains('\\') || pid.contains('/') || pid.contains('\0') {
+        return false;
+    }
+    for (root, prefix) in [
+        (HKEY_CURRENT_USER, r"Software\Classes"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Classes"),
+    ] {
+        if reg_read_string(root, &format!(r"{prefix}\{pid}\Application"), "AppUserModelID")
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+        if reg_read_string(root, &format!(r"{prefix}\{pid}\Shell\open\command"), "")
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+        if reg_read_string(root, &format!(r"{prefix}\{pid}\Shell\open\command"), "DelegateExecute")
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+        if reg_read_string(root, &format!(r"{prefix}\{pid}\Shell\open"), "DelegateExecute")
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads the effective per-user `UserChoice` ProgID for a file extension, checking Windows 11 24H2's
+/// higher-precedence `UserChoiceLatest\ProgId` FIRST, then legacy `UserChoice`.
+pub fn active_file_userchoice_progid(ext: &str) -> Option<String> {
+    reg_read_string(
+        HKEY_CURRENT_USER,
+        &format!(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoiceLatest\ProgId"
+        ),
+        "ProgId",
+    )
+    .filter(|s| !s.trim().is_empty())
+    .or_else(|| {
+        reg_read_string(
+            HKEY_CURRENT_USER,
+            &format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice"),
+            "ProgId",
+        )
+        .filter(|s| !s.trim().is_empty())
+    })
+}
+
+/// Reads the effective per-user `UserChoice` ProgID for a URI scheme (`ms-screenclip`), checking
+/// Windows 11 24H2's `UserChoiceLatest\ProgId` FIRST, then legacy `UserChoice`.
+pub fn active_url_userchoice_progid(scheme: &str) -> Option<String> {
+    reg_read_string(
+        HKEY_CURRENT_USER,
+        &format!(
+            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{scheme}\UserChoiceLatest\ProgId"
+        ),
+        "ProgId",
+    )
+    .filter(|s| !s.trim().is_empty())
+    .or_else(|| {
+        reg_read_string(
+            HKEY_CURRENT_USER,
+            &format!(
+                r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{scheme}\UserChoice"
+            ),
+            "ProgId",
+        )
+        .filter(|s| !s.trim().is_empty())
+    })
+}
+
+/// Checks if a file extension has a stale `AppX*` `UserChoiceLatest` / `UserChoice` whose class
+/// registration no longer exists in `Classes`. Returns `Some(prog_id)` ONLY when genuinely dead
+/// (never flags a healthy installed UWP app!).
+pub fn dead_appx_file_userchoice(ext: &str) -> Option<String> {
+    let uc = active_file_userchoice_progid(ext)?;
+    if !uc.starts_with("AppX") {
+        return None;
+    }
+    (!is_appx_progid_alive(&uc)).then_some(uc)
+}
+
+/// Checks if a URI scheme (e.g. `ms-screenclip`) has a stale `AppX*` `UserChoiceLatest` /
+/// `UserChoice` whose class registration no longer exists in `Classes`.
+pub fn dead_appx_url_userchoice(scheme: &str) -> Option<String> {
+    let uc = active_url_userchoice_progid(scheme)?;
+    if !uc.starts_with("AppX") {
+        return None;
+    }
+    (!is_appx_progid_alive(&uc)).then_some(uc)
+}
+
 fn is_ifeo_notepad_hijack_values(dbg: Option<&str>, use_filter: Option<u32>) -> bool {
     let has_dbg = dbg.is_some_and(|s| !s.trim().is_empty());
     has_dbg && use_filter.unwrap_or(0) == 0
@@ -1346,7 +1530,25 @@ pub fn audit_nt_basis() -> NtBasisAudit {
         "",
     )
     .is_some_and(|s| is_valid_pad_file_command(&s));
-    let np_ok = !np_ifeo_hijack;
+    let mut broken_pad_exts: Vec<&'static str> = Vec::new();
+    if pad_file_hkcu {
+        for ext in [".txt", ".log", ".ini", ".cfg", ".toml"] {
+            if dead_appx_file_userchoice(ext).is_some() {
+                broken_pad_exts.push(ext);
+            } else {
+                // Skip Win32 exe check when an installed live UWP AppX handler owns UserChoice
+                // (UWP handlers return 0x80070483 for ASSOCSTR_EXECUTABLE by design).
+                let has_live_appx = active_file_userchoice_progid(ext)
+                    .is_some_and(|p| p.starts_with("AppX") && is_appx_progid_alive(&p));
+                if !has_live_appx
+                    && is_broken_assoc_executable(query_assoc_executable(ext).as_deref())
+                {
+                    broken_pad_exts.push(ext);
+                }
+            }
+        }
+    }
+    let np_ok = !np_ifeo_hijack && broken_pad_exts.is_empty();
 
     // 3. GlobalTimerResolutionRequests = 1 (Windows 11 22000+ system-wide 0.5ms timer; N/A on Win10)
     let gtr = if is_windows_11() {
@@ -1456,8 +1658,13 @@ pub fn audit_nt_basis() -> NtBasisAudit {
                     "WARN: IFEO notepad.exe UseFilter=0 ({}) — конфликт с UWP Notepad",
                     np_dbg.as_deref().unwrap_or("Debugger")
                 )
+            } else if !broken_pad_exts.is_empty() {
+                format!(
+                    "BROKEN: {} -> OpenWith/мертвый AppX UserChoice (выполните `rustwin pad --register --heal-dead-appx`)",
+                    broken_pad_exts.join(", ")
+                )
             } else if pad_file_hkcu {
-                "HKCU RustWinPad.File → rustwin-pad.exe (чистый режим без IFEO)".into()
+                "HKCU RustWinPad.File → rustwin-pad.exe (AssocQueryStringW подтверждён)".into()
             } else if np_filter == Some(1) {
                 "Stock Windows UWP Notepad (чистый UseFilter=1)".into()
             } else {
@@ -3282,5 +3489,38 @@ mod tests {
         let (ok11_set, cur11_set, _) = evaluate_global_timer_check(26100, Some(1), 0.500);
         assert!(ok11_set);
         assert!(cur11_set.contains("GlobalTimerResolutionRequests=1"));
+    }
+
+    #[test]
+    fn assoc_query_and_broken_executable_detector_work_on_live_windows() {
+        assert!(is_broken_assoc_executable(None));
+        assert!(is_broken_assoc_executable(Some("")));
+        assert!(is_broken_assoc_executable(Some("   ")));
+        assert!(is_broken_assoc_executable(Some(r"C:\Windows\system32\OpenWith.exe")));
+        assert!(is_broken_assoc_executable(Some("OpenWith.exe")));
+        assert!(is_broken_assoc_executable(Some(r"C:\__nonexistent_rustwin_test__\missing.exe")));
+
+        let sys_cmd = std::path::PathBuf::from(
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
+        )
+        .join("System32")
+        .join("cmd.exe");
+        assert!(!is_broken_assoc_executable(Some(&sys_cmd.to_string_lossy())));
+
+        // Live Shlwapi.dll::AssocQueryStringW sanity on a guaranteed Windows extension (`.bat`)
+        let bat_exe = query_assoc_executable(".bat");
+        assert!(bat_exe.is_some(), "AssocQueryStringW(.bat) must resolve on Windows");
+
+        // Non-existent / hostile AppX ProgIDs must never report alive
+        assert!(!is_appx_progid_alive(""));
+        assert!(!is_appx_progid_alive(r"AppX\..\evil"));
+        assert!(!is_appx_progid_alive("AppX__nonexistent_rustwin_test_dead_99999"));
+        // If Windows Store is installed on this host, its AppX UserChoice must NOT be flagged dead!
+        if let Some(store_uc) = active_url_userchoice_progid("ms-windows-store")
+            && store_uc.starts_with("AppX")
+            && is_appx_progid_alive(&store_uc)
+        {
+            assert_eq!(dead_appx_url_userchoice("ms-windows-store"), None);
+        }
     }
 }

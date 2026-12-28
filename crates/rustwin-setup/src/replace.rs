@@ -83,9 +83,9 @@ const OTHER_USER_SCRIPT: &str = "$ErrorActionPreference='Stop';\
 if((Get-CimInstance Win32_ComputerSystem).UserName -ne [Security.Principal.WindowsIdentity]::GetCurrent().Name){exit 3}";
 
 /// True when the elevation prompt was answered with a different account than the signed-in one, so
-/// "user-level" steps would act on the wrong profile.
+/// "user-level" steps would act on the wrong profile. An unanswered check counts as another account.
 pub(crate) fn elevated_as_another_user() -> bool {
-    wait_with_timeout(system_powershell(OTHER_USER_SCRIPT), 30_000) == Some(3)
+    wait_with_timeout(system_powershell(OTHER_USER_SCRIPT), 30_000) != Some(0)
 }
 
 /// Makes the elevated daemon's state folders admin-writable only, before anything elevated uses them.

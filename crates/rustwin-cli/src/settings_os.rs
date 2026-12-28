@@ -505,6 +505,9 @@ pub fn run_settings_cmd(args: &[String]) -> i32 {
         return 0;
     }
     match args.first().map(String::as_str) {
+        Some(verb @ ("export" | "import")) => {
+            crate::settings_file::run(verb == "export", &args[1..])
+        }
         Some("power") => {
             if let Some(guid) = args.get(1) {
                 match set_active_power_plan(guid) {

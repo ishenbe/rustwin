@@ -162,6 +162,10 @@ pub struct ComfortConfig {
     pub night_end_hour: u8,
     pub ui_theme: UiTheme,
     pub ui_font: String,
+    /// Opt-in: show virtual desktop pills (`1..6`) directly on the bottom left wing.
+    /// Off by default so the bar holds everyday utility services (`ПУЛЬТ`, `GPU`, `СНИП`, `ДОКТОР`),
+    /// while virtual desktops live cleanly inside Quick Settings (and `Win+1..6`).
+    pub bar_virtual_desktops: bool,
 }
 
 impl Default for ComfortConfig {
@@ -174,6 +178,7 @@ impl Default for ComfortConfig {
             night_end_hour: 7,
             ui_theme: UiTheme::SolarForge,
             ui_font: "unbounded".into(),
+            bar_virtual_desktops: false,
         }
     }
 }
@@ -264,10 +269,7 @@ fn comfort_file() -> PathBuf {
     data_dir().join("display-comfort.toml")
 }
 
-pub fn load_comfort_config() -> ComfortConfig {
-    let Ok(raw) = fs::read_to_string(comfort_file()) else {
-        return ComfortConfig::default();
-    };
+pub fn parse_comfort_config_toml(raw: &str) -> ComfortConfig {
     let mut cfg = ComfortConfig::default();
     for line in raw.lines() {
         let t = line.split('#').next().unwrap_or("").trim();
@@ -299,6 +301,9 @@ pub fn load_comfort_config() -> ComfortConfig {
                         cfg.ui_font = norm;
                     }
                 }
+                "bar_virtual_desktops" => {
+                    cfg.bar_virtual_desktops = val.eq_ignore_ascii_case("true");
+                }
                 _ => {}
             }
         }
@@ -306,21 +311,33 @@ pub fn load_comfort_config() -> ComfortConfig {
     cfg
 }
 
-pub fn save_comfort_config(cfg: &ComfortConfig) {
-    let dir = data_dir();
-    let _ = fs::create_dir_all(&dir);
-    let target = comfort_file();
-    let tmp = dir.join(format!("display-comfort.{}.tmp", std::process::id()));
-    let body = format!(
-        "# RustWin OS Display Comfort & Visual Theme State\nnight_enabled = {}\nnight_strength = {}\nnight_auto = {}\nnight_start_hour = {}\nnight_end_hour = {}\nui_theme = \"{}\"\nui_font = \"{}\"\n",
+pub fn load_comfort_config() -> ComfortConfig {
+    let Ok(raw) = fs::read_to_string(comfort_file()) else {
+        return ComfortConfig::default();
+    };
+    parse_comfort_config_toml(&raw)
+}
+
+pub fn format_comfort_config_toml(cfg: &ComfortConfig) -> String {
+    format!(
+        "# RustWin OS Display Comfort & Visual Theme State\nnight_enabled = {}\nnight_strength = {}\nnight_auto = {}\nnight_start_hour = {}\nnight_end_hour = {}\nui_theme = \"{}\"\nui_font = \"{}\"\nbar_virtual_desktops = {}\n",
         cfg.night_enabled,
         cfg.night_strength.min(100),
         cfg.night_auto,
         cfg.night_start_hour.min(23),
         cfg.night_end_hour.min(23),
         cfg.ui_theme.as_str(),
-        cfg.ui_font
-    );
+        cfg.ui_font,
+        cfg.bar_virtual_desktops
+    )
+}
+
+pub fn save_comfort_config(cfg: &ComfortConfig) {
+    let dir = data_dir();
+    let _ = fs::create_dir_all(&dir);
+    let target = comfort_file();
+    let tmp = dir.join(format!("display-comfort.{}.tmp", std::process::id()));
+    let body = format_comfort_config_toml(cfg);
     if fs::write(&tmp, body).is_ok() && fs::rename(&tmp, &target).is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -704,5 +721,22 @@ mod tests {
         assert!(is_within_night_schedule(14, 13, 17));
         assert!(!is_within_night_schedule(18, 13, 17));
         assert!(!is_within_night_schedule(10, 10, 10));
+    }
+
+    #[test]
+    fn comfort_config_defaults_bar_virtual_desktops_off_and_roundtrips() {
+        let def = ComfortConfig::default();
+        assert!(!def.bar_virtual_desktops);
+        let parsed_legacy = parse_comfort_config_toml("ui_theme = \"solar-forge\"\nui_font = \"unbounded\"\n");
+        assert!(!parsed_legacy.bar_virtual_desktops);
+
+        let mut on = def.clone();
+        on.bar_virtual_desktops = true;
+        on.night_enabled = true;
+        on.night_strength = 60;
+        let toml = format_comfort_config_toml(&on);
+        assert!(toml.contains("bar_virtual_desktops = true"));
+        let round = parse_comfort_config_toml(&toml);
+        assert_eq!(round, on);
     }
 }

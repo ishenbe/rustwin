@@ -593,6 +593,7 @@ fn curated_settings_and_actions() -> Vec<IntentItem> {
         45,
         IntentTarget::RustwinCmd(vec!["taskmgr".into()]),
     );
+    #[cfg(feature = "ai-ecosystem")]
     push(
         "os.ai_hub",
         IntentKind::OsAction,
@@ -751,8 +752,14 @@ fn curated_settings_and_actions() -> Vec<IntentItem> {
         "os.vpn_status",
         IntentKind::OsAction,
         "Статус VPN-подключений и туннелей (RAS + WireGuard)",
+        #[cfg(feature = "ai-ecosystem")]
         "Список Windows RAS VPN профилей и активных TUN/Ishen VPN адаптеров",
+        #[cfg(not(feature = "ai-ecosystem"))]
+        "Список Windows RAS VPN профилей и активных WireGuard/TUN адаптеров",
+        #[cfg(feature = "ai-ecosystem")]
         "впн vpn туннель wireguard ishen vpn подключение статус rasapi",
+        #[cfg(not(feature = "ai-ecosystem"))]
+        "впн vpn туннель wireguard tun подключение статус rasapi",
         ParamKind::None,
         IntentRisk::Safe,
         30,
@@ -1118,13 +1125,13 @@ fn curated_settings_and_actions() -> Vec<IntentItem> {
     push(
         "setting.services",
         IntentKind::Setting,
-        "Службы Windows (services.msc)",
-        "Управление и перезапуск системных служб Windows",
+        "Службы Windows (RustWin Hub · Services)",
+        "Управление и перезапуск системных служб Windows без services.msc",
         "службы сервисы службы windows перезапуск служб services services.msc",
         ParamKind::None,
         IntentRisk::Safe,
         30,
-        IntentTarget::ControlPanel("services.msc".into()),
+        IntentTarget::RustwinCmd(vec!["hub".into(), "services".into()]),
     );
     push(
         "setting.diskmgmt",
@@ -1395,9 +1402,9 @@ fn curated_settings_and_actions() -> Vec<IntentItem> {
         ),
         (
             "setting.fonts",
-            "Установленные шрифты Windows",
-            "ms-settings:fonts",
-            "шрифты установить шрифт fonts typography",
+            "Шрифты Windows (C:\\Windows\\Fonts — установка и просмотр)",
+            "C:\\Windows\\Fonts",
+            "шрифты установить шрифт fonts typography c:\\windows\\fonts",
             false,
         ),
         (
@@ -1480,6 +1487,41 @@ fn curated_settings_and_actions() -> Vec<IntentItem> {
     ];
 
     for &(id, title, uri, kw, is_cpl) in win_settings {
+        let native_target = match id {
+            "setting.sound" | "setting.sound_mixer" => {
+                Some(IntentTarget::RustwinCmd(vec!["hub".into(), "audio".into()]))
+            }
+            "setting.bluetooth" => {
+                Some(IntentTarget::RustwinCmd(vec!["hub".into(), "bluetooth".into()]))
+            }
+            "setting.wifi" => Some(IntentTarget::RustwinCmd(vec!["hub".into(), "wifi".into()])),
+            "setting.vpn" => Some(IntentTarget::RustwinCmd(vec!["hub".into(), "vpn".into()])),
+            "setting.apps" => Some(IntentTarget::RustwinCmd(vec!["hub".into(), "apps".into()])),
+            "setting.startup" => {
+                Some(IntentTarget::RustwinCmd(vec!["hub".into(), "startup".into()]))
+            }
+            "setting.storage" | "setting.disks" => {
+                Some(IntentTarget::RustwinCmd(vec!["hub".into(), "netdisk".into()]))
+            }
+            "setting.privacy_mic" | "setting.privacy_cam" => {
+                Some(IntentTarget::RustwinCmd(vec!["hub".into(), "tools".into()]))
+            }
+            "setting.personalize" | "setting.colors" => {
+                Some(IntentTarget::RustwinCmd(vec!["hub".into(), "settings".into()]))
+            }
+            "setting.fonts" => Some(IntentTarget::RustwinCmd(vec!["hub".into(), "fonts".into()])),
+            "setting.env" => Some(IntentTarget::RustwinCmd(vec!["hub".into(), "env".into()])),
+            "setting.usb" => Some(IntentTarget::RustwinCmd(vec!["hub".into(), "usb".into()])),
+            "setting.clipboard" => Some(IntentTarget::RustwinCmd(vec!["clip".into(), "ui".into()])),
+            _ => None,
+        };
+        let target = if let Some(nt) = native_target {
+            nt
+        } else if is_cpl {
+            IntentTarget::ControlPanel(uri.into())
+        } else {
+            IntentTarget::Uri(uri.into())
+        };
         push(
             id,
             IntentKind::Setting,
@@ -1489,15 +1531,12 @@ fn curated_settings_and_actions() -> Vec<IntentItem> {
             ParamKind::None,
             IntentRisk::Safe,
             24,
-            if is_cpl {
-                IntentTarget::ControlPanel(uri.into())
-            } else {
-                IntentTarget::Uri(uri.into())
-            },
+            target,
         );
     }
 
-    // Load additional real Windows 11 settings from `settings-catalogue.tsv` (deduped by URI)
+    // Load additional real Windows 11 settings from `settings-catalogue.tsv` (deduped by URI,
+    // including the original ms-settings:* URIs of items now routed natively to RustWin Hub).
     let mut seen_uris: HashSet<String> = items
         .iter()
         .filter_map(|it| match &it.target {
@@ -1505,7 +1544,14 @@ fn curated_settings_and_actions() -> Vec<IntentItem> {
             _ => None,
         })
         .collect();
-    let cat_tsv = data_dir().join("settings-catalogue.tsv");
+    for &(_, _, uri, _, _) in win_settings {
+        seen_uris.insert(uri.to_ascii_lowercase());
+    }
+    let cat_tsv = crate::paths::discover_rustyfiles_data_dirs()
+        .into_iter()
+        .map(|d| d.join("settings-catalogue.tsv"))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| data_dir().join("settings-catalogue.tsv"));
     if let Ok(raw) = fs::read_to_string(cat_tsv) {
         let mut added = 0usize;
         for line in raw.lines().skip(1) {
@@ -1557,10 +1603,12 @@ fn known_project_description(folder_name_lower: &str) -> Option<(&'static str, &
             "RustWin — native Windows 11 control plane in Rust",
             "раствин кастомная ос оболочка панель задач поиск rustwin os",
         )),
+        #[cfg(feature = "ai-ecosystem")]
         "mei" => Some((
             "Mei — local AI assistant",
             "мэй ассистент помощник модели gguf mei assistant models",
         )),
+        #[cfg(feature = "ai-ecosystem")]
         "ishenbe-browser" => Some((
             "Ishenbe Browser — Chromium browser with agent controls",
             "ишенбе браузер кастомный браузер browser",
@@ -1666,7 +1714,11 @@ fn discover_real_folders() -> Vec<IntentItem> {
     }
 
     // 2. Recent folders from `folder_history.json` (verified `is_dir()`, filters mojibake!)
-    let hist_path = data_dir().join("folder_history.json");
+    let hist_path = crate::paths::discover_rustyfiles_data_dirs()
+        .into_iter()
+        .map(|d| d.join("folder_history.json"))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| data_dir().join("folder_history.json"));
     if let Ok(raw) = fs::read_to_string(hist_path) {
         for (idx, p_str) in extract_json_paths(&raw).into_iter().take(25).enumerate() {
             let pb = PathBuf::from(&p_str);
@@ -2685,10 +2737,18 @@ pub fn resolve_smart(
     }
 
     results.truncate(limit);
+    #[cfg(feature = "ai-ecosystem")]
     let engine = match (llm_used, embed_used) {
         (true, true) => "T0+T1+T2(LFM3-GBNF)",
         (true, false) => "T0+T2(LFM3-GBNF)",
         (false, true) => "T0+T1(EmbeddingGemma)",
+        (false, false) => "T0(Lexical)",
+    };
+    #[cfg(not(feature = "ai-ecosystem"))]
+    let engine = match (llm_used, embed_used) {
+        (true, true) => "T0+T1+T2(LocalAI)",
+        (true, false) => "T0+T2(LocalAI)",
+        (false, true) => "T0+T1(Semantic)",
         (false, false) => "T0(Lexical)",
     };
 

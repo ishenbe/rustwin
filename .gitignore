@@ -21,3 +21,4 @@ docs/VRAM_GOVERNOR.md
 docs/SECURITY_ZERO_TELEMETRY.md
 docs/OS_RESEARCH_AND_MERGE_MAP.md
 docs/benchmark-latest.json
+.gc/

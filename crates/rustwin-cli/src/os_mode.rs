@@ -464,7 +464,636 @@ fn run_local_theme_sync_hook_detailed(look: LookMode, ui_theme: &str) -> ThemeSy
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeThemeSyncOutcome {
+    NotInstalled,
+    AlreadyCurrent,
+    SyncedOk,
+    RejectedUnsafe,
+    Failed,
+}
+
+const RF_MANAGED_THEME_KEYS: &[&str] = &[
+    "theme",
+    "theme_folder",
+    "backdrop",
+    "windows_file_explorer_theme",
+    "explorer_metrics",
+    "icon_theme",
+    "dock_bar_app_theme",
+    "dock_corner_radius",
+    "dock_opaque",
+    "dock_backdrop_always",
+    "dock_enabled",
+    "shell_hide_taskbar",
+    "shell_taskbar_fully_hidden",
+];
+
+fn count_toml_bracket_delta(line: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if ch == '#' {
+            break;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '[' => delta += 1,
+            ']' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
+fn line_matches_top_level_key(line: &str, key: &str) -> bool {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix(key) {
+        rest.trim_start().starts_with('=')
+    } else {
+        false
+    }
+}
+
+fn get_rf_toml_top_level_raw(lines: &[String], key: &str) -> Option<String> {
+    let mut depth = 0i32;
+    for (i, ln) in lines.iter().enumerate() {
+        if depth == 0 && ln.trim_start().starts_with('[') {
+            break;
+        }
+        if depth == 0 && line_matches_top_level_key(ln, key) {
+            let first_val = ln.split_once('=')?.1.trim().to_string();
+            let mut parts = vec![first_val];
+            let mut val_depth = count_toml_bracket_delta(ln);
+            let mut end = i;
+            while val_depth > 0 && end + 1 < lines.len() {
+                end += 1;
+                parts.push(lines[end].clone());
+                val_depth += count_toml_bracket_delta(&lines[end]);
+            }
+            return Some(parts.join("\n"));
+        }
+        depth = (depth + count_toml_bracket_delta(ln)).max(0);
+    }
+    None
+}
+
+fn set_rf_toml_top_level_key(lines: &mut Vec<String>, key: &str, raw_value: &str) {
+    let val_lines: Vec<String> = raw_value.lines().map(ToString::to_string).collect();
+    let first_line = format!(
+        "{key} = {}",
+        val_lines.first().map(String::as_str).unwrap_or("")
+    );
+    let mut replaced = false;
+    let mut first_table_idx: Option<usize> = None;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < lines.len() {
+        if depth == 0 && first_table_idx.is_none() && lines[i].trim_start().starts_with('[') {
+            first_table_idx = Some(i);
+            break;
+        }
+        if depth == 0 && line_matches_top_level_key(&lines[i], key) {
+            let mut end = i;
+            let mut val_depth = count_toml_bracket_delta(&lines[i]);
+            while val_depth > 0 && end + 1 < lines.len() {
+                end += 1;
+                val_depth += count_toml_bracket_delta(&lines[end]);
+            }
+            if end > i {
+                lines.drain((i + 1)..=end);
+            }
+            if !replaced {
+                lines[i] = first_line.clone();
+                for (vi, extra) in val_lines.iter().skip(1).enumerate() {
+                    lines.insert(i + 1 + vi, extra.clone());
+                }
+                replaced = true;
+                i += val_lines.len().max(1);
+                continue;
+            } else {
+                lines.remove(i);
+                continue;
+            }
+        }
+        depth = (depth + count_toml_bracket_delta(&lines[i])).max(0);
+        i += 1;
+    }
+    if !replaced {
+        let insert_at = first_table_idx.unwrap_or(lines.len());
+        lines.insert(insert_at, first_line);
+        for (vi, extra) in val_lines.iter().skip(1).enumerate() {
+            lines.insert(insert_at + 1 + vi, extra.clone());
+        }
+    }
+}
+
+fn parse_preset_kv(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if RF_MANAGED_THEME_KEYS.contains(&key) && !val.is_empty() {
+                out.push((key.to_string(), val.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Parses a legacy flat JSON object written by `theme-sync-hook.ps1` (`rustyfiles-rustwin-preset.json`)
+/// into `key = raw_toml_value` lines compatible with `parse_preset_kv`. Pure 0-crate char scanner.
+fn parse_legacy_preset_json_to_kv(raw: &str) -> Option<String> {
+    fn next_json_str(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+        while let Some(&c) = chars.peek() {
+            if c == '"' {
+                chars.next();
+                break;
+            }
+            chars.next();
+        }
+        let mut s = String::new();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                return Some(s);
+            }
+            if c == '\\' {
+                match chars.next() {
+                    Some('\\') => s.push('\\'),
+                    Some('"') => s.push('"'),
+                    Some('/') => s.push('/'),
+                    Some('n') => s.push('\n'),
+                    Some('r') => s.push('\r'),
+                    Some('t') => s.push('\t'),
+                    Some(other) => s.push(other),
+                    None => return None,
+                }
+            } else {
+                s.push(c);
+            }
+        }
+        None
+    }
+    let mut lines = Vec::new();
+    let mut chars = raw.chars().peekable();
+    while chars.peek().is_some() {
+        let Some(key) = next_json_str(&mut chars) else {
+            break;
+        };
+        // Expect `:` between key and string value
+        let mut found_colon = false;
+        while let Some(&c) = chars.peek() {
+            if c == ':' {
+                chars.next();
+                found_colon = true;
+                break;
+            }
+            if c.is_whitespace() {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if !found_colon {
+            continue;
+        }
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if chars.peek() == Some(&'"')
+            && let Some(val) = next_json_str(&mut chars)
+        {
+            let k = key.trim();
+            let v = val.trim();
+            if RF_MANAGED_THEME_KEYS.contains(&k) && !v.is_empty() && !v.contains(['\r', '\n']) {
+                lines.push(format!("{k} = {v}"));
+            }
+        }
+    }
+    (!lines.is_empty()).then(|| {
+        let mut out = lines.join("\n");
+        out.push('\n');
+        out
+    })
+}
+
+/// Applies `"windows"` or `"rustwin"` visual mode to a RustyFiles `settings.toml` string,
+/// returning `(updated_toml, optional_saved_preset_kv)`. Pure & unit-tested.
+fn apply_rustyfiles_theme_mode_toml(
+    raw_toml: &str,
+    mode: &str,
+    saved_preset_raw: Option<&str>,
+    is_shellguard_shell: bool,
+) -> (String, Option<String>) {
+    let mut lines: Vec<String> = raw_toml.lines().map(ToString::to_string).collect();
+    if mode == "windows" {
+        let mut snap_lines = Vec::new();
+        for &k in RF_MANAGED_THEME_KEYS {
+            if let Some(v) = get_rf_toml_top_level_raw(&lines, k)
+                && !v.contains('\n')
+            {
+                snap_lines.push(format!("{k} = {v}"));
+            }
+        }
+        let preset_out = (!snap_lines.is_empty()).then(|| {
+            let mut s = snap_lines.join("\n");
+            s.push('\n');
+            s
+        });
+        for (k, v) in [
+            ("theme", "\"system\""),
+            ("theme_folder", "\"\""),
+            ("backdrop", "\"mica\""),
+            ("windows_file_explorer_theme", "true"),
+            ("explorer_metrics", "true"),
+            ("icon_theme", "\"windows\""),
+            ("dock_bar_app_theme", "false"),
+            ("dock_corner_radius", "0"),
+            ("dock_opaque", "true"),
+            ("dock_backdrop_always", "true"),
+        ] {
+            set_rf_toml_top_level_key(&mut lines, k, v);
+        }
+        if !is_shellguard_shell {
+            for (k, v) in [
+                ("dock_enabled", "false"),
+                ("shell_hide_taskbar", "false"),
+                ("shell_taskbar_fully_hidden", "false"),
+            ] {
+                set_rf_toml_top_level_key(&mut lines, k, v);
+            }
+        }
+        let mut out = lines.join("\n");
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        (out, preset_out)
+    } else {
+        let defaults: &[(&str, &str)] = &[
+            ("theme", "\"black\""),
+            ("theme_folder", "\"cosmic-carbon\""),
+            ("backdrop", "\"glass\""),
+            ("windows_file_explorer_theme", "false"),
+            ("explorer_metrics", "false"),
+            ("icon_theme", "\"windows\""),
+            ("dock_bar_app_theme", "true"),
+            ("dock_corner_radius", "0"),
+            ("dock_opaque", "true"),
+            ("dock_backdrop_always", "true"),
+            ("dock_enabled", "true"),
+            ("shell_hide_taskbar", "true"),
+            ("shell_taskbar_fully_hidden", "true"),
+        ];
+        let saved = saved_preset_raw.map(parse_preset_kv).unwrap_or_default();
+        for &(k, def_v) in defaults {
+            let saved_v = saved.iter().find(|(sk, _)| sk == k).map(|(_, sv)| sv.as_str());
+            if is_shellguard_shell
+                && matches!(
+                    k,
+                    "dock_enabled" | "shell_hide_taskbar" | "shell_taskbar_fully_hidden"
+                )
+                && saved_v.is_none()
+            {
+                continue;
+            }
+            set_rf_toml_top_level_key(&mut lines, k, saved_v.unwrap_or(def_v));
+        }
+        let mut out = lines.join("\n");
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        (out, None)
+    }
+}
+
+fn atomic_replace_text(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    if !rustwin_vram::paths::has_no_reparse_in_chain(path) {
+        return Err(format!("refusing reparse target path: {}", path.display()));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("target path has no parent: {}", path.display()))?;
+    if !rustwin_vram::paths::has_no_reparse_in_chain(parent) {
+        return Err(format!("refusing reparse parent dir: {}", parent.display()));
+    }
+    fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let tmp = parent.join(format!("{stem}.rw-sync.{}.{nonce:x}.tmp", std::process::id()));
+    if !rustwin_vram::paths::has_no_reparse_in_chain(&tmp) {
+        return Err(format!("refusing reparse tmp path: {}", tmp.display()));
+    }
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("create_new tmp failed: {e}"))?;
+    if let Err(e) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write tmp failed: {e}"));
+    }
+    drop(f);
+    let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("MoveFileExW failed for {}", path.display()));
+    }
+    Ok(())
+}
+
+struct NativeSyncMutex(isize);
+impl NativeSyncMutex {
+    fn acquire(name: &str, timeout_ms: u32) -> Option<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_ABANDONED: u32 = 0x80;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateMutexW(attrs: *const std::ffi::c_void, initial_owner: i32, name: *const u16) -> isize;
+            fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        let w: Vec<u16> = std::ffi::OsStr::new(name).encode_wide().chain(Some(0)).collect();
+        let h = unsafe { CreateMutexW(std::ptr::null(), 0, w.as_ptr()) };
+        if h == 0 {
+            return None;
+        }
+        let wr = unsafe { WaitForSingleObject(h, timeout_ms) };
+        if wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED {
+            Some(Self(h))
+        } else {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            None
+        }
+    }
+}
+impl Drop for NativeSyncMutex {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn ReleaseMutex(handle: isize) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn is_shellguard_winlogon_shell() -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    const HKEY_CURRENT_USER: isize = -2147483647i32 as isize;
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hKey: isize,
+            lpSubKey: *const u16,
+            ulOptions: u32,
+            samDesired: u32,
+            phkResult: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hKey: isize,
+            lpValueName: *const u16,
+            lpReserved: *mut u32,
+            lpType: *mut u32,
+            lpData: *mut u8,
+            lpcbData: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hKey: isize) -> i32;
+    }
+    let sub: Vec<u16> = std::ffi::OsStr::new(r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let val: Vec<u16> = std::ffi::OsStr::new("Shell")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut hk: isize = 0;
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &raw mut hk) } != 0 {
+        return false;
+    }
+    let mut ty = 0u32;
+    let mut buf = [0u8; 1024];
+    let mut len = buf.len() as u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hk,
+            val.as_ptr(),
+            std::ptr::null_mut(),
+            &raw mut ty,
+            buf.as_mut_ptr(),
+            &raw mut len,
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hk);
+    }
+    if rc != 0 || (ty != REG_SZ && ty != REG_EXPAND_SZ) || len < 2 {
+        return false;
+    }
+    let units: Vec<u16> = buf[..(len as usize) & !1]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+        .to_ascii_lowercase()
+        .contains("rustyfiles-shellguard")
+}
+
+/// Executes native RustyFiles theme sync strictly at Medium IL (`mode` = `"windows"` | `"rustwin"`).
+/// Acquires the cross-process named mutex BEFORE reparse/path validation so no TOCTOU window exists,
+/// stores visual-mode markers strictly in `per_user_data_dir()` (preventing Admin vs User split-brain),
+/// and migrates any legacy `rustyfiles-rustwin-preset.json` written by `theme-sync-hook.ps1`.
+fn sync_rustyfiles_theme_native_medium_il(mode: &str) -> NativeThemeSyncOutcome {
+    if !rustwin_vram::paths::is_confirmed_unprivileged() {
+        return NativeThemeSyncOutcome::RejectedUnsafe;
+    }
+    let Some(_guard) = NativeSyncMutex::acquire(r"Local\RustWinThemeSyncNative", 8000) else {
+        return NativeThemeSyncOutcome::Failed;
+    };
+    let settings_path = rustwin_vram::paths::discover_rustyfiles_data_dirs()
+        .into_iter()
+        .map(|d| d.join("settings.toml"))
+        .find(|p| p.is_file());
+    let Some(settings_path) = settings_path else {
+        return NativeThemeSyncOutcome::NotInstalled;
+    };
+    if !rustwin_vram::paths::has_no_reparse_in_chain(&settings_path)
+        || !rustwin_vram::paths::is_safe_local_path(&settings_path, false)
+    {
+        return NativeThemeSyncOutcome::RejectedUnsafe;
+    }
+    let Some(state_dir) = rustwin_vram::paths::per_user_data_dir() else {
+        return NativeThemeSyncOutcome::RejectedUnsafe;
+    };
+    let mode_marker = state_dir.join("rustyfiles-visual-mode.txt");
+    let preset_file = state_dir.join("rustyfiles-rustwin-preset.toml");
+    let legacy_preset_json = state_dir.join("rustyfiles-rustwin-preset.json");
+    let current_marker = fs::read_to_string(&mode_marker)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if current_marker == mode {
+        return NativeThemeSyncOutcome::AlreadyCurrent;
+    }
+    let Ok(raw_toml) = fs::read_to_string(&settings_path) else {
+        return NativeThemeSyncOutcome::Failed;
+    };
+    let saved_preset = fs::read_to_string(&preset_file).ok().or_else(|| {
+        fs::read_to_string(&legacy_preset_json)
+            .ok()
+            .and_then(|j| parse_legacy_preset_json_to_kv(&j))
+    });
+    let is_shellguard = is_shellguard_winlogon_shell();
+    let (updated_toml, new_preset) =
+        apply_rustyfiles_theme_mode_toml(&raw_toml, mode, saved_preset.as_deref(), is_shellguard);
+    if let Some(preset_txt) = new_preset
+        && (current_marker != "windows" || (!preset_file.is_file() && !legacy_preset_json.is_file()))
+    {
+        let _ = atomic_replace_text(&preset_file, &preset_txt);
+    }
+    if atomic_replace_text(&settings_path, &updated_toml).is_err() {
+        return NativeThemeSyncOutcome::Failed;
+    }
+    let _ = atomic_replace_text(&mode_marker, &format!("{mode}\n"));
+
+    if let Some(rf_exe) = rustwin_vram::paths::discover_rustyfiles_exe_readonly()
+        && rustwin_vram::paths::has_no_reparse_in_chain(&rf_exe)
+        && rustwin_vram::paths::is_safe_local_path(&rf_exe, false)
+        && let Ok(mut child) = Command::new(&rf_exe)
+            .arg("--reload-settings")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(crate::sys::CREATE_NO_WINDOW)
+            .spawn()
+    {
+        let deadline = Instant::now() + Duration::from_millis(4000);
+        while Instant::now() < deadline {
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    NativeThemeSyncOutcome::SyncedOk
+}
+
+/// Pure-Rust native companion theme sync for RustyFiles (replaces `theme-sync-hook.ps1`
+/// PowerShell spawn). When called from an elevated process, de-elevates the entire sync
+/// to a Medium-IL `rustwin.exe look --sync-rf-theme <mode>` child so Administrator never
+/// writes directly into user-writable RustyFiles directories.
+fn sync_rustyfiles_theme_native(look: LookMode, ui_theme: &str) -> NativeThemeSyncOutcome {
+    let mode = theme_sync_hook_mode(look, ui_theme);
+    if !rustwin_vram::paths::is_confirmed_unprivileged() {
+        let Ok(self_exe) = std::env::current_exe() else {
+            return NativeThemeSyncOutcome::Failed;
+        };
+        if !rustwin_vram::paths::has_no_reparse_in_chain(&self_exe)
+            || !rustwin_vram::paths::is_safe_local_path(&self_exe, false)
+        {
+            return NativeThemeSyncOutcome::RejectedUnsafe;
+        }
+        return match rustwin_vram::nt_basis::spawn_medium_integrity_wait_exit(
+            &self_exe,
+            &["look", "--sync-rf-theme", mode],
+            true,
+            8000,
+        ) {
+            Some(0) => NativeThemeSyncOutcome::SyncedOk,
+            Some(4) => NativeThemeSyncOutcome::NotInstalled,
+            Some(5) => NativeThemeSyncOutcome::RejectedUnsafe,
+            _ => NativeThemeSyncOutcome::Failed,
+        };
+    }
+    sync_rustyfiles_theme_native_medium_il(mode)
+}
+
 fn run_local_theme_sync_hook_with_quiet(look: LookMode, ui_theme: &str, quiet: bool) -> bool {
+    // Wave 3: pure-Rust native RustyFiles theme sync runs first (0 PowerShell spawns, ~5 ms).
+    match sync_rustyfiles_theme_native(look, ui_theme) {
+        NativeThemeSyncOutcome::SyncedOk => {
+            if !quiet {
+                println!(
+                    "  [OK] Synced RustyFiles theme natively in Rust (mode={})",
+                    theme_sync_hook_mode(look, ui_theme)
+                );
+            }
+            return true;
+        }
+        NativeThemeSyncOutcome::AlreadyCurrent => {
+            return true;
+        }
+        NativeThemeSyncOutcome::RejectedUnsafe => {
+            eprintln!("  [WARN] Skipped native RustyFiles theme sync (unsafe path or reparse point)");
+            // Fail closed: NEVER fall through to PowerShell hook after a reparse/safety rejection!
+            return false;
+        }
+        NativeThemeSyncOutcome::NotInstalled | NativeThemeSyncOutcome::Failed => {}
+    }
+
     match run_local_theme_sync_hook_detailed(look, ui_theme) {
         ThemeSyncHookOutcome::Absent => false,
         ThemeSyncHookOutcome::ExecutedOk => {
@@ -665,6 +1294,22 @@ fn switch_look_mode_inner(look: LookMode, no_theme: bool, quiet: bool) -> i32 {
 }
 
 pub fn run_look_cmd(rest: &[String]) -> i32 {
+    if rest.first().map(String::as_str) == Some("--sync-rf-theme") {
+        let mode = match rest.get(1).map(String::as_str) {
+            Some("windows") => "windows",
+            Some("rustwin") => "rustwin",
+            _ => {
+                eprintln!("Usage: rustwin look --sync-rf-theme <windows|rustwin>");
+                return 2;
+            }
+        };
+        return match sync_rustyfiles_theme_native_medium_il(mode) {
+            NativeThemeSyncOutcome::SyncedOk | NativeThemeSyncOutcome::AlreadyCurrent => 0,
+            NativeThemeSyncOutcome::NotInstalled => 4,
+            NativeThemeSyncOutcome::RejectedUnsafe => 5,
+            NativeThemeSyncOutcome::Failed => 1,
+        };
+    }
     let args = match parse_look_args(rest) {
         Ok(a) => a,
         Err(msg) => {
@@ -857,8 +1502,27 @@ fn format_manifest_with_auto_min(
     content
 }
 
+/// Returns `true` when `intercept_alt_tab` / `intercept_win_key` are governed by the
+/// Admin-protected machine manifest under `%ProgramFiles%` (so an unprivileged write to
+/// `%LOCALAPPDATA%\RustWin\data\rustwin-os.toml` would be silently ignored by elevated `rustwind`).
+pub fn kbd_hooks_require_elevation() -> bool {
+    rustwin_vram::paths::is_confirmed_unprivileged()
+        && rustwin_vram::paths::is_machine_program_files_install()
+}
+
+fn effective_kbd_manifest_path() -> PathBuf {
+    if rustwin_vram::paths::is_machine_program_files_install() {
+        return rustwin_vram::paths::install_dir()
+            .join("data")
+            .join("rustwin-os.toml");
+    }
+    manifest_path()
+}
+
 pub fn read_kbd_hook_flags() -> (bool, bool) {
-    let existing = fs::read_to_string(manifest_path()).unwrap_or_default();
+    let existing = fs::read_to_string(effective_kbd_manifest_path())
+        .or_else(|_| fs::read_to_string(manifest_path()))
+        .unwrap_or_default();
     (
         read_existing_bool_key(&existing, "intercept_alt_tab").unwrap_or(false),
         read_existing_bool_key(&existing, "intercept_win_key").unwrap_or(false),
@@ -866,6 +1530,12 @@ pub fn read_kbd_hook_flags() -> (bool, bool) {
 }
 
 pub fn set_kbd_hook_flag(alt_tab: Option<bool>, win_key: Option<bool>) -> Result<(bool, bool), String> {
+    if kbd_hooks_require_elevation() {
+        return Err(
+            "Keyboard hook flags (`intercept_alt_tab` / `intercept_win_key`) live in the Admin-protected machine manifest under Program Files (ignored in per-user overlay for security). Re-run from an Elevated (Administrator) PowerShell prompt."
+                .to_string(),
+        );
+    }
     let path = manifest_path();
     if let Some(p) = path.parent() {
         let _ = fs::create_dir_all(p);
@@ -1396,5 +2066,68 @@ mod tests {
         assert_eq!(classify_hook_exit_code(Some(1)), ThemeSyncHookOutcome::FailedOrTimedOut);
         assert_eq!(classify_hook_exit_code(Some(259)), ThemeSyncHookOutcome::FailedOrTimedOut);
         assert_eq!(classify_hook_exit_code(None), ThemeSyncHookOutcome::FailedOrTimedOut);
+    }
+
+    #[test]
+    fn native_rustyfiles_theme_sync_roundtrips_and_preserves_multiline_arrays_and_tables() {
+        let initial = concat!(
+            "theme = \"midnight\"\n",
+            "theme = \"duplicate-must-dedup\"\n",
+            "theme_folder = \"custom-nebula\"\n",
+            "backdrop = \"glass\"\n",
+            "pinned = [\n",
+            "  \"C:\\\\Work\",\n",
+            "  \"D:\\\\Projects\",\n",
+            "]\n",
+            "dock_enabled = true\n",
+            "[window]\n",
+            "theme = \"table-untouched\"\n",
+        );
+
+        // RustWin -> Windows (normal mode, not shellguard)
+        let (win_toml, preset) = apply_rustyfiles_theme_mode_toml(initial, "windows", None, false);
+        assert_eq!(
+            win_toml
+                .lines()
+                .filter(|l| l.trim_start().starts_with("theme ="))
+                .count(),
+            2,
+            "one root + one [window] key"
+        );
+        assert!(win_toml.contains("theme = \"system\""));
+        assert!(win_toml.contains("windows_file_explorer_theme = true"));
+        assert!(win_toml.contains("dock_enabled = false"));
+        assert!(win_toml.contains("\"D:\\\\Projects\""));
+        assert!(win_toml.contains("[window]\ntheme = \"table-untouched\""));
+        let preset_str = preset.expect("preset captured before switching to windows");
+        assert!(preset_str.contains("theme = \"midnight\""));
+        assert!(preset_str.contains("theme_folder = \"custom-nebula\""));
+
+        // Windows -> RustWin restores captured user preset cleanly
+        let (back_toml, _) =
+            apply_rustyfiles_theme_mode_toml(&win_toml, "rustwin", Some(&preset_str), false);
+        assert!(back_toml.contains("theme = \"midnight\""));
+        assert!(back_toml.contains("theme_folder = \"custom-nebula\""));
+        assert!(back_toml.contains("windows_file_explorer_theme = false"));
+        assert!(back_toml.contains("dock_enabled = true"));
+        assert!(back_toml.contains("[window]\ntheme = \"table-untouched\""));
+
+        // Shellguard mode must NOT turn off dock_enabled when switching to windows look
+        let (sg_toml, _) = apply_rustyfiles_theme_mode_toml(initial, "windows", None, true);
+        assert!(sg_toml.contains("theme = \"system\""));
+        assert!(sg_toml.contains("dock_enabled = true"));
+
+        // Legacy JSON preset written by theme-sync-hook.ps1 migrates cleanly into KV lines
+        let legacy_json = r#"{
+            "theme": "\"black\"",
+            "theme_folder": "\"cosmic-carbon\"",
+            "windows_file_explorer_theme": "false",
+            "ignored_key": "\"nope\""
+        }"#;
+        let migrated = parse_legacy_preset_json_to_kv(legacy_json).expect("legacy json parses");
+        assert!(migrated.contains("theme = \"black\""));
+        assert!(migrated.contains("theme_folder = \"cosmic-carbon\""));
+        assert!(migrated.contains("windows_file_explorer_theme = false"));
+        assert!(!migrated.contains("ignored_key"));
     }
 }

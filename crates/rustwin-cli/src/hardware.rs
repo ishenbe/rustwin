@@ -1052,6 +1052,7 @@ pub struct NightLightState {
     pub end_hour: u8,
     pub ui_theme: String,
     pub ui_font: String,
+    pub bar_virtual_desktops: bool,
 }
 
 const VALID_THEMES: &[&str] = &[
@@ -1084,6 +1085,7 @@ fn parse_comfort_toml(raw: &str) -> NightLightState {
     let mut end_hour = 7u8;
     let mut ui_theme = "solar-forge".to_string();
     let mut ui_font = "unbounded".to_string();
+    let mut bar_virtual_desktops = false;
     for line in raw.lines() {
         let t = line.split('#').next().unwrap_or("").trim();
         if let Some((k, v)) = t.split_once('=') {
@@ -1119,6 +1121,9 @@ fn parse_comfort_toml(raw: &str) -> NightLightState {
                         ui_font = norm;
                     }
                 }
+                "bar_virtual_desktops" => {
+                    bar_virtual_desktops = val.eq_ignore_ascii_case("true");
+                }
                 _ => {}
             }
         }
@@ -1137,6 +1142,7 @@ fn parse_comfort_toml(raw: &str) -> NightLightState {
         end_hour,
         ui_theme,
         ui_font,
+        bar_virtual_desktops,
     }
 }
 
@@ -1154,14 +1160,15 @@ fn save_comfort_state_to_path(path: &std::path::Path, st: &NightLightState) -> R
         .map_err(|e| format!("failed creating config dir {}: {e}", dir.display()))?;
     let tmp = dir.join(format!("display-comfort.{}.tmp", std::process::id()));
     let body = format!(
-        "# RustWin OS Display Comfort & Visual Theme State\nnight_enabled = {}\nnight_strength = {}\nnight_auto = {}\nnight_start_hour = {}\nnight_end_hour = {}\nui_theme = \"{}\"\nui_font = \"{}\"\n",
+        "# RustWin OS Display Comfort & Visual Theme State\nnight_enabled = {}\nnight_strength = {}\nnight_auto = {}\nnight_start_hour = {}\nnight_end_hour = {}\nui_theme = \"{}\"\nui_font = \"{}\"\nbar_virtual_desktops = {}\n",
         st.enabled,
         st.strength.min(100),
         st.auto,
         st.start_hour.min(23),
         st.end_hour.min(23),
         st.ui_theme,
-        st.ui_font
+        st.ui_font,
+        st.bar_virtual_desktops
     );
     std::fs::write(&tmp, body)
         .map_err(|e| format!("failed writing temp comfort config {}: {e}", tmp.display()))?;
@@ -1932,16 +1939,23 @@ mod tests {
         let bad_path = std::path::Path::new(r"C:\bad?invalid*dir\display-comfort.toml");
         assert!(save_comfort_state_to_path(bad_path, &st).is_err());
 
-        // Valid temp path persists "system" cleanly and roundtrips
+        // Valid temp path persists "system" and `bar_virtual_desktops = true` cleanly and roundtrips
+        let st_vdesk = parse_comfort_toml("ui_theme = \"system\"\nbar_virtual_desktops = true\n");
+        assert!(st_vdesk.bar_virtual_desktops);
         let dir = std::env::temp_dir().join(format!(
             "rustwin-comfort-save-test-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let ok_path = dir.join("display-comfort.toml");
-        save_comfort_state_to_path(&ok_path, &st).expect("save succeeds");
-        let reloaded = parse_comfort_toml(&std::fs::read_to_string(&ok_path).unwrap());
+        save_comfort_state_to_path(&ok_path, &st_vdesk).expect("save succeeds");
+        let body = std::fs::read_to_string(&ok_path).unwrap();
+        assert!(body.contains("bar_virtual_desktops = true"));
+        let reloaded = parse_comfort_toml(&body);
         assert_eq!(reloaded.ui_theme, "system");
+        assert!(reloaded.bar_virtual_desktops);
+        // Default when omitted must stay false
+        assert!(!parse_comfort_toml("ui_theme = \"solar-forge\"\n").bar_virtual_desktops);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

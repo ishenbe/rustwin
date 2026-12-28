@@ -22,6 +22,7 @@ mod fg_hook;
 mod hotkey;
 mod kbd_hook;
 mod nvml;
+mod storage_guard;
 mod tiler;
 mod tray_icon;
 mod win_ops;
@@ -90,6 +91,10 @@ static STANDBY_FREED_MIB_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LAST_IPC_STANDBY_PURGE_SECS: AtomicU64 = AtomicU64::new(0);
 static OOM_GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static OOM_RESCUES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static STORAGE_GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DISK_STALL_MS_LIVE: AtomicU64 = AtomicU64::new(0);
+static DISK_IO_CLAMPED_LIVE: AtomicU64 = AtomicU64::new(0);
+static STORAGE_PAUSES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static OOM_RESCUE_BUSY: AtomicBool = AtomicBool::new(false);
 static LAST_MANUAL_OOM_RESCUE_MONO: AtomicU64 = AtomicU64::new(0);
 static TRAY_RAM_RESCUE_BUSY: AtomicBool = AtomicBool::new(false);
@@ -322,6 +327,7 @@ fn is_anticheat_process_name(base_lower: &str) -> bool {
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
     request_shutdown();
+    storage_guard::emergency_resume_all();
     unpin_all_global();
     let _ = vdesk::restore_all_desktop_windows();
     1
@@ -342,6 +348,7 @@ unsafe extern "system" fn shutdown_wnd_proc(
         WM_ENDSESSION => {
             if wparam != 0 {
                 request_shutdown();
+                storage_guard::emergency_resume_all();
                 unpin_all_global();
                 let _ = vdesk::restore_all_desktop_windows();
             }
@@ -349,6 +356,7 @@ unsafe extern "system" fn shutdown_wnd_proc(
         }
         WM_CLOSE => unsafe {
             request_shutdown();
+            storage_guard::emergency_resume_all();
             if DestroyWindow(hwnd) == 0 {
                 PostQuitMessage(0);
             }
@@ -1052,6 +1060,10 @@ fn query_c_free_gb() -> f64 {
         return 0.0;
     }
     avail as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
+fn query_fixed_storage_used_pct() -> f64 {
+    nt_basis::query_system_physical_disk_headroom().map_or(0.0, |h| h.used_pct)
 }
 
 const MAX_USER_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -4101,9 +4113,13 @@ fn format_telemetry_json(
     let commit_mem = nt_basis::query_commit_memory_status();
     let oom_guard_active = OOM_GUARD_ACTIVE.load(Ordering::Acquire);
     let oom_rescues_total = OOM_RESCUES_TOTAL.load(Ordering::Relaxed);
+    let storage_guard_active = STORAGE_GUARD_ACTIVE.load(Ordering::Acquire);
+    let disk_stall_ms = DISK_STALL_MS_LIVE.load(Ordering::Relaxed);
+    let disk_io_clamped = DISK_IO_CLAMPED_LIVE.load(Ordering::Relaxed);
+    let storage_pauses = STORAGE_PAUSES_TOTAL.load(Ordering::Relaxed);
 
     format!(
-        "{{\n  \"pid\": {},\n  \"timestamp_unix\": {now},\n  \"uptime_secs\": {uptime_secs},\n  \"mode\": \"{}\",\n  \"active_scene\": \"{active_scene}\",\n  \"vram_profile\": \"{profile}\",\n  \"active_desktop\": {active_desk},\n  \"foreground_pid\": {fg_pid},\n  \"hybrid_cpu\": {},\n  \"p_threads\": {},\n  \"e_threads\": {},\n  \"pcore_shielded_procs\": {},\n  \"ecore_quarantined_procs\": {},\n  \"io_throttled_procs\": {},\n  \"eco_throttled_procs\": {},\n  \"gpu_demoted_procs\": {},\n  \"gpu_boosted_procs\": {},\n  \"occluded_minimized_total\": {},\n  \"reaped_xaml_total\": {},\n  \"c_free_gb\": {c_free_gb:.2},\n  \"commit_pct\": {},\n  \"avail_commit_mib\": {},\n  \"oom_guard_active\": {oom_guard_active},\n  \"oom_rescues_total\": {oom_rescues_total},\n  \"gpu_temp_c\": {gpu_temp_json},\n  \"gpu_util_pct\": {gpu_util_json},\n  \"gpu_power_w\": {gpu_power_json},\n  \"gpu_power_limit_w\": {gpu_power_limit_json},\n  \"gpu_gfx_mhz\": {gpu_gfx_mhz_json},\n  \"gpu_mem_mhz\": {gpu_mem_mhz_json},\n  \"gpu_pstate\": {gpu_pstate_json},\n  \"vram_adapter\": \"{}\",\n  \"vram_used_mib\": {},\n  \"vram_total_mib\": {},\n  \"vram_budget_mib\": {budget_mib},\n  \"vram_pct\": {},\n  \"desktop_vram_mib\": {:.1},\n  \"compositor_vram_mib\": {:.1},\n  \"shell_vram_mib\": {:.1},\n  \"compute_vram_mib\": {:.1},\n  \"active_leases\": [{}],\n  \"top_vram_procs\": {}\n}}\n",
+        "{{\n  \"pid\": {},\n  \"timestamp_unix\": {now},\n  \"uptime_secs\": {uptime_secs},\n  \"mode\": \"{}\",\n  \"active_scene\": \"{active_scene}\",\n  \"vram_profile\": \"{profile}\",\n  \"active_desktop\": {active_desk},\n  \"foreground_pid\": {fg_pid},\n  \"hybrid_cpu\": {},\n  \"p_threads\": {},\n  \"e_threads\": {},\n  \"pcore_shielded_procs\": {},\n  \"ecore_quarantined_procs\": {},\n  \"io_throttled_procs\": {},\n  \"eco_throttled_procs\": {},\n  \"gpu_demoted_procs\": {},\n  \"gpu_boosted_procs\": {},\n  \"occluded_minimized_total\": {},\n  \"reaped_xaml_total\": {},\n  \"c_free_gb\": {c_free_gb:.2},\n  \"commit_pct\": {},\n  \"avail_commit_mib\": {},\n  \"oom_guard_active\": {oom_guard_active},\n  \"oom_rescues_total\": {oom_rescues_total},\n  \"disk_stall_ms\": {disk_stall_ms},\n  \"storage_guard_active\": {storage_guard_active},\n  \"disk_io_clamped_procs\": {disk_io_clamped},\n  \"storage_pauses_total\": {storage_pauses},\n  \"gpu_temp_c\": {gpu_temp_json},\n  \"gpu_util_pct\": {gpu_util_json},\n  \"gpu_power_w\": {gpu_power_json},\n  \"gpu_power_limit_w\": {gpu_power_limit_json},\n  \"gpu_gfx_mhz\": {gpu_gfx_mhz_json},\n  \"gpu_mem_mhz\": {gpu_mem_mhz_json},\n  \"gpu_pstate\": {gpu_pstate_json},\n  \"vram_adapter\": \"{}\",\n  \"vram_used_mib\": {},\n  \"vram_total_mib\": {},\n  \"vram_budget_mib\": {budget_mib},\n  \"vram_pct\": {},\n  \"desktop_vram_mib\": {:.1},\n  \"compositor_vram_mib\": {:.1},\n  \"shell_vram_mib\": {:.1},\n  \"compute_vram_mib\": {:.1},\n  \"active_leases\": [{}],\n  \"top_vram_procs\": {}\n}}\n",
         std::process::id(),
         json_escape(mode),
         topo.is_hybrid,
@@ -4130,20 +4146,6 @@ fn format_telemetry_json(
         leases_json.join(","),
         vram.top_procs_json(10),
     )
-}
-
-fn write_telemetry_atomic(dir: &Path, json: &str) {
-    let target = dir.join("rustwind-telemetry.json");
-    let tmp = dir.join(format!("rustwind-telemetry.{}.json.tmp", std::process::id()));
-    if !rustwin_vram::paths::has_no_reparse_in_chain(&target)
-        || !rustwin_vram::paths::has_no_reparse_in_chain(&tmp)
-    {
-        return;
-    }
-    let _ = fs::create_dir_all(dir);
-    if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &target).is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
 }
 
 /// Decides whether the 5s daemon tick should refresh lightweight DXGI/PDH VRAM telemetry
@@ -4640,10 +4642,12 @@ fn main() {
     let _ = rustwin_vram::os_native::release_top_workarea_all_monitors();
     nt_basis::notify_top_level_workarea_refresh();
     let _ = vdesk::recover_orphaned_windows_on_startup();
+    storage_guard::recover_orphaned_paused_on_startup();
     recover_all_orphaned_governed_pids(&topo);
     let panic_topo = topo;
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        storage_guard::emergency_resume_all();
         unpin_all_global();
         let _ = vdesk::restore_all_desktop_windows();
         recover_all_orphaned_governed_pids(&panic_topo);
@@ -5519,6 +5523,7 @@ fn main() {
     let cli_exe = rustwin_vram::paths::sibling_exe("rustwin.exe");
     let mut tick: u64 = 0;
     let mut cached_c = query_c_free_gb();
+    let mut cached_fixed_used_pct = query_fixed_storage_used_pct();
     let mut cached_vram = collect_vram_snapshot();
     let mut last_vram_sampled_at = Instant::now();
     let mut cached_gpu_therm = if startup_battery {
@@ -5547,6 +5552,8 @@ fn main() {
     );
     let call_scene_active = spawn_call_scene_watcher(Arc::clone(&bg_stop));
     let mut auto_scenes = AutoSceneState::default();
+    let mut telem_writer = storage_guard::AsyncTelemetryWriter::spawn();
+    let mut storage_guard = storage_guard::StorageStallGuard::new();
     loop {
         if MANIFEST_RELOAD_REQUESTED.swap(false, Ordering::AcqRel) {
             manifest_cache.invalidate();
@@ -5718,6 +5725,7 @@ fn main() {
         }
         if tick > 0 && tick.is_multiple_of(6) {
             cached_c = query_c_free_gb();
+            cached_fixed_used_pct = query_fixed_storage_used_pct();
         }
 
         // Opt-in scheduled background safe cache hygiene (OFF by default — `auto_clean = true`):
@@ -5975,8 +5983,9 @@ fn main() {
                 &cached_vram,
                 gpu_therm,
             );
-            write_telemetry_atomic(&state_dir, &json);
+            telem_writer.submit(state_dir.clone(), json);
         }
+        let last_disk_pressure = cached_c < 45.0 || cached_fixed_used_pct >= 85.0;
 
         // Single workarea authority: NEVER run workarea refit while Stage B `rustyfiles` shell is active.
         if cfg.mode != "stock" && !stage_b_rustyfiles_active {
@@ -6010,6 +6019,36 @@ fn main() {
                 stop = true;
                 break;
             }
+            let cur_fg = foreground_pid();
+            storage_guard.tick_resume_due(cur_fg);
+            if slice_idx == 0 || slice_idx == 2 || slice_idx == 4 {
+                let stall_ms = telem_writer.current_disk_stall_ms();
+                let live_p = rustwin_vram::telemetry::list_processes_with_parent();
+                let srep = storage_guard.step(&storage_guard::StorageStepInput {
+                    enabled: cfg.mode != "stock" && !last_anticheat,
+                    disk_stall_ms: stall_ms,
+                    disk_high_pressure: last_disk_pressure,
+                    fg_pid: cur_fg,
+                    extra_protected: &cfg.extra_protected,
+                    already_governed_io: &state.io_throttled,
+                    procs: &live_p,
+                });
+                DISK_STALL_MS_LIVE.store(srep.disk_stall_ms, Ordering::Relaxed);
+                STORAGE_GUARD_ACTIVE.store(srep.active, Ordering::Release);
+                DISK_IO_CLAMPED_LIVE.store(srep.clamped_count as u64, Ordering::Relaxed);
+                STORAGE_PAUSES_TOTAL.store(storage_guard.pauses_total, Ordering::Relaxed);
+                if let Some((proc_name, stall)) = srep.paused_notice {
+                    osd_queue.push(rustwin_vram::ipc::OsdEvent {
+                        title: "NVME ANTI-FREEZE".into(),
+                        value: format!(
+                            "Paused {proc_name} 4s (disk stall {:.1}s)",
+                            stall as f64 / 1000.0
+                        ),
+                        pct: 100,
+                        tone: "amber".into(),
+                    });
+                }
+            }
             if slice_idx == 1 || slice_idx == 3 {
                 step_automatic_oom_guard(
                     &cfg,
@@ -6030,6 +6069,8 @@ fn main() {
             }
         }
         if stop {
+            storage_guard.release_all();
+            telem_writer.shutdown();
             drop(tray_icon.take());
             if let Some(s) = wpn_stop.take() {
                 s.store(true, Ordering::Release);

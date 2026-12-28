@@ -199,6 +199,7 @@ const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_SET_INFORMATION: u32 = 0x0200;
 const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
 const PROCESS_SET_QUOTA: u32 = 0x0100;
+const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
 
 const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
@@ -292,6 +293,23 @@ unsafe extern "system" {
     fn D3DKMTSetProcessSchedulingPriorityClass(hProcess: isize, priority: i32) -> i32;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandleLedgerBucket {
+    Terminate,
+    Mutating,
+    QueryOnly,
+}
+
+fn classify_handle_ledger_bucket(access: u32) -> HandleLedgerBucket {
+    if (access & PROCESS_TERMINATE) != 0 {
+        HandleLedgerBucket::Terminate
+    } else if (access & (PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA | PROCESS_SUSPEND_RESUME)) != 0 {
+        HandleLedgerBucket::Mutating
+    } else {
+        HandleLedgerBucket::QueryOnly
+    }
+}
+
 /// Single audited `OpenProcess` gateway shared by `rustwind` and `rustwin-vram`.
 ///
 /// Guarantees:
@@ -305,7 +323,9 @@ pub fn audited_open_process(access: u32, pid: u32, known_exe_lower: Option<&str>
         BLOCKED_SYSTEM_PIDS.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
-    let is_mut = (access & (PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE)) != 0;
+    let is_mut = (access
+        & (PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME))
+        != 0;
     if let Some(exe) = known_exe_lower
         && is_anticheat_exe_name(exe)
     {
@@ -316,21 +336,26 @@ pub fn audited_open_process(access: u32, pid: u32, known_exe_lower: Option<&str>
         ANTICHEAT_HANDLES_OPENED.fetch_add(1, Ordering::Relaxed);
     }
 
-    if (access & PROCESS_TERMINATE) != 0 {
-        OPEN_TERMINATE_TOTAL.fetch_add(1, Ordering::Relaxed);
-    } else if (access & (PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA)) != 0 {
-        OPEN_SET_INFO_TOTAL.fetch_add(1, Ordering::Relaxed);
-    } else {
-        OPEN_QUERY_ONLY_TOTAL.fetch_add(1, Ordering::Relaxed);
+    match classify_handle_ledger_bucket(access) {
+        HandleLedgerBucket::Terminate => {
+            OPEN_TERMINATE_TOTAL.fetch_add(1, Ordering::Relaxed);
+        }
+        HandleLedgerBucket::Mutating => {
+            OPEN_SET_INFO_TOTAL.fetch_add(1, Ordering::Relaxed);
+        }
+        HandleLedgerBucket::QueryOnly => {
+            OPEN_QUERY_ONLY_TOTAL.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    // Security (Fable P1-2): for any mutating open where the caller did not pre-classify the exe,
-    // OR in `PROCESS_QUERY_LIMITED_INFORMATION` so we ALWAYS verify the image name on the live
-    // handle itself (closing PID-reuse races on `set_gpu_priority` / `set_process_eco_qos` / `opt_out_eco_qos`)
-    // and fail closed if the name query fails!
-    let need_runtime_verify = known_exe_lower.is_none()
-        && (is_mut || (access & (PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION)) != 0);
-    let open_access = if is_mut && known_exe_lower.is_none() {
+    // Security: for EVERY mutating open (even when the caller supplied `known_exe_lower` as a
+    // fast-path pre-filter), ALWAYS OR in `PROCESS_QUERY_LIMITED_INFORMATION` and verify the
+    // live image name on the opened handle itself — eliminating PID-reuse TOCTOU against
+    // anti-cheat processes — and fail closed if the name query fails!
+    let need_runtime_verify = is_mut
+        || (known_exe_lower.is_none()
+            && (access & (PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION)) != 0);
+    let open_access = if is_mut {
         access | PROCESS_QUERY_LIMITED_INFORMATION
     } else {
         access
@@ -599,6 +624,44 @@ mod tests {
         assert_eq!(
             detect_active_anticheat_session(["explorer.exe", "vgtray.exe", "dota2.exe"], true),
             None
+        );
+    }
+
+    #[test]
+    fn suspend_resume_counts_as_mutating_ledger_and_blocks_anticheat() {
+        assert_eq!(
+            classify_handle_ledger_bucket(PROCESS_SUSPEND_RESUME),
+            HandleLedgerBucket::Mutating
+        );
+        assert_eq!(
+            classify_handle_ledger_bucket(PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION),
+            HandleLedgerBucket::Mutating
+        );
+        assert_eq!(
+            classify_handle_ledger_bucket(PROCESS_QUERY_LIMITED_INFORMATION),
+            HandleLedgerBucket::QueryOnly
+        );
+        assert_eq!(
+            classify_handle_ledger_bucket(PROCESS_TERMINATE),
+            HandleLedgerBucket::Terminate
+        );
+
+        let self_pid = std::process::id();
+        assert_eq!(
+            audited_open_process(PROCESS_SUSPEND_RESUME, self_pid, Some("vgc.exe")),
+            0,
+            "PROCESS_SUSPEND_RESUME on anti-cheat exe must be blocked"
+        );
+        let before_mut = OPEN_SET_INFO_TOTAL.load(Ordering::Relaxed);
+        let h = audited_open_process(PROCESS_SUSPEND_RESUME, self_pid, Some("self_test.exe"));
+        if h != 0 {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+        assert!(
+            OPEN_SET_INFO_TOTAL.load(Ordering::Relaxed) > before_mut,
+            "PROCESS_SUSPEND_RESUME must increment mutating Handle Ledger counter"
         );
     }
 }

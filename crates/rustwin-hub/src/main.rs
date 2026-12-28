@@ -672,11 +672,17 @@ fn doctor_card_requires_admin(id: rustwin_vram::doctor::DoctorCardId) -> bool {
     )
 }
 
-/// User-scope Doctor cards (`wsl_vmmem`, `gaming_focus`) write into user-writable paths and
-/// must ALWAYS execute directly inside Hub's Medium-IL worker thread (never elevated `rustwind`).
-fn doctor_card_runs_in_caller(id: rustwin_vram::doctor::DoctorCardId) -> bool {
+/// User-scope Doctor cards (`wsl_vmmem`, `gaming_focus`, and non-admin `keyboard_input`)
+/// mutate interactive user-session state (`HKCU`, `SPI_SETFOREGROUNDLOCKTIMEOUT`, `SendInput`)
+/// and must execute directly inside Hub's interactive Medium-IL worker thread (never background
+/// elevated `rustwind`, where Win32k ignores `SPI_SETFOREGROUNDLOCKTIMEOUT`).
+fn doctor_card_runs_in_caller(
+    id: rustwin_vram::doctor::DoctorCardId,
+    requires_admin: bool,
+) -> bool {
     use rustwin_vram::doctor::DoctorCardId;
     matches!(id, DoctorCardId::WslVmmem | DoctorCardId::GamingFocus)
+        || (id == DoctorCardId::KeyboardInput && !requires_admin)
 }
 
 #[derive(Debug, Clone)]
@@ -5106,11 +5112,23 @@ impl HubApp {
         if std::thread::Builder::new()
             .name("rustwin-hub-doctor-repair".into())
             .spawn(move || {
-                let res = if doctor_card_runs_in_caller(id)
+                let effective_requires_admin = requires_admin
+                    || (id == rustwin_vram::doctor::DoctorCardId::KeyboardInput
+                        && rustwin_vram::doctor::keyboard_needs_service_elevation());
+                let res = if doctor_card_runs_in_caller(id, effective_requires_admin)
                     || rustwin_vram::nt_basis::is_process_elevated()
                 {
                     rustwin_vram::doctor::repair_card(id, false)
                 } else {
+                    // Even when `keyboard_input` needs elevation to start/enable
+                    // `TextInputManagementService`, reset any broken `ForegroundLockTimeout` right
+                    // here in Hub's interactive desktop session FIRST (recorded in OS Change Journal)
+                    // so Win32k accepts `SPI_SETFOREGROUNDLOCKTIMEOUT(0)` before IPC/UAC.
+                    let local_fg = if id == rustwin_vram::doctor::DoctorCardId::KeyboardInput {
+                        rustwin_vram::doctor::repair_keyboard_foreground_timeout_local()
+                    } else {
+                        None
+                    };
                     let req = format!(
                         "{{\"cmd\":\"doctor.repair\",\"card\":\"{}\"}}",
                         rustwin_vram::json_escape(id.as_str())
@@ -5121,7 +5139,12 @@ impl HubApp {
                         3_000,
                         30_000,
                     );
-                    match classify_doctor_ipc_result(id, requires_admin, lang, ipc_res) {
+                    let mut out = match classify_doctor_ipc_result(
+                        id,
+                        effective_requires_admin,
+                        lang,
+                        ipc_res,
+                    ) {
                         DoctorIpcDecision::Completed(done) => done,
                         DoctorIpcDecision::PendingInDaemon => {
                             rustwin_vram::doctor::DoctorRepairResult {
@@ -5223,7 +5246,14 @@ impl HubApp {
                                 }
                             }
                         }
+                    };
+                    if let Some((fg_ok, fg_action)) = local_fg {
+                        out.actions_taken.insert(0, fg_action);
+                        if !fg_ok {
+                            out.ok = false;
+                        }
                     }
+                    out
                 };
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(res);
@@ -23571,14 +23601,15 @@ mod tests {
         use rustwin_vram::doctor::DoctorCardId;
         use rustwin_vram::ipc::PipeClientError;
 
-        assert!(doctor_card_runs_in_caller(DoctorCardId::WslVmmem));
-        assert!(doctor_card_runs_in_caller(DoctorCardId::GamingFocus));
-        assert!(!doctor_card_runs_in_caller(DoctorCardId::StoreWinGet));
-        assert!(!doctor_card_runs_in_caller(DoctorCardId::WindowsUpdate));
-        assert!(!doctor_card_runs_in_caller(DoctorCardId::AudioBtSpooler));
-        assert!(!doctor_card_runs_in_caller(DoctorCardId::NetworkDnsSmb));
-        assert!(!doctor_card_runs_in_caller(DoctorCardId::GpuWarpRam));
-        assert!(!doctor_card_runs_in_caller(DoctorCardId::KeyboardInput));
+        assert!(doctor_card_runs_in_caller(DoctorCardId::WslVmmem, false));
+        assert!(doctor_card_runs_in_caller(DoctorCardId::GamingFocus, false));
+        assert!(doctor_card_runs_in_caller(DoctorCardId::KeyboardInput, false));
+        assert!(!doctor_card_runs_in_caller(DoctorCardId::KeyboardInput, true));
+        assert!(!doctor_card_runs_in_caller(DoctorCardId::StoreWinGet, true));
+        assert!(!doctor_card_runs_in_caller(DoctorCardId::WindowsUpdate, true));
+        assert!(!doctor_card_runs_in_caller(DoctorCardId::AudioBtSpooler, true));
+        assert!(!doctor_card_runs_in_caller(DoctorCardId::NetworkDnsSmb, false));
+        assert!(!doctor_card_runs_in_caller(DoctorCardId::GpuWarpRam, false));
 
         // AfterWrite (daemon already received request) MUST NEVER launch UAC fallback!
         assert!(matches!(

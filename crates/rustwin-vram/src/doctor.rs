@@ -885,6 +885,47 @@ fn keyboard_card_requires_admin(tims_disabled: bool) -> bool {
     tims_disabled
 }
 
+/// Returns `true` when `TextInputManagementService` exists and is Disabled or Stopped
+/// (starting or re-enabling it requires Administrator privileges in `rustwind` or UAC).
+pub fn keyboard_needs_service_elevation() -> bool {
+    query_services(&["TextInputManagementService"])
+        .first()
+        .is_some_and(|s| s.exists && s.open_error.is_none() && (!s.running || s.is_disabled()))
+}
+
+/// Resets an abnormal `ForegroundLockTimeout` (`> 200_000 ms`) directly inside the caller's
+/// interactive desktop session AND records the mutation in the OS Change Journal so
+/// `rustwin restore` stays complete even when elevated IPC handles service restart afterwards.
+pub fn repair_keyboard_foreground_timeout_local() -> Option<(bool, String)> {
+    let fg_ms = crate::nt_basis::query_foreground_lock_timeout_ms()?;
+    if !is_foreground_lock_timeout_broken(Some(fg_ms)) {
+        return None;
+    }
+    let _ = record_before_mutation(
+        "doctor_input",
+        "spi_foreground_lock_timeout",
+        r"HKCU\Control Panel\Desktop\ForegroundLockTimeout",
+        "REG_DWORD",
+        &fg_ms.to_string(),
+        "0",
+    );
+    if crate::nt_basis::reset_foreground_lock_timeout_ms(0) {
+        Some((
+            true,
+            format!(
+                "Reset ForegroundLockTimeout ({fg_ms} ms -> 0 ms) / Сброшен таймаут блокировки фокуса"
+            ),
+        ))
+    } else {
+        Some((
+            false,
+            format!(
+                "Failed to reset ForegroundLockTimeout ({fg_ms} ms -> 0 ms) via SPI_SETFOREGROUNDLOCKTIMEOUT"
+            ),
+        ))
+    }
+}
+
 fn triage_keyboard_input() -> DoctorTriage {
     let procs = list_processes_with_parent();
     let text_input_host_running = procs

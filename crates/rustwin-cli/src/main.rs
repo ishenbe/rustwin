@@ -499,8 +499,9 @@ fn cmd_doctor() -> i32 {
         .map_or("GPU VRAM".to_string(), |a| format!("VRAM ({})", a.name));
     check(vram_healthy, &gpu_label, vram_detail, &mut warns);
 
-    let c_free = sys::query_disks()
-        .into_iter()
+    let all_disks = sys::query_disks();
+    let c_free = all_disks
+        .iter()
         .find(|d| d.letter == 'C')
         .map_or(0.0, |d| d.free_gb());
     check(
@@ -509,6 +510,31 @@ fn cmd_doctor() -> i32 {
         format!("{c_free:.2} GB free"),
         &mut warns,
     );
+    // Physical-disk saturation check for the system SSD/NVMe (grouped by physical DiskNumber via
+    // IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS and deduplicated by volume GUID, ignoring virtual cloud
+    // mounts and `subst` aliases; QLC NVMe pSLC cache collapses >= 85% full -> >30s stalls).
+    if let Some(hd) = rustwin_vram::nt_basis::query_system_physical_disk_headroom() {
+        let free_gb = hd.free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let tot_gb = hd.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let disk_tag = hd
+            .disk_number
+            .map_or_else(String::new, |n| format!("Disk{n} "));
+        let qlc_ok = hd.used_pct < 85.0;
+        let detail = if qlc_ok {
+            format!(
+                "{disk_tag}{:.1}% used ({free_gb:.1} / {tot_gb:.1} GB free across {})",
+                hd.used_pct,
+                hd.letters.join("/")
+            )
+        } else {
+            format!(
+                "{disk_tag}{:.1}% used ({free_gb:.1} / {tot_gb:.1} GB free across {}) — QLC NVMe pSLC cache collapse risk (>30s stalls); bring usage below 80%",
+                hd.used_pct,
+                hd.letters.join("/")
+            )
+        };
+        check(qlc_ok, "Fixed Storage Headroom", detail, &mut warns);
+    }
 
     let bin_dir = std::env::current_exe()
         .ok()

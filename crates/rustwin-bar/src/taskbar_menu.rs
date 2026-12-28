@@ -15,14 +15,20 @@
 //!   or in `stock` mode.
 
 use std::ffi::{OsStr, c_void};
+use std::mem::zeroed;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
+use std::thread;
 
 use crate::dock_slots::SlotRect;
 use crate::{WM_TOGGLE_QS, spawn_tool};
 
 pub const WM_APP_TASKBAR_MENU: u32 = 0x8008; // WM_APP + 8
+const WM_HOOK_SET_ARMED: u32 = 0x8010; // WM_APP + 16 (sent to isolated mouse-hook thread)
+const WM_QUIT: u32 = 0x0012;
+const THREAD_PRIORITY_HIGHEST: i32 = 2;
 
 const WH_MOUSE_LL: i32 = 14;
 const WM_NULL: u32 = 0x0000;
@@ -80,9 +86,30 @@ static RECT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static RECT_DATA: [AtomicI32; MAX_EMPTY_RECTS * 4] = [const { AtomicI32::new(0) }; MAX_EMPTY_RECTS * 4];
 
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
-static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static HOOK_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static HOOK_ARMED_WANTED: AtomicBool = AtomicBool::new(false);
+static HOOK_ACTUALLY_ARMED: AtomicBool = AtomicBool::new(false);
+static HOOK_THREAD: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static RBTN_SWALLOWED: AtomicBool = AtomicBool::new(false);
+
+#[repr(C)]
+struct HookMsg {
+    hwnd: isize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt: Point,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentThreadId() -> u32;
+    fn GetCurrentThread() -> isize;
+    fn SetThreadPriority(hThread: isize, nPriority: i32) -> i32;
+}
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -95,6 +122,9 @@ unsafe extern "system" {
     fn UnhookWindowsHookEx(hhk: isize) -> i32;
     fn CallNextHookEx(hhk: isize, nCode: i32, wParam: usize, lParam: isize) -> isize;
     fn PostMessageW(hWnd: isize, msg: u32, wParam: usize, lParam: isize) -> i32;
+    fn PostThreadMessageW(idThread: u32, msg: u32, wParam: usize, lParam: isize) -> i32;
+    fn PeekMessageW(lpMsg: *mut HookMsg, hWnd: isize, min: u32, max: u32, remove: u32) -> i32;
+    fn GetMessageW(lpMsg: *mut HookMsg, hWnd: isize, min: u32, max: u32) -> i32;
     fn EnumWindows(
         lpEnumFunc: unsafe extern "system" fn(isize, isize) -> i32,
         lParam: isize,
@@ -238,35 +268,108 @@ unsafe extern "system" fn mouse_ll_proc(ncode: i32, wparam: usize, lparam: isize
     }
 }
 
-/// Installs the lock-free `WH_MOUSE_LL` hook on the current GUI thread (must pump `GetMessageW`).
+/// Spawns the isolated, high-priority, zero-disk-I/O mouse-hook pump thread.
+/// Keeping `WH_MOUSE_LL` strictly off `rustwin-bar`'s main GUI thread guarantees a 30–85 s
+/// storage/NVMe stall on `Disk0` can NEVER freeze the system mouse cursor, AND the hook is
+/// dynamically unhooked whenever Explorer's taskbar is hidden or RustyFiles Dock is active.
 pub fn install_hook(target_hwnd: isize) {
-    TARGET_HWND.store(target_hwnd, Ordering::Release);
-    if HOOK_HANDLE.load(Ordering::Acquire) != 0 {
+    TARGET_HWND.store(target_hwnd, Ordering::SeqCst);
+    let Ok(mut slot) = HOOK_THREAD.lock() else {
+        return;
+    };
+    if slot.is_some() {
         return;
     }
-    unsafe {
-        let h = SetWindowsHookExW(WH_MOUSE_LL, mouse_ll_proc, 0, 0);
-        if h != 0 {
-            HOOK_HANDLE.store(h, Ordering::Release);
+    HOOK_STOP_REQUESTED.store(false, Ordering::SeqCst);
+    if let Ok(handle) = thread::Builder::new()
+        .name("rustwin-bar-mouse-hook".into())
+        .spawn(move || unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            let mut msg: HookMsg = zeroed();
+            // Force Win32 thread message queue creation before publishing thread ID.
+            let _ = PeekMessageW(&raw mut msg, 0, 0, 0, 0);
+            let tid = GetCurrentThreadId();
+            HOOK_THREAD_ID.store(tid, Ordering::SeqCst);
+
+            let mut hhook: isize = 0;
+            let sync_arm = |hhook: &mut isize, want: bool| {
+                if want && *hhook == 0 {
+                    *hhook = SetWindowsHookExW(WH_MOUSE_LL, mouse_ll_proc, 0, 0);
+                } else if !want && *hhook != 0 {
+                    let _ = UnhookWindowsHookEx(*hhook);
+                    *hhook = 0;
+                    RBTN_SWALLOWED.store(false, Ordering::Release);
+                }
+                HOOK_ACTUALLY_ARMED.store(*hhook != 0, Ordering::SeqCst);
+            };
+            if !HOOK_STOP_REQUESTED.load(Ordering::SeqCst) {
+                sync_arm(&mut hhook, HOOK_ARMED_WANTED.load(Ordering::SeqCst));
+                while !HOOK_STOP_REQUESTED.load(Ordering::SeqCst)
+                    && GetMessageW(&raw mut msg, 0, 0, 0) > 0
+                {
+                    if msg.message == WM_HOOK_SET_ARMED {
+                        sync_arm(&mut hhook, HOOK_ARMED_WANTED.load(Ordering::SeqCst));
+                    }
+                }
+            }
+            if hhook != 0 {
+                let _ = UnhookWindowsHookEx(hhook);
+            }
+            HOOK_ACTUALLY_ARMED.store(false, Ordering::SeqCst);
+            HOOK_THREAD_ID
+                .compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .ok();
+        })
+    {
+        *slot = Some(handle);
+    }
+}
+
+fn set_hook_armed(want: bool) {
+    let prev = HOOK_ARMED_WANTED.swap(want, Ordering::SeqCst);
+    let actual = HOOK_ACTUALLY_ARMED.load(Ordering::SeqCst);
+    // Always re-post whenever actual hook state disagrees with wanted state so transient
+    // `SetWindowsHookExW` failures (e.g. UAC secure desktop) recover automatically on next tick.
+    if prev != want || actual != want {
+        let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_HOOK_SET_ARMED, usize::from(want), 0);
+            }
         }
     }
 }
 
-/// Uninstalls the `WH_MOUSE_LL` hook cleanly and clears all tracked regions.
+/// Stops and joins the isolated mouse-hook thread cleanly and clears all tracked regions.
 pub fn uninstall_hook() {
+    HOOK_STOP_REQUESTED.store(true, Ordering::SeqCst);
     clear_explorer_empty_rects();
-    TARGET_HWND.store(0, Ordering::Release);
+    TARGET_HWND.store(0, Ordering::SeqCst);
     RBTN_SWALLOWED.store(false, Ordering::Release);
-    let h = HOOK_HANDLE.swap(0, Ordering::AcqRel);
-    if h != 0 {
-        unsafe {
-            let _ = UnhookWindowsHookEx(h);
+    let handle = HOOK_THREAD.lock().ok().and_then(|mut g| g.take());
+    if let Some(h) = handle {
+        // Wait briefly for thread queue creation if uninstall happened immediately after install.
+        for _ in 0..50 {
+            if h.is_finished() {
+                break;
+            }
+            let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+            if tid != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
+                }
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(2));
         }
+        let _ = h.join();
     }
+    HOOK_ACTUALLY_ARMED.store(false, Ordering::SeqCst);
 }
 
 pub fn clear_explorer_empty_rects() {
     store_empty_rects(&[]);
+    set_hook_armed(false);
 }
 
 fn is_win11_widgets_enabled() -> bool {
@@ -519,6 +622,7 @@ pub fn refresh_explorer_empty_rects(dpi: i32, active: bool, extra_occupied: &[Sl
         }
     }
     store_empty_rects(&all_empty);
+    set_hook_armed(!all_empty.is_empty());
 }
 
 fn open_ms_settings_uri(uri: &str) {

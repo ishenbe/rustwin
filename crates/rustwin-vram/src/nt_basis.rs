@@ -533,6 +533,8 @@ unsafe extern "system" {
     fn GetAsyncKeyState(v_key: i32) -> i16;
     fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
     fn PostMessageW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
+    fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+    fn LockSetForegroundWindow(u_lock_code: u32) -> i32;
     fn SystemParametersInfoW(
         ui_action: u32,
         ui_param: u32,
@@ -822,18 +824,232 @@ pub fn query_foreground_lock_timeout_ms() -> Option<u32> {
 }
 
 /// Resets Windows `SPI_SETFOREGROUNDLOCKTIMEOUT` to `ms` milliseconds (`0` recommended for rescue),
-/// updating both live session and user profile (`SPIF_UPDATEINIFILE | SPIF_SENDCHANGE`).
+/// updating both live session and user profile (`SPIF_UPDATEINIFILE | SPIF_SENDCHANGE`), and
+/// verifies live read-back via `SPI_GETFOREGROUNDLOCKTIMEOUT` so background callers that Windows
+/// silently ignores never report a false-positive fix.
 pub fn reset_foreground_lock_timeout_ms(ms: u32) -> bool {
+    const ASFW_ANY: u32 = 0xFFFF_FFFF;
+    const LSFW_UNLOCK: u32 = 2;
     // SAFETY: Per Win32 SDK, `SPI_SETFOREGROUNDLOCKTIMEOUT` passes the timeout integer directly
     // in `pvParam` (cast to `PVOID`), NOT a pointer to a `u32`.
-    unsafe {
+    let set_ok = unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = LockSetForegroundWindow(LSFW_UNLOCK);
         SystemParametersInfoW(
             SPI_SETFOREGROUNDLOCKTIMEOUT,
             0,
             ms as usize as *mut c_void,
             SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
         ) != 0
+    };
+    if !set_ok {
+        return false;
     }
+    // Verify Win32k actually updated the live session timeout strictly to `ms` (background or
+    // non-foreground callers may observe `TRUE` while leaving `200_000` or `2147483647` untouched).
+    // Fail closed (`false`) if read-back fails.
+    match query_foreground_lock_timeout_ms() {
+        Some(after) => after == ms,
+        None => false,
+    }
+}
+
+/// Physical-disk storage headroom for the system drive's underlying SSD/NVMe (deduplicated by
+/// volume GUID and grouped by physical `DiskNumber` via `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`).
+/// Virtual `DRIVE_FIXED` volumes (e.g. cloud VFS mounts) and `subst` aliases are excluded so
+/// multi-partition QLC NVMe pSLC cache collapse (`>= 85%` used) is never masked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhysicalDiskHeadroom {
+    pub disk_number: Option<u32>,
+    pub letters: Vec<String>,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub used_pct: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DiskExtentWin {
+    disk_number: u32,
+    _pad: u32,
+    starting_offset: i64,
+    extent_length: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VolumeDiskExtentsWin {
+    number_of_disk_extents: u32,
+    _pad: u32,
+    extents: [DiskExtentWin; 1],
+}
+
+fn query_volume_primary_disk_number(letter: char) -> Option<u32> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *const c_void,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: isize,
+        ) -> isize;
+        fn DeviceIoControl(
+            hDevice: isize,
+            dwIoControlCode: u32,
+            lpInBuffer: *const c_void,
+            nInBufferSize: u32,
+            lpOutBuffer: *mut c_void,
+            nOutBufferSize: u32,
+            lpBytesReturned: *mut u32,
+            lpOverlapped: *mut c_void,
+        ) -> i32;
+    }
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const OPEN_EXISTING: u32 = 3;
+    const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+
+    let dev: [u16; 7] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'.' as u16,
+        b'\\' as u16,
+        letter as u16,
+        b':' as u16,
+        0,
+    ];
+    let h = unsafe {
+        CreateFileW(
+            dev.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            0,
+        )
+    };
+    if h == 0 || h == -1 {
+        return None;
+    }
+    let mut out = [0u64; 32]; // 256 bytes, 8-byte aligned
+    let mut ret = 0u32;
+    let ok = unsafe {
+        let r = DeviceIoControl(
+            h,
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            std::ptr::null(),
+            0,
+            out.as_mut_ptr().cast(),
+            std::mem::size_of_val(&out) as u32,
+            &raw mut ret,
+            std::ptr::null_mut(),
+        ) != 0;
+        let _ = CloseHandle(h);
+        r
+    };
+    if !ok || (ret as usize) < size_of::<VolumeDiskExtentsWin>() {
+        return None;
+    }
+    // SAFETY: `out` is 8-byte aligned and at least `size_of::<VolumeDiskExtentsWin>()` bytes were written.
+    let vde = unsafe { &*(out.as_ptr().cast::<VolumeDiskExtentsWin>()) };
+    (vde.number_of_disk_extents > 0).then_some(vde.extents[0].disk_number)
+}
+
+/// Queries aggregate headroom across all unique physical partitions sharing the system drive's
+/// physical disk (`Disk0` in typical setups), excluding virtual cloud mounts and `subst` aliases.
+pub fn query_system_physical_disk_headroom() -> Option<PhysicalDiskHeadroom> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalDrives() -> u32;
+        fn GetDriveTypeW(lpRootPathName: *const u16) -> u32;
+        fn GetDiskFreeSpaceExW(
+            lpDirectoryName: *const u16,
+            lpFreeBytesAvailableToCaller: *mut u64,
+            lpTotalNumberOfBytes: *mut u64,
+            lpTotalNumberOfFreeBytes: *mut u64,
+        ) -> i32;
+        fn GetVolumeNameForVolumeMountPointW(
+            lpszVolumeMountPoint: *const u16,
+            lpszVolumeName: *mut u16,
+            cchBufferLength: u32,
+        ) -> i32;
+    }
+    const DRIVE_FIXED: u32 = 3;
+
+    let sys_letter = crate::paths::system_drive_letter().to_ascii_uppercase();
+    let target_disk = query_volume_primary_disk_number(sys_letter);
+    let mask = unsafe { GetLogicalDrives() };
+    let mut seen_guids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut letters = Vec::new();
+    let mut free_bytes = 0u64;
+    let mut total_bytes = 0u64;
+
+    for bit in 0u8..26 {
+        if (mask & (1u32 << bit)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + bit) as char;
+        let root: [u16; 4] = [letter as u16, b':' as u16, b'\\' as u16, 0];
+        if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
+            continue;
+        }
+        match target_disk {
+            Some(sys_disk) => {
+                if query_volume_primary_disk_number(letter) != Some(sys_disk) {
+                    continue;
+                }
+            }
+            None => {
+                if letter != sys_letter {
+                    continue;
+                }
+            }
+        }
+        // Deduplicate `subst` / duplicate mount points pointing to the exact same NTFS volume GUID.
+        let mut guid_buf = [0u16; 64];
+        if unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                root.as_ptr(),
+                guid_buf.as_mut_ptr(),
+                guid_buf.len() as u32,
+            )
+        } != 0
+        {
+            let nul = guid_buf.iter().position(|&c| c == 0).unwrap_or(guid_buf.len());
+            let guid = String::from_utf16_lossy(&guid_buf[..nul]).to_ascii_lowercase();
+            if !guid.is_empty() && !seen_guids.insert(guid) {
+                continue;
+            }
+        } else if letter != sys_letter {
+            continue;
+        }
+        let mut avail = 0u64;
+        let mut total = 0u64;
+        let mut free = 0u64;
+        if unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut avail, &mut total, &mut free) } != 0
+            && total > 0
+        {
+            free_bytes = free_bytes.saturating_add(avail);
+            total_bytes = total_bytes.saturating_add(total);
+            letters.push(format!("{letter}:"));
+        }
+    }
+
+    if total_bytes == 0 {
+        return None;
+    }
+    let used_pct = (100.0 * (1.0 - (free_bytes as f64 / total_bytes as f64))).clamp(0.0, 100.0);
+    Some(PhysicalDiskHeadroom {
+        disk_number: target_disk,
+        letters,
+        free_bytes,
+        total_bytes,
+        used_pct,
+    })
 }
 
 fn build_modifier_keyup_input(vk: u16) -> WinInput {
@@ -3334,6 +3550,15 @@ mod tests {
         assert!(live.total_commit_mib >= live.total_phys_mib);
         assert!(live.ram_load_pct <= 100);
         assert!(live.commit_load_pct <= 100);
+
+        // Win64 VOLUME_DISK_EXTENTS ABI & live system physical disk headroom query
+        assert_eq!(size_of::<DiskExtentWin>(), 24);
+        assert_eq!(size_of::<VolumeDiskExtentsWin>(), 32);
+        let hd = query_system_physical_disk_headroom()
+            .expect("system physical disk headroom query must succeed on Windows");
+        assert!(hd.total_bytes > 0);
+        assert!((0.0..=100.0).contains(&hd.used_pct));
+        assert!(hd.letters.iter().any(|l| l.eq_ignore_ascii_case("C:")));
 
         // Verify modifier keyup INPUT flags for normal vs extended virtual keys
         let lshift = build_modifier_keyup_input(VK_LSHIFT);

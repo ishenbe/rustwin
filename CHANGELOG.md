@@ -4,6 +4,19 @@ All notable changes to **RustWin** are documented in this file.
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-28
+
+### Added
+- **NVMe Anti-Freeze Storage Guard (`rustwind`):** 3-layer storage stall resilience for workstations on QLC NVMe SSDs: non-blocking `AsyncTelemetryWriter` with live disk-stall detection (`current_disk_stall_ms()`), Stage-1 proactive `IoPriority::VeryLow` + `PagePriority::VeryLow` clamping for runaway background writers (`>= 25 MiB/s`, or `>= 8 MiB/s` under disk latency/pressure), and Stage-2 4-second single-handle verified pause via an independent zero-disk-I/O high-priority `ResumeWatchdog` (guaranteed resume on foreground transition, `panic::set_hook`, `Ctrl+C`, `WM_ENDSESSION`, and RAM-only `REG_OPTION_VOLATILE` startup recovery).
+- **Physical-Disk Storage Headroom Check (`rustwin doctor`, `rustwind`):** Deduplicates local NTFS volumes by volume GUID (`GetVolumeNameForVolumeMountPointW`) and groups partitions by physical `DiskNumber` (`IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`), warning at `>= 85%` physical SSD usage (QLC pSLC cache collapse risk) without being masked by virtual cloud drives or `subst` aliases.
+
+### Fixed
+- **Mouse Hook Isolation (`rustwin-bar`):** Moved `WH_MOUSE_LL` onto a dedicated `THREAD_PRIORITY_HIGHEST` zero-disk-I/O thread with clean `JoinHandle` teardown, `SeqCst` handshake, automatic retry after UAC/secure desktop, and full `UnhookWindowsHookEx` whenever RustyFiles Dock, fullscreen apps, or `stock` mode are active — preventing disk stalls from freezing the system mouse cursor.
+- **Interactive Doctor `KeyboardInput` / `ForegroundLockTimeout` Repair (`rustwin-hub`, `rustwin-vram`):** Non-admin `KeyboardInput` repairs now execute directly inside interactive Medium-IL `rustwin-hub` (instead of background elevated `rustwind` where Win32k ignores `SPI_SETFOREGROUNDLOCKTIMEOUT`); when `TextInputManagementService` requires elevation, Hub first resets and journals `ForegroundLockTimeout` locally before elevated service recovery; `reset_foreground_lock_timeout_ms(ms)` now enforces exact read-back equality (`after == ms`, fail-closed).
+- **Handle Ledger & Anti-Cheat Hardening (`gpu_prio`):** Enforced unconditional post-open `QueryFullProcessImageNameW` verification on every mutating `audited_open_process` call (closing PID-reuse TOCTOU) and accounted `PROCESS_SUSPEND_RESUME` under mutating handles.
+
+> Verified by unit tests (743 default / 762 `--all-features`), strict `clippy -D warnings`, reproducible release build & Gates G1/G2/G6/G7, live `rustwin doctor`, and 2 rounds of independent clean-context diff audit. Live Stage-2 pause under an induced NVMe stall and clean-machine CI E2E are verified on CI / post-deploy.
+
 ## [2.4.0] - 2026-12-28
 
 ### Added

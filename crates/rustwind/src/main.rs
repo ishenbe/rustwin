@@ -18,6 +18,7 @@
 
 mod clip_watch;
 mod cpu_sched;
+mod dock_watchdog;
 mod fg_hook;
 mod hotkey;
 mod kbd_hook;
@@ -4117,9 +4118,13 @@ fn format_telemetry_json(
     let disk_stall_ms = DISK_STALL_MS_LIVE.load(Ordering::Relaxed);
     let disk_io_clamped = DISK_IO_CLAMPED_LIVE.load(Ordering::Relaxed);
     let storage_pauses = STORAGE_PAUSES_TOTAL.load(Ordering::Relaxed);
+    let dock_watchdog_restarts =
+        dock_watchdog::DOCK_WATCHDOG_RESTARTS_TOTAL.load(Ordering::Relaxed);
+    let dock_watchdog_rescues =
+        dock_watchdog::DOCK_WATCHDOG_RESCUES_TOTAL.load(Ordering::Relaxed);
 
     format!(
-        "{{\n  \"pid\": {},\n  \"timestamp_unix\": {now},\n  \"uptime_secs\": {uptime_secs},\n  \"mode\": \"{}\",\n  \"active_scene\": \"{active_scene}\",\n  \"vram_profile\": \"{profile}\",\n  \"active_desktop\": {active_desk},\n  \"foreground_pid\": {fg_pid},\n  \"hybrid_cpu\": {},\n  \"p_threads\": {},\n  \"e_threads\": {},\n  \"pcore_shielded_procs\": {},\n  \"ecore_quarantined_procs\": {},\n  \"io_throttled_procs\": {},\n  \"eco_throttled_procs\": {},\n  \"gpu_demoted_procs\": {},\n  \"gpu_boosted_procs\": {},\n  \"occluded_minimized_total\": {},\n  \"reaped_xaml_total\": {},\n  \"c_free_gb\": {c_free_gb:.2},\n  \"commit_pct\": {},\n  \"avail_commit_mib\": {},\n  \"oom_guard_active\": {oom_guard_active},\n  \"oom_rescues_total\": {oom_rescues_total},\n  \"disk_stall_ms\": {disk_stall_ms},\n  \"storage_guard_active\": {storage_guard_active},\n  \"disk_io_clamped_procs\": {disk_io_clamped},\n  \"storage_pauses_total\": {storage_pauses},\n  \"gpu_temp_c\": {gpu_temp_json},\n  \"gpu_util_pct\": {gpu_util_json},\n  \"gpu_power_w\": {gpu_power_json},\n  \"gpu_power_limit_w\": {gpu_power_limit_json},\n  \"gpu_gfx_mhz\": {gpu_gfx_mhz_json},\n  \"gpu_mem_mhz\": {gpu_mem_mhz_json},\n  \"gpu_pstate\": {gpu_pstate_json},\n  \"vram_adapter\": \"{}\",\n  \"vram_used_mib\": {},\n  \"vram_total_mib\": {},\n  \"vram_budget_mib\": {budget_mib},\n  \"vram_pct\": {},\n  \"desktop_vram_mib\": {:.1},\n  \"compositor_vram_mib\": {:.1},\n  \"shell_vram_mib\": {:.1},\n  \"compute_vram_mib\": {:.1},\n  \"active_leases\": [{}],\n  \"top_vram_procs\": {}\n}}\n",
+        "{{\n  \"pid\": {},\n  \"timestamp_unix\": {now},\n  \"uptime_secs\": {uptime_secs},\n  \"mode\": \"{}\",\n  \"active_scene\": \"{active_scene}\",\n  \"vram_profile\": \"{profile}\",\n  \"active_desktop\": {active_desk},\n  \"foreground_pid\": {fg_pid},\n  \"hybrid_cpu\": {},\n  \"p_threads\": {},\n  \"e_threads\": {},\n  \"pcore_shielded_procs\": {},\n  \"ecore_quarantined_procs\": {},\n  \"io_throttled_procs\": {},\n  \"eco_throttled_procs\": {},\n  \"gpu_demoted_procs\": {},\n  \"gpu_boosted_procs\": {},\n  \"occluded_minimized_total\": {},\n  \"reaped_xaml_total\": {},\n  \"c_free_gb\": {c_free_gb:.2},\n  \"commit_pct\": {},\n  \"avail_commit_mib\": {},\n  \"oom_guard_active\": {oom_guard_active},\n  \"oom_rescues_total\": {oom_rescues_total},\n  \"disk_stall_ms\": {disk_stall_ms},\n  \"storage_guard_active\": {storage_guard_active},\n  \"disk_io_clamped_procs\": {disk_io_clamped},\n  \"storage_pauses_total\": {storage_pauses},\n  \"dock_watchdog_restarts_total\": {dock_watchdog_restarts},\n  \"dock_watchdog_rescues_total\": {dock_watchdog_rescues},\n  \"gpu_temp_c\": {gpu_temp_json},\n  \"gpu_util_pct\": {gpu_util_json},\n  \"gpu_power_w\": {gpu_power_json},\n  \"gpu_power_limit_w\": {gpu_power_limit_json},\n  \"gpu_gfx_mhz\": {gpu_gfx_mhz_json},\n  \"gpu_mem_mhz\": {gpu_mem_mhz_json},\n  \"gpu_pstate\": {gpu_pstate_json},\n  \"vram_adapter\": \"{}\",\n  \"vram_used_mib\": {},\n  \"vram_total_mib\": {},\n  \"vram_budget_mib\": {budget_mib},\n  \"vram_pct\": {},\n  \"desktop_vram_mib\": {:.1},\n  \"compositor_vram_mib\": {:.1},\n  \"shell_vram_mib\": {:.1},\n  \"compute_vram_mib\": {:.1},\n  \"active_leases\": [{}],\n  \"top_vram_procs\": {}\n}}\n",
         std::process::id(),
         json_escape(mode),
         topo.is_hybrid,
@@ -5554,6 +5559,7 @@ fn main() {
     let mut auto_scenes = AutoSceneState::default();
     let mut telem_writer = storage_guard::AsyncTelemetryWriter::spawn();
     let mut storage_guard = storage_guard::StorageStallGuard::new();
+    let mut dock_watchdog = dock_watchdog::StageADockWatchdog::new();
     loop {
         if MANIFEST_RELOAD_REQUESTED.swap(false, Ordering::AcqRel) {
             manifest_cache.invalidate();
@@ -6047,6 +6053,15 @@ fn main() {
                         pct: 100,
                         tone: "amber".into(),
                     });
+                }
+                if slice_idx == 4 {
+                    dock_watchdog.tick(
+                        cfg.mode != "stock",
+                        SHUTDOWN_REQUESTED.load(Ordering::Acquire),
+                        started.elapsed().as_secs(),
+                        &live_p,
+                        &osd_queue,
+                    );
                 }
             }
             if slice_idx == 1 || slice_idx == 3 {

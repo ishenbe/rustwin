@@ -1,10 +1,10 @@
 <div align="center">
 
-# RustWin OS (`v2.4.1`)
+# RustWin OS (`v2.4.2`)
 
 Lightweight Windows 10 & 11 control plane — choose **Familiar Windows**, **Windows Look + All RustWin Tools** (native Windows icons, colors & wallpaper with every RustWin feature ON), or **Full RustWin OS**, with `0.0 MiB` process-dedicated UI VRAM, zero external dependencies, built-in native Rust tools (`build`, `hash`, `du`, `find`, `dev`), and 1-click rollback.
 
-[![Download Latest Installer](https://img.shields.io/badge/Download-RustWin--Setup--v2.4.1--win64.exe_(~6_MB)-F6AD35?style=for-the-badge)](https://github.com/ishenbe/rustwin/releases/latest)
+[![Download Latest Installer](https://img.shields.io/badge/Download-RustWin--Setup--v2.4.2--win64.exe_(~6_MB)-F6AD35?style=for-the-badge)](https://github.com/ishenbe/rustwin/releases/latest)
 
 Windows 10 (22H2+) & Windows 11 · No Admin required (User scope) · Apache-2.0 · 0 telemetry
 
@@ -13,7 +13,7 @@ Windows 10 (22H2+) & Windows 11 · No Admin required (User scope) · Apache-2.0 
 [![CI & 0-Diff Gate](https://github.com/ishenbe/rustwin/actions/workflows/ci.yml/badge.svg)](https://github.com/ishenbe/rustwin/actions/workflows/ci.yml)
 [![Amazon Kani Proofs](https://github.com/ishenbe/rustwin/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/ishenbe/rustwin/actions/workflows/formal-verify.yml)
 
-> **Release `v2.4.1`:** covered by unit tests and CI. The full reinstall, the Administrator prompt, Microsoft app removal and the RustyFiles download have not yet been run end to end on a clean machine. Every build passes strict CI, `0-diff` uninstall, and `15/15` Amazon Kani proofs.
+> **Release `v2.4.2`:** covered by unit tests and CI. The full reinstall, the Administrator prompt, Microsoft app removal and the RustyFiles download have not yet been run end to end on a clean machine. Every build passes strict CI, `0-diff` uninstall, and `15/15` Amazon Kani proofs.
 
 <br/>
 
@@ -61,18 +61,18 @@ Modern Windows 10 & 11 workstations juggle **games, IDEs/compilers, local LLMs, 
 
 ### 1. Download & Verify Before Installing
 
-1. Download **`RustWin-Setup-v2.4.1-win64.exe`** and **`SHA256SUMS.txt`** from the [v2.4.1 release page](https://github.com/ishenbe/rustwin/releases/tag/v2.4.1) (no ZIP extraction, no VC++ Redistributable, no Admin required for User scope).
+1. Download **`RustWin-Setup-v2.4.2-win64.exe`** and **`SHA256SUMS.txt`** from the [v2.4.2 release page](https://github.com/ishenbe/rustwin/releases/tag/v2.4.2) (no ZIP extraction, no VC++ Redistributable, no Admin required for User scope).
 2. Verify the installer SHA-256 hash using built-in Windows PowerShell **before** running it:
 
 ```powershell
-Get-FileHash .\RustWin-Setup-v2.4.1-win64.exe -Algorithm SHA256
+Get-FileHash .\RustWin-Setup-v2.4.2-win64.exe -Algorithm SHA256
 ```
 
-Compare the printed hash against the `RustWin-Setup-v2.4.1-win64.exe` line in `SHA256SUMS.txt`.
+Compare the printed hash against the `RustWin-Setup-v2.4.2-win64.exe` line in `SHA256SUMS.txt`.
 
 > **Windows SmartScreen Notice:** Community binaries are currently unsigned while free open-source Authenticode signing via the **SignPath Foundation** is pending onboarding ([CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)). After verifying the SHA-256 hash above, if SmartScreen shows *"Windows protected your PC"*, click **More info → Run anyway** — or compile directly from source with **0 external crates**.
 
-3. Double-click `RustWin-Setup-v2.4.1-win64.exe` and pick one of the 3 visual modes: **Familiar Windows** (default), **Windows + All RustWin**, or **Full RustWin OS**.
+3. Double-click `RustWin-Setup-v2.4.2-win64.exe` and pick one of the 3 visual modes: **Familiar Windows** (default), **Windows + All RustWin**, or **Full RustWin OS**.
 
 ### 2. Everyday CLI Shortcuts
 
@@ -108,7 +108,7 @@ Or click the **`↻ Updates`** pill in the RustWin Hub header (`Hub → About �
 
 ## How RustWin Compares (By Mechanism)
 
-| Capability | Stock Windows 10/11 | Microsoft PowerToys | Third-Party Debloat Scripts | **RustWin OS `v2.4.1`** |
+| Capability | Stock Windows 10/11 | Microsoft PowerToys | Third-Party Debloat Scripts | **RustWin OS `v2.4.2`** |
 |---|---|---|---|---|
 | **UI rendering & GPU VRAM** | WebView2 / WinUI / XAML surfaces | .NET / WinUI 3 / XAML | CLI / PowerShell scripts | **`0.0 MiB` process-dedicated UI VRAM** (Pure Win32 GDI + 32bpp DIBs; DWM still composites windows) |
 | **Runtime & dependency chain** | Proprietary OS stack | .NET runtime, WinAppSDK & NuGet packages | External scripts / registry files | **`0` external Rust crates** (`Cargo.lock`), `+crt-static` (`0` `VCRUNTIME140.dll`), `DependentLoadFlags = 0x0800` |
@@ -120,9 +120,9 @@ Or click the **`↻ Updates`** pill in the RustWin Hub header (`Hub → About �
 
 ---
 
-## What's New & Highlights in `v2.4.1`
+## What's New & Highlights in `v2.4.2`
 
-**New in 2.4.1:** 3-layer NVMe Anti-Freeze Storage Guard (`AsyncTelemetryWriter`, Stage-1 I/O+Page VeryLow clamping, Stage-2 4s watchdog-backed pause with panic/shutdown/volatile crash recovery), isolated zero-disk-I/O `WH_MOUSE_LL` thread in `rustwin-bar`, interactive-session `KeyboardInput` / `ForegroundLockTimeout` Doctor repair with strict read-back verification, and physical-disk `Fixed Storage Headroom` QLC diagnostics. Builds on **2.4.0** (full reinstall, settings export/import, native taskbar context menu, Connectivity/Env/Fonts Hub, `#32770` Quick-Jump, pure-Rust theme sync). Full notes: [CHANGELOG](CHANGELOG.md). The sections below describe the beta.3 foundation it builds on.
+**New in 2.4.2:** Elevated (High-IL → Medium-IL) `Alt+Tab` UIPI bridge for seamless switching from Administrator windows without Windows switcher collisions (with `SECURITY_ANONYMOUS` SQOS, 200 ms overlapped I/O, zero-DWM fullscreen stand-down, and 1 s UI heartbeat fail-open), Stage-A dock survival watchdog & stuck-AutoHide taskbar rescue, 4K Snip & Annotate zero-stall capture/compositing, and freed `Ctrl+Shift+S` for Save As across all apps. Builds on **2.4.1** (3-layer NVMe Anti-Freeze Storage Guard, isolated zero-disk-I/O `WH_MOUSE_LL`, interactive Doctor repair, physical-disk QLC diagnostics) and **2.4.0** (full reinstall, settings export/import, native taskbar context menu, Connectivity/Env/Fonts Hub, `#32770` Quick-Jump, pure-Rust theme sync). Full notes: [CHANGELOG](CHANGELOG.md). The sections below describe the beta.3 foundation it builds on.
 
 - **Automatic Emergency RAM / Commit Survival Guard (`rustwind` + `rustwin ram-rescue`):**
   - Continuously monitors both **Physical RAM %** and **Windows Commit Charge (`ullAvailPageFile`)** every ~2s (`0` `OpenProcess` calls while healthy) to stop `dwm.exe` out-of-memory crashes (`0xc00001ad`) before the desktop freezes: purges Standby/Modified lists (only when the service runs elevated, i.e. installed for all users), yields active local AI leases (`gpu-lease/1`), trims background browser/Electron/WebView2 working sets (strictly protecting foreground window, shell, games & anti-cheats), and triggers urgent OSD alerts.

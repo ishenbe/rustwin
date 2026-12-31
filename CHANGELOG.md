@@ -4,6 +4,20 @@ All notable changes to **RustWin** are documented in this file.
 
 ## [Unreleased]
 
+## [2.4.2] - 2027-01-01
+
+### Added
+- **Elevated `Alt+Tab` UIPI Bridge (`rustwind`):** Bridges `Alt+Tab` / `Alt+\`` chords cleanly when an elevated (High-IL) window such as Administrator PowerShell or Task Manager has foreground, preventing Windows UIPI from splitting input between native Windows Task Switching and a Medium-IL dock switcher. Uses session-scoped named-pipe verification anchored to the live `RustyfilesDockSystem` PID (`SECURITY_ANONYMOUS` SQOS, 200 ms overlapped I/O + `CancelIoEx`, `AllowSetForegroundWindow`), strict `(pid, bridge_id, ev_seq)` FIFO framing, zero-DWM zero-alloc fullscreen stand-down inside `WH_KEYBOARD_LL`, 1-second GPUI UI heartbeat fail-open, `kbd.bridge_close` local-close synchronization, hook-stream `Ctrl`/`Shift`/`AltGr` tracking, and secure-desktop stuck-key recovery.
+- **Stage-A Dock Survival Watchdog & Stuck-AutoHide Taskbar Rescue (`rustwind`):** Monitors the Stage-A `RustyfilesDockSystem` window, performs bounded crash recovery with graceful fallback to the Windows taskbar, and rescues stuck Windows taskbar AutoHide state cleanly (suspended automatically during `stock` mode, anti-cheat, or maintenance).
+
+### Changed & Fixed
+- **Snip & Annotate 4K Performance & Hotkey Safety (`rustwin-palette`, `rustwin-vram`, `rustwind`, `rustwin-hub`):**
+  - Permanently removed `Ctrl+Shift+S` from Snip & Annotate so Save As works universally across all applications (`PrintScreen` / `Win+Shift+Alt+S` remain active).
+  - Replaced `BitBlt(SRCCOPY | CAPTUREBLT)` with plain `SRCCOPY` + `GdiFlush()` in `winrt_ocr::capture_screen_bgra`, avoiding cold DWM readback stalls on 4K displays, deferred legacy clipboard migration past `--snip` startup, and switched `snip_editor` to cached dimmed surfaces + clipped dirty-rect compositing and faster CRC32/Adler32 PNG export.
+- **Handle Ledger Compliance (`rustwind`):** Routed `kbd_hook.rs` process elevation and image checks through the single audited `gpu_prio::audited_open_process` gateway (preserving CI Gate G1's 1-`OpenProcess` invariant).
+
+> Verified by full workspace unit tests (760 default / 779 `--all-features`), strict `clippy -D warnings`, reproducible `/Brepro` release build & Gates G1/G2/G6/G7, multi-round independent clean-context diff audits, and live elevated-console `Alt+Tab` verification on Windows 11. Clean-machine CI E2E and `windows-2022` smoke are verified on GitHub Actions.
+
 ## [2.4.1] - 2026-12-28
 
 ### Added

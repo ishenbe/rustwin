@@ -28,7 +28,7 @@ use rustwin_vram::clipboard_io::{
     read_clipboard_text, write_clipboard_bitmap_bgra, write_clipboard_text,
 };
 use rustwin_vram::ipc::push_osd_via_ipc;
-use rustwin_vram::winrt_ocr::{capture_screen_bgra, ocr_bgra_pixels};
+use rustwin_vram::winrt_ocr::ocr_bgra_pixels;
 
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_EX_TOPMOST: u32 = 0x0000_0008;
@@ -126,6 +126,7 @@ const LOUPE_GRID: i32 = 9;
 const LOUPE_CELL_LOGICAL: i32 = 14;
 const PIXELATE_BLOCK: usize = 12;
 const MAX_EXPORT_BYTES: usize = 128 * 1024 * 1024;
+const MAX_DESKTOP_SURFACE_BYTES: usize = 512 * 1024 * 1024;
 const MAX_DELAY_SECS: u32 = 15;
 const INVALID_HANDLE_VALUE: isize = -1;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -788,13 +789,14 @@ unsafe extern "system" {
     fn GetWindowLongW(hWnd: isize, nIndex: i32) -> i32;
     fn GetShellWindow() -> isize;
     fn GetClassNameW(hWnd: isize, lpClassName: *mut u16, nMaxCount: i32) -> i32;
+    fn GetDC(hWnd: isize) -> isize;
+    fn ReleaseDC(hWnd: isize, hDC: isize) -> i32;
 }
 
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateCompatibleDC(hdc: isize) -> isize;
     fn DeleteDC(hdc: isize) -> i32;
-    fn CreateCompatibleBitmap(hdc: isize, cx: i32, cy: i32) -> isize;
     fn CreateDIBSection(
         hdc: isize,
         pbmi: *const BitmapInfo,
@@ -805,15 +807,13 @@ unsafe extern "system" {
     ) -> isize;
     fn SelectObject(hdc: isize, h: isize) -> isize;
     fn DeleteObject(ho: isize) -> i32;
+    fn SaveDC(hdc: isize) -> i32;
+    fn RestoreDC(hdc: isize, nSavedDC: i32) -> i32;
+    fn IntersectClipRect(hdc: isize, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     fn GdiFlush() -> i32;
     fn BitBlt(
         hdc: isize, x: i32, y: i32, cx: i32, cy: i32,
         hdcSrc: isize, x1: i32, y1: i32, rop: u32,
-    ) -> i32;
-    fn SetDIBitsToDevice(
-        hdc: isize, xDest: i32, yDest: i32, w: u32, h: u32,
-        xSrc: i32, ySrc: i32, startScan: u32, cLines: u32,
-        lpvBits: *const c_void, lpbmi: *const BitmapInfo, colorUse: u32,
     ) -> i32;
     fn StretchDIBits(
         hdc: isize,
@@ -860,25 +860,43 @@ fn scale_px_fit(logical: i32, dpi: u32, fit_scale: f32) -> i32 {
 // PURE-RUST 0-CRATE PNG ENCODER (PNG MAGIC + IHDR + ZLIB STORED IDAT + IEND)
 // ============================================================================
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 pub fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
 
 pub fn adler32(data: &[u8]) -> u32 {
     const MOD: u32 = 65521;
+    // Standard zlib NMAX=5552: maximum chunk before s2 can overflow u32.
     let mut s1 = 1u32;
     let mut s2 = 0u32;
-    for &b in data {
-        s1 = (s1 + u32::from(b)) % MOD;
-        s2 = (s2 + s1) % MOD;
+    for chunk in data.chunks(5552) {
+        for &b in chunk {
+            s1 += u32::from(b);
+            s2 += s1;
+        }
+        s1 %= MOD;
+        s2 %= MOD;
     }
     (s2 << 16) | s1
 }
@@ -900,16 +918,15 @@ pub fn encode_bgra_png(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8>> 
         return None;
     }
     let row_bytes = (width as usize) * 4;
-    let raw_len = (1 + row_bytes).checked_mul(height as usize)?;
-    let mut raw = Vec::with_capacity(raw_len);
+    let out_stride = 1 + row_bytes;
+    let raw_len = out_stride.checked_mul(height as usize)?;
+    let mut raw = vec![0u8; raw_len];
     for y in 0..height as usize {
-        raw.push(0u8); // Filter type 0 (None)
-        let row = &bgra[y * row_bytes..(y + 1) * row_bytes];
-        for px in row.as_chunks::<4>().0 {
-            raw.push(px[2]); // R
-            raw.push(px[1]); // G
-            raw.push(px[0]); // B
-            raw.push(255u8); // Opaque A
+        let src_row = &bgra[y * row_bytes..(y + 1) * row_bytes];
+        let dst_row = &mut raw[y * out_stride..(y + 1) * out_stride];
+        dst_row[0] = 0u8; // Filter type 0 (None)
+        for (dst, src) in dst_row[1..].as_chunks_mut::<4>().0.iter_mut().zip(src_row.as_chunks::<4>().0) {
+            *dst = [src[2], src[1], src[0], 255u8];
         }
     }
 
@@ -1563,15 +1580,67 @@ pub fn pixelate_bgra_region(
     }
 }
 
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let left = a.left.min(a.right).max(b.left.min(b.right));
+    let top = a.top.min(a.bottom).max(b.top.min(b.bottom));
+    let right = a.left.max(a.right).min(b.left.max(b.right));
+    let bottom = a.top.max(a.bottom).min(b.top.max(b.bottom));
+    if right > left && bottom > top {
+        Some(Rect { left, top, right, bottom })
+    } else {
+        None
+    }
+}
+
+/// Fast SIMD-friendly ~48% desktop dim pass (`123/256 = 0.4805`, zero integer division).
+fn dim_bgra_fast(src: &[u8], dst: &mut [u8]) {
+    for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+        d[0] = ((u16::from(s[0]) * 123) >> 8) as u8;
+        d[1] = ((u16::from(s[1]) * 123) >> 8) as u8;
+        d[2] = ((u16::from(s[2]) * 123) >> 8) as u8;
+        d[3] = 255;
+    }
+}
+
+/// Zero-allocation row-by-row copy of `rc` from `src` into `dst` (both top-down BGRA8 `width x height`).
+fn copy_rect_into_surface(src: &[u8], dst: &mut [u8], width: usize, height: usize, rc: Rect) {
+    let max_w = i64::try_from(width).unwrap_or(i64::MAX);
+    let max_h = i64::try_from(height).unwrap_or(i64::MAX);
+    let x0 = i64::from(rc.left.min(rc.right)).clamp(0, max_w) as usize;
+    let y0 = i64::from(rc.top.min(rc.bottom)).clamp(0, max_h) as usize;
+    let x1 = i64::from(rc.left.max(rc.right)).clamp(0, max_w) as usize;
+    let y1 = i64::from(rc.top.max(rc.bottom)).clamp(0, max_h) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let Some(stride) = width.checked_mul(4) else {
+        return;
+    };
+    let Some(total) = stride.checked_mul(height) else {
+        return;
+    };
+    if src.len() < total || dst.len() < total {
+        return;
+    }
+    let row_len = (x1 - x0) * 4;
+    let x_off = x0 * 4;
+    for y in y0..y1 {
+        let off = y * stride + x_off;
+        dst[off..off + row_len].copy_from_slice(&src[off..off + row_len]);
+    }
+}
+
 /// Alpha-blends a translucent highlighter polyline directly into a top-down BGRA8 buffer
-/// without over-darkening overlapping stamp pixels (uses a per-stroke bitmask).
+/// without over-darkening overlapping stamp pixels (uses a tight bounding-box bitmask clipped
+/// to `clip`, avoiding megabyte full-screen bitmask allocations on 4K displays).
 #[allow(clippy::too_many_arguments)]
-pub fn blend_highlighter_stroke(
+fn blend_highlighter_stroke_clipped(
     bgra: &mut [u8],
     width: u32,
     height: u32,
     points: &[Point],
     offset: Point,
+    clip: Rect,
     color: (u8, u8, u8),
     radius: i32,
     alpha: u8,
@@ -1589,15 +1658,49 @@ pub fn blend_highlighter_stroke(
     }
     let wi = i64::from(width);
     let hi = i64::from(height);
+    let clip_x0 = i64::from(clip.left.min(clip.right)).clamp(0, wi);
+    let clip_y0 = i64::from(clip.top.min(clip.bottom)).clamp(0, hi);
+    let clip_x1 = i64::from(clip.left.max(clip.right)).clamp(0, wi);
+    let clip_y1 = i64::from(clip.top.max(clip.bottom)).clamp(0, hi);
+    if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+        return;
+    }
+
+    let ox = i64::from(offset.x);
+    let oy = i64::from(offset.y);
     let rad = i64::from(radius).max(4);
     let r2 = i128::from(rad) * i128::from(rad);
-    let mut painted = vec![0u8; pixels.div_ceil(8)];
+
+    // Compute tight bounding box of stroke +/- rad intersected with clip rect.
+    let (mut p_min_x, mut p_max_x) = (i64::MAX, i64::MIN);
+    let (mut p_min_y, mut p_max_y) = (i64::MAX, i64::MIN);
+    for p in points {
+        let px = i64::from(p.x) - ox;
+        let py = i64::from(p.y) - oy;
+        p_min_x = p_min_x.min(px);
+        p_max_x = p_max_x.max(px);
+        p_min_y = p_min_y.min(py);
+        p_max_y = p_max_y.max(py);
+    }
+    let box_x0 = p_min_x.saturating_sub(rad).max(clip_x0);
+    let box_y0 = p_min_y.saturating_sub(rad).max(clip_y0);
+    let box_x1 = p_max_x.saturating_add(rad).min(clip_x1 - 1);
+    let box_y1 = p_max_y.saturating_add(rad).min(clip_y1 - 1);
+    if box_x1 < box_x0 || box_y1 < box_y0 {
+        return;
+    }
+    let box_w = (box_x1 - box_x0 + 1) as usize;
+    let box_h = (box_y1 - box_y0 + 1) as usize;
+    let Some(box_pixels) = box_w.checked_mul(box_h) else {
+        return;
+    };
+    let mut painted = vec![0u8; box_pixels.div_ceil(8)];
 
     let mut stamp = |cx: i64, cy: i64| {
-        let x0_i = cx.saturating_sub(rad).max(0);
-        let x1_i = cx.saturating_add(rad).min(wi - 1);
-        let y0_i = cy.saturating_sub(rad).max(0);
-        let y1_i = cy.saturating_add(rad).min(hi - 1);
+        let x0_i = cx.saturating_sub(rad).max(box_x0);
+        let x1_i = cx.saturating_add(rad).min(box_x1);
+        let y0_i = cy.saturating_sub(rad).max(box_y0);
+        let y1_i = cy.saturating_add(rad).min(box_y1);
         if x1_i < x0_i || y1_i < y0_i {
             return;
         }
@@ -1605,21 +1708,25 @@ pub fn blend_highlighter_stroke(
         let x1 = x1_i as usize;
         let y0 = y0_i as usize;
         let y1 = y1_i as usize;
+        let bx0 = box_x0 as usize;
+        let by0 = box_y0 as usize;
         let a = u32::from(alpha);
         let inv = 255 - a;
         let (cr, cg, cb) = (u32::from(color.0), u32::from(color.1), u32::from(color.2));
         for y in y0..=y1 {
             let dy = i128::from(y as i64) - i128::from(cy);
             let dy2 = dy * dy;
+            let local_row = (y - by0) * box_w;
+            let img_row = y * w;
             for x in x0..=x1 {
                 let dx = i128::from(x as i64) - i128::from(cx);
                 if dx * dx + dy2 <= r2 {
-                    let bit_idx = y * w + x;
+                    let bit_idx = local_row + (x - bx0);
                     let byte = bit_idx >> 3;
                     let mask = 1u8 << (bit_idx & 7);
                     if (painted[byte] & mask) == 0 {
                         painted[byte] |= mask;
-                        let px = bit_idx * 4;
+                        let px = (img_row + x) * 4;
                         bgra[px] = ((cb * a + u32::from(bgra[px]) * inv + 127) / 255) as u8;
                         bgra[px + 1] = ((cg * a + u32::from(bgra[px + 1]) * inv + 127) / 255) as u8;
                         bgra[px + 2] = ((cr * a + u32::from(bgra[px + 2]) * inv + 127) / 255) as u8;
@@ -1630,12 +1737,14 @@ pub fn blend_highlighter_stroke(
         }
     };
 
-    let ox = i64::from(offset.x);
-    let oy = i64::from(offset.y);
     if points.len() == 1 {
         stamp(i64::from(points[0].x) - ox, i64::from(points[0].y) - oy);
         return;
     }
+    let x_min_b = box_x0.saturating_sub(rad).saturating_sub(1);
+    let x_max_b = box_x1.saturating_add(rad).saturating_add(1);
+    let y_min_b = box_y0.saturating_sub(rad).saturating_sub(1);
+    let y_max_b = box_y1.saturating_add(rad).saturating_add(1);
     for seg in points.windows(2) {
         let ax = i64::from(seg[0].x) - ox;
         let ay = i64::from(seg[0].y) - oy;
@@ -1646,13 +1755,8 @@ pub fn blend_highlighter_stroke(
         let steps = dx.abs().max(dy.abs()).max(1);
         let step_stride = (rad / 3).max(1);
 
-        // Clip parametric range `t in [0.0, 1.0]` to expanded viewport `[-rad..wi+rad, -rad..hi+rad]`
         let mut t_lo = 0.0f64;
         let mut t_hi = 1.0f64;
-        let x_min_b = (-rad).saturating_sub(1);
-        let x_max_b = wi.saturating_add(rad);
-        let y_min_b = (-rad).saturating_sub(1);
-        let y_max_b = hi.saturating_add(rad);
         if dx == 0 {
             if ax < x_min_b || ax > x_max_b {
                 continue;
@@ -1690,6 +1794,28 @@ pub fn blend_highlighter_stroke(
         }
         stamp(bx, by);
     }
+}
+
+/// Alpha-blends a translucent highlighter polyline directly into a top-down BGRA8 buffer
+/// without over-darkening overlapping stamp pixels (uses a per-stroke bitmask).
+#[allow(clippy::too_many_arguments)]
+pub fn blend_highlighter_stroke(
+    bgra: &mut [u8],
+    width: u32,
+    height: u32,
+    points: &[Point],
+    offset: Point,
+    color: (u8, u8, u8),
+    radius: i32,
+    alpha: u8,
+) {
+    let clip = Rect {
+        left: 0,
+        top: 0,
+        right: width.min(i32::MAX as u32) as i32,
+        bottom: height.min(i32::MAX as u32) as i32,
+    };
+    blend_highlighter_stroke_clipped(bgra, width, height, points, offset, clip, color, radius, alpha);
 }
 
 // ============================================================================
@@ -2043,9 +2169,11 @@ struct ActiveTextPreview<'a> {
     caret_byte: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_vector_annotations_gdi(
     hdc: isize,
     annotations: &[Annotation],
+    in_progress: Option<&Annotation>,
     offset: Point,
     font_texts: [isize; 3],
     font_badge: isize,
@@ -2059,7 +2187,7 @@ fn draw_vector_annotations_gdi(
     unsafe {
         SetBkMode(hdc, TRANSPARENT);
     }
-    for ann in annotations {
+    for ann in annotations.iter().chain(in_progress) {
         match ann {
             Annotation::Blur { .. } | Annotation::Highlighter { .. } => {}
             Annotation::Arrow { from, to, color, thickness } => {
@@ -2115,13 +2243,17 @@ fn draw_vector_annotations_gdi(
             }
             Annotation::Pen { points, color, thickness } => {
                 if points.len() >= 2 {
-                    let shifted: Vec<Point> = points.iter().map(|&p| shift(p)).collect();
                     let col = rgb(color.0, color.1, color.2);
                     let th = scale_px(i32::from(*thickness), dpi);
                     unsafe {
                         let pen = CreatePen(PS_SOLID, th, col);
                         let old_p = SelectObject(hdc, pen);
-                        let _ = Polyline(hdc, shifted.as_ptr(), shifted.len() as i32);
+                        if offset.x == 0 && offset.y == 0 {
+                            let _ = Polyline(hdc, points.as_ptr(), points.len() as i32);
+                        } else {
+                            let shifted: Vec<Point> = points.iter().map(|&p| shift(p)).collect();
+                            let _ = Polyline(hdc, shifted.as_ptr(), shifted.len() as i32);
+                        }
                         let _ = SelectObject(hdc, old_p);
                         let _ = DeleteObject(pen);
                     }
@@ -2401,11 +2533,16 @@ fn flatten_annotated_crop(
         let old = SelectObject(mem, dib);
         std::ptr::copy_nonoverlapping(crop.as_ptr(), bits_ptr.cast::<u8>(), crop.len());
 
-        let mut combined: Vec<Annotation> = annotations.to_vec();
-        if let Some(ip) = in_progress {
-            combined.push(ip.clone());
-        }
-        draw_vector_annotations_gdi(mem, &combined, offset, font_texts, font_badge, dpi, active_text);
+        draw_vector_annotations_gdi(
+            mem,
+            annotations,
+            in_progress,
+            offset,
+            font_texts,
+            font_badge,
+            dpi,
+            active_text,
+        );
         let _ = GdiFlush();
 
         let out_slice = std::slice::from_raw_parts(bits_ptr.cast::<u8>(), crop.len());
@@ -2524,6 +2661,144 @@ fn create_editor_fonts(dpi: u32) -> EditorFonts {
     }
 }
 
+/// Persistent top-down 32bpp BGRA GDI DIBSection owned by `EditorState`.
+/// Eliminates per-frame `CreateCompatibleBitmap` (31.6 MB on 4K) and `SetDIBitsToDevice` churn.
+struct OwnedDibSurface {
+    dc: isize,
+    dib: isize,
+    old_obj: isize,
+    bits: *mut u8,
+    width: i32,
+    height: i32,
+    byte_len: usize,
+}
+
+impl OwnedDibSurface {
+    fn new_blank(width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
+            return None;
+        }
+        let byte_len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        if byte_len > MAX_DESKTOP_SURFACE_BYTES {
+            return None;
+        }
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            if dc == 0 {
+                return None;
+            }
+            let bmi = BitmapInfo {
+                bmi_header: BitmapInfoHeader {
+                    bi_size: size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: width,
+                    bi_height: -height,
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0; 3],
+            };
+            let mut bits_ptr: *mut c_void = null_mut();
+            let dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, 0, 0);
+            if dib == 0 || bits_ptr.is_null() {
+                if dib != 0 {
+                    let _ = DeleteObject(dib);
+                }
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            let old_obj = SelectObject(dc, dib);
+            if old_obj == 0 || old_obj == -1 {
+                let _ = DeleteObject(dib);
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            Some(Self {
+                dc,
+                dib,
+                old_obj,
+                bits: bits_ptr.cast::<u8>(),
+                width,
+                height,
+                byte_len,
+            })
+        }
+    }
+
+    fn capture_screen(vx: i32, vy: i32, vw: i32, vh: i32) -> Option<Self> {
+        let mut surf = Self::new_blank(vw, vh)?;
+        unsafe {
+            let screen_dc = GetDC(0);
+            if screen_dc == 0 {
+                return None;
+            }
+            // Plain SRCCOPY captures DWM-composed desktop on Windows 10/11 (including layered
+            // windows) while avoiding CAPTUREBLT's cold DWM readback stall, straight into the DIBSection.
+            let ok = BitBlt(surf.dc, 0, 0, vw, vh, screen_dc, vx, vy, SRCCOPY);
+            let _ = ReleaseDC(0, screen_dc);
+            if ok == 0 {
+                return None;
+            }
+            let _ = GdiFlush();
+        }
+        for px in surf.as_mut_slice().as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        Some(surf)
+    }
+
+    fn from_bgra(width: i32, height: i32, bgra: &[u8]) -> Option<Self> {
+        let mut surf = Self::new_blank(width, height)?;
+        let n = surf.byte_len;
+        if bgra.len() < n {
+            return None;
+        }
+        surf.as_mut_slice().copy_from_slice(&bgra[..n]);
+        for px in surf.as_mut_slice().as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        Some(surf)
+    }
+
+    fn dimmed_from(bright: &Self) -> Option<Self> {
+        let mut dim = Self::new_blank(bright.width, bright.height)?;
+        dim_bgra_fast(bright.as_slice(), dim.as_mut_slice());
+        Some(dim)
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.bits, self.byte_len) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.bits, self.byte_len) }
+    }
+}
+
+impl Drop for OwnedDibSurface {
+    fn drop(&mut self) {
+        unsafe {
+            if self.dc != 0 {
+                if self.old_obj != 0 {
+                    let _ = SelectObject(self.dc, self.old_obj);
+                    self.old_obj = 0;
+                }
+                if self.dib != 0 {
+                    let _ = DeleteObject(self.dib);
+                    self.dib = 0;
+                }
+                let _ = DeleteDC(self.dc);
+                self.dc = 0;
+            }
+        }
+    }
+}
+
 struct EditorState {
     vx: i32,
     vy: i32,
@@ -2533,8 +2808,9 @@ struct EditorState {
     ru: bool,
     pal: SnipChromePalette,
     is_system_theme: bool,
-    bright_bgra: Vec<u8>,
-    dim_bgra: Vec<u8>,
+    bright: OwnedDibSurface,
+    dim: OwnedDibSurface,
+    back: OwnedDibSurface,
     window_rects: Vec<Rect>,
     hover_window: Option<Rect>,
     selection: Option<Rect>,
@@ -2676,7 +2952,7 @@ impl EditorState {
                     return false;
                 }
                 let flat = flatten_annotated_crop(
-                    &self.bright_bgra,
+                    self.bright.as_slice(),
                     self.width as u32,
                     self.height as u32,
                     sel,
@@ -3848,34 +4124,6 @@ fn paint_floating_toolbar(hdc: isize, st: &mut EditorState, sel: Rect) {
     st.hits = layout.hits;
 }
 
-fn copy_rect_bgra(src: &[u8], src_w: u32, src_h: u32, rc: Rect) -> Option<(u32, u32, Vec<u8>)> {
-    let x0 = rc.left.clamp(0, src_w as i32) as usize;
-    let y0 = rc.top.clamp(0, src_h as i32) as usize;
-    let x1 = rc.right.clamp(0, src_w as i32) as usize;
-    let y1 = rc.bottom.clamp(0, src_h as i32) as usize;
-    if x1 <= x0 || y1 <= y0 {
-        return None;
-    }
-    let cw = x1 - x0;
-    let ch = y1 - y0;
-    let total = cw.checked_mul(ch)?.checked_mul(4)?;
-    if total > MAX_EXPORT_BYTES {
-        return None;
-    }
-    let src_stride = (src_w as usize).checked_mul(4)?;
-    if src.len() < src_stride.checked_mul(src_h as usize)? {
-        return None;
-    }
-    let dst_stride = cw * 4;
-    let mut out = vec![0u8; total];
-    for row in 0..ch {
-        let s_off = (y0 + row) * src_stride + x0 * 4;
-        let d_off = row * dst_stride;
-        out[d_off..d_off + dst_stride].copy_from_slice(&src[s_off..s_off + dst_stride]);
-    }
-    Some((cw as u32, ch as u32, out))
-}
-
 fn draw_crosshair_and_loupe(hdc: isize, st: &EditorState) {
     let w = st.width.max(1);
     let h = st.height.max(1);
@@ -3949,7 +4197,7 @@ fn draw_crosshair_and_loupe(hdc: isize, st: &EditorState) {
 
         let gx = lx + (card_w - grid_sz) / 2;
         let gy = ly + pad;
-        let patch = extract_loupe_9x9_bgra(&st.bright_bgra, w as u32, h as u32, px, py);
+        let patch = extract_loupe_9x9_bgra(st.bright.as_slice(), w as u32, h as u32, px, py);
         let bmi = BitmapInfo {
             bmi_header: BitmapInfoHeader {
                 bi_size: size_of::<BitmapInfoHeader>() as u32,
@@ -4017,7 +4265,7 @@ fn draw_crosshair_and_loupe(hdc: isize, st: &EditorState) {
         let _ = DeleteObject(ret_pen);
 
         // Color swatch + #RRGGBB + (X, Y) + W × H px readout
-        let (r, g, b) = sample_pixel_rgb(&st.bright_bgra, w as u32, h as u32, px, py);
+        let (r, g, b) = sample_pixel_rgb(st.bright.as_slice(), w as u32, h as u32, px, py);
         let info_y = gy + grid_sz + info_gap;
         let row_h = info_h / 2;
         let sw_sz = scale_px(16, dpi);
@@ -4062,82 +4310,91 @@ fn draw_crosshair_and_loupe(hdc: isize, st: &EditorState) {
     }
 }
 
-fn paint_editor_to_dc(hdc: isize, st: &mut EditorState) {
+fn paint_editor_to_surface(st: &mut EditorState) {
     st.hits.clear();
     let w = st.width.max(1);
     let h = st.height.max(1);
+    let wu = w as usize;
+    let hu = h as usize;
     let dpi = st.dpi;
     let pal = st.pal;
     let bw_1 = scale_px(1, dpi);
 
     unsafe {
-        let full_bmi = BitmapInfo {
-            bmi_header: BitmapInfoHeader {
-                bi_size: size_of::<BitmapInfoHeader>() as u32,
-                bi_width: w,
-                bi_height: -h,
-                bi_planes: 1,
-                bi_bit_count: 32,
-                bi_compression: BI_RGB,
-                bi_size_image: 0,
-                bi_x_pels_per_meter: 0,
-                bi_y_pels_per_meter: 0,
-                bi_clr_used: 0,
-                bi_clr_important: 0,
-            },
-            bmi_colors: [0; 3],
-        };
+        // Ensure prior frame GDI commands on `st.back.dc` have completed before direct CPU pixel writes.
+        let _ = GdiFlush();
 
-        // 1. Dimmed full frozen virtual desktop
-        let _ = SetDIBitsToDevice(
-            hdc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32,
-            st.dim_bgra.as_ptr().cast(), &full_bmi, DIB_RGB_COLORS,
-        );
+        // 1. Copy pre-dimmed desktop into persistent backbuffer (zero alloc, ~1 ms on 4K)
+        st.back.as_mut_slice().copy_from_slice(st.dim.as_slice());
 
-        // 2. Selection cutout + WYSIWYG flattened annotations + 8 handles + W×H badge + floating toolbar
+        let hdc = st.back.dc;
+
+        // 2. Selection cutout + zero-alloc direct annotations + 8 handles + W×H badge + floating toolbar
         if let Some(sel) = st.selection
             && sel.width() >= 4
             && sel.height() >= 4
         {
-            let active_txt = st.text_edit.as_ref().map(|ed| ActiveTextPreview {
-                pos: ed.pos,
-                text: ed.text.as_str(),
-                color: st.color(),
-                size_idx: st.stroke_idx,
-                caret_byte: ed.caret,
-            });
-            if let Some((cw, ch, flat)) = flatten_annotated_crop(
-                &st.bright_bgra,
-                w as u32,
-                h as u32,
-                sel,
-                &st.stack.items,
-                st.in_progress.as_ref(),
-                active_txt,
-                st.font_text,
-                st.font_badge,
-                dpi,
-            ) {
-                let sub_bmi = BitmapInfo {
-                    bmi_header: BitmapInfoHeader {
-                        bi_size: size_of::<BitmapInfoHeader>() as u32,
-                        bi_width: cw as i32,
-                        bi_height: -(ch as i32),
-                        bi_planes: 1,
-                        bi_bit_count: 32,
-                        bi_compression: BI_RGB,
-                        bi_size_image: 0,
-                        bi_x_pels_per_meter: 0,
-                        bi_y_pels_per_meter: 0,
-                        bi_clr_used: 0,
-                        bi_clr_important: 0,
-                    },
-                    bmi_colors: [0; 3],
-                };
-                let _ = SetDIBitsToDevice(
-                    hdc, sel.left, sel.top, cw, ch, 0, 0, 0, ch,
-                    flat.as_ptr().cast(), &sub_bmi, DIB_RGB_COLORS,
+            copy_rect_into_surface(st.bright.as_slice(), st.back.as_mut_slice(), wu, hu, sel);
+
+            // Software pixel annotations (Blur/Highlighter) directly in-place on `st.back`, clipped to `sel`
+            let pix_blk = scale_px(PIXELATE_BLOCK as i32, dpi) as usize;
+            let mut has_vector = st.text_edit.is_some();
+            {
+                let back_slice = st.back.as_mut_slice();
+                for ann in st.stack.items.iter().chain(st.in_progress.as_ref()) {
+                    match ann {
+                        Annotation::Blur { rect } => {
+                            if let Some(clipped) = intersect_rect(*rect, sel) {
+                                pixelate_bgra_region(back_slice, w as u32, h as u32, clipped, pix_blk);
+                            }
+                        }
+                        Annotation::Highlighter { points, color, width } => {
+                            let rad = scale_px(i32::from(*width) * 3, dpi);
+                            blend_highlighter_stroke_clipped(
+                                back_slice,
+                                w as u32,
+                                h as u32,
+                                points,
+                                Point { x: 0, y: 0 },
+                                sel,
+                                *color,
+                                rad,
+                                110,
+                            );
+                        }
+                        _ => {
+                            has_vector = true;
+                        }
+                    }
+                }
+            }
+
+            // GDI vector + ClearType text annotations directly onto `st.back.dc`, clipped to `sel`
+            if has_vector {
+                let active_txt = st.text_edit.as_ref().map(|ed| ActiveTextPreview {
+                    pos: ed.pos,
+                    text: ed.text.as_str(),
+                    color: st.color(),
+                    size_idx: st.stroke_idx,
+                    caret_byte: ed.caret,
+                });
+                let saved = SaveDC(hdc);
+                if saved != 0 {
+                    let _ = IntersectClipRect(hdc, sel.left, sel.top, sel.right, sel.bottom);
+                }
+                draw_vector_annotations_gdi(
+                    hdc,
+                    &st.stack.items,
+                    st.in_progress.as_ref(),
+                    Point { x: 0, y: 0 },
+                    st.font_text,
+                    st.font_badge,
+                    dpi,
+                    active_txt,
                 );
+                if saved != 0 {
+                    let _ = RestoreDC(hdc, saved);
+                }
             }
 
             // Crisp dashed accent outline around selected annotation (Select tool only, never exported)
@@ -4221,34 +4478,12 @@ fn paint_editor_to_dc(hdc: isize, st: &mut EditorState) {
                 paint_floating_toolbar(hdc, st, sel);
             }
         } else {
-            // Smart Window Hover Auto-Snap highlight before drag
+            // Smart Window Hover Auto-Snap highlight before drag (zero alloc!)
             if let Some(hw) = st.hover_window
                 && hw.width() >= 16
                 && hw.height() >= 16
             {
-                if let Some((cw, ch, crop)) = copy_rect_bgra(&st.bright_bgra, w as u32, h as u32, hw)
-                {
-                    let sub_bmi = BitmapInfo {
-                        bmi_header: BitmapInfoHeader {
-                            bi_size: size_of::<BitmapInfoHeader>() as u32,
-                            bi_width: cw as i32,
-                            bi_height: -(ch as i32),
-                            bi_planes: 1,
-                            bi_bit_count: 32,
-                            bi_compression: BI_RGB,
-                            bi_size_image: 0,
-                            bi_x_pels_per_meter: 0,
-                            bi_y_pels_per_meter: 0,
-                            bi_clr_used: 0,
-                            bi_clr_important: 0,
-                        },
-                        bmi_colors: [0; 3],
-                    };
-                    let _ = SetDIBitsToDevice(
-                        hdc, hw.left, hw.top, cw, ch, 0, 0, 0, ch,
-                        crop.as_ptr().cast(), &sub_bmi, DIB_RGB_COLORS,
-                    );
-                }
+                copy_rect_into_surface(st.bright.as_slice(), st.back.as_mut_slice(), wu, hu, hw);
                 let pen = CreatePen(PS_SOLID, scale_px(3, dpi), pal.btn_act);
                 let old_p = SelectObject(hdc, pen);
                 let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
@@ -4306,18 +4541,14 @@ fn paint_editor(hwnd: isize, st: &mut EditorState) {
         if hdc == 0 {
             return;
         }
-        let w = st.width.max(1);
-        let h = st.height.max(1);
-        let mem = CreateCompatibleDC(hdc);
-        let bmp = CreateCompatibleBitmap(hdc, w, h);
-        let old = SelectObject(mem, bmp);
-
-        paint_editor_to_dc(mem, st);
-
-        let _ = BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-        let _ = SelectObject(mem, old);
-        let _ = DeleteObject(bmp);
-        let _ = DeleteDC(mem);
+        paint_editor_to_surface(st);
+        let pr = ps.rc_paint;
+        let (px, py, pw, ph) = if pr.right > pr.left && pr.bottom > pr.top {
+            (pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top)
+        } else {
+            (0, 0, st.width.max(1), st.height.max(1))
+        };
+        let _ = BitBlt(hdc, px, py, pw, ph, st.back.dc, px, py, SRCCOPY);
         let _ = EndPaint(hwnd, &ps);
     }
 }
@@ -4929,7 +5160,7 @@ pub fn run_snip_editor_with_options(delay_secs: u32, lang_override: Option<bool>
             )
         };
         let window_rects = enumerate_snap_window_rects(vx, vy, vw, vh);
-        let Ok(bright_bgra) = capture_screen_bgra(vx, vy, vw as u32, vh as u32) else {
+        let Some(bright) = OwnedDibSurface::capture_screen(vx, vy, vw, vh) else {
             let _ = push_osd_via_ipc(
                 "SNIP",
                 if ru { "Ошибка захвата экрана" } else { "Screen capture failed" },
@@ -4939,7 +5170,7 @@ pub fn run_snip_editor_with_options(delay_secs: u32, lang_override: Option<bool>
             return;
         };
 
-        match run_snip_editor_session(vx, vy, vw, vh, bright_bgra, window_rects, ru) {
+        match run_snip_editor_session(vx, vy, vw, vh, bright, window_rects, ru) {
             Some(next_delay) => {
                 pending_delay = next_delay.clamp(1, MAX_DELAY_SECS);
             }
@@ -4959,7 +5190,10 @@ pub fn run_snip_editor_with_frame(
 ) {
     let ru = rustwin_vram::paths::is_ui_russian();
     let window_rects = enumerate_snap_window_rects(vx, vy, vw, vh);
-    if let Some(next_delay) = run_snip_editor_session(vx, vy, vw, vh, bright_bgra, window_rects, ru) {
+    let Some(bright) = OwnedDibSurface::from_bgra(vw, vh, &bright_bgra) else {
+        return;
+    };
+    if let Some(next_delay) = run_snip_editor_session(vx, vy, vw, vh, bright, window_rects, ru) {
         run_snip_editor_with_options(next_delay, Some(ru));
     }
 }
@@ -4975,7 +5209,7 @@ fn run_snip_editor_session(
     vy: i32,
     vw: i32,
     vh: i32,
-    bright_bgra: Vec<u8>,
+    bright: OwnedDibSurface,
     window_rects: Vec<Rect>,
     ru: bool,
 ) -> Option<u32> {
@@ -4988,12 +5222,8 @@ fn run_snip_editor_session(
             return None;
         }
 
-        let mut dim_bgra = bright_bgra.clone();
-        for px in dim_bgra.as_chunks_mut::<4>().0 {
-            px[0] = ((u16::from(px[0]) * 48) / 100) as u8;
-            px[1] = ((u16::from(px[1]) * 48) / 100) as u8;
-            px[2] = ((u16::from(px[2]) * 48) / 100) as u8;
-        }
+        let dim = OwnedDibSurface::dimmed_from(&bright)?;
+        let back = OwnedDibSurface::new_blank(vw, vh)?;
 
         let hinst = GetModuleHandleW(null());
         let wc = WndClassExW {
@@ -5055,8 +5285,9 @@ fn run_snip_editor_session(
             ru,
             pal,
             is_system_theme,
-            bright_bgra,
-            dim_bgra,
+            bright,
+            dim,
+            back,
             window_rects,
             hover_window: initial_hover,
             selection: None,
@@ -5212,7 +5443,7 @@ fn run_snip_editor_session(
                 None
             }
             EditorOutcome::ColorPicker => {
-                let bright = std::mem::take(&mut st.bright_bgra);
+                let bright = st.bright.as_slice().to_vec();
                 drop(st);
                 crate::color_picker::run_with_frozen_frame(vx, vy, vw, vh, bright);
                 None
@@ -5392,12 +5623,12 @@ pub fn render_snip_test_png_with_lang(
         (1600i32, 900i32)
     };
     let bright_bgra = build_mock_dark_desktop_bgra(w, h);
-    let mut dim_bgra = bright_bgra.clone();
-    for px in dim_bgra.as_chunks_mut::<4>().0 {
-        px[0] = ((u16::from(px[0]) * 48) / 100) as u8;
-        px[1] = ((u16::from(px[1]) * 48) / 100) as u8;
-        px[2] = ((u16::from(px[2]) * 48) / 100) as u8;
-    }
+    let bright = OwnedDibSurface::from_bgra(w, h, &bright_bgra)
+        .ok_or_else(|| "OwnedDibSurface::from_bgra failed".to_string())?;
+    let dim = OwnedDibSurface::dimmed_from(&bright)
+        .ok_or_else(|| "OwnedDibSurface::dimmed_from failed".to_string())?;
+    let back = OwnedDibSurface::new_blank(w, h)
+        .ok_or_else(|| "OwnedDibSurface::new_blank failed".to_string())?;
 
     let sel = Rect {
         left: w * 14 / 100,
@@ -5490,8 +5721,9 @@ pub fn render_snip_test_png_with_lang(
         ru,
         pal,
         is_system_theme,
-        bright_bgra,
-        dim_bgra,
+        bright,
+        dim,
+        back,
         window_rects: Vec::new(),
         hover_window: None,
         selection: Some(sel),
@@ -5515,53 +5747,15 @@ pub fn render_snip_test_png_with_lang(
         font_badge: fonts.badge,
     };
 
-    let expected_len = (w as usize) * (h as usize) * 4;
-    let mut out_bgra = vec![0u8; expected_len];
+    paint_editor_to_surface(&mut st);
     unsafe {
-        let mem = CreateCompatibleDC(0);
-        if mem == 0 {
-            return Err("CreateCompatibleDC failed".into());
-        }
-        let bmi = BitmapInfo {
-            bmi_header: BitmapInfoHeader {
-                bi_size: size_of::<BitmapInfoHeader>() as u32,
-                bi_width: w,
-                bi_height: -h,
-                bi_planes: 1,
-                bi_bit_count: 32,
-                bi_compression: BI_RGB,
-                bi_size_image: 0,
-                bi_x_pels_per_meter: 0,
-                bi_y_pels_per_meter: 0,
-                bi_clr_used: 0,
-                bi_clr_important: 0,
-            },
-            bmi_colors: [0; 3],
-        };
-        let mut bits_ptr: *mut c_void = null_mut();
-        let dib = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits_ptr, 0, 0);
-        if dib == 0 || bits_ptr.is_null() {
-            if dib != 0 {
-                let _ = DeleteObject(dib);
-            }
-            let _ = DeleteDC(mem);
-            return Err("CreateDIBSection failed".into());
-        }
-        let old = SelectObject(mem, dib);
-        paint_editor_to_dc(mem, &mut st);
         let _ = GdiFlush();
-
-        let src = std::slice::from_raw_parts(bits_ptr.cast::<u8>(), expected_len);
-        out_bgra.copy_from_slice(src);
-        for px in out_bgra.as_chunks_mut::<4>().0 {
-            px[3] = 255;
-        }
-        let _ = SelectObject(mem, old);
-        let _ = DeleteObject(dib);
-        let _ = DeleteDC(mem);
+    }
+    for px in st.back.as_mut_slice().as_chunks_mut::<4>().0 {
+        px[3] = 255;
     }
 
-    let png = encode_bgra_png(w as u32, h as u32, &out_bgra)
+    let png = encode_bgra_png(w as u32, h as u32, st.back.as_slice())
         .ok_or_else(|| "encode_bgra_png failed".to_string())?;
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
@@ -5993,8 +6187,9 @@ mod tests {
             ru: true,
             pal: SnipChromePalette::default_dark(),
             is_system_theme: false,
-            bright_bgra: vec![0u8; 4],
-            dim_bgra: vec![0u8; 4],
+            bright: OwnedDibSurface::new_blank(1, 1).expect("1x1 bright"),
+            dim: OwnedDibSurface::new_blank(1, 1).expect("1x1 dim"),
+            back: OwnedDibSurface::new_blank(1, 1).expect("1x1 back"),
             window_rects: vec![Rect::new(10, 10, 200, 150)],
             hover_window: None,
             selection: Some(Rect::new(100, 100, 300, 200)),
@@ -6209,5 +6404,70 @@ mod tests {
         assert!(!solar.is_light);
         assert_eq!(solar.btn_act, COL_BTN_ACT);
         assert_eq!(solar.bg_bar, COL_BG_BAR);
+    }
+
+    #[test]
+    fn fast_crc32_and_adler32_match_reference_across_empty_and_multi_nmax_buffers() {
+        fn ref_crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn ref_adler32(data: &[u8]) -> u32 {
+            const MOD: u32 = 65521;
+            let mut s1 = 1u32;
+            let mut s2 = 0u32;
+            for &b in data {
+                s1 = (s1 + u32::from(b)) % MOD;
+                s2 = (s2 + s1) % MOD;
+            }
+            (s2 << 16) | s1
+        }
+        assert_eq!(crc32_ieee(&[]), ref_crc32(&[]));
+        assert_eq!(adler32(&[]), ref_adler32(&[]));
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+        // Multi-chunk (> 2 * 5552) max-byte stress input to test u32 non-overflow at NMAX boundary.
+        let stress_ff = vec![0xFFu8; 13_000];
+        assert_eq!(crc32_ieee(&stress_ff), ref_crc32(&stress_ff));
+        assert_eq!(adler32(&stress_ff), ref_adler32(&stress_ff));
+    }
+
+    #[test]
+    fn clipped_highlighter_and_dim_fast_respect_clip_bounds_without_bleed() {
+        let mut buf = vec![0x40u8; 40 * 40 * 4];
+        let clip = Rect { left: 10, top: 10, right: 20, bottom: 20 };
+        // Stroke crosses across clip boundary into dimmed region: pixels outside clip MUST remain untouched.
+        blend_highlighter_stroke_clipped(
+            &mut buf,
+            40,
+            40,
+            &[Point { x: 2, y: 15 }, Point { x: 35, y: 15 }],
+            Point { x: 0, y: 0 },
+            clip,
+            (255, 220, 0),
+            6,
+            110,
+        );
+        // Inside clip changed
+        let inside = (15 * 40 + 15) * 4;
+        assert_ne!(&buf[inside..inside + 3], &[0x40, 0x40, 0x40]);
+        // Outside clip untouched (counterexample against bleed)
+        let outside_l = (15 * 40 + 5) * 4;
+        let outside_r = (15 * 40 + 25) * 4;
+        assert_eq!(&buf[outside_l..outside_l + 4], &[0x40, 0x40, 0x40, 0x40]);
+        assert_eq!(&buf[outside_r..outside_r + 4], &[0x40, 0x40, 0x40, 0x40]);
+
+        // Dim fast produces proportional ~48% channels and opaque alpha=255
+        let src = [200u8, 100, 50, 0, 255, 0, 128, 12];
+        let mut dst = [0u8; 8];
+        dim_bgra_fast(&src, &mut dst);
+        assert_eq!(dst, [96, 48, 24, 255, 122, 0, 61, 255]);
     }
 }

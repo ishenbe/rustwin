@@ -1992,7 +1992,6 @@ fn main() {
         }
         return;
     }
-    rustwin_vram::paths::migrate_legacy_rustyfiles_clipboard_if_present();
     if args.iter().any(|a| a == "--snip") {
         let delay = parse_delay_secs(&args);
         let lang_override = parse_lang_override(&args);
@@ -2020,6 +2019,7 @@ fn main() {
         scratchpad::run_floating_scratchpad();
         return;
     }
+    rustwin_vram::paths::migrate_legacy_rustyfiles_clipboard_if_present();
     let fg_before = current_foreground_window();
     let mode = if let Some(pos) = args.iter().position(|a| a == "--dialog-jump") {
         let target = args

@@ -1222,9 +1222,8 @@ fn parse_manifest_str(text: &str) -> ManifestConfig {
                 }
             }
             "snip_ctrl_shift_s" => {
-                if let Some(b) = parse_strict_bool(val) {
-                    cfg.snip_ctrl_shift_s = b;
-                }
+                // Retired: Ctrl+Shift+S is permanently reserved for Save As across all apps.
+                cfg.snip_ctrl_shift_s = false;
             }
             "palette_hotkeys" => {
                 if let Some(b) = parse_strict_bool(val) {
@@ -1392,9 +1391,8 @@ fn overlay_user_manifest_str(base: &mut ManifestConfig, user_text: &str) {
                 }
             }
             "snip_ctrl_shift_s" => {
-                if let Some(b) = parse_strict_bool(val) {
-                    base.snip_ctrl_shift_s = b;
-                }
+                // Retired: Ctrl+Shift+S is permanently reserved for Save As across all apps.
+                base.snip_ctrl_shift_s = false;
             }
             "palette_hotkeys" => {
                 if let Some(b) = parse_strict_bool(val) {
@@ -4875,9 +4873,30 @@ fn main() {
                 }
             }
             "kbd.status" => ipc_kbd.status_json(),
+            "kbd.bridge_close" => {
+                let allowed = caller.elevated || kbd_hook::process_is_rustyfiles_dock(caller.pid);
+                if !allowed {
+                    "{\"ok\":false,\"error\":\"unauthorized\"}".to_string()
+                } else {
+                    let bridge_id = rustwin_vram::ipc::ipc_get_u32(req, "bridge_id").unwrap_or(0);
+                    let closed = ipc_kbd.close_bridge_for_id(bridge_id);
+                    format!("{{\"ok\":true,\"closed\":{closed}}}")
+                }
+            }
             "kbd.reload" => {
+                let ac = ANTICHEAT_ACTIVE_FLAG.load(Ordering::Acquire);
                 let c = read_ipc_cfg();
-                ipc_kbd.sync_config(c.intercept_alt_tab, c.intercept_win_key, c.mode == "stock");
+                let rf_pipe = if daemon_is_elevated && c.mode != "stock" && !ac && !c.intercept_alt_tab {
+                    kbd_hook::cached_rf_switcher_bridge_pipe()
+                } else {
+                    None
+                };
+                ipc_kbd.sync_config_with_bridge(
+                    c.intercept_alt_tab && !ac,
+                    c.intercept_win_key && !ac,
+                    rf_pipe,
+                    c.mode == "stock" || ac,
+                );
                 ipc_kbd.status_json()
             }
             "hotkey.status" => ipc_hotkey.status_json(),
@@ -5600,9 +5619,20 @@ fn main() {
             s.store(true, Ordering::Release);
         }
         let on_battery = is_on_battery();
-        kbd_ctrl.sync_config(
+        let _ = kbd_hook::refresh_explorer_shell_present();
+        let rf_bridge_pipe = if daemon_is_elevated
+            && cfg.mode != "stock"
+            && !last_anticheat
+            && !cfg.intercept_alt_tab
+        {
+            kbd_hook::poll_rf_switcher_bridge_1s()
+        } else {
+            None
+        };
+        kbd_ctrl.sync_config_with_bridge(
             cfg.intercept_alt_tab && !last_anticheat,
             cfg.intercept_win_key && !last_anticheat,
+            rf_bridge_pipe,
             cfg.mode == "stock" || last_anticheat,
         );
         fg_hook.set_active(cfg.mode != "stock" && !last_anticheat);
@@ -6024,6 +6054,21 @@ fn main() {
             if wait_for_shutdown_or_timeout(Duration::from_secs(1)) {
                 stop = true;
                 break;
+            }
+            if daemon_is_elevated
+                && cfg.mode != "stock"
+                && !last_anticheat
+                && !ANTICHEAT_ACTIVE_FLAG.load(Ordering::Acquire)
+                && !MANIFEST_RELOAD_REQUESTED.load(Ordering::Acquire)
+                && !cfg.intercept_alt_tab
+            {
+                let rf_pipe = kbd_hook::poll_rf_switcher_bridge_1s();
+                kbd_ctrl.sync_config_with_bridge(
+                    false,
+                    cfg.intercept_win_key && !last_anticheat,
+                    rf_pipe,
+                    false,
+                );
             }
             let cur_fg = foreground_pid();
             storage_guard.tick_resume_due(cur_fg);
@@ -7427,11 +7472,11 @@ top_bar = true
         assert_eq!(should_sample_telemetry_on_tick(3, false, false), (true, true));
         assert_eq!(should_sample_telemetry_on_tick(1, false, false), (false, false));
 
-        // 4. snip_ctrl_shift_s defaults to false (keeps Ctrl+Shift+S Save As free) and is allowlisted in per-user overlay
+        // 4. snip_ctrl_shift_s is permanently disabled (keeps Ctrl+Shift+S Save As free even with legacy manifests)
         let mut cfg = ManifestConfig::default();
         assert!(!cfg.snip_ctrl_shift_s);
         overlay_user_manifest_str(&mut cfg, "snip_ctrl_shift_s = true\n");
-        assert!(cfg.snip_ctrl_shift_s);
+        assert!(!cfg.snip_ctrl_shift_s);
         overlay_user_manifest_str(&mut cfg, "snip_ctrl_shift_s = false\n");
         assert!(!cfg.snip_ctrl_shift_s);
     }

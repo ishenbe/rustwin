@@ -1014,7 +1014,7 @@ fn augment_shortcut_docs(bindings: &mut Vec<(String, String, bool)>, profile_off
             ("windows".into(), "Win+Alt+S (Windows)".into(), true),
             ("clip".into(), "Win+Alt+V (Clipboard)".into(), true),
             ("qs".into(), "Win+Alt+Q (Quick Settings)".into(), true),
-            ("snip_editor".into(), "Ctrl+Shift+S (Snip & Annotate)".into(), true),
+            ("snip_editor".into(), "PrintScreen / Win+Shift+Alt+S (Snip & Annotate)".into(), true),
             ("ocr".into(), "Win+Alt+O (Screen OCR)".into(), true),
             ("pin_topmost".into(), "Win+Ctrl+T / Win+Alt+T (Pin Topmost)".into(), true),
             ("scratchpad".into(), "Win+Alt+J (Scratchpad)".into(), true),
@@ -1035,8 +1035,8 @@ fn augment_shortcut_docs(bindings: &mut Vec<(String, String, bool)>, profile_off
     };
 
     if !profile_off {
-        if !has_needle(bindings, "snip") && !has_needle(bindings, "ctrl+shift+s") {
-            bindings.push(("snip_editor".into(), "Ctrl+Shift+S (Snip & Annotate)".into(), true));
+        if !has_needle(bindings, "snip") {
+            bindings.push(("snip_editor".into(), "PrintScreen / Win+Shift+Alt+S (Snip & Annotate)".into(), true));
         }
         if !has_needle(bindings, "pin topmost") {
             bindings.push((
@@ -1332,8 +1332,8 @@ mod tests {
         assert_eq!(k3, "Ctrl+Alt+1");
         assert!(d3.contains("Top-Left"));
 
-        let (k4, d4) = split_chord_and_desc("snip_editor", "Ctrl+Shift+S (Snip & Annotate)", Lang::En);
-        assert_eq!(k4, "Ctrl+Shift+S");
+        let (k4, d4) = split_chord_and_desc("snip_editor", "PrintScreen / Win+Shift+Alt+S (Snip & Annotate)", Lang::En);
+        assert_eq!(k4, "PrintScreen / Win+Shift+Alt+S");
         assert!(d4.contains("Snip & Annotate"));
 
         let (k5, d5) = split_chord_and_desc("36", "Win+Ctrl+T (Pin Topmost)", Lang::Ru);
@@ -1351,7 +1351,8 @@ mod tests {
         let mut docs = Vec::new();
         augment_shortcut_docs(&mut docs, false);
         assert!(docs.iter().any(|(_, c, _)| c.contains("Ctrl+1..8")));
-        assert!(docs.iter().any(|(_, c, _)| c.contains("Ctrl+Shift+S")));
+        assert!(docs.iter().any(|(_, c, _)| c.contains("PrintScreen / Win+Shift+Alt+S")));
+        assert!(docs.iter().all(|(_, c, _)| !c.contains("Ctrl+Shift+S")));
         assert!(docs.iter().any(|(_, c, _)| c.contains("Win+Ctrl+T") && c.contains("Win+Alt+T")));
         assert!(docs.iter().any(|(_, c, _)| c.contains("Scratchpad")));
         assert!(docs.iter().any(|(_, c, _)| c.contains("Plain Paste")));

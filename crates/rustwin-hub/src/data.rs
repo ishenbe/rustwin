@@ -1162,7 +1162,6 @@ pub fn parse_modules_from_manifest(raw: &str) -> RustWinModulesState {
     let mut explicit_wings: Option<bool> = None;
     let mut explicit_border: Option<bool> = None;
     let mut explicit_palette_hk: Option<bool> = None;
-    let mut snip_ctrl_shift_s = false;
     for line in raw.lines() {
         let clean = line.split('#').next().unwrap_or("").trim();
         if clean.is_empty() {
@@ -1180,7 +1179,7 @@ pub fn parse_modules_from_manifest(raw: &str) -> RustWinModulesState {
         let is_false = val.eq_ignore_ascii_case("false");
         match key {
             "snip_annotate" if is_true || is_false => st.snip_annotate = is_true,
-            "snip_ctrl_shift_s" if is_true || is_false => snip_ctrl_shift_s = is_true,
+            "snip_ctrl_shift_s" => {}
             "palette_hotkeys" if is_true || is_false => explicit_palette_hk = Some(is_true),
             "clipboard_history" if is_true || is_false => st.clipboard_history = is_true,
             "stage_a_floating_wings" if is_true || is_false => explicit_wings = Some(is_true),
@@ -1210,8 +1209,6 @@ pub fn parse_modules_from_manifest(raw: &str) -> RustWinModulesState {
     let off = st.hotkeys_profile.eq_ignore_ascii_case("off");
     st.snip_shortcut = if off || !st.snip_annotate {
         "—".into()
-    } else if snip_ctrl_shift_s {
-        "Ctrl+Shift+S".into()
     } else {
         "PrintScreen / Win+Shift+Alt+S".into()
     };

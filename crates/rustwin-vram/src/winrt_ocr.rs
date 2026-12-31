@@ -30,7 +30,6 @@ const ASYNC_STATUS_COMPLETED: i32 = 1;
 const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
 const SRCCOPY: u32 = 0x00CC_0020;
-const CAPTUREBLT: u32 = 0x4000_0000;
 const SM_XVIRTUALSCREEN: i32 = 76;
 const SM_YVIRTUALSCREEN: i32 = 77;
 const SM_CXVIRTUALSCREEN: i32 = 78;
@@ -195,6 +194,7 @@ unsafe extern "system" {
     ) -> isize;
     fn SelectObject(hdc: isize, h: isize) -> isize;
     fn DeleteObject(ho: isize) -> i32;
+    fn GdiFlush() -> i32;
     fn BitBlt(
         hdc: isize,
         x: i32,
@@ -727,8 +727,11 @@ pub fn capture_screen_bgra(x: i32, y: i32, width: u32, height: u32) -> Result<Ve
             return Err("CreateDIBSection failed".into());
         }
         let old = SelectObject(mem_dc, dib);
-        let ok = BitBlt(mem_dc, 0, 0, width as i32, height as i32, screen_dc, x, y, SRCCOPY | CAPTUREBLT);
+        // Plain SRCCOPY captures the full DWM-composed desktop on Windows 10/11 (including layered
+        // windows) while avoiding CAPTUREBLT's cold DWM readback stall.
+        let ok = BitBlt(mem_dc, 0, 0, width as i32, height as i32, screen_dc, x, y, SRCCOPY);
         let out = if ok != 0 {
+            let _ = GdiFlush();
             let src = std::slice::from_raw_parts(bits.cast::<u8>(), byte_len);
             let mut buf = src.to_vec();
             // Force alpha = 0xFF so WinRT SoftwareBitmap never sees premultiplied 0 alpha from GDI BitBlt

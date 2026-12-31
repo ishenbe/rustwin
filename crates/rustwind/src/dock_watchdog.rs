@@ -690,7 +690,7 @@ fn is_deploy_lock_active() -> bool {
 /// Checks RustyFiles's permanent hidden Stage-A dock control window (`RustyfilesDockSystem`).
 /// Unlike `DockCorner` or `DockBackdropLayered`, this window lives for the entire lifetime of
 /// `rustyfiles.exe --dock` (including fullscreen games/video, `Off`, `MergeBar`, `Blur`, and `autohide`).
-fn find_live_rustyfiles_dock_pid() -> u32 {
+pub(crate) fn find_live_rustyfiles_dock_pid() -> u32 {
     let w = to_wide_nul("RustyfilesDockSystem");
     let mut prev = 0isize;
     for _ in 0..16 {

@@ -183,8 +183,8 @@ impl Default for HotkeyModuleFlags {
     }
 }
 
-/// Filters profile hotkey bindings by live module toggles (`snip_annotate`, `snip_ctrl_shift_s`,
-/// `palette_hotkeys`, `ai_ecosystem`).
+/// Filters profile hotkey bindings by live module toggles (`snip_annotate`, `palette_hotkeys`,
+/// `ai_ecosystem`). `Ctrl+Shift+S` is permanently excluded so Save As in apps is never hijacked.
 pub fn filter_bindings_for_modules(
     bindings: Vec<(i32, &'static str, u32, u32)>,
     flags: HotkeyModuleFlags,
@@ -192,15 +192,15 @@ pub fn filter_bindings_for_modules(
     bindings
         .into_iter()
         .filter(|(id, _, _, _)| {
+            if *id == HOTKEY_SNIP_PRIMARY {
+                return false;
+            }
             if !flags.snip_annotate
                 && matches!(
                     *id,
                     HOTKEY_SNIP_PRIMARY | HOTKEY_SNIP_FALLBACK | HOTKEY_SNIP_PRTSC
                 )
             {
-                return false;
-            }
-            if !flags.snip_ctrl_shift_s && *id == HOTKEY_SNIP_PRIMARY {
                 return false;
             }
             if !flags.palette_hotkeys
@@ -248,8 +248,8 @@ pub fn build_bindings(effective: HotkeyProfile) -> Vec<(i32, &'static str, u32, 
         HotkeyProfile::Safe | HotkeyProfile::Auto => {
             vec![
                 // Doctrine v6.0 Law 1: SAFE profile binds ONLY live-verified Win+Alt / PowerToys chords + Ctrl+Alt+End
-                // plus the dedicated global Snip Editor chord `Ctrl+Shift+S` (+ `Win+Shift+Alt+S` fallback).
-                // ZERO AltGr theft, ZERO Ctrl+Shift+Space, ZERO Ctrl+Alt+Arrows/F1..F6, ZERO Xbox Game Bar
+                // plus `Win+Shift+Alt+S` + `PrintScreen` for Snip Editor (NEVER `Ctrl+Shift+S` which is Save As!).
+                // ZERO AltGr theft, ZERO Ctrl+Shift+Space, ZERO Ctrl+Shift+S, ZERO Ctrl+Alt+Arrows/F1..F6, ZERO Xbox Game Bar
                 // (Win+Alt+T/W/M/R/G/B), Win11 Calendar (Win+Alt+D), or Win11 Mic Mute (Win+Alt+K) collisions!
                 (HOTKEY_TASKMGR_END, "Ctrl+Alt+End (TaskMgr)", ctrl_alt, VK_END),
                 (HOTKEY_TASKMGR_T, "Win+Alt+X (TaskMgr)", win_alt, VK_X),
@@ -267,7 +267,6 @@ pub fn build_bindings(effective: HotkeyProfile) -> Vec<(i32, &'static str, u32, 
                 (HOTKEY_PLAIN_PASTE, "Win+Ctrl+Alt+V (Plain Paste)", win_ctrl_alt, VK_V),
                 (HOTKEY_SCRATCHPAD, "Win+Alt+J (Scratchpad)", win_alt, VK_J),
                 (HOTKEY_DIALOG_JUMP, "Win+Alt+F (Dialog Jump)", win_alt, VK_F),
-                (HOTKEY_SNIP_PRIMARY, "Ctrl+Shift+S (Snip Editor)", ctrl_shift, VK_S),
                 (HOTKEY_SNIP_FALLBACK, "Win+Shift+Alt+S (Snip Editor)", win_shift_alt, VK_S),
                 #[cfg(feature = "ai-ecosystem")]
                 (HOTKEY_VOICE_PTT, "Win+Alt+H (Voice PTT)", win_alt, VK_H),
@@ -313,7 +312,6 @@ pub fn build_bindings(effective: HotkeyProfile) -> Vec<(i32, &'static str, u32, 
             (HOTKEY_PLAIN_PASTE, "Win+Ctrl+Alt+V (Plain Paste)", win_ctrl_alt, VK_V),
             (HOTKEY_SCRATCHPAD, "Win+Alt+J (Scratchpad)", win_alt, VK_J),
             (HOTKEY_DIALOG_JUMP, "Win+Alt+F (Dialog Jump)", win_alt, VK_F),
-            (HOTKEY_SNIP_PRIMARY, "Ctrl+Shift+S (Snip Editor)", ctrl_shift, VK_S),
             (HOTKEY_SNIP_FALLBACK, "Win+Shift+Alt+S (Snip Editor)", win_shift_alt, VK_S),
             #[cfg(feature = "ai-ecosystem")]
             (HOTKEY_VOICE_PTT, "Ctrl+Alt+R (Voice PTT)", ctrl_alt, VK_R),
@@ -644,9 +642,7 @@ unsafe fn apply_profile_bindings(
         g.effective = effective;
         g.altgr_detected = altgr;
         g.snip_annotate = module_flags.snip_annotate && effective != HotkeyProfile::Off;
-        g.snip_ctrl_shift_s = module_flags.snip_annotate
-            && module_flags.snip_ctrl_shift_s
-            && effective != HotkeyProfile::Off;
+        g.snip_ctrl_shift_s = false;
         g.palette_hotkeys = module_flags.palette_hotkeys && effective != HotkeyProfile::Off;
         g.registered_count = prev_registered.len();
         g.failed_count = failed_labels.len();
@@ -946,7 +942,7 @@ mod tests {
     #[test]
     fn safe_profile_never_binds_ctrl_alt_letters_or_ctrl_shift_space() {
         let safe = build_bindings(HotkeyProfile::Safe);
-        let expected_len = if cfg!(feature = "ai-ecosystem") { 20 } else { 18 };
+        let expected_len = if cfg!(feature = "ai-ecosystem") { 19 } else { 17 };
         assert_eq!(safe.len(), expected_len);
         let ctrl_alt = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
         let ctrl_shift = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
@@ -974,8 +970,8 @@ mod tests {
                 "Safe profile must NOT steal AltGr/IDE Ctrl+Alt bindings: {label}"
             );
             assert!(
-                !(mods == ctrl_shift && vk == VK_SPACE),
-                "Safe profile must NOT steal IDE Ctrl+Shift+Space: {label}"
+                !(mods == ctrl_shift && matches!(vk, VK_SPACE | VK_S)),
+                "Safe profile must NOT steal IDE Ctrl+Shift+Space or Save As Ctrl+Shift+S: {label}"
             );
             // Regression: Xbox Game Bar (T/W/M/R/G/B), Win11 Calendar (D), and Win11 Mic Mute (K)
             // reserve Win+Alt+<key> -> error 1409.
@@ -984,13 +980,13 @@ mod tests {
                 "Safe profile must NOT collide with Windows 11 / Xbox Game Bar Win+Alt chords: {label}"
             );
         }
-        // Verify exact daily superpower chords + Ctrl+Shift+S primary Snip Editor + Win+Alt+N DND
+        // Verify exact daily superpower chords + Win+Shift+Alt+S Snip Editor (Ctrl+Shift+S stays free for Save As!) + Win+Alt+N DND
         assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_PIN_TOPMOST && m == win_ctrl && v == VK_T));
         assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_SAME_APP_CYCLE && m == win_alt && v == VK_OEM_3));
         assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_PLAIN_PASTE && m == win_ctrl_alt && v == VK_V));
         assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_SCRATCHPAD && m == win_alt && v == VK_J));
         assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_DIALOG_JUMP && m == win_alt && v == VK_F));
-        assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_SNIP_PRIMARY && m == ctrl_shift && v == VK_S));
+        assert!(safe.iter().all(|&(id, _, m, v)| id != HOTKEY_SNIP_PRIMARY && !(m == ctrl_shift && v == VK_S)));
         assert!(safe.iter().any(|&(id, _, m, v)| id == HOTKEY_SNIP_FALLBACK && m == win_shift_alt && v == VK_S));
         assert_eq!(
             safe.iter().filter(|&&(_, _, m, v)| m == win_alt && v == VK_N).count(),
@@ -1055,8 +1051,9 @@ mod tests {
 
     #[test]
     fn snip_annotate_and_palette_hotkeys_toggles_gate_exact_bindings() {
-        // Default keeps Ctrl+Shift+S free for Save As across all apps; opt-in via snip_ctrl_shift_s=true.
+        // Ctrl+Shift+S is permanently reserved for Save As across all apps and must NEVER be registered.
         assert!(!HotkeyModuleFlags::default().snip_ctrl_shift_s);
+        let ctrl_shift = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
         for profile in [HotkeyProfile::Safe, HotkeyProfile::Classic] {
             let all = filter_bindings_for_modules(
                 build_bindings(profile),
@@ -1067,31 +1064,21 @@ mod tests {
                     ai_ecosystem: false,
                 },
             );
-            assert!(all.iter().any(|&(id, _, _, _)| id == HOTKEY_SNIP_PRIMARY));
+            assert!(
+                all.iter().all(|&(id, _, m, v)| id != HOTKEY_SNIP_PRIMARY && !(m == ctrl_shift && v == VK_S)),
+                "Ctrl+Shift+S must NEVER be bound for screenshots even if legacy snip_ctrl_shift_s=true"
+            );
             assert!(all.iter().any(|&(id, _, _, _)| id == HOTKEY_SNIP_FALLBACK));
             assert!(all.iter().any(|&(id, _, _, _)| id == HOTKEY_PALETTE));
             assert!(all.iter().any(|&(id, _, _, _)| id == HOTKEY_WINDOW_SWITCHER));
             assert!(all.iter().any(|&(id, _, _, _)| id == HOTKEY_OCR_SNIP));
             assert!(all.iter().any(|&(id, _, _, _)| id == HOTKEY_SCRATCHPAD));
 
-            // Opting out of Ctrl+Shift+S removes HOTKEY_SNIP_PRIMARY while keeping Win+Shift+Alt+S!
-            let no_ctrl_shift_s = filter_bindings_for_modules(
-                build_bindings(profile),
-                HotkeyModuleFlags {
-                    snip_annotate: true,
-                    snip_ctrl_shift_s: false,
-                    palette_hotkeys: true,
-                    ai_ecosystem: false,
-                },
-            );
-            assert!(no_ctrl_shift_s.iter().all(|&(id, _, _, _)| id != HOTKEY_SNIP_PRIMARY));
-            assert!(no_ctrl_shift_s.iter().any(|&(id, _, _, _)| id == HOTKEY_SNIP_FALLBACK));
-
             let no_snip = filter_bindings_for_modules(
                 build_bindings(profile),
                 HotkeyModuleFlags {
                     snip_annotate: false,
-                    snip_ctrl_shift_s: true,
+                    snip_ctrl_shift_s: false,
                     palette_hotkeys: true,
                     ai_ecosystem: false,
                 },
@@ -1106,7 +1093,7 @@ mod tests {
                 build_bindings(profile),
                 HotkeyModuleFlags {
                     snip_annotate: true,
-                    snip_ctrl_shift_s: true,
+                    snip_ctrl_shift_s: false,
                     palette_hotkeys: false,
                     ai_ecosystem: false,
                 },
@@ -1121,7 +1108,7 @@ mod tests {
                         | HOTKEY_DIALOG_JUMP
                 )
             }));
-            assert!(no_palette.iter().any(|&(id, _, _, _)| id == HOTKEY_SNIP_PRIMARY));
+            assert!(no_palette.iter().any(|&(id, _, _, _)| id == HOTKEY_SNIP_FALLBACK));
             assert!(no_palette.iter().any(|&(id, _, _, _)| id == HOTKEY_TASKMGR_END));
         }
     }
